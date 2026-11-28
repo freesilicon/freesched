@@ -13,9 +13,9 @@
  *   - Non-overlapped vs Coarse 2-barrier overlapped shared-MLP + hit-first DSpark
  */
 #include "fs_moe_stream.h"
-#include "fs_internal.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -25,6 +25,12 @@
 #include <vector>
 
 namespace {
+
+uint64_t bench_now_us() {
+  using namespace std::chrono;
+  return static_cast<uint64_t>(
+      duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
+}
 
 uint64_t xorshift64(uint64_t* state) {
   uint64_t x = *state;
@@ -109,8 +115,8 @@ BenchRunResult run_stream_config(const fs_fspack_file_t*    pack,
   auto shared_cb = [](void* ud) -> fs_status_t {
     auto* c = static_cast<DummyCtx*>(ud);
     if (c->shared_us > 0) {
-      const uint64_t t0 = fs_now_us();
-      while (fs_now_us() - t0 < static_cast<uint64_t>(c->shared_us)) {
+      const uint64_t t0 = bench_now_us();
+      while (bench_now_us() - t0 < static_cast<uint64_t>(c->shared_us)) {
         c->checksum += 1u;
       }
     }
@@ -127,18 +133,18 @@ BenchRunResult run_stream_config(const fs_fspack_file_t*    pack,
   };
 
   std::vector<uint64_t> step_lat_us;
-  const uint64_t        t_start = fs_now_us();
+  const uint64_t        t_start = bench_now_us();
   for (uint32_t step = 0; step + k_tokens <= n_steps; step += k_tokens) {
     fs_dspark_layer_plan_t plan;
     fs_moe_plan_dspark_union(s, trace.data() + step * top_k, k_tokens, top_k, &plan);
-    const uint64_t s0 = fs_now_us();
+    const uint64_t s0 = bench_now_us();
     fs_moe_execute_layer_overlap(s, &plan, 0,
                                  simulate_shared_mlp_us > 0 ? shared_cb : nullptr,
                                  expert_cb, &dctx);
-    const uint64_t s1 = fs_now_us();
+    const uint64_t s1 = bench_now_us();
     step_lat_us.push_back((s1 >= s0) ? (s1 - s0) : 0u);
   }
-  const uint64_t t_end = fs_now_us();
+  const uint64_t t_end = bench_now_us();
 
   fs_moe_stream_stats_t st;
   fs_moe_streamer_get_stats(s, &st);
