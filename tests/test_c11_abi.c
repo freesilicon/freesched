@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "freesched.h"
+#include "fs_moe_stream.h"
 #include "ggml_freesilicon.h"
 #include "pocketcoder_runner.h"
 
@@ -158,6 +159,19 @@ int main(void) {
   CHECK(pc_cfg.require_tpu_hw == 0);
   CHECK(pc_ggml_type_block_elems(PC_GGML_TYPE_IQ4_XS) == 256u);
   CHECK(pc_ggml_type_block_bytes(PC_GGML_TYPE_IQ4_XS) == 136u);
+
+  /* Verify fs_moe_stream C11 ABI defaults & METH-01 helper */
+  fs_moe_stream_config_t moe_cfg = fs_moe_stream_config_default();
+  CHECK(moe_cfg.slot_count == FS_MOE_DEFAULT_SLOTS);
+  CHECK(moe_cfg.miss_tile_max == FS_MOE_MISS_TILE_MAX);
+  fs_kv_slack_config_t kv_cfg = fs_kv_slack_config_default();
+  CHECK(kv_cfg.window_size == 1024u);
+  CHECK(kv_cfg.slack_k == 16u);
+  const float ref_l[4] = {1.0f, 3.0f, 0.5f, -1.0f};
+  fs_meth01_parity_t m01;
+  CHECK(fs_compute_meth01_parity(ref_l, ref_l, 4u, 1u, &m01) == FS_OK);
+  CHECK(m01.top1_exact_match == 1);
+  CHECK(m01.delta_nll == 0.0);
 
   printf("[PASS] test_c11_abi: pure C11 header + runtime ABI verified.\n");
   return 0;
