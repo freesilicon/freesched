@@ -19,6 +19,9 @@ add_library(freesched STATIC
   src/pc_kv_ring.cpp
   src/pc_soa_neon.cpp
   src/pc_dmabuf_graph.cpp
+  src/fs_fspack.cpp
+  src/fs_moe_stream.cpp
+  src/fs_kv_slack_ring.cpp
 )
 
 add_library(freesched::freesched ALIAS freesched)
@@ -77,10 +80,16 @@ target_link_libraries(pocketcoder-run PRIVATE freesched)
 target_compile_features(pocketcoder-run PRIVATE cxx_std_17)
 target_compile_options(pocketcoder-run PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
 
+add_executable(freesched_moe_bench tools/freesched_moe_bench.cpp)
+target_link_libraries(freesched_moe_bench PRIVATE freesched)
+target_compile_features(freesched_moe_bench PRIVATE cxx_std_17)
+target_compile_options(freesched_moe_bench PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+
 if (FREESCHED_BUILD_TESTS)
   enable_testing()
   add_test(NAME freesched_dmabuf_smoke COMMAND freesched_dmabuf_smoke --profile laguna --mock --json)
   add_test(NAME pocketcoder_run_bench_synthetic COMMAND pocketcoder-run --bench-synthetic --iters 20)
+  add_test(NAME freesched_moe_bench_smoke COMMAND freesched_moe_bench --experts 80 --expert-kib 256 --steps 60)
 
   add_executable(test_c11_abi tests/test_c11_abi.c)
   target_link_libraries(test_c11_abi PRIVATE freesched)
@@ -104,7 +113,13 @@ if (FREESCHED_BUILD_TESTS)
   target_compile_options(test_pocketcoder PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
   add_test(NAME test_pocketcoder COMMAND test_pocketcoder)
 
-  set_tests_properties(test_c11_abi test_freesched test_pocketcoder
+  add_executable(test_moe_stream tests/test_moe_stream.cpp)
+  target_link_libraries(test_moe_stream PRIVATE freesched)
+  target_compile_features(test_moe_stream PRIVATE cxx_std_17)
+  target_compile_options(test_moe_stream PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+  add_test(NAME test_moe_stream COMMAND test_moe_stream)
+
+  set_tests_properties(test_c11_abi test_freesched test_pocketcoder test_moe_stream
     PROPERTIES ENVIRONMENT "FREESCHED_MOCK=1")
 
   add_executable(bench_heterogeneous tests/bench_heterogeneous.cpp)
