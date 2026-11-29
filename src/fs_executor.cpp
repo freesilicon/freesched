@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "fs_internal.h"
+#include "fs_vk_adreno.h"
 
 #include <cmath>
 #include <cstdio>
@@ -412,6 +413,8 @@ static int fs_builtin_gpu_supports(void* user_data, const fs_op_desc_t* op) {
     case FS_OP_SWIGLU:
     case FS_OP_VISION_CONV:
       return 1;
+    case FS_OP_ATTN_SOFTMAX:
+      return op->phase == FS_PHASE_PREFILL ? 1 : 0;
     default:
       return 0;
   }
@@ -443,7 +446,7 @@ static int fs_builtin_htp_supports(void* user_data, const fs_op_desc_t* op) {
       return 1;
     case FS_OP_GEMM:
     case FS_OP_SWIGLU:
-      return (op->phase == FS_PHASE_DECODE || op->m_dim < FS_DEFAULT_PREFILL_M) ? 1 : 0;
+      return (op->phase == FS_PHASE_DECODE || op->m_dim < 64u) ? 1 : 0;
     default:
       return 0;
   }
@@ -923,6 +926,14 @@ uint16_t fs_f32_to_f16(float value) {
 
 float fs_f16_to_f32(uint16_t bits) {
   return fs_f16_to_f32_impl(bits);
+}
+
+fs_status_t fs_context_calibrate_vk_caps(fs_context_t* ctx, const fs_vk_gpu_caps_t* caps) {
+  if (!ctx || !caps) {
+    return FS_ERR_INVALID_ARG;
+  }
+  std::lock_guard<std::mutex> lock(ctx->mu);
+  return fs_topology_apply_vk_caps(&ctx->topo, caps);
 }
 
 } /* extern "C" */

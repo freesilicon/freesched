@@ -78,7 +78,14 @@ static fs_dev_t fs_primary_ideal_device(const fs_topology_t* topo, const fs_op_d
       }
       return (op->m_dim >= threshold) ? FS_DEV_GPU_VK : decode_dev;
 
-    case FS_OP_ATTN_SOFTMAX:
+    case FS_OP_ATTN_SOFTMAX: {
+      if (op->phase == FS_PHASE_PREFILL && op->m_dim >= threshold &&
+          topo->devices[FS_DEV_GPU_VK].available &&
+          (topo->devices[FS_DEV_GPU_VK].caps & FS_CAP_VK_SUBGROUP_OPS) != 0u) {
+        return FS_DEV_GPU_VK;
+      }
+      return topo->devices[FS_DEV_CPU_SME2].available ? FS_DEV_CPU_SME2 : FS_DEV_CPU_NEON;
+    }
     case FS_OP_ROPE:
     case FS_OP_RMS_NORM:
       return topo->devices[FS_DEV_CPU_SME2].available ? FS_DEV_CPU_SME2 : FS_DEV_CPU_NEON;
@@ -128,8 +135,10 @@ static void fs_estimate_op_work(const fs_op_desc_t* op, double* out_flops, doubl
 
 static float fs_estimate_compute_us(const fs_dev_info_t* dev,
                                     const fs_op_desc_t*  op,
+                                    uint32_t             prefill_threshold,
                                     double               flops,
                                     double               bytes) {
+  const uint32_t threshold = prefill_threshold > 0u ? prefill_threshold : FS_DEFAULT_PREFILL_M;
   const double is_quant = (op->weight_dtype == FS_DTYPE_I8 || op->weight_dtype == FS_DTYPE_Q8_0 ||
                            op->weight_dtype == FS_DTYPE_Q4_0)
                               ? 1.0
@@ -150,29 +159,56 @@ static float fs_estimate_compute_us(const fs_dev_info_t* dev,
 
   /* Hardware affinity weights reflecting real architectural strengths */
   if (op->type == FS_OP_ATTN_SOFTMAX || op->type == FS_OP_ROPE || op->type == FS_OP_RMS_NORM) {
-    if (!fs_dev_is_cpu(dev->dev)) {
+    if (op->type == FS_OP_ATTN_SOFTMAX && op->phase == FS_PHASE_PREFILL &&
+        op->m_dim >= threshold) {
+      if (dev->dev == FS_DEV_GPU_VK && (dev->caps & FS_CAP_VK_SUBGROUP_OPS) != 0u) {
+        /* High-M prefill attention executes in-place on GPU with subgroup reductions */
+        total_us = (compute_us > mem_us ? compute_us : mem_us) * 0.55 + 2.0;
+      } else if (fs_dev_is_cpu(dev->dev)) {
+        /* Offload high-M prefill attention to GPU when subgroup-capable GPU is online */
+        total_us += 25.0;
+      } else {
+        total_us *= 8.0;
+      }
+    } else if (!fs_dev_is_cpu(dev->dev)) {
       total_us *= 8.0;
     }
   } else if (op->type == FS_OP_DECODE_GEMV ||
-             (op->type == FS_OP_SWIGLU && op->m_dim < FS_DEFAULT_PREFILL_M)) {
+             (op->type == FS_OP_SWIGLU && op->m_dim < threshold)) {
     if (dev->dev == FS_DEV_TPU || fs_dev_is_htp(dev->dev)) {
       total_us *= 0.55; /* In-SRAM tiled decode & chained SwiGLU advantage */
+      if (fs_dev_is_htp(dev->dev) &&
+          (op->type == FS_OP_DECODE_GEMV || op->type == FS_OP_SWIGLU) &&
+          op->weight_dtype == FS_DTYPE_Q4_0 && (dev->caps & FS_CAP_HTP_VLUT4) != 0u) {
+        total_us *= 0.80; /* 128-byte HVX 4-bit vlut codebook efficiency */
+      }
     } else if (dev->dev == FS_DEV_GPU_VK) {
       total_us *= 1.60; /* Vulkan command submission & underfilled warp penalty at low M */
     } else if (fs_dev_is_cpu(dev->dev)) {
       total_us += 200.0; /* Keep CPU free for attention/control when TPU/GPU are online */
     }
   } else if (op->type == FS_OP_PREFILL_GEMM || op->type == FS_OP_VISION_CONV ||
-             (op->type == FS_OP_SWIGLU && op->m_dim >= FS_DEFAULT_PREFILL_M)) {
-    if (dev->dev == FS_DEV_GPU_VK && (op->m_dim >= FS_DEFAULT_PREFILL_M || op->type == FS_OP_VISION_CONV)) {
+             (op->type == FS_OP_SWIGLU && op->m_dim >= threshold)) {
+    if (dev->dev == FS_DEV_GPU_VK && (op->m_dim >= threshold || op->type == FS_OP_VISION_CONV)) {
       total_us *= 0.50; /* High-M GPU shader tile occupancy advantage */
-    } else if ((dev->dev == FS_DEV_TPU || fs_dev_is_htp(dev->dev)) && op->m_dim >= FS_DEFAULT_PREFILL_M) {
+      if ((dev->caps & FS_CAP_VK_COOP_MATRIX) != 0u) {
+        total_us *= 0.80;
+      }
+      if ((op->weight_dtype == FS_DTYPE_I8 || op->weight_dtype == FS_DTYPE_Q8_0 ||
+           op->weight_dtype == FS_DTYPE_Q4_0) && (dev->caps & FS_CAP_VK_INT8_DOT) != 0u) {
+        total_us *= 0.85;
+      }
+    } else if ((dev->dev == FS_DEV_TPU || fs_dev_is_htp(dev->dev)) && op->m_dim >= threshold) {
       total_us *= 1.45; /* Multi-tile M-chunking overhead on the decode accelerator */
     } else if (fs_dev_is_cpu(dev->dev)) {
       total_us += 250.0; /* Offload bulk prefill/vision GEMMs off CPU when accelerators are online */
     }
   } else if (op->type == FS_OP_GEMM) {
-    if (fs_dev_is_cpu(dev->dev)) {
+    if (op->m_dim >= threshold && dev->dev == FS_DEV_GPU_VK) {
+      total_us *= 0.50;
+    } else if (op->m_dim < threshold && (dev->dev == FS_DEV_TPU || fs_dev_is_htp(dev->dev))) {
+      total_us *= 0.55;
+    } else if (fs_dev_is_cpu(dev->dev)) {
       total_us += 160.0; /* Prefer TPU/GPU for generic GEMM unless CPU is only option */
     }
   } else if (op->type == FS_OP_ELEMENTWISE && (op->route_flags & FS_ROUTE_ALLOW_SPLINE) != 0u &&
@@ -198,6 +234,19 @@ static int fs_check_handoff_reconcile(const fs_topology_t* topo,
   }
   if (!op || !op->input_a || prev_owner == FS_DEV_NONE || prev_owner == target_dev) {
     return 1;
+  }
+  if ((topo->devices[FS_DEV_GPU_VK].caps & FS_CAP_DMABUF) == 0u &&
+      (prev_owner == FS_DEV_GPU_VK || target_dev == FS_DEV_GPU_VK)) {
+    const double bw_gbps =
+        topo->devices[target_dev].mem_bw_gbps > 1.0f
+            ? static_cast<double>(topo->devices[target_dev].mem_bw_gbps)
+            : 20.0;
+    const double sz =
+        static_cast<double>(op->input_a->size > 0u ? op->input_a->size : 4096u);
+    if (out_extra_copy_us) {
+      *out_extra_copy_us = static_cast<float>((2.0 * sz / (bw_gbps * 1e9)) * 1e6 + 45.0);
+    }
+    return 0;
   }
   if ((op->input_a->flags & FS_BUF_FORCE_HOST_COPY) != 0u ||
       (topo->global_caps & FS_CAP_DMABUF) == 0u) {
@@ -316,7 +365,7 @@ fs_status_t fs_plan_create(fs_context_t*       ctx,
       const fs_dev_info_t& di       = ctx->topo.devices[chosen];
       float                extra_us = 0.0f;
       best_zc   = fs_check_handoff_reconcile(&ctx->topo, &op, prev_owner, chosen, &extra_us);
-      best_comp = fs_estimate_compute_us(&di, &op, flops, bytes);
+      best_comp = fs_estimate_compute_us(&di, &op, ctx->topo.prefill_m_threshold, flops, bytes);
       best_ho   = (prev_owner != FS_DEV_NONE && prev_owner != chosen)
                       ? (di.handoff_overhead_us + extra_us)
                       : 0.0f;
@@ -334,7 +383,8 @@ fs_status_t fs_plan_create(fs_context_t*       ctx,
           continue;
         }
 
-        const float comp_us = fs_estimate_compute_us(&di, &op, flops, bytes);
+        const float comp_us =
+            fs_estimate_compute_us(&di, &op, ctx->topo.prefill_m_threshold, flops, bytes);
         const int   needs_ho =
             (prev_owner != FS_DEV_NONE && prev_owner != dev) ? 1 : 0;
         float       extra_copy_us = 0.0f;
@@ -410,6 +460,11 @@ fs_status_t fs_plan_create(fs_context_t*       ctx,
       } else if (prev_owner == chosen && (op.route_flags & FS_ROUTE_NO_CONTINUITY_BONUS) == 0u &&
                  chosen != ideal_dev) {
         reason = "continuity_keep";
+      } else if (op.type == FS_OP_ATTN_SOFTMAX && op.phase == FS_PHASE_PREFILL &&
+                 op.m_dim >= ctx->topo.prefill_m_threshold && chosen == FS_DEV_GPU_VK) {
+        reason = "prefill_attn_gpu";
+      } else if (op.type == FS_OP_ATTN_SOFTMAX) {
+        reason = "cpu_control_attn";
       } else if (op.type == FS_OP_PREFILL_GEMM ||
                  (op.type == FS_OP_GEMM && op.m_dim >= ctx->topo.prefill_m_threshold)) {
         reason = "prefill_gpu";

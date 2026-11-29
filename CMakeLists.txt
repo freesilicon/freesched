@@ -14,6 +14,7 @@ add_library(freesched STATIC
   src/fs_executor.cpp
   src/fs_backend_openbuenos.cpp
   src/fs_backend_vulkan_dmabuf.cpp
+  src/fs_vk_adreno_caps.c
   src/ggml_freesilicon.cpp
   src/pc_gguf.cpp
   src/pc_kv_ring.cpp
@@ -27,9 +28,10 @@ add_library(freesched STATIC
 
 add_library(freesched::freesched ALIAS freesched)
 
-target_compile_features(freesched PRIVATE cxx_std_17)
+target_compile_features(freesched PRIVATE c_std_11 cxx_std_17)
 target_compile_options(freesched PRIVATE
-  -Wall -Wextra -Werror -fno-exceptions -fno-rtti
+  -Wall -Wextra -Werror
+  $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions -fno-rtti>
 )
 
 target_include_directories(freesched
@@ -76,6 +78,23 @@ target_link_libraries(freesched_dmabuf_smoke PRIVATE freesched)
 target_compile_features(freesched_dmabuf_smoke PRIVATE cxx_std_17)
 target_compile_options(freesched_dmabuf_smoke PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
 
+add_executable(adreno663_vk_dmabuf_probe
+  tools/adreno663_vk_dmabuf_probe.c
+  src/fs_vk_adreno_caps.c
+)
+target_include_directories(adreno663_vk_dmabuf_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+set_target_properties(adreno663_vk_dmabuf_probe PROPERTIES
+  C_STANDARD 11
+  C_STANDARD_REQUIRED ON
+  C_EXTENSIONS OFF
+)
+target_compile_options(adreno663_vk_dmabuf_probe PRIVATE -Wall -Wextra -Werror)
+if (UNIX AND NOT APPLE)
+  target_link_libraries(adreno663_vk_dmabuf_probe PRIVATE m ${CMAKE_DL_LIBS})
+elseif (APPLE)
+  target_link_libraries(adreno663_vk_dmabuf_probe PRIVATE m)
+endif()
+
 add_executable(pocketcoder-run tools/pocketcoder_run.cpp)
 target_link_libraries(pocketcoder-run PRIVATE freesched)
 target_compile_features(pocketcoder-run PRIVATE cxx_std_17)
@@ -105,8 +124,31 @@ endif()
 if (FREESCHED_BUILD_TESTS)
   enable_testing()
   add_test(NAME freesched_dmabuf_smoke COMMAND freesched_dmabuf_smoke --profile laguna --mock --json)
+  add_test(NAME freesched_dmabuf_smoke_iq9075 COMMAND freesched_dmabuf_smoke --profile iq9075 --mock --json)
+  add_test(NAME adreno663_vk_dmabuf_probe_mock COMMAND adreno663_vk_dmabuf_probe --mock --json)
   add_test(NAME pocketcoder_run_bench_synthetic COMMAND pocketcoder-run --bench-synthetic --iters 20)
   add_test(NAME freesched_moe_bench_smoke COMMAND freesched_moe_bench --experts 80 --expert-kib 256 --steps 60)
+
+  add_executable(test_adreno663_probe tests/test_adreno663_probe.c src/fs_vk_adreno_caps.c)
+  target_include_directories(test_adreno663_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  set_target_properties(test_adreno663_probe PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(test_adreno663_probe PRIVATE -Wall -Wextra -Werror)
+  if (UNIX AND NOT APPLE)
+    target_link_libraries(test_adreno663_probe PRIVATE m ${CMAKE_DL_LIBS})
+  elseif (APPLE)
+    target_link_libraries(test_adreno663_probe PRIVATE m)
+  endif()
+  add_test(NAME test_adreno663_probe COMMAND test_adreno663_probe)
+
+  add_executable(test_adreno663_iq9075 tests/test_adreno663_iq9075.cpp)
+  target_link_libraries(test_adreno663_iq9075 PRIVATE freesched)
+  target_compile_features(test_adreno663_iq9075 PRIVATE cxx_std_17)
+  target_compile_options(test_adreno663_iq9075 PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+  add_test(NAME test_adreno663_iq9075 COMMAND test_adreno663_iq9075)
 
   add_executable(test_c11_abi tests/test_c11_abi.c)
   target_link_libraries(test_c11_abi PRIVATE freesched)
@@ -149,7 +191,7 @@ if (FREESCHED_BUILD_TESTS)
   add_test(NAME test_fsbench COMMAND test_fsbench)
   set_tests_properties(test_fsbench PROPERTIES ENVIRONMENT "FSBENCH_BIN=$<TARGET_FILE:fsbench>")
 
-  set_tests_properties(test_c11_abi test_freesched test_pocketcoder test_moe_stream test_route_replay
+  set_tests_properties(test_c11_abi test_freesched test_adreno663_iq9075 test_pocketcoder test_moe_stream test_route_replay
     PROPERTIES ENVIRONMENT "FREESCHED_MOCK=1")
 
   add_executable(bench_heterogeneous tests/bench_heterogeneous.cpp)

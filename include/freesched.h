@@ -90,7 +90,12 @@ enum fs_cap_flags {
   FS_CAP_Q4_0               = (1u << 10),
   FS_CAP_SME2_MATMUL        = (1u << 11),
   FS_CAP_MOCK               = (1u << 12),
-  FS_CAP_INLINE_ECC         = (1u << 13) /* Inline ECC on unified LPDDR */
+  FS_CAP_INLINE_ECC         = (1u << 13), /* Inline ECC on unified LPDDR */
+  FS_CAP_VK_SUBGROUP_OPS    = (1u << 14), /* Vulkan compute subgroup arithmetic/shuffle */
+  FS_CAP_VK_COOP_MATRIX     = (1u << 15), /* VK_KHR_cooperative_matrix */
+  FS_CAP_VK_INT8_DOT        = (1u << 16), /* VK_KHR_shader_integer_dot_product (DP4A/u8dot) */
+  FS_CAP_VK_STORAGE_8_16    = (1u << 17), /* VK_KHR_8bit_storage + VK_KHR_16bit_storage */
+  FS_CAP_HTP_VLUT4          = (1u << 18)  /* Hexagon HVX 4-bit vlut codebook decode */
 };
 
 typedef enum fs_hw_profile {
@@ -480,11 +485,35 @@ typedef struct fs_openbuenos_profile {
 typedef struct fs_vulkan_dmabuf_config {
   uint32_t    struct_size;           /* Optional: sizeof(fs_vulkan_dmabuf_config_t) or 0 */
   const char* loader_path;           /* NULL -> "libvulkan.so.1" / "libvulkan.so" */
-  const char* preferred_driver;      /* Optional ICD filter substring (e.g. "pvr", "PowerVR") */
+  const char* preferred_driver;      /* Optional ICD filter substring (e.g. "Adreno", "PowerVR") */
   int         require_dmabuf_ext;    /* 1 = require VK_EXT_external_memory_dma_buf */
   int         allow_mock_fallback;   /* 1 = run exact host reference if Vulkan ICD absent */
   int         require_linear_layout; /* 1 = fail closed on tiled buffers during import */
 } fs_vulkan_dmabuf_config_t;
+
+typedef struct fs_vulkan_dmabuf_profile {
+  int      hw_probe_ok;
+  int      device_active;
+  int      has_ext_memory_fd;
+  int      has_ext_memory_dmabuf;
+  int      has_ext_semaphore_fd;
+  int      has_buffer_device_address;
+  int      has_subgroup_ops;
+  int      has_coop_matrix;
+  int      has_int8_dot;
+  int      has_storage_8_16;
+  uint32_t subgroup_size;
+  uint32_t vendor_id;
+  uint32_t device_id;
+  uint32_t compute_queue_family;
+  uint32_t dmabuf_memory_type_bits;
+  uint64_t active_imports;
+  uint64_t total_imports;
+  uint64_t total_releases;
+  uint64_t sync_fd_imports;
+  uint64_t sync_fd_exports;
+  char     driver_name[256];
+} fs_vulkan_dmabuf_profile_t;
 
 /* =========================================================================
  * Topology & Diagnostics API
@@ -527,6 +556,8 @@ fs_status_t fs_backend_openbuenos_get_profile(const fs_context_t*      ctx,
                                               fs_openbuenos_profile_t* out_profile);
 fs_status_t fs_backend_register_vulkan_dmabuf(fs_context_t*                    ctx,
                                               const fs_vulkan_dmabuf_config_t* cfg);
+fs_status_t fs_backend_vulkan_dmabuf_get_profile(const fs_context_t*         ctx,
+                                                 fs_vulkan_dmabuf_profile_t* out_profile);
 
 /* =========================================================================
  * Zero-Copy DMA-BUF Buffer Pool, Reconciliation & Ownership Handoff API
