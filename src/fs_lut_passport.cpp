@@ -54,10 +54,18 @@ bool scale_is_inline(uint32_t layout) {
          layout == FS_LUT_SCALE_INLINE_E8M0;
 }
 
-size_t align_up(size_t v, uint32_t align) {
-  if (align <= 1u) return v;
-  const size_t a = static_cast<size_t>(align);
-  return (v + a - 1u) & ~(a - 1u);
+bool align_up_checked(size_t v, uint32_t align, size_t* out) {
+  if (out == nullptr) return false;
+  if (align <= 1u) {
+    *out = v;
+    return true;
+  }
+  const uint64_t a = static_cast<uint64_t>(align);
+  const uint64_t vv = static_cast<uint64_t>(v);
+  const uint64_t r = (vv + a - 1u) & ~(a - 1u);
+  if (r > static_cast<uint64_t>(SIZE_MAX)) return false;
+  *out = static_cast<size_t>(r);
+  return true;
 }
 
 float fp16_bits_to_f32(uint16_t h) {
@@ -88,7 +96,8 @@ float fp16_bits_to_f32(uint16_t h) {
   return out;
 }
 
-/* Returns false (and sets *ok=false) for NaN/Inf FP16 scales. */
+/* Returns false (and sets *ok=false) for NaN/Inf FP16 scales and for
+ * non-finite E8M0 scales (0xFF maps to 2^128, which overflows float). */
 float read_scale(const uint8_t* p, uint32_t layout, bool* ok) {
   *ok = true;
   if (scale_is_fp16(layout)) {
@@ -102,22 +111,45 @@ float read_scale(const uint8_t* p, uint32_t layout, bool* ok) {
       *ok = false;
       return 0.0f;
     }
-    return fp16_bits_to_f32(raw);
+    const float v = fp16_bits_to_f32(raw);
+    if (!std::isfinite(v)) {
+      *ok = false;
+      return 0.0f;
+    }
+    return v;
   }
   const uint8_t b = p[0];
   if (b == 0u) return 0.0f;
-  return std::ldexp(1.0f, static_cast<int>(b) - 127);
+  const float v = std::ldexp(1.0f, static_cast<int>(b) - 127);
+  if (!std::isfinite(v)) {
+    *ok = false;
+    return 0.0f;
+  }
+  return v;
 }
 
-uint32_t packed_bytes_for(uint32_t count, bool is_4bit) {
+/* Split-plane needs ceil(num_even/2)+ceil(num_odd/2) bytes, which exceeds
+ * ceil(count/2) when count % 4 == 2 (e.g. count 2 or 6). Using the tight
+ * ceil() size would let the encoder/decoder step one byte past the block
+ * (OOB read/write and scale corruption). */
+uint64_t packed_bytes_layout_u64(uint64_t count, bool is_4bit,
+                                 uint32_t nibble_order) {
   if (!is_4bit) return count;
-  return (count + 1u) / 2u;
+  if (nibble_order != FS_LUT_NIBBLE_SPLIT_PLANE) {
+    return (count + 1u) / 2u;
+  }
+  const uint64_t num_even = (count + 1u) / 2u;
+  const uint64_t num_odd = count / 2u;
+  return (num_even + 1u) / 2u + (num_odd + 1u) / 2u;
 }
 
 /* ------------------------------------------------------------------ */
 /* Common validation helpers (shared descriptor checks only; nibble    */
 /* extraction and scale reads are duplicated per consumer below).       */
 /* ------------------------------------------------------------------ */
+
+fs_status_t separated_scale_offset(const fs_lut_passport_t* desc, size_t* out);
+uint64_t num_blocks_u64(const fs_lut_passport_t* desc);
 
 fs_status_t check_argv(const fs_lut_passport_t* desc, const uint8_t* payload,
                        size_t payload_len, const int8_t* activations,
@@ -133,21 +165,53 @@ fs_status_t check_argv(const fs_lut_passport_t* desc, const uint8_t* payload,
     return FS_ERR_INVALID_ARG;
   }
   size_t need = 0u;
-  if (fs_lut_payload_bytes(desc, &need) != FS_OK) return FS_ERR_INVALID_ARG;
+  const fs_status_t st = fs_lut_payload_bytes(desc, &need);
+  if (st != FS_OK) return st;
   if (payload_len < need) return FS_ERR_INVALID_ARG;
+  if (!scale_is_inline(desc->scale_layout) &&
+      desc->scale_align_bytes > 1u) {
+    size_t scale_off = 0u;
+    if (separated_scale_offset(desc, &scale_off) != FS_OK) {
+      return FS_ERR_OVERFLOW;
+    }
+    if ((base + scale_off) % desc->scale_align_bytes != 0u) {
+      return FS_ERR_INVALID_ARG;
+    }
+  }
   return FS_OK;
 }
 
-uint32_t num_blocks(const fs_lut_passport_t* desc) {
-  return (desc->num_elements + desc->block_size - 1u) / desc->block_size;
+uint64_t num_blocks_u64(const fs_lut_passport_t* desc) {
+  const uint64_t n = static_cast<uint64_t>(desc->num_elements);
+  const uint64_t b = static_cast<uint64_t>(desc->block_size);
+  return (n + b - 1u) / b;
 }
 
-size_t separated_scale_offset(const fs_lut_passport_t* desc) {
+fs_status_t separated_scale_offset(const fs_lut_passport_t* desc,
+                                   size_t* out) {
+  if (desc == nullptr || out == nullptr) return FS_ERR_INVALID_ARG;
+  if (fs_lut_passport_validate(desc) != FS_OK) return FS_ERR_INVALID_ARG;
   const bool is4 = quant_is_4bit(desc->quant_format);
-  const size_t data_bytes =
-      is4 ? ((desc->num_elements + 1u) / 2u) : desc->num_elements;
-  const size_t padded = align_up(data_bytes, desc->data_align_bytes);
-  return align_up(padded, desc->scale_align_bytes);
+  const uint64_t data_bytes = packed_bytes_layout_u64(
+      static_cast<uint64_t>(desc->num_elements), is4, desc->nibble_order);
+  if (data_bytes > static_cast<uint64_t>(SIZE_MAX)) return FS_ERR_OVERFLOW;
+  size_t padded = 0u;
+  if (!align_up_checked(static_cast<size_t>(data_bytes),
+                        desc->data_align_bytes, &padded)) {
+    return FS_ERR_OVERFLOW;
+  }
+  size_t off = 0u;
+  if (!align_up_checked(padded, desc->scale_align_bytes, &off)) {
+    return FS_ERR_OVERFLOW;
+  }
+  *out = off;
+  return FS_OK;
+}
+
+size_t separated_scale_offset_unchecked(const fs_lut_passport_t* desc) {
+  size_t off = 0u;
+  if (separated_scale_offset(desc, &off) != FS_OK) return 0u;
+  return off;
 }
 
 } /* namespace */
@@ -207,23 +271,39 @@ fs_status_t fs_lut_payload_bytes(const fs_lut_passport_t* desc,
   if (fs_lut_passport_validate(desc) != FS_OK) return FS_ERR_INVALID_ARG;
   const bool is4 = quant_is_4bit(desc->quant_format);
   if (scale_is_inline(desc->scale_layout)) {
-    size_t total = 0u;
-    uint32_t remaining = desc->num_elements;
-    while (remaining > 0u) {
-      const uint32_t count =
-          remaining < desc->block_size ? remaining : desc->block_size;
-      total += desc->scale_element_bytes + packed_bytes_for(count, is4);
-      remaining -= count;
+    uint64_t total = 0u;
+    const uint64_t n = static_cast<uint64_t>(desc->num_elements);
+    const uint64_t block = static_cast<uint64_t>(desc->block_size);
+    const uint64_t full_blocks = n / block;
+    const uint64_t rem = n % block;
+    const uint64_t per_full =
+        static_cast<uint64_t>(desc->scale_element_bytes) +
+        packed_bytes_layout_u64(block, is4, desc->nibble_order);
+    const uint64_t per_rem = rem == 0u
+                                 ? 0u
+                                 : static_cast<uint64_t>(
+                                       desc->scale_element_bytes) +
+                                       packed_bytes_layout_u64(
+                                           rem, is4, desc->nibble_order);
+    /* O(1): check overflow before multiply. */
+    if (full_blocks > 0u &&
+        per_full > (static_cast<uint64_t>(SIZE_MAX) - per_rem) /
+                       full_blocks) {
+      return FS_ERR_OVERFLOW;
     }
-    *out_bytes = total;
+    total = full_blocks * per_full + per_rem;
+    if (total > static_cast<uint64_t>(SIZE_MAX)) return FS_ERR_OVERFLOW;
+    *out_bytes = static_cast<size_t>(total);
     return FS_OK;
   }
-  const size_t data_bytes =
-      is4 ? ((desc->num_elements + 1u) / 2u) : desc->num_elements;
-  *out_bytes = separated_scale_offset(desc) +
-               static_cast<size_t>(num_blocks(desc)) *
-                   desc->scale_element_bytes;
-  (void)data_bytes;
+  size_t scale_off = 0u;
+  const fs_status_t ost = separated_scale_offset(desc, &scale_off);
+  if (ost != FS_OK) return ost;
+  const uint64_t scale_bytes =
+      num_blocks_u64(desc) * static_cast<uint64_t>(desc->scale_element_bytes);
+  const uint64_t total = static_cast<uint64_t>(scale_off) + scale_bytes;
+  if (total > static_cast<uint64_t>(SIZE_MAX)) return FS_ERR_OVERFLOW;
+  *out_bytes = static_cast<size_t>(total);
   return FS_OK;
 }
 
@@ -410,14 +490,15 @@ fs_status_t fs_lut_cpu_dot(const fs_lut_passport_t* desc,
                            const int8_t*            activations,
                            int32_t*                 out_dot,
                            float*                   out_dequant) {
-  if (check_argv(desc, payload, payload_len, activations, out_dot) != FS_OK) {
-    return FS_ERR_INVALID_ARG;
-  }
+  const fs_status_t vst =
+      check_argv(desc, payload, payload_len, activations, out_dot);
+  if (vst != FS_OK) return vst;
   const bool is4 = quant_is_4bit(desc->quant_format);
   const bool inline_layout = scale_is_inline(desc->scale_layout);
-  const size_t scale_off = inline_layout ? 0u : separated_scale_offset(desc);
+  const size_t scale_off =
+      inline_layout ? 0u : separated_scale_offset_unchecked(desc);
 
-  int32_t acc = 0;
+  int64_t acc = 0;
   uint32_t elem = 0u;
   size_t inline_off = 0u;
   uint32_t remaining = desc->num_elements;
@@ -491,7 +572,8 @@ fs_status_t fs_lut_cpu_dot(const fs_lut_passport_t* desc,
         w = nibble >= 8u ? static_cast<int32_t>(nibble) - 16
                          : static_cast<int32_t>(nibble);
       }
-      acc += w * static_cast<int32_t>(activations[idx]);
+      acc += static_cast<int64_t>(w) *
+             static_cast<int64_t>(activations[idx]);
       if (out_dequant != nullptr) {
         out_dequant[idx] = scale * static_cast<float>(w);
       }
@@ -499,10 +581,16 @@ fs_status_t fs_lut_cpu_dot(const fs_lut_passport_t* desc,
     elem += count;
     remaining -= count;
     if (inline_layout) {
-      inline_off += desc->scale_element_bytes + packed_bytes_for(count, is4);
+      inline_off += desc->scale_element_bytes +
+                    static_cast<size_t>(packed_bytes_layout_u64(
+                        count, is4, desc->nibble_order));
     }
   }
-  *out_dot = acc;
+  if (acc < static_cast<int64_t>(INT32_MIN) ||
+      acc > static_cast<int64_t>(INT32_MAX)) {
+    return FS_ERR_OVERFLOW;
+  }
+  *out_dot = static_cast<int32_t>(acc);
   return FS_OK;
 }
 
@@ -517,9 +605,9 @@ fs_status_t fs_lut_volcanic_dot8(const fs_lut_passport_t* desc,
                                  const int8_t*            activations,
                                  int32_t*                 out_dot,
                                  float*                   out_dequant) {
-  if (check_argv(desc, payload, payload_len, activations, out_dot) != FS_OK) {
-    return FS_ERR_INVALID_ARG;
-  }
+  const fs_status_t vst =
+      check_argv(desc, payload, payload_len, activations, out_dot);
+  if (vst != FS_OK) return vst;
   if (!scale_is_inline(desc->scale_layout)) return FS_ERR_UNSUPPORTED;
   if (desc->nibble_order == FS_LUT_NIBBLE_SPLIT_PLANE) {
     return FS_ERR_UNSUPPORTED;
@@ -532,7 +620,7 @@ fs_status_t fs_lut_volcanic_dot8(const fs_lut_passport_t* desc,
 
   /* Single walk: expand each block to int8, emit dequant, then emulate
    * DOT8 8-wide groups inside the block (partial group = scalar tail). */
-  int32_t acc = 0;
+  int64_t acc = 0;
   size_t inline_off = 0u;
   uint32_t done = 0u;
   uint32_t remaining = desc->num_elements;
@@ -571,23 +659,29 @@ fs_status_t fs_lut_volcanic_dot8(const fs_lut_passport_t* desc,
     }
     uint32_t k = 0u;
     while (k + 7u < count) {
-      int32_t group = 0;
+      int64_t group = 0;
       for (uint32_t g = 0u; g < 8u; ++g) {
-        group += static_cast<int32_t>(expanded[k + g]) *
-                 static_cast<int32_t>(activations[done + k + g]);
+        group += static_cast<int64_t>(expanded[k + g]) *
+                 static_cast<int64_t>(activations[done + k + g]);
       }
       acc += group;
       k += 8u;
     }
     for (; k < count; ++k) {
-      acc += static_cast<int32_t>(expanded[k]) *
-             static_cast<int32_t>(activations[done + k]);
+      acc += static_cast<int64_t>(expanded[k]) *
+             static_cast<int64_t>(activations[done + k]);
     }
-    inline_off += desc->scale_element_bytes + packed_bytes_for(count, is4);
+    inline_off += desc->scale_element_bytes +
+                  static_cast<size_t>(packed_bytes_layout_u64(
+                      count, is4, desc->nibble_order));
     done += count;
     remaining -= count;
   }
-  *out_dot = acc;
+  if (acc < static_cast<int64_t>(INT32_MIN) ||
+      acc > static_cast<int64_t>(INT32_MAX)) {
+    return FS_ERR_OVERFLOW;
+  }
+  *out_dot = static_cast<int32_t>(acc);
   return FS_OK;
 }
 
@@ -600,9 +694,9 @@ fs_status_t fs_lut_sme2_luti4_dot(const fs_lut_passport_t* desc,
                                   const int8_t*            activations,
                                   int32_t*                 out_dot,
                                   float*                   out_dequant) {
-  if (check_argv(desc, payload, payload_len, activations, out_dot) != FS_OK) {
-    return FS_ERR_INVALID_ARG;
-  }
+  const fs_status_t vst =
+      check_argv(desc, payload, payload_len, activations, out_dot);
+  if (vst != FS_OK) return vst;
   if (desc->nibble_order == FS_LUT_NIBBLE_HIGH_FIRST) return FS_ERR_UNSUPPORTED;
   if (desc->data_align_bytes < fs_lut_sme2_vector_bytes()) {
     return FS_ERR_INVALID_ARG;
@@ -613,13 +707,14 @@ fs_status_t fs_lut_sme2_luti4_dot(const fs_lut_passport_t* desc,
   }
   const bool is4 = quant_is_4bit(desc->quant_format);
   const bool inline_layout = scale_is_inline(desc->scale_layout);
-  const size_t scale_off = inline_layout ? 0u : separated_scale_offset(desc);
+  const size_t scale_off =
+      inline_layout ? 0u : separated_scale_offset_unchecked(desc);
 
   /* 16-entry LUTI4 table: nibble index -> signed int4 value. */
   static const int8_t kLut[16] = {0, 1, 2, 3, 4, 5, 6, 7,
                                   -8, -7, -6, -5, -4, -3, -2, -1};
 
-  int32_t acc = 0;
+  int64_t acc = 0;
   uint32_t elem = 0u;
   size_t inline_off = 0u;
   uint32_t remaining = desc->num_elements;
@@ -712,7 +807,8 @@ fs_status_t fs_lut_sme2_luti4_dot(const fs_lut_passport_t* desc,
     for (uint32_t k = 0u; k < count; ++k) {
       const uint32_t idx = elem + k;
       const int32_t w = static_cast<int32_t>(weights[k]);
-      acc += w * static_cast<int32_t>(activations[idx]);
+      acc += static_cast<int64_t>(w) *
+             static_cast<int64_t>(activations[idx]);
       if (out_dequant != nullptr) {
         out_dequant[idx] = scale * static_cast<float>(w);
       }
@@ -720,10 +816,16 @@ fs_status_t fs_lut_sme2_luti4_dot(const fs_lut_passport_t* desc,
     elem += count;
     remaining -= count;
     if (inline_layout) {
-      inline_off += desc->scale_element_bytes + packed_bytes_for(count, is4);
+      inline_off += desc->scale_element_bytes +
+                    static_cast<size_t>(packed_bytes_layout_u64(
+                        count, is4, desc->nibble_order));
     }
   }
-  *out_dot = acc;
+  if (acc < static_cast<int64_t>(INT32_MIN) ||
+      acc > static_cast<int64_t>(INT32_MAX)) {
+    return FS_ERR_OVERFLOW;
+  }
+  *out_dot = static_cast<int32_t>(acc);
   return FS_OK;
 }
 
