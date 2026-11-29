@@ -118,11 +118,26 @@ fs_status_t fs_fspack_pack_layer(const char*                  out_path,
 
 /* Opens and strictly validates header, CRC32, alignments, bounds, and file size. */
 fs_status_t fs_fspack_open(const char* path, fs_fspack_file_t** out_file);
+/*
+ * Opens an .fspack region from an existing seekable file descriptor (e.g., Android SAF /
+ * ContentResolver fd or embedded offset) without requiring a filesystem path.
+ * Strictly validates base_offset, byte_length, header CRC32, alignments, and
+ * header.total_file_bytes <= byte_length.
+ * On success with take_ownership != 0, fs_fspack_close() closes fd; on failure, fd is
+ * not closed (caller retains ownership).
+ */
+fs_status_t fs_fspack_open_fd(int                fd,
+                              uint64_t           base_offset,
+                              uint64_t           byte_length,
+                              int                take_ownership,
+                              fs_fspack_file_t** out_file);
 void        fs_fspack_close(fs_fspack_file_t* file);
 
 const fs_fspack_header_t*         fs_fspack_header(const fs_fspack_file_t* file);
 const fs_fspack_subtensor_desc_t* fs_fspack_subtensor(const fs_fspack_file_t* file, uint32_t idx);
 int                               fs_fspack_fd(const fs_fspack_file_t* file);
+uint64_t                          fs_fspack_base_offset(const fs_fspack_file_t* file);
+uint64_t                          fs_fspack_byte_length(const fs_fspack_file_t* file);
 fs_status_t                       fs_fspack_expert_offset(const fs_fspack_file_t* file,
                                                           uint32_t                expert_idx,
                                                           uint64_t*               out_file_offset,

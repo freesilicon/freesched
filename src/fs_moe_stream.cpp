@@ -20,7 +20,13 @@
 #include <unistd.h>
 #include <vector>
 
-#ifdef __linux__
+/*
+ * STRICT ANDROID ANTI-FOOTGUN RULE:
+ * Never probe SYS_io_uring_setup or invoke io_uring syscalls on Android
+ * (seccomp SIGSYS under app/Zygote sandbox). Unconditionally use the
+ * bounded 64-bit pread/preadv pthread pool under __ANDROID__.
+ */
+#if defined(__linux__) && !defined(__ANDROID__)
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #if defined(__has_include)
@@ -57,7 +63,7 @@ fs_status_t pread_exact(int fd, void* dst, size_t count, uint64_t offset) {
   return FS_OK;
 }
 
-#ifdef FS_HAVE_LINUX_IO_URING
+#if defined(FS_HAVE_LINUX_IO_URING) && !defined(__ANDROID__)
 struct fs_uring_ring {
   int                  ring_fd   = -1;
   uint32_t             sq_entries = 0u;
@@ -243,6 +249,7 @@ struct fs_slot_entry {
 struct fs_moe_streamer {
   int                        fd             = -1;
   int                        owns_fd        = 0;
+  uint64_t                   base_offset    = 0u;
   fs_fspack_header_t         hdr;
   uint32_t                   slot_count     = 0u; /* Committed LFU slots [0..slot_count) */
   uint32_t                   staging_count  = 0u; /* Transient speculative slots */
@@ -262,7 +269,7 @@ struct fs_moe_streamer {
   int                        in_speculative = 0;
   fs_moe_stream_stats_t      stats;
 
-#ifdef FS_HAVE_LINUX_IO_URING
+#if defined(FS_HAVE_LINUX_IO_URING) && !defined(__ANDROID__)
   fs_uring_ring              uring;
   int                        uring_ready    = 0;
 #endif
@@ -273,7 +280,7 @@ namespace {
 fs_status_t run_io_batch(fs_moe_streamer_t* s, fs_io_job* jobs, size_t count) {
   if (count == 0u) return FS_OK;
 
-#ifdef FS_HAVE_LINUX_IO_URING
+#if defined(FS_HAVE_LINUX_IO_URING) && !defined(__ANDROID__)
   if (s->uring_ready) {
     std::lock_guard<std::mutex> iolk(s->io_mu);
     return s->uring.read_batch(s->fd, jobs, count);
@@ -435,6 +442,7 @@ fs_status_t fs_moe_streamer_create(const fs_fspack_file_t*       pack,
   auto* s = new fs_moe_streamer();
   s->fd            = dup_fd;
   s->owns_fd       = 1;
+  s->base_offset   = fs_fspack_base_offset(pack);
   s->hdr           = *hdr;
   s->slot_count    = eff.slot_count;
   s->staging_count = eff.miss_tile_max;
@@ -463,7 +471,7 @@ fs_status_t fs_moe_streamer_create(const fs_fspack_file_t*       pack,
     s->slots[i].is_staging = (i >= s->slot_count) ? 1 : 0;
   }
 
-#ifdef FS_HAVE_LINUX_IO_URING
+#if defined(FS_HAVE_LINUX_IO_URING) && !defined(__ANDROID__)
   if (eff.io_mode == FS_IO_URING_BUFFERED || eff.io_mode == FS_IO_URING_DIRECT) {
     if (s->uring.init(s->queue_depth)) {
       s->uring_ready    = 1;
@@ -487,7 +495,7 @@ fs_status_t fs_moe_streamer_create(const fs_fspack_file_t*       pack,
 
 void fs_moe_streamer_destroy(fs_moe_streamer_t* s) {
   if (!s) return;
-#ifdef FS_HAVE_LINUX_IO_URING
+#if defined(FS_HAVE_LINUX_IO_URING) && !defined(__ANDROID__)
   if (s->uring_ready) {
     s->uring.destroy();
     s->uring_ready = 0;
@@ -540,7 +548,8 @@ fs_status_t fs_moe_streamer_acquire_expert(fs_moe_streamer_t* s,
 
   int      victim_slot = -1;
   void*    dst_ptr     = nullptr;
-  uint64_t file_offset = s->hdr.data_offset + static_cast<uint64_t>(expert_id) * s->hdr.expert_stride;
+  uint64_t file_offset = s->base_offset + s->hdr.data_offset +
+                         static_cast<uint64_t>(expert_id) * s->hdr.expert_stride;
 
   {
     std::lock_guard<std::mutex> lk(s->mu);
@@ -966,7 +975,8 @@ fs_status_t fs_moe_execute_layer_overlap(fs_moe_streamer_t*            s,
       }
       s->stats.cache_misses += ent.ref_count;
 
-      const uint64_t foff = s->hdr.data_offset + static_cast<uint64_t>(ent.expert_id) * s->hdr.expert_stride;
+      const uint64_t foff = s->base_offset + s->hdr.data_offset +
+                            static_cast<uint64_t>(ent.expert_id) * s->hdr.expert_stride;
       tf->entry_indices.push_back(eidx);
       tf->slot_indices.push_back(victim);
       tf->jobs.push_back(fs_io_job{v.ptr, foff, s->hdr.expert_stride, FS_OK});
