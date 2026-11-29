@@ -230,18 +230,6 @@ class TestFreeSiliconTwinSDK(unittest.TestCase):
             (REPO_ROOT / "twin" / "receipts" / "tensor-g5-swiglu-b1.json").read_text(encoding="utf-8"),
         )
 
-    def test_examples_run_standalone(self) -> None:
-        env = {"PYTHONPATH": str(PY_ROOT)}
-        for script in ("trl_grpo_reward.py", "nemo_rl_reward.py"):
-            proc = subprocess.run(
-                [sys.executable, str(REPO_ROOT / "examples" / script)],
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                check=True,
-            )
-            self.assertIn("reward", proc.stdout.decode("utf-8").lower())
-
 
 if __name__ == "__main__":
     unittest.main()

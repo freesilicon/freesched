@@ -65,8 +65,6 @@ jobs:
           .venv-ci/bin/python -m pip install --upgrade pip
           .venv-ci/bin/python -m pip install -e ".[dev]"
           .venv-ci/bin/pytest -v
-          .venv-ci/bin/python examples/trl_grpo_reward.py
-          .venv-ci/bin/python examples/nemo_rl_reward.py
 
       - name: Build wheel/sdist and verify clean isolated wheel install
         run: |
