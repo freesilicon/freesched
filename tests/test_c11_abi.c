@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 /*
  * Strict C11 ABI verification test for freesched.h and ggml_freesilicon.h.
  *
@@ -35,6 +36,44 @@ int main(void) {
   CHECK(fs_topology_has_device(&topo, FS_DEV_GPU_VK) == 1);
   CHECK(fs_topology_has_device(&topo, FS_DEV_CPU_NEON) == 1);
   CHECK(fs_topology_has_device(&topo, FS_DEV_CPU_SME2) == 0);
+
+  fs_topology_t iq;
+  CHECK(fs_topology_probe(FS_PROFILE_QCOM_IQ9075, &iq) == FS_OK);
+  CHECK(strcmp(iq.soc_name, "iq9075") == 0);
+  CHECK(strcmp(fs_profile_name(FS_PROFILE_QCOM_IQ9075), "iq9075") == 0);
+  CHECK(iq.unified_ram_bytes == FS_QCOM_IQ9075_RAM_BYTES);
+  CHECK((iq.global_caps & FS_CAP_INLINE_ECC) != 0u);
+  CHECK((iq.global_caps & FS_CAP_EDGETPU_MAP_DMABUF) == 0u);
+  CHECK(fs_topology_has_device(&iq, FS_DEV_GPU_VK) == 1);
+  CHECK(fs_topology_has_device(&iq, FS_DEV_HTP0) == 1);
+  CHECK(fs_topology_has_device(&iq, FS_DEV_HTP1) == 1);
+  CHECK(fs_topology_has_device(&iq, FS_DEV_TPU) == 0);
+  CHECK(fs_topology_has_device(&iq, FS_DEV_CPU_SME2) == 0);
+  CHECK(strcmp(iq.devices[FS_DEV_GPU_VK].name, "Adreno 663 (Vulkan)") == 0);
+  CHECK(strcmp(iq.devices[FS_DEV_HTP0].name, "Hexagon HTP0") == 0);
+  CHECK(strcmp(iq.devices[FS_DEV_HTP1].name, "Hexagon HTP1") == 0);
+  CHECK(strcmp(fs_dev_name(FS_DEV_HTP0), "HTP0") == 0);
+  CHECK(strcmp(fs_dev_name(FS_DEV_HTP1), "HTP1") == 0);
+
+  /* Adversarial: invalid profile IDs must fail closed, never alias to a real profile. */
+  CHECK((FS_QCOM_IQ9075_RAM_BYTES >> 32) != 0ULL);
+  CHECK(fs_topology_probe((fs_hw_profile_t)99, &iq) == FS_ERR_INVALID_ARG);
+  CHECK(fs_topology_probe((fs_hw_profile_t)-1, &iq) == FS_ERR_INVALID_ARG);
+  CHECK(fs_topology_probe(FS_PROFILE_QCOM_IQ9075, NULL) == FS_ERR_INVALID_ARG);
+  CHECK(fs_topology_has_device(&iq, (fs_dev_t)99) == 0);
+  CHECK(fs_topology_has_device(NULL, FS_DEV_GPU_VK) == 0);
+  CHECK(strcmp(fs_dev_name((fs_dev_t)99), "UNKNOWN") == 0);
+  CHECK(strcmp(fs_profile_name((fs_hw_profile_t)99), "unknown") == 0);
+
+  /* Adversarial: every public IQ-9075 alias resolves via the environment. */
+  CHECK(setenv("FREESCHED_PROFILE", "qcs9075", 1) == 0);
+  fs_topology_t via_alias;
+  CHECK(fs_topology_probe(FS_PROFILE_AUTO, &via_alias) == FS_OK);
+  CHECK(via_alias.profile == FS_PROFILE_QCOM_IQ9075);
+  CHECK(setenv("FREESCHED_PROFILE", "qcom-iq9075", 1) == 0);
+  CHECK(fs_topology_probe(FS_PROFILE_AUTO, &via_alias) == FS_OK);
+  CHECK(via_alias.profile == FS_PROFILE_QCOM_IQ9075);
+  CHECK(unsetenv("FREESCHED_PROFILE") == 0);
 
   fs_config_t cfg = fs_config_default();
   cfg.mock_mode   = 1;

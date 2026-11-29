@@ -432,6 +432,23 @@ static int fs_builtin_cpu_supports(void* user_data, const fs_op_desc_t* op) {
   return op != nullptr ? 1 : 0;
 }
 
+/* Hexagon HTP is a decode accelerator. Prefill and vision stay on the GPU. */
+static int fs_builtin_htp_supports(void* user_data, const fs_op_desc_t* op) {
+  (void)user_data;
+  if (!op || op->phase == FS_PHASE_PREFILL || op->phase == FS_PHASE_VISION) {
+    return 0;
+  }
+  switch (op->type) {
+    case FS_OP_DECODE_GEMV:
+      return 1;
+    case FS_OP_GEMM:
+    case FS_OP_SWIGLU:
+      return (op->phase == FS_PHASE_DECODE || op->m_dim < FS_DEFAULT_PREFILL_M) ? 1 : 0;
+    default:
+      return 0;
+  }
+}
+
 static fs_status_t fs_builtin_execute(void*               user_data,
                                       const fs_op_desc_t* op,
                                       const fs_fence_t*   wait_fence,
@@ -475,6 +492,8 @@ fs_status_t fs_install_builtin_backends(fs_context_t* ctx) {
       {FS_DEV_GPU_VK, "builtin_mock_gpu_vk", fs_builtin_gpu_supports, fs_builtin_gpu_import},
       {FS_DEV_CPU_NEON, "builtin_cpu_neon_ref", fs_builtin_cpu_supports, nullptr},
       {FS_DEV_CPU_SME2, "builtin_cpu_sme2_ref", fs_builtin_cpu_supports, nullptr},
+      {FS_DEV_HTP0, "builtin_mock_htp0", fs_builtin_htp_supports, nullptr},
+      {FS_DEV_HTP1, "builtin_mock_htp1", fs_builtin_htp_supports, nullptr},
   };
 
   for (const auto& s : specs) {
@@ -630,13 +649,16 @@ static fs_status_t fs_execute_single_step(fs_context_t*       ctx,
     } else if (target_dev == FS_DEV_GPU_VK) {
       ctx->telemetry.gpu_us += dev_us;
       ctx->telemetry.gpu_ops++;
+    } else if (target_dev == FS_DEV_HTP0 || target_dev == FS_DEV_HTP1) {
+      ctx->telemetry.htp_us += dev_us;
+      ctx->telemetry.htp_ops++;
     } else {
       ctx->telemetry.cpu_us += dev_us;
       ctx->telemetry.cpu_ops++;
     }
 
-    const uint64_t active_us =
-        ctx->telemetry.tpu_us + ctx->telemetry.gpu_us + ctx->telemetry.cpu_us;
+    const uint64_t active_us = ctx->telemetry.tpu_us + ctx->telemetry.gpu_us +
+                               ctx->telemetry.cpu_us + ctx->telemetry.htp_us;
     if (active_us > 0u) {
       /* Average power (W) = total_energy_mj / active_ms = total_energy_mj / (active_us * 1e-3) */
       ctx->telemetry.est_watts =

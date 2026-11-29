@@ -39,11 +39,12 @@ Dependencies stay strictly one-way: `freesched` carries zero vendor libraries, z
 | `FS_PROFILE_PIXEL10_LAGUNA` | `laguna` (Pixel 10) | `BUENOS_A0` (12 TOPS INT8, 1.8 W, 16 VII credits) | PowerVR `DXT-48-1536` (2.4 TFLOPS FP16, 4.5 W) | ARMv9 NEON | 16 GiB LPDDR5X |
 | `FS_PROFILE_PIXEL11_MALIBU` | `malibu` (Pixel 11) | `malibu` TPU (24 TOPS INT8, 1.6 W, 16 credits) | PowerVR `CXTP-48-1536` (3.6 TFLOPS FP16, 4.2 W) | ARMv9 NEON + `SME2` | 16 GiB LPDDR5X |
 | `FS_PROFILE_HOST_MOCK` | `host_mock` | Built-in mock TPU (exact reference parity) | Built-in mock Vulkan GPU | Host reference CPU | Portable macOS/Linux |
+| `FS_PROFILE_QCOM_IQ9075` | `iq9075` | Dual Hexagon HTP (50 + 50 dense INT8 TOPS) | Adreno 663 Vulkan prefill | Kryo Gen 6 NEON | 36 GB LPDDR5 inline ECC |
 
 ## Routing Policy & Zero-Copy Invariants
 
 - **Prefill & Vision (`M >= threshold`, default `32`)**: Routes `FS_OP_PREFILL_GEMM` / `FS_OP_VISION_CONV` to `FS_DEV_GPU_VK`.
-- **Token Decode (`M < threshold`)**: Routes `FS_OP_DECODE_GEMV` / `FS_OP_SWIGLU` (Q8_0, Q4_0, FP16, FP32) to `FS_DEV_TPU`.
+- **Token Decode (`M < threshold`)**: Routes `FS_OP_DECODE_GEMV` / `FS_OP_SWIGLU` (Q8_0, Q4_0, FP16, FP32) to `FS_DEV_TPU`. On `FS_PROFILE_QCOM_IQ9075`, decode alternates across `FS_DEV_HTP0` and `FS_DEV_HTP1` (Adreno 663 keeps prefill). That profile links no QNN or QAIRT runtime.
 - **Attention & Control**: Routes `FS_OP_ATTN_SOFTMAX`, `FS_OP_ROPE`, `FS_OP_RMS_NORM` to `FS_DEV_CPU_SME2` (or `FS_DEV_CPU_NEON`).
 - **Continuity Bonus**: Subtracts `continuity_bonus_us` when an op's input is already resident on a capable device to prevent cross-chip ping-ponging.
 - **Zero-Copy `DMA-BUF` Ownership & Upfront Reconciliation**: `fs_dmabuf_reconcile()` intersects alignment, layout (`linear`/`tiled`), and coherency attributes across participating engines *before* allocation or scheduling so `fs_router.cpp` prices layout-convert copies upfront; `fs_buffer_handoff()` enforces single-owner invariants, advances `generation` on every transfer to trap use-after-handoff / double-owner races (`FS_ERR_OWNERSHIP`), models `DMA_BUF_IOCTL_SYNC` on Linux (`#ifdef __linux__`), and maintains `fallback_copies == 0` across GPU <-> CPU <-> TPU pipelines.

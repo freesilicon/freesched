@@ -310,6 +310,8 @@ def eval_freesched_item(
 
     schema_target = prof["schema_target"]
     sdk_target = raw_target
+    # Mirror the C router: IQ-9075 decodes on dual Hexagon HTP, not an EdgeTPU.
+    decode_engine = "HTP" if prof.get("htp_count") else "TPU"
 
     raw_workload = item.get("workload") or item.get("name") or item.get("op") or "prefill-decode-attn"
     if not isinstance(raw_workload, str) or not raw_workload.strip():
@@ -457,7 +459,7 @@ def eval_freesched_item(
             return _fail_verdict(domain="freesched", target=sdk_target, workload=workload, code="INVALID_SPEC", message=err, field="sram_bytes", reward=-1.0, t0=t0)
         assert sram_bytes is not None
 
-        prefill_dev = "TPU" if tpu_online else ("CPU_SME2" if prof["sme2"] else "CPU_NEON")
+        prefill_dev = decode_engine if tpu_online else ("CPU_SME2" if prof["sme2"] else "CPU_NEON")
         attn_dev = prefill_dev
         decode_dev = prefill_dev
         handoffs = 0
@@ -487,12 +489,12 @@ def eval_freesched_item(
                 if gpu_online:
                     assigned = "GPU_VK"
                 elif tpu_online and prof["tpu_tops"] > 0:
-                    assigned = "TPU"
+                    assigned = decode_engine
                 else:
                     assigned = "CPU_SME2" if prof["sme2"] else "CPU_NEON"
             else:
                 if tpu_online and prof["tpu_tops"] > 0:
-                    assigned = "TPU"
+                    assigned = decode_engine
                 elif gpu_online and m_val >= threshold:
                     assigned = "GPU_VK"
                 else:
@@ -511,7 +513,7 @@ def eval_freesched_item(
         if assigned == "GPU_VK":
             peak_ops = float(prof["gpu_gflops"]) * 1e9
             launch_us = float(prof["gpu_launch_us"])
-        elif assigned == "TPU":
+        elif assigned == "TPU" or assigned == "HTP":
             peak_ops = float(prof["tpu_tops"]) * 1e12
             launch_us = float(prof["tpu_launch_us"])
         else:
@@ -533,14 +535,14 @@ def eval_freesched_item(
         if m_prefill >= threshold and gpu_online:
             prefill_dev = "GPU_VK"
         elif tpu_online and prof["tpu_tops"] > 0:
-            prefill_dev = "TPU"
+            prefill_dev = decode_engine
         else:
             prefill_dev = "CPU_SME2" if prof["sme2"] else "CPU_NEON"
 
         attn_dev = "CPU_SME2" if prof["sme2"] else "CPU_NEON"
 
         if tpu_online and prof["tpu_tops"] > 0:
-            decode_dev = "TPU"
+            decode_dev = decode_engine
         elif gpu_online and m_decode >= threshold:
             decode_dev = "GPU_VK"
         else:
@@ -563,12 +565,12 @@ def eval_freesched_item(
         def _stage_us(dev: str, stage_flops: float, stage_bytes: float) -> float:
             if dev == "GPU_VK":
                 return max((stage_flops / gpu_peak) * 1e6, (stage_bytes / eff_bw_bps) * 1e6) + float(prof["gpu_launch_us"])
-            if dev == "TPU":
+            if dev == "TPU" or dev == "HTP":
                 return max((stage_flops / tpu_peak) * 1e6, (stage_bytes / eff_bw_bps) * 1e6) + float(prof["tpu_launch_us"])
             return max((stage_flops / cpu_peak) * 1e6, (stage_bytes / eff_bw_bps) * 1e6) + float(prof["cpu_launch_us"])
 
         def _stage_sol_us(dev: str, stage_flops: float, stage_bytes: float) -> float:
-            peak = gpu_peak if dev == "GPU_VK" else (tpu_peak if dev == "TPU" else cpu_peak)
+            peak = gpu_peak if dev == "GPU_VK" else (tpu_peak if dev in ("TPU", "HTP") else cpu_peak)
             return max((stage_flops / peak) * 1e6, (stage_bytes / bw_bps) * 1e6)
 
         handoffs = (1 if prefill_dev != attn_dev else 0) + (1 if attn_dev != decode_dev else 0)

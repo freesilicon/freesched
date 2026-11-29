@@ -73,6 +73,34 @@ static void fs_copy_str(char* dst, size_t dst_size, const char* src) {
   std::snprintf(dst, dst_size, "%s", src);
 }
 
+static void fs_mark_htp_offline(fs_topology_t* topo) {
+  fs_dev_info_t& htp0 = topo->devices[FS_DEV_HTP0];
+  htp0.dev            = FS_DEV_HTP0;
+  htp0.available      = 0;
+  fs_copy_str(htp0.name, sizeof(htp0.name), "Hexagon HTP0 (unavailable)");
+
+  fs_dev_info_t& htp1 = topo->devices[FS_DEV_HTP1];
+  htp1.dev            = FS_DEV_HTP1;
+  htp1.available      = 0;
+  fs_copy_str(htp1.name, sizeof(htp1.name), "Hexagon HTP1 (unavailable)");
+}
+
+static void fs_fill_htp(fs_dev_info_t* htp, fs_dev_t dev, const char* name, uint32_t caps) {
+  htp->dev                  = dev;
+  htp->available            = 1;
+  htp->caps                 = caps;
+  fs_copy_str(htp->name, sizeof(htp->name), name);
+  /* Per-engine cost model. The public IQ-9075 pair is 100 dense INT8 TOPS. */
+  htp->peak_gflops_fp16     = 4000.0f;
+  htp->peak_tops_int8       = 50.0f;
+  htp->mem_bw_gbps          = 76.8f;
+  htp->launch_overhead_us   = 7.0f;
+  htp->handoff_overhead_us  = 6.0f;
+  htp->typical_watts        = 1.7f;
+  htp->sram_kb              = 4096u;
+  htp->max_inflight         = 4u;
+}
+
 static void fs_fill_profile_laguna(fs_topology_t* topo, int is_mock) {
   const uint32_t mock_bit = is_mock ? static_cast<uint32_t>(FS_CAP_MOCK) : 0u;
   const uint32_t base_mem = FS_CAP_UNIFIED_MEMORY | FS_CAP_DMABUF | FS_CAP_SYNC_FILE | mock_bit;
@@ -145,6 +173,8 @@ static void fs_fill_profile_laguna(fs_topology_t* topo, int is_mock) {
   sme2.typical_watts        = 0.0f;
   sme2.sram_kb              = 0u;
   sme2.max_inflight         = 0u;
+
+  fs_mark_htp_offline(topo);
 }
 
 static void fs_fill_profile_malibu(fs_topology_t* topo, int is_mock) {
@@ -221,6 +251,68 @@ static void fs_fill_profile_malibu(fs_topology_t* topo, int is_mock) {
   sme2.typical_watts        = 2.2f;
   sme2.sram_kb              = 6144u;
   sme2.max_inflight         = 4u;
+
+  fs_mark_htp_offline(topo);
+}
+
+static void fs_fill_profile_iq9075(fs_topology_t* topo, int is_mock) {
+  const uint32_t mock_bit = is_mock ? static_cast<uint32_t>(FS_CAP_MOCK) : 0u;
+  const uint32_t base_mem =
+      FS_CAP_UNIFIED_MEMORY | FS_CAP_DMABUF | FS_CAP_SYNC_FILE | FS_CAP_INLINE_ECC | mock_bit;
+  const uint32_t htp_caps = base_mem | FS_CAP_FP16 | FS_CAP_INT8 | FS_CAP_Q8_0 | FS_CAP_Q4_0;
+
+  topo->profile             = FS_PROFILE_QCOM_IQ9075;
+  fs_copy_str(topo->soc_name, sizeof(topo->soc_name), "iq9075");
+  topo->unified_ram_bytes   = FS_QCOM_IQ9075_RAM_BYTES;
+  topo->global_caps         = base_mem | FS_CAP_VK_EXT_MEMORY_FD;
+  topo->prefill_m_threshold = FS_DEFAULT_PREFILL_M;
+
+  /* No EdgeTPU and no vendor HTP runtime. Decode uses the built-in HTP vtable. */
+  fs_dev_info_t& tpu        = topo->devices[FS_DEV_TPU];
+  tpu.dev                   = FS_DEV_TPU;
+  tpu.available             = 0;
+  tpu.caps                  = mock_bit;
+  fs_copy_str(tpu.name, sizeof(tpu.name), "EdgeTPU (unavailable)");
+
+  /* Vulkan GPU: Adreno 663 prefill accelerator (public 800 MHz SKU). */
+  fs_dev_info_t& gpu        = topo->devices[FS_DEV_GPU_VK];
+  gpu.dev                   = FS_DEV_GPU_VK;
+  gpu.available             = 1;
+  gpu.caps                  = base_mem | FS_CAP_VK_EXT_MEMORY_FD | FS_CAP_FP16 | FS_CAP_INT8 |
+                              FS_CAP_Q8_0 | FS_CAP_Q4_0;
+  fs_copy_str(gpu.name, sizeof(gpu.name), "Adreno 663 (Vulkan)");
+  gpu.peak_gflops_fp16      = 1536.0f;
+  gpu.peak_tops_int8        = 3.072f;
+  gpu.mem_bw_gbps           = 76.8f;
+  gpu.launch_overhead_us    = 48.0f;
+  gpu.handoff_overhead_us   = 8.0f;
+  gpu.typical_watts         = 4.8f;
+  gpu.sram_kb               = 512u;
+  gpu.max_inflight          = 8u;
+
+  /* Octa-core Kryo Gen 6. No SME2 on this SoC. */
+  fs_dev_info_t& neon       = topo->devices[FS_DEV_CPU_NEON];
+  neon.dev                  = FS_DEV_CPU_NEON;
+  neon.available            = 1;
+  neon.caps                 = base_mem | FS_CAP_FP16 | FS_CAP_INT8 | FS_CAP_Q8_0 | FS_CAP_Q4_0;
+  fs_copy_str(neon.name, sizeof(neon.name), "Kryo Gen 6 NEON CPU");
+  neon.peak_gflops_fp16     = 480.0f;
+  neon.peak_tops_int8       = 1.92f;
+  neon.mem_bw_gbps          = 48.0f;
+  neon.launch_overhead_us   = 2.5f;
+  neon.handoff_overhead_us  = 4.0f;
+  neon.typical_watts        = 3.0f;
+  neon.sram_kb              = 8192u;
+  neon.max_inflight         = 8u;
+
+  fs_dev_info_t& sme2       = topo->devices[FS_DEV_CPU_SME2];
+  sme2.dev                  = FS_DEV_CPU_SME2;
+  sme2.available            = 0;
+  sme2.caps                 = mock_bit;
+  fs_copy_str(sme2.name, sizeof(sme2.name), "SME2 CPU (unavailable)");
+
+  fs_fill_htp(&topo->devices[FS_DEV_HTP0], FS_DEV_HTP0, "Hexagon HTP0", htp_caps);
+  fs_fill_htp(&topo->devices[FS_DEV_HTP1], FS_DEV_HTP1, "Hexagon HTP1", htp_caps);
 }
 
 static void fs_fill_profile_host_mock(fs_topology_t* topo) {
@@ -255,6 +347,12 @@ static fs_hw_profile_t fs_detect_profile_from_env_or_os(int* out_is_mock) {
       *out_is_mock = 1;
       return FS_PROFILE_HOST_MOCK;
     }
+    if (std::strcmp(prof_env, "iq9075") == 0 || std::strcmp(prof_env, "iq-9075") == 0 ||
+        std::strcmp(prof_env, "qcom_iq9075") == 0 || std::strcmp(prof_env, "qcom-iq9075") == 0 ||
+        std::strcmp(prof_env, "qcs9075") == 0) {
+      *out_is_mock = env_mock;
+      return FS_PROFILE_QCOM_IQ9075;
+    }
   }
 
   if (env_mock) {
@@ -275,6 +373,11 @@ static fs_hw_profile_t fs_detect_profile_from_env_or_os(int* out_is_mock) {
         }
       }
       buf[n] = '\0';
+      if (std::strstr(buf, "iq9075") != nullptr || std::strstr(buf, "iq-9075") != nullptr ||
+          std::strstr(buf, "qcs9075") != nullptr) {
+        *out_is_mock = 0;
+        return FS_PROFILE_QCOM_IQ9075;
+      }
       if (std::strstr(buf, "malibu") != nullptr) {
         *out_is_mock = 0;
         return FS_PROFILE_PIXEL11_MALIBU;
@@ -295,6 +398,9 @@ fs_status_t fs_topology_probe_mode(fs_hw_profile_t profile_hint,
                                    int             force_mock,
                                    fs_topology_t*  out_topo) {
   if (!out_topo) {
+    return FS_ERR_INVALID_ARG;
+  }
+  if (profile_hint < FS_PROFILE_AUTO || profile_hint > FS_PROFILE_QCOM_IQ9075) {
     return FS_ERR_INVALID_ARG;
   }
 
@@ -328,6 +434,9 @@ fs_status_t fs_topology_probe_mode(fs_hw_profile_t profile_hint,
       break;
     case FS_PROFILE_PIXEL11_MALIBU:
       fs_fill_profile_malibu(out_topo, is_mock);
+      break;
+    case FS_PROFILE_QCOM_IQ9075:
+      fs_fill_profile_iq9075(out_topo, is_mock);
       break;
     case FS_PROFILE_HOST_MOCK:
     default:
@@ -407,6 +516,8 @@ const char* fs_dev_name(fs_dev_t dev) {
     case FS_DEV_GPU_VK:   return "GPU_VK";
     case FS_DEV_CPU_NEON: return "CPU_NEON";
     case FS_DEV_CPU_SME2: return "CPU_SME2";
+    case FS_DEV_HTP0:     return "HTP0";
+    case FS_DEV_HTP1:     return "HTP1";
     default:              return "UNKNOWN";
   }
 }
@@ -417,6 +528,7 @@ const char* fs_profile_name(fs_hw_profile_t profile) {
     case FS_PROFILE_HOST_MOCK:      return "host_mock";
     case FS_PROFILE_PIXEL10_LAGUNA: return "laguna";
     case FS_PROFILE_PIXEL11_MALIBU: return "malibu";
+    case FS_PROFILE_QCOM_IQ9075:    return "iq9075";
     default:                        return "unknown";
   }
 }
