@@ -1,0 +1,27 @@
+# Public Route Replay Meter fixture for freesilicon/freesched#21.
+# Deterministic synthetic draft batches. No private traces.
+# Flash miss bytes are Route Replay Meter useful_miss_bytes.
+# Warm expert-cache hits are not flash traffic.
+#
+# Verified token of every group (local 0), top_k 4: 0 1 0 1
+# Speculative local token 1 at group g, base=2+8*g: base+0 base+1 base+2 base+3
+# Speculative local token 2: base+0 base+1 base+4 base+5
+# Speculative local token 3: base+4 base+5 base+6 base+7
+# Fixed-batch policy reads every token. Only local token 0 is committed.
+# Overlapping speculative ids make the naive miss sum exceed the union.
+# derive_cold_verified_budget prices the cold unique extents of token 0.
+# waste_gate_percent is discarded speculative meter miss bytes / useful miss bytes.
+
+name: route_union_dspark_v1
+num_experts: 160
+expert_kib: 4
+num_groups: 16
+draft_k: 4
+top_k: 4
+slot_count: 32
+accept_prefix: 1
+layer_id: 0
+seed: 1313
+hard_cap: 1
+derive_cold_verified_budget: 1
+waste_gate_percent: 20
