@@ -1,0 +1,93 @@
+name: Publish freesilicon-twin to PyPI
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build & verify only (do not publish to PyPI)'
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: Build, twine check & isolated wheel install check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build & twine in isolated venv
+        run: |
+          python -m venv .venv-release
+          .venv-release/bin/python -m pip install --upgrade pip
+          .venv-release/bin/python -m pip install -e ".[dev]"
+
+      - name: Run SDK tests
+        run: .venv-release/bin/python -m pytest -v
+
+      - name: Build sdist + wheel
+        run: .venv-release/bin/python -m build
+
+      - name: Check PyPI metadata readiness
+        run: .venv-release/bin/python -m twine check --strict dist/*
+
+      - name: Test wheel install in isolated venv
+        run: |
+          python -m venv .venv-wheel
+          .venv-wheel/bin/python -m pip install --upgrade pip
+          .venv-wheel/bin/python -m pip install dist/*.whl
+          cd /tmp
+          "$GITHUB_WORKSPACE/.venv-wheel/bin/freesilicon-twin" self-test
+          "$GITHUB_WORKSPACE/.venv-wheel/bin/freesilicon-twin" verify-receipt
+          "$GITHUB_WORKSPACE/.venv-wheel/bin/python" -c "from freesilicon_twin import score_kernel, score_completion, list_targets, load_profile; r = score_kernel({'op':'SWIGLU','m':1,'k':576,'h':1536,'n':576,'chained_in_sram':True}, target='tensor_g5'); assert r.valid and r.reward > 0.0; assert score_completion(['bad'])[0] < 0.0; print('wheel_ok', r.latency_us, r.sol_pct)"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pypi-dist
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish to PyPI (OIDC Trusted Publishing)
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+    # Only publish on tagged releases. workflow_dispatch runs are dry-run
+    # unless dry_run is explicitly false on a tagged checkout.
+    if: >-
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      id-token: write
+    environment: pypi
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: pypi-dist
+          path: dist
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Pre-publish metadata re-check
+        run: |
+          python -m venv .venv-pub
+          .venv-pub/bin/python -m pip install --upgrade pip
+          .venv-pub/bin/python -m pip install "twine>=6.0"
+          .venv-pub/bin/python -m twine check --strict dist/*
+
+      - name: Publish to PyPI via OIDC Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1

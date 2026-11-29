@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "freesilicon-twin"
 version = "0.1.0"
 description = "Clean-room FreeSilicon Digital Twin SDK, SOLAR roofline scorer, and 3-line GRPO RL reward hook"
-readme = "twin/README.md"
+readme = { file = "twin/README.md", content-type = "text/markdown" }
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
 authors = [
@@ -42,6 +42,7 @@ dependencies = []
 dev = [
   "build>=1.0",
   "pytest>=7.4",
+  "twine>=6.0",
 ]
 rl = [
   "trl>=0.12",

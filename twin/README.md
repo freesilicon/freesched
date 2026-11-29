@@ -8,7 +8,24 @@ Unified offline functional & ABI smoke verifier coordinating:
 ## Quickstart
 
 ```sh
-# Standalone self-test (works out of the box with zero phone & zero pip installs)
+# Install from PyPI (zero runtime dependencies, requires Python >=3.10)
+pip install freesilicon-twin
+freesilicon-twin self-test
+```
+
+```python
+from freesilicon_twin import score_kernel, score_completion, list_targets, load_profile
+
+receipt = score_kernel(
+    {"op": "SWIGLU", "m": 1, "k": 576, "h": 1536, "n": 576, "chained_in_sram": True},
+    target="tensor_g5",
+)
+assert receipt.valid and receipt.reward > 0.0
+rewards = score_completion(['{"op": "GEMM", "m": 1, "k": 64, "n": 64}'])
+```
+
+```sh
+# From a source checkout (works out of the box with zero phone)
 ./twin/freesilicon-twin self-test
 
 # Evaluate Layer 2 heterogeneous schedules against native compiled bench_heterogeneous

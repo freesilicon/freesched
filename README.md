@@ -93,6 +93,33 @@ make bench
 
 See [twin/README.md](twin/README.md) for `FREEPVR_TWIN_DIR` and `FREETILE_TWIN_BIN` plugin discovery, and [CONTRIBUTING.md](CONTRIBUTING.md) for clean-room rules, open issues, and hardware bounties.
 
+## Install & Python Quickstart (PyPI)
+
+The Digital Twin SDK ships as `freesilicon-twin` on PyPI (zero runtime dependencies, requires Python `>=3.10`):
+
+```bash
+pip install freesilicon-twin
+```
+
+```python
+from freesilicon_twin import score_kernel, score_completion, list_targets, load_profile
+
+targets = list_targets()
+profile = load_profile("tensor_g5")
+
+receipt = score_kernel(
+    {"op": "SWIGLU", "m": 1, "k": 576, "h": 1536, "n": 576, "chained_in_sram": True},
+    target="tensor_g5",
+)
+assert receipt.valid and receipt.reward > 0.0
+
+rewards = score_completion(['{"op": "GEMM", "m": 1, "k": 64, "n": 64}'])
+```
+
+Public exports (`freesilicon_twin.__all__`): `score_kernel`, `score_completion`, `list_targets`, `load_profile`, `SolarReceipt`, `SCHEMA_VERSION`, `validate_verdict`, `verify_sol_receipt`, `discover_adapters`, `register_adapter`. The `freesilicon-twin` console script (`self-test`, `score`, `sched`, `targets`, `verify-receipt`, `eval`, `bench`, …) is also installed.
+
+Releases are published to PyPI only from tag pushes (`v*`) via OIDC Trusted Publishing ([release workflow](.github/workflows/release-pypi.yml)) — never automatically on PRs.
+
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE).

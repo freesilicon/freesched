@@ -66,9 +66,10 @@ jobs:
           .venv-ci/bin/python -m pip install -e ".[dev]"
           .venv-ci/bin/pytest -v
 
-      - name: Build wheel/sdist and verify clean isolated wheel install
+      - name: Build wheel/sdist, twine check & verify clean isolated wheel install
         run: |
           .venv-ci/bin/python -m build --outdir dist
+          .venv-ci/bin/python -m twine check --strict dist/*
           python -m venv .venv-wheel
           .venv-wheel/bin/python -m pip install --upgrade pip
           .venv-wheel/bin/python -m pip install dist/*.whl

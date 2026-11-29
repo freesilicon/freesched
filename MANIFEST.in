@@ -1,0 +1,5 @@
+include README.md pyproject.toml LICENSE
+include twin/README.md
+recursive-include python/freesilicon_twin/data *.json
+global-exclude *.pyc
+global-exclude __pycache__
