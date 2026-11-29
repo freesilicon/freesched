@@ -51,7 +51,7 @@ struct JsonCursor {
 
   bool expect_literal(const char* lit) {
     const size_t n = std::strlen(lit);
-    if (len - pos < n || std::memcmp(base + pos, lit, n) != 0) {
+    if (pos > len || len - pos < n || std::memcmp(base + pos, lit, n) != 0) {
       return false;
     }
     pos += n;
@@ -66,8 +66,12 @@ struct JsonCursor {
     }
     std::vector<char> buf;
     while (!at_end()) {
-      const char c = base[pos++];
+      const char c = base[pos];
+      if (buf.size() > PC_OAI_MAX_INPUT_BYTES) {
+        return FS_ERR_OVERFLOW;
+      }
       if (c == '"') {
+        pos++;
         buf.push_back('\0');
         buf.shrink_to_fit();
         char* s = static_cast<char*>(std::malloc(buf.size()));
@@ -83,8 +87,10 @@ struct JsonCursor {
       }
       if (c != '\\') {
         buf.push_back(c);
+        pos++;
         continue;
       }
+      pos++;
       if (at_end()) {
         return FS_ERR_INVALID_ARG;
       }
@@ -115,7 +121,7 @@ struct JsonCursor {
   }
 
   bool read_hex4(uint32_t* out) {
-    if (len - pos < 4u) {
+    if (pos > len || len - pos < 4u) {
       return false;
     }
     uint32_t v = 0u;
@@ -753,7 +759,10 @@ uint32_t pc_oai_estimate_tokens(const char* text, size_t len) {
   if (!text || len == 0u) {
     return 0u;
   }
-  return static_cast<uint32_t>((len + 3u) / 4u);
+  /* Overflow-safe ceil(len/4), clamped to uint32 range. */
+  const uint64_t est = static_cast<uint64_t>(len) / 4u +
+                       ((static_cast<uint64_t>(len) % 4u) ? 1u : 0u);
+  return (est > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(est);
 }
 
 fs_status_t pc_oai_format_response(const char*  model,

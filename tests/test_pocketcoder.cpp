@@ -683,6 +683,232 @@ bool test_openai_framing() {
   return true;
 }
 
+bool test_adversarial_hardening() {
+  /* 1. Hostile SoA dims: tile-count wrap / envelope must fail closed. */
+  {
+    std::vector<uint8_t> tiny(4096u, 0x55u);
+    pc_soa_matrix_t mat{};
+    CHECK(pc_soa_repack_q4_0(tiny.data(), 0xffffffffu, 32u, &mat) == FS_ERR_INVALID_ARG);
+    CHECK(pc_soa_repack_q4_0(tiny.data(), 4294967295u, 4294967295u, &mat) == FS_ERR_INVALID_ARG);
+    CHECK(pc_soa_repack_q4_0(tiny.data(), (1u << 25), 32u, &mat) == FS_ERR_INVALID_ARG);
+    CHECK(pc_soa_repack_q4_0(tiny.data(), 0u, 32u, &mat) == FS_ERR_INVALID_ARG);
+    CHECK(pc_soa_repack_q4_0(tiny.data(), 64u, 0u, &mat) == FS_ERR_INVALID_ARG);
+    CHECK(mat.scales == nullptr && mat.qs == nullptr);
+    /* Crafted descriptor with huge dims must fail closed at GEMV. */
+    std::vector<uint8_t> raw(64u * 2u * 18u, 0x33u);
+    pc_soa_matrix_t good{};
+    CHECK(pc_soa_repack_q4_0(raw.data(), 64u, 64u, &good) == FS_OK);
+    std::vector<float> x(64u, 0.5f), y(64u, 0.0f);
+    pc_soa_matrix_t huge = good;
+    huge.n_dim           = 0xffffffffu;
+    CHECK(pc_gemv_soa_f32(&huge, x.data(), y.data()) == FS_ERR_INVALID_ARG);
+    CHECK(pc_gemv_soa_scalar_f32(&huge, x.data(), y.data()) == FS_ERR_INVALID_ARG);
+    CHECK(pc_gemv_soa_sdot(&huge, x.data(), y.data()) == FS_ERR_INVALID_ARG);
+    pc_soa_free(&good);
+  }
+
+  /* 2. NaN/Inf activations must never crash; outputs are finite or NaN/Inf. */
+  {
+    const uint32_t n_dim = 64u, k_dim = 256u, nb = k_dim / 32u;
+    std::vector<uint8_t> raw(static_cast<size_t>(n_dim) * nb * 18u, 0x66u);
+    pc_soa_matrix_t mat{};
+    CHECK(pc_soa_repack_q4_0(raw.data(), n_dim, k_dim, &mat) == FS_OK);
+    const float bad[4] = {NAN, INFINITY, -INFINITY, 1e38f};
+    for (float v : bad) {
+      std::vector<float> x(k_dim, v), y(n_dim, 0.0f);
+      CHECK(pc_gemv_soa_scalar_f32(&mat, x.data(), y.data()) == FS_OK);
+      CHECK(pc_gemv_soa_f32(&mat, x.data(), y.data()) == FS_OK);
+      CHECK(pc_gemv_soa_sdot(&mat, x.data(), y.data()) == FS_OK);
+      y[0] = 0.0f;
+      CHECK(pc_gemv_ref_raw_f32(raw.data(), PC_GGML_TYPE_Q4_0, x.data(), y.data(), n_dim, k_dim) ==
+            FS_OK);
+    }
+    pc_soa_free(&mat);
+  }
+
+  /* 3. DSpark planner byte-wrap must fail closed. */
+  {
+    const uint32_t ids[4u * 8u] = {0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7,
+                                   0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7};
+    pc_dspark_dedup_plan_t plan{};
+    /* 32 loads * 2^60 bytes wraps uint64 -> OVERFLOW */
+    CHECK(pc_dspark_plan_experts(ids, 4u, 8u, 16u, 1ULL << 60, &plan) == FS_ERR_OVERFLOW);
+    /* Invalid routing ids / sizes fail closed. */
+    const uint32_t bad_ids[8u] = {0, 1, 99, 3, 4, 5, 6, 7};
+    CHECK(pc_dspark_plan_experts(bad_ids, 1u, 8u, 16u, 1000u, &plan) == FS_ERR_INVALID_ARG);
+    CHECK(pc_dspark_plan_experts(ids, 0u, 8u, 16u, 1000u, &plan) == FS_ERR_INVALID_ARG);
+    CHECK(pc_dspark_plan_experts(ids, 5u, 8u, 16u, 1000u, &plan) == FS_ERR_INVALID_ARG);
+    CHECK(pc_dspark_plan_experts(ids, 4u, 9u, 16u, 1000u, &plan) == FS_ERR_INVALID_ARG);
+    CHECK(pc_dspark_plan_experts(ids, 4u, 8u, 65u, 1000u, &plan) == FS_ERR_INVALID_ARG);
+  }
+
+  /* 4. Crafted DSpark plans must fail closed in the executor. */
+  {
+    const uint32_t ne = 4u, nd = 32u, kd = 64u, nb = kd / 32u;
+    std::vector<pc_soa_matrix_t> experts(ne);
+    for (uint32_t e = 0; e < ne; ++e) {
+      std::vector<uint8_t> r(static_cast<size_t>(nd) * nb * 18u, 0x42u);
+      CHECK(pc_soa_repack_q4_0(r.data(), nd, kd, &experts[e]) == FS_OK);
+    }
+    const uint32_t routed[8u] = {0, 1, 2, 3, 0, 1, 2, 3};
+    pc_dspark_dedup_plan_t plan{};
+    CHECK(pc_dspark_plan_experts(routed, 1u, 8u, ne, 1000u, &plan) == FS_OK);
+    std::vector<float> rw(8u, 0.125f), xb(kd, 0.5f), yb(nd, 0.0f);
+    CHECK(pc_dspark_execute_moe_f32(&plan, experts.data(), ne, rw.data(), xb.data(),
+                                    yb.data()) == FS_OK);
+    pc_dspark_dedup_plan_t m = plan;
+    m.top_k                      = 0xffffffffu;
+    CHECK(pc_dspark_execute_moe_f32(&m, experts.data(), ne, rw.data(), xb.data(), yb.data()) ==
+          FS_ERR_INVALID_ARG);
+    m = plan;
+    m.slot_to_entry[0][0]        = 200u;
+    CHECK(pc_dspark_execute_moe_f32(&m, experts.data(), ne, rw.data(), xb.data(), yb.data()) ==
+          FS_ERR_INVALID_ARG);
+    m = plan;
+    m.entries[0].expert_id       = 999u;
+    CHECK(pc_dspark_execute_moe_f32(&m, experts.data(), ne, rw.data(), xb.data(), yb.data()) ==
+          FS_ERR_INVALID_ARG);
+    m = plan;
+    m.batch_size                 = 0u;
+    CHECK(pc_dspark_execute_moe_f32(&m, experts.data(), ne, rw.data(), xb.data(), yb.data()) ==
+          FS_ERR_INVALID_ARG);
+    CHECK(pc_dspark_execute_moe_f32(nullptr, experts.data(), ne, rw.data(), xb.data(), yb.data()) ==
+          FS_ERR_INVALID_ARG);
+    for (auto& e : experts) pc_soa_free(&e);
+  }
+
+  /* 5. Graph create with hostile dims must fail closed (no wrapped buffer). */
+  {
+    pc_graph_config_t cfg = pc_graph_config_default();
+    cfg.hidden_dim        = 0xffffffffu;
+    cfg.expert_ffn_dim    = 32u;
+    pc_graph_t* g         = nullptr;
+    CHECK(pc_graph_create(&cfg, &g) == FS_ERR_INVALID_ARG && g == nullptr);
+    cfg.hidden_dim        = 64u;
+    cfg.expert_ffn_dim    = 0xffffffffu;
+    CHECK(pc_graph_create(&cfg, &g) == FS_ERR_INVALID_ARG && g == nullptr);
+    cfg.hidden_dim        = (1u << 25);
+    cfg.expert_ffn_dim    = 64u;
+    CHECK(pc_graph_create(&cfg, &g) == FS_ERR_INVALID_ARG && g == nullptr);
+    CHECK(pc_graph_create(nullptr, nullptr) == FS_ERR_INVALID_ARG);
+    float f[8] = {0.0f};
+    CHECK(pc_graph_bind_weights(nullptr, f, f) == FS_ERR_INVALID_ARG);
+    CHECK(pc_graph_step_bound(nullptr, f, f, nullptr) == FS_ERR_INVALID_ARG);
+  }
+
+  /* 6. KV footprint sum-wrap must fail closed (deterministic crafted case). */
+  {
+    pc_inkling2_config_t cfg{};
+    cfg.logical_visits      = 48u;
+    cfg.sliding_window_visits = 40u;
+    cfg.full_context_visits   = 8u;
+    cfg.head_count_kv         = 1000000u;
+    cfg.key_length            = 1000000u;
+    cfg.sliding_window        = 57500u;
+    pc_kv_footprint_t fp{};
+    /* swa=9.2e18, full=1.3e19 (each fits, sum wraps) -> OVERFLOW */
+    CHECK(pc_kv_compute_footprint(&cfg, 406250u, 2u, &fp) == FS_ERR_OVERFLOW);
+    CHECK(pc_kv_compute_footprint(nullptr, 0u, 0u, nullptr) == FS_ERR_INVALID_ARG);
+    CHECK(pc_kv_compute_footprint(&cfg, 0u, 2u, &fp) == FS_ERR_INVALID_ARG);
+    CHECK(pc_kv_compute_footprint(&cfg, 1024u, 0u, &fp) == FS_ERR_INVALID_ARG);
+    CHECK(pc_oai_estimate_tokens("x", static_cast<size_t>(-1)) == UINT32_MAX);
+  }
+
+  /* 7. KV boundary token lengths: 0, 1, 1023, 1024, 1025, 4096. */
+  {
+    std::vector<uint8_t> rawgguf;
+    build_synthetic_inkling2_gguf(&rawgguf);
+    std::string path = write_temp_file(rawgguf, "bnd");
+    pc_gguf_file_t* gf = nullptr;
+    CHECK(pc_gguf_open(path.c_str(), &gf) == FS_OK);
+    const pc_inkling2_config_t* cfg = pc_gguf_config(gf);
+    pc_kv_cache_t* cache = nullptr;
+    CHECK(pc_kv_cache_create(cfg, 4096u, &cache) == FS_OK);
+    const uint32_t kv_dim = cfg->head_count_kv * cfg->key_length;
+    std::vector<float> kin(kv_dim, 0.25f), vin(kv_dim, -0.25f);
+    const uint32_t lens[6] = {0u, 1u, 1023u, 1024u, 1025u, 4096u};
+    for (uint32_t len : lens) {
+      pc_kv_cache_reset(cache);
+      for (uint32_t p = 0; p < len; ++p) {
+        CHECK(pc_kv_cache_append(cache, 0u, p, kin.data(), vin.data()) == FS_OK);
+      }
+      const uint32_t expect = len < 1024u ? len : 1024u;
+      CHECK(pc_kv_cache_visit_len(cache, 0u) == expect);
+      if (len == 0u) {
+        uint32_t cnt = 99u;
+        CHECK(pc_kv_cache_read_window(cache, 0u, 0u, 1u, nullptr, nullptr, nullptr, &cnt) ==
+              FS_ERR_NOT_FOUND);
+      } else {
+        std::vector<float> ko(static_cast<size_t>(expect) * kv_dim);
+        std::vector<uint32_t> po(expect);
+        uint32_t cnt = 0u;
+        CHECK(pc_kv_cache_read_window(cache, 0u, len - 1u, expect, ko.data(), nullptr, po.data(),
+                                      &cnt) == FS_OK);
+        CHECK(cnt == expect && po[expect - 1u] == len - 1u);
+      }
+    }
+    pc_kv_cache_destroy(cache);
+    pc_gguf_close(gf);
+    std::remove(path.c_str());
+  }
+
+  /* 8. OpenAI malformed / boundary battery: all fail closed. */
+  {
+    pc_oai_request_t req{};
+    const char* lone_surrogate = "{\"messages\":[{\"role\":\"user\",\"content\":\"\\ud800\"}]}";
+    CHECK(pc_oai_parse_request(lone_surrogate, std::strlen(lone_surrogate), &req) ==
+          FS_ERR_INVALID_ARG);
+    const char* lone_low = "{\"messages\":[{\"role\":\"user\",\"content\":\"\\udc00\"}]}";
+    CHECK(pc_oai_parse_request(lone_low, std::strlen(lone_low), &req) == FS_ERR_INVALID_ARG);
+    const char* embedded_nul = "{\"messages\":[{\"role\":\"user\",\"content\":\"a\\u0000b\"}]}";
+    CHECK(pc_oai_parse_request(embedded_nul, std::strlen(embedded_nul), &req) ==
+          FS_ERR_INVALID_ARG);
+    const char* unterm = "{\"messages\":[{\"role\":\"user\",\"content\":\"abc}]}";
+    CHECK(pc_oai_parse_request(unterm, std::strlen(unterm), &req) == FS_ERR_INVALID_ARG);
+    const char* huge_num = "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"temperature\":1e400}";
+    CHECK(pc_oai_parse_request(huge_num, std::strlen(huge_num), &req) == FS_ERR_INVALID_ARG);
+    const char* nan_like = "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"temperature\":NaN}";
+    CHECK(pc_oai_parse_request(nan_like, std::strlen(nan_like), &req) == FS_ERR_INVALID_ARG);
+    CHECK(pc_oai_parse_request(nullptr, 0u, nullptr) == FS_ERR_INVALID_ARG);
+    CHECK(pc_oai_parse_request("{", 1u, &req) == FS_ERR_INVALID_ARG);
+    std::string over_cap(PC_OAI_MAX_INPUT_BYTES + 16u, 'a');
+    CHECK(pc_oai_parse_request(over_cap.data(), over_cap.size(), &req) == FS_ERR_OVERFLOW);
+    std::string many = "{\"messages\":[";
+    for (int i = 0; i < 65; ++i) {
+      if (i) many += ",";
+      many += "{\"role\":\"user\",\"content\":\"x\"}";
+    }
+    many += "]}";
+    CHECK(pc_oai_parse_request(many.data(), many.size(), &req) == FS_ERR_OVERFLOW);
+  }
+
+  /* 9. GGUF mutation battery: truncated sizes fail closed, never crash. */
+  {
+    std::vector<uint8_t> raw;
+    build_synthetic_inkling2_gguf(&raw);
+    const size_t truncs[6] = {24u, 32u, 64u, 100u, 256u, 512u};
+    for (size_t t : truncs) {
+      if (t > raw.size()) continue;
+      std::vector<uint8_t> v(raw.begin(), raw.begin() + static_cast<long>(t));
+      std::string p = write_temp_file(v, "trc");
+      pc_gguf_file_t* gf = nullptr;
+      CHECK(pc_gguf_open(p.c_str(), &gf) != FS_OK);
+      if (gf) pc_gguf_close(gf);
+      std::remove(p.c_str());
+    }
+    std::vector<uint8_t> flip = raw;
+    flip[120]                 = static_cast<uint8_t>(flip[120] ^ 0xffu);
+    std::string p             = write_temp_file(flip, "flp");
+    pc_gguf_file_t* gf        = nullptr;
+    (void)pc_gguf_open(p.c_str(), &gf);
+    if (gf) pc_gguf_close(gf);
+    std::remove(p.c_str());
+  }
+
+  std::printf("[PASS] test_adversarial_hardening\n");
+  return true;
+}
+
 bool test_fail_closed_hardening() {
   /* Corrupt SoA descriptor must fail closed, never read out of bounds. */
   const uint32_t n_dim = 64u, k_dim = 64u, nb = k_dim / 32u;
@@ -747,6 +973,7 @@ int main(void) {
   if (!test_synthetic_fixture_roundtrip()) return 1;
   if (!test_openai_framing()) return 1;
   if (!test_fail_closed_hardening()) return 1;
-  std::printf("All 7 PocketCoder runner test suites PASSED.\n");
+  if (!test_adversarial_hardening()) return 1;
+  std::printf("All 8 PocketCoder runner test suites PASSED.\n");
   return 0;
 }

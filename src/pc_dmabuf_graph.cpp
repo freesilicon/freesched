@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <vector>
 
 struct pc_graph {
@@ -70,8 +71,13 @@ fs_status_t pc_dspark_plan_experts(const uint32_t*         routed_ids,
   }
 
   out_plan->dedup_expert_loads = out_plan->unique_count;
-  out_plan->naive_bytes        = static_cast<uint64_t>(out_plan->naive_expert_loads) * bytes_per_expert;
-  out_plan->dedup_bytes        = static_cast<uint64_t>(out_plan->dedup_expert_loads) * bytes_per_expert;
+  /* Checked byte math: bytes_per_expert is caller-controlled. */
+  if (bytes_per_expert != 0u &&
+      static_cast<uint64_t>(out_plan->naive_expert_loads) > UINT64_MAX / bytes_per_expert) {
+    return FS_ERR_OVERFLOW;
+  }
+  out_plan->naive_bytes = static_cast<uint64_t>(out_plan->naive_expert_loads) * bytes_per_expert;
+  out_plan->dedup_bytes = static_cast<uint64_t>(out_plan->dedup_expert_loads) * bytes_per_expert;
   out_plan->bytes_saved =
       (out_plan->naive_bytes > out_plan->dedup_bytes) ? (out_plan->naive_bytes - out_plan->dedup_bytes) : 0u;
   out_plan->dedup_ratio = (out_plan->dedup_expert_loads > 0u)
@@ -90,8 +96,17 @@ fs_status_t pc_dspark_execute_moe_f32(const pc_dspark_dedup_plan_t* plan,
                                       float*                        y_batch) {
   if (!plan || !experts || !routing_weights || !x_batch || !y_batch ||
       plan->batch_size == 0u || plan->batch_size > PC_DSPARK_MAX_DUP ||
-      plan->unique_count == 0u || num_experts == 0u) {
+      plan->top_k == 0u || plan->top_k > PC_TOP_K_EXPERTS || plan->unique_count == 0u ||
+      plan->unique_count > PC_MAX_EXPERTS || num_experts == 0u) {
     return FS_ERR_INVALID_ARG;
+  }
+  /* Plans are caller-visible structs: every slot must reference a live entry. */
+  for (uint32_t t = 0; t < plan->batch_size; ++t) {
+    for (uint32_t k = 0; k < plan->top_k; ++k) {
+      if (plan->slot_to_entry[t][k] >= plan->unique_count) {
+        return FS_ERR_INVALID_ARG;
+      }
+    }
   }
 
   const uint32_t n_dim = experts[0].n_dim;
@@ -99,11 +114,32 @@ fs_status_t pc_dspark_execute_moe_f32(const pc_dspark_dedup_plan_t* plan,
   if (n_dim == 0u || k_dim == 0u) {
     return FS_ERR_INVALID_ARG;
   }
+  /* Fail closed before any large scratch allocation (built with -fno-exceptions:
+   * vector growth failure would terminate). Envelope keeps the worst case
+   * at 64 * 4 * 2^22 floats (~2 GiB) for the direct path; the checked total
+   * below is the backstop. */
+  constexpr uint64_t kMaxScratchElems = 1ULL << 26;
+  const uint64_t scratch_elems =
+      static_cast<uint64_t>(plan->unique_count) * plan->batch_size * n_dim;
+  if (n_dim > (1u << 22) || k_dim > (1u << 22) || scratch_elems > kMaxScratchElems) {
+    return FS_ERR_OVERFLOW;
+  }
 
   std::memset(y_batch, 0, static_cast<size_t>(plan->batch_size) * n_dim * sizeof(float));
 
   /* Per-(entry, token) cached expert output: evaluated once per unique (expert, active token) */
-  std::vector<float> scratch(static_cast<size_t>(plan->unique_count) * plan->batch_size * n_dim, 0.0f);
+  float* scratch_raw = static_cast<float*>(
+      std::calloc(static_cast<size_t>(scratch_elems), sizeof(float)));
+  if (!scratch_raw) {
+    return FS_ERR_NO_MEMORY;
+  }
+  /* Raw owning pointer: no exceptions, no abort-on-OOM (see above). */
+  struct ScratchGuard {
+    float* p;
+    ~ScratchGuard() { std::free(p); }
+  };
+  ScratchGuard scratch_guard{scratch_raw};
+  float* const scratch = scratch_raw;
 
   for (uint32_t ei = 0; ei < plan->unique_count; ++ei) {
     const pc_dspark_expert_entry_t& ent = plan->entries[ei];
@@ -116,7 +152,7 @@ fs_status_t pc_dspark_execute_moe_f32(const pc_dspark_dedup_plan_t* plan,
     }
     for (uint32_t t = 0; t < plan->batch_size; ++t) {
       if ((ent.token_mask & (1u << t)) != 0u) {
-        float* dst = scratch.data() + (static_cast<size_t>(ei) * plan->batch_size + t) * n_dim;
+        float* dst = scratch + (static_cast<size_t>(ei) * plan->batch_size + t) * n_dim;
         fs_status_t rc = pc_gemv_soa_f32(&exp_mat, x_batch + static_cast<size_t>(t) * k_dim, dst);
         if (rc != FS_OK) {
           return rc;
@@ -130,7 +166,7 @@ fs_status_t pc_dspark_execute_moe_f32(const pc_dspark_dedup_plan_t* plan,
     for (uint32_t k = 0; k < plan->top_k; ++k) {
       const uint8_t ei = plan->slot_to_entry[t][k];
       const float   rw = routing_weights[t * plan->top_k + k];
-      const float*  eo = scratch.data() + (static_cast<size_t>(ei) * plan->batch_size + t) * n_dim;
+      const float*  eo = scratch + (static_cast<size_t>(ei) * plan->batch_size + t) * n_dim;
       for (uint32_t n = 0; n < n_dim; ++n) {
         yt[n] += rw * eo[n];
       }
@@ -176,6 +212,17 @@ fs_status_t pc_graph_create(const pc_graph_config_t* cfg, pc_graph_t** out_graph
       (eff.hidden_dim % PC_GGUF_BLK_SIZE) != 0u) {
     return FS_ERR_INVALID_ARG;
   }
+  /* Architectural envelope (real: 2304x1152); also guarantees the w_q4_bytes
+   * multiply below cannot wrap even on 32-bit size_t. */
+  constexpr uint32_t kMaxGraphDim = (1u << 24);
+  if (eff.hidden_dim > kMaxGraphDim || eff.expert_ffn_dim > kMaxGraphDim) {
+    return FS_ERR_INVALID_ARG;
+  }
+  const uint64_t wq_bytes64 = static_cast<uint64_t>(eff.expert_ffn_dim) *
+                              (eff.hidden_dim / PC_GGUF_BLK_SIZE) * 18u;
+  if (wq_bytes64 > static_cast<uint64_t>(SIZE_MAX / 2u)) {
+    return FS_ERR_OVERFLOW;
+  }
 
   fs_config_t fs_cfg = fs_config_default();
   fs_cfg.profile     = eff.profile;
@@ -213,13 +260,16 @@ fs_status_t pc_graph_create(const pc_graph_config_t* cfg, pc_graph_t** out_graph
     return (rc != FS_OK) ? rc : FS_ERR_UNSUPPORTED;
   }
 
-  auto* g = new pc_graph();
+  auto* g = new (std::nothrow) pc_graph();
+  if (!g) {
+    fs_context_destroy(ctx);
+    return FS_ERR_NO_MEMORY;
+  }
   std::memset(g, 0, sizeof(*g));
   g->cfg        = eff;
   g->ctx        = ctx;
   g->reconciled = rec;
-  g->w_q4_bytes =
-      static_cast<size_t>(eff.expert_ffn_dim) * (eff.hidden_dim / FS_QK8_0) * sizeof(fs_block_q4_0_t);
+  g->w_q4_bytes = static_cast<size_t>(wq_bytes64);
 
   const size_t vec_bytes = static_cast<size_t>(eff.hidden_dim) * sizeof(float);
   const size_t out_bytes = static_cast<size_t>(eff.expert_ffn_dim) * sizeof(float);

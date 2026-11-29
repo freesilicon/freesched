@@ -11,6 +11,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <new>
 
 struct pc_kv_visit_ring {
   uint32_t capacity;
@@ -56,21 +57,21 @@ fs_status_t pc_kv_compute_footprint(const pc_inkling2_config_t* cfg,
     return FS_ERR_OVERFLOW;
   }
   const uint64_t per_tok_bytes = per_tok;
-  uint64_t guard = 0u;
-  if (!checked_mul(cfg->sliding_window_visits, eff_swa, &guard) ||
-      !checked_mul(guard, per_tok_bytes, &guard) ||
-      !checked_mul(cfg->full_context_visits, context_len, &guard) ||
-      !checked_mul(guard, per_tok_bytes, &guard)) {
+  /* Checked footprint math: each product and the final sum must fit in uint64. */
+  uint64_t swa_bytes = 0u, full_bytes = 0u, total_bytes = 0u, naive_bytes = 0u;
+  uint64_t tmp = 0u;
+  if (!checked_mul(cfg->sliding_window_visits, eff_swa, &tmp) ||
+      !checked_mul(tmp, per_tok_bytes, &swa_bytes) ||
+      !checked_mul(cfg->full_context_visits, context_len, &tmp) ||
+      !checked_mul(tmp, per_tok_bytes, &full_bytes) ||
+      !checked_mul(cfg->logical_visits, context_len, &tmp) ||
+      !checked_mul(tmp, per_tok_bytes, &naive_bytes)) {
     return FS_ERR_OVERFLOW;
   }
-
-  const uint64_t swa_bytes =
-      static_cast<uint64_t>(cfg->sliding_window_visits) * eff_swa * per_tok_bytes;
-  const uint64_t full_bytes =
-      static_cast<uint64_t>(cfg->full_context_visits) * context_len * per_tok_bytes;
-  const uint64_t total_bytes = swa_bytes + full_bytes;
-  const uint64_t naive_bytes =
-      static_cast<uint64_t>(cfg->logical_visits) * context_len * per_tok_bytes;
+  if (swa_bytes > UINT64_MAX - full_bytes) {
+    return FS_ERR_OVERFLOW;
+  }
+  total_bytes = swa_bytes + full_bytes;
 
   std::memset(out_footprint, 0, sizeof(*out_footprint));
   out_footprint->context_len         = context_len;
@@ -112,7 +113,10 @@ fs_status_t pc_kv_cache_create(const pc_inkling2_config_t* cfg,
   const uint32_t kv_dim  = static_cast<uint32_t>(kv_dim64);
   const uint32_t swa_cap = cfg->sliding_window > 0u ? cfg->sliding_window : PC_DEFAULT_SWA_WINDOW;
 
-  auto* cache = new pc_kv_cache();
+  auto* cache = new (std::nothrow) pc_kv_cache();
+  if (!cache) {
+    return FS_ERR_NO_MEMORY;
+  }
   cache->n_visits         = cfg->logical_visits;
   cache->kv_dim           = kv_dim;
   cache->max_full_context = max_full_context;

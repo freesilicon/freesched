@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <new>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -475,7 +476,11 @@ fs_status_t pc_gguf_open(const char* path, pc_gguf_file_t** out_file) {
     return FS_ERR_NO_MEMORY;
   }
 
-  auto* gf = new pc_gguf_file();
+  auto* gf = new (std::nothrow) pc_gguf_file();
+  if (!gf) {
+    close(fd);
+    return FS_ERR_NO_MEMORY;
+  }
   gf->fd        = fd;
   gf->map_base  = static_cast<const uint8_t*>(mapped);
   gf->file_size = fsize;
@@ -517,7 +522,12 @@ fs_status_t pc_gguf_open(const char* path, pc_gguf_file_t** out_file) {
     return FS_ERR_INVALID_ARG;
   }
 
-  gf->tensors.reserve(static_cast<size_t>(n_tensors));
+  /* Reserve bounded by remaining file size (each tensor needs >= 32 header
+   * bytes): a hostile n_tensors up to the 1M cap must not force a huge alloc. */
+  const uint64_t remaining = static_cast<uint64_t>(fsize - c.pos);
+  const uint64_t max_tensors = (remaining / 32u) + 1u;
+  gf->tensors.reserve(static_cast<size_t>(
+      n_tensors < max_tensors ? n_tensors : max_tensors));
   for (uint64_t i = 0; i < n_tensors; ++i) {
     pc_gguf_tensor_t td;
     std::memset(&td, 0, sizeof(td));

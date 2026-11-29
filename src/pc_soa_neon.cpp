@@ -34,6 +34,9 @@ void* alloc_aligned_64(size_t bytes) {
   return ptr;
 }
 
+/* Architectural envelope for matrix dims (real PocketCoder: 2304x1152). */
+constexpr uint32_t kMaxSoaDim = (1u << 24);
+
 fs_status_t init_soa_storage(uint32_t         n_dim,
                              uint32_t         k_dim,
                              pc_soa_quant_t   quant,
@@ -44,10 +47,23 @@ fs_status_t init_soa_storage(uint32_t         n_dim,
   if (quant == PC_SOA_IQ4 && (k_dim % PC_GGUF_BLK_SIZE) != 0u) {
     return FS_ERR_INVALID_ARG;
   }
+  if (n_dim > kMaxSoaDim || k_dim > kMaxSoaDim) {
+    return FS_ERR_INVALID_ARG;
+  }
+  if (n_dim > UINT32_MAX - (PC_SOA_TILE_ROWS - 1u)) {
+    return FS_ERR_OVERFLOW;
+  }
 
   std::memset(out_mat, 0, sizeof(*out_mat));
-  const uint32_t n_tiles  = (n_dim + PC_SOA_TILE_ROWS - 1u) / PC_SOA_TILE_ROWS;
-  const uint32_t n_blocks = k_dim / PC_GGUF_BLK_SIZE;
+  const uint64_t tiles64  = (static_cast<uint64_t>(n_dim) + PC_SOA_TILE_ROWS - 1u) / PC_SOA_TILE_ROWS;
+  const uint64_t blocks64 = k_dim / PC_GGUF_BLK_SIZE;
+  /* Checked element counts: tiles64 <= 2^22 and blocks64 <= 2^19 under the
+   * envelope, so scales_elems <= 2^43 and cannot wrap in size_t. */
+  if (tiles64 > (UINT64_MAX / blocks64 / PC_SOA_TILE_ROWS)) {
+    return FS_ERR_OVERFLOW;
+  }
+  const uint32_t n_tiles  = static_cast<uint32_t>(tiles64);
+  const uint32_t n_blocks = static_cast<uint32_t>(blocks64);
 
   const size_t scales_elems =
       static_cast<size_t>(n_tiles) * static_cast<size_t>(n_blocks) * PC_SOA_TILE_ROWS;
@@ -440,6 +456,9 @@ fs_status_t pc_soa_repack_expert_from_gguf(const pc_gguf_file_t* file,
   if (td->n_dims != 3u || expert_idx >= td->ne[2]) {
     return FS_ERR_INVALID_ARG;
   }
+  if (td->ne[0] > UINT32_MAX || td->ne[1] > UINT32_MAX) {
+    return FS_ERR_INVALID_ARG;
+  }
   const uint32_t k_dim = static_cast<uint32_t>(td->ne[0]);
   const uint32_t n_dim = static_cast<uint32_t>(td->ne[1]);
   const uint64_t exp_bytes = pc_ggml_tensor_nbytes(td->ggml_type, static_cast<uint64_t>(k_dim) * n_dim);
@@ -544,7 +563,8 @@ fs_status_t pc_gemv_ref_raw_f32(const void*  src_blocks,
 
 bool soa_consistent(const pc_soa_matrix_t* mat) {
   if (!mat || !mat->scales || !mat->qs || mat->n_dim == 0u || mat->k_dim == 0u ||
-      (mat->k_dim % PC_GGUF_BLK_SIZE) != 0u) {
+      (mat->k_dim % PC_GGUF_BLK_SIZE) != 0u || mat->n_dim > kMaxSoaDim ||
+      mat->k_dim > kMaxSoaDim) {
     return false;
   }
   const uint32_t expect_tiles = (mat->n_dim + PC_SOA_TILE_ROWS - 1u) / PC_SOA_TILE_ROWS;
