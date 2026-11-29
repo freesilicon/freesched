@@ -75,13 +75,15 @@ int main(int argc, char** argv) {
         profile = FS_PROFILE_PIXEL10_LAGUNA;
       } else if (std::strcmp(p, "malibu") == 0) {
         profile = FS_PROFILE_PIXEL11_MALIBU;
+      } else if (std::strcmp(p, "iq9075") == 0) {
+        profile = FS_PROFILE_QCOM_IQ9075;
       } else {
         profile = FS_PROFILE_AUTO;
       }
     } else if (std::strcmp(argv[i], "--heap") == 0 && i + 1 < argc) {
       heap_path = argv[++i];
     } else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
-      std::printf("Usage: freesched_dmabuf_smoke [--profile laguna|malibu|auto] [--mock] [--heap PATH] [--json]\n");
+      std::printf("Usage: freesched_dmabuf_smoke [--profile laguna|malibu|iq9075|auto] [--mock] [--heap PATH] [--json]\n");
       return 0;
     }
   }
@@ -98,17 +100,28 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  /* Ensure accelerators are online for smoke routing even in headless host/CI mode */
-  fs_context_set_device_enabled(ctx, FS_DEV_GPU_VK, 1);
-  fs_context_set_device_enabled(ctx, FS_DEV_TPU, 1);
+  const int is_iq9075 = (profile == FS_PROFILE_QCOM_IQ9075 || fs_context_topology(ctx)->profile == FS_PROFILE_QCOM_IQ9075) ? 1 : 0;
 
-  fs_openbuenos_config_t ob_cfg = fs_openbuenos_config_default();
-  ob_cfg.dma_heap_path          = heap_path;
-  ob_cfg.allow_mock_fallback    = 1;
-  if (fs_backend_register_openbuenos(ctx, &ob_cfg) != FS_OK) {
-    std::fprintf(stderr, "fs_backend_register_openbuenos failed: %s\n", fs_context_last_error(ctx));
-    fs_context_destroy(ctx);
-    return 1;
+  /* Ensure accelerators are online for smoke routing even in headless host/CI mode */
+  if (is_iq9075) {
+    fs_context_set_device_enabled(ctx, FS_DEV_GPU_VK, 1);
+    fs_context_set_device_enabled(ctx, FS_DEV_HTP0, 1);
+    fs_context_set_device_enabled(ctx, FS_DEV_HTP1, 1);
+    fs_context_set_device_enabled(ctx, FS_DEV_TPU, 0);
+  } else {
+    fs_context_set_device_enabled(ctx, FS_DEV_GPU_VK, 1);
+    fs_context_set_device_enabled(ctx, FS_DEV_TPU, 1);
+  }
+
+  if (!is_iq9075) {
+    fs_openbuenos_config_t ob_cfg = fs_openbuenos_config_default();
+    ob_cfg.dma_heap_path          = heap_path;
+    ob_cfg.allow_mock_fallback    = 1;
+    if (fs_backend_register_openbuenos(ctx, &ob_cfg) != FS_OK) {
+      std::fprintf(stderr, "fs_backend_register_openbuenos failed: %s\n", fs_context_last_error(ctx));
+      fs_context_destroy(ctx);
+      return 1;
+    }
   }
 
   fs_vulkan_dmabuf_config_t vk_cfg = fs_vulkan_dmabuf_config_default();
@@ -120,26 +133,36 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  /* 1. Upfront 3-engine reconciliation (GPU + TPU + CPU) */
+  /* 1. Upfront reconciliation */
   const fs_topology_t* topo = fs_context_topology(ctx);
   const fs_dev_t       cpu_dev =
       fs_topology_has_device(topo, FS_DEV_CPU_SME2) ? FS_DEV_CPU_SME2 : FS_DEV_CPU_NEON;
 
-  fs_buf_attr_t shared_attrs[3] = {
-      fs_buf_attr_default(FS_DEV_GPU_VK),
-      fs_buf_attr_default(FS_DEV_TPU),
-      fs_buf_attr_default(cpu_dev),
-  };
+  const int iq = is_iq9075;
+  fs_buf_attr_t shared_attrs[4];
+  uint32_t      shared_n = 0;
   fs_buf_reconciled_t rec;
   int                 zc_ok = 0;
-  if (fs_dmabuf_reconcile(shared_attrs, 3u, &rec, &zc_ok) != FS_OK || !zc_ok ||
+  if (iq) {
+    shared_attrs[0] = fs_buf_attr_default(FS_DEV_GPU_VK);
+    shared_attrs[1] = fs_buf_attr_default(FS_DEV_HTP0);
+    shared_attrs[2] = fs_buf_attr_default(FS_DEV_HTP1);
+    shared_attrs[3] = fs_buf_attr_default(FS_DEV_CPU_NEON);
+    shared_n = 4u;
+  } else {
+    shared_attrs[0] = fs_buf_attr_default(FS_DEV_GPU_VK);
+    shared_attrs[1] = fs_buf_attr_default(FS_DEV_TPU);
+    shared_attrs[2] = fs_buf_attr_default(cpu_dev);
+    shared_n = 3u;
+  }
+  if (fs_dmabuf_reconcile(shared_attrs, shared_n, &rec, &zc_ok) != FS_OK || !zc_ok ||
       rec.min_align != 128u || rec.layout != FS_LAYOUT_LINEAR || rec.requires_dma_sync != 1) {
-    std::fprintf(stderr, "3-engine reconciliation failed\n");
+    std::fprintf(stderr, "%d-engine reconciliation failed\n", shared_n);
     fs_context_destroy(ctx);
     return 1;
   }
 
-  /* 2. Verify fail-closed rejection on tiled PBE GPU -> linear TPU handoff */
+  /* 2. Verify fail-closed rejection on tiled GPU -> linear handoff */
   fs_buf_attr_t tiled_attr = fs_buf_attr_default(FS_DEV_GPU_VK);
   tiled_attr.layout        = FS_LAYOUT_TILED;
   tiled_attr.layout_mask   = FS_LAYOUT_BIT(FS_LAYOUT_TILED);
@@ -150,8 +173,9 @@ int main(int argc, char** argv) {
     fs_context_destroy(ctx);
     return 1;
   }
+  const fs_dev_t tiled_target = iq ? FS_DEV_HTP0 : FS_DEV_TPU;
   const fs_status_t tiled_handoff_st =
-      fs_buffer_handoff(ctx, b_tiled, FS_DEV_GPU_VK, FS_DEV_TPU, nullptr);
+      fs_buffer_handoff(ctx, b_tiled, FS_DEV_GPU_VK, tiled_target, nullptr);
   const int tiled_fail_closed = (tiled_handoff_st == FS_ERR_UNSUPPORTED) ? 1 : 0;
   fs_buffer_release(ctx, b_tiled);
   if (!tiled_fail_closed) {
@@ -167,15 +191,16 @@ int main(int argc, char** argv) {
   const uint32_t D     = 32u;
 
   fs_dmabuf_t *b_in = nullptr, *b_w = nullptr, *b_pre = nullptr, *b_rms = nullptr, *b_dec = nullptr;
-  if (fs_buffer_alloc_reconciled(ctx, M_PRE * D * sizeof(float), shared_attrs, 3u, cpu_dev, 0u,
+  const fs_dev_t dec_dev = iq ? FS_DEV_HTP0 : FS_DEV_TPU;
+  if (fs_buffer_alloc_reconciled(ctx, M_PRE * D * sizeof(float), shared_attrs, shared_n, cpu_dev, 0u,
                                  &b_in, nullptr) != FS_OK ||
-      fs_buffer_alloc_reconciled(ctx, D * D * sizeof(float), shared_attrs, 3u, FS_DEV_GPU_VK,
+      fs_buffer_alloc_reconciled(ctx, D * D * sizeof(float), shared_attrs, shared_n, FS_DEV_GPU_VK,
                                  FS_BUF_IMMUTABLE_WEIGHT, &b_w, nullptr) != FS_OK ||
-      fs_buffer_alloc_reconciled(ctx, M_PRE * D * sizeof(float), shared_attrs, 3u, FS_DEV_GPU_VK,
+      fs_buffer_alloc_reconciled(ctx, M_PRE * D * sizeof(float), shared_attrs, shared_n, FS_DEV_GPU_VK,
                                  0u, &b_pre, nullptr) != FS_OK ||
-      fs_buffer_alloc_reconciled(ctx, M_PRE * D * sizeof(float), shared_attrs, 3u, cpu_dev, 0u,
+      fs_buffer_alloc_reconciled(ctx, M_PRE * D * sizeof(float), shared_attrs, shared_n, cpu_dev, 0u,
                                  &b_rms, nullptr) != FS_OK ||
-      fs_buffer_alloc_reconciled(ctx, M_DEC * D * sizeof(float), shared_attrs, 3u, FS_DEV_TPU, 0u,
+      fs_buffer_alloc_reconciled(ctx, M_DEC * D * sizeof(float), shared_attrs, shared_n, dec_dev, 0u,
                                  &b_dec, nullptr) != FS_OK) {
     std::fprintf(stderr, "reconciled buffer allocation failed: %s\n", fs_context_last_error(ctx));
     fs_context_destroy(ctx);
@@ -215,11 +240,12 @@ int main(int argc, char** argv) {
   ops[1].m_dim = M_PRE; ops[1].n_dim = D; ops[1].aux_param = 1e-5f;
   ops[1].act_dtype = FS_DTYPE_F32;
   ops[1].input_a = b_pre; ops[1].output = b_rms;
-  /* 2: TPU Decode GEMV M=1 (zero-copy from CPU) */
+  /* 2: Decode GEMV M=1 (zero-copy from CPU) */
   ops[2].type = FS_OP_DECODE_GEMV; ops[2].phase = FS_PHASE_DECODE;
   ops[2].m_dim = M_DEC; ops[2].k_dim = D; ops[2].n_dim = D;
   ops[2].act_dtype = FS_DTYPE_F32; ops[2].weight_dtype = FS_DTYPE_F32;
   ops[2].input_a = b_rms; ops[2].input_b = b_w; ops[2].output = b_dec;
+  if (iq) { ops[2].route_flags = FS_ROUTE_NO_CONTINUITY_BONUS; }
 
   fs_plan_t* plan = nullptr;
   if (fs_plan_create(ctx, ops, 3u, &plan) != FS_OK ||
@@ -242,10 +268,12 @@ int main(int argc, char** argv) {
   fs_telemetry_t tel;
   fs_context_get_telemetry(ctx, &tel);
 
+  const int expected_step2 = iq ? FS_DEV_HTP0 : FS_DEV_TPU;
   const int pass = (par.exact_match == 1 && tel.fallback_copies == 0u &&
                     tel.zero_copy_handoffs >= 2u && tel.dma_sync_calls > 0u &&
                     plan->steps[0].assigned_dev == FS_DEV_GPU_VK &&
-                    plan->steps[2].assigned_dev == FS_DEV_TPU)
+                    (plan->steps[2].assigned_dev == expected_step2 ||
+                     (iq && (plan->steps[2].assigned_dev == FS_DEV_HTP0 || plan->steps[2].assigned_dev == FS_DEV_HTP1))))
                        ? 1
                        : 0;
 

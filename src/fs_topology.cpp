@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "fs_internal.h"
+#include "fs_vk_adreno.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -70,7 +71,14 @@ static void fs_copy_str(char* dst, size_t dst_size, const char* src) {
     dst[0] = '\0';
     return;
   }
-  std::snprintf(dst, dst_size, "%s", src);
+  size_t len = std::strlen(src);
+  if (len >= dst_size) {
+    len = dst_size - 1u;
+  }
+  if (len > 0u) {
+    std::memcpy(dst, src, len);
+  }
+  dst[len] = '\0';
 }
 
 static void fs_mark_htp_offline(fs_topology_t* topo) {
@@ -259,7 +267,7 @@ static void fs_fill_profile_iq9075(fs_topology_t* topo, int is_mock) {
   const uint32_t mock_bit = is_mock ? static_cast<uint32_t>(FS_CAP_MOCK) : 0u;
   const uint32_t base_mem =
       FS_CAP_UNIFIED_MEMORY | FS_CAP_DMABUF | FS_CAP_SYNC_FILE | FS_CAP_INLINE_ECC | mock_bit;
-  const uint32_t htp_caps = base_mem | FS_CAP_FP16 | FS_CAP_INT8 | FS_CAP_Q8_0 | FS_CAP_Q4_0;
+  const uint32_t htp_caps = base_mem | FS_CAP_FP16 | FS_CAP_INT8 | FS_CAP_Q8_0 | FS_CAP_Q4_0 | FS_CAP_HTP_VLUT4;
 
   topo->profile             = FS_PROFILE_QCOM_IQ9075;
   fs_copy_str(topo->soc_name, sizeof(topo->soc_name), "iq9075");
@@ -274,12 +282,14 @@ static void fs_fill_profile_iq9075(fs_topology_t* topo, int is_mock) {
   tpu.caps                  = mock_bit;
   fs_copy_str(tpu.name, sizeof(tpu.name), "EdgeTPU (unavailable)");
 
-  /* Vulkan GPU: Adreno 663 prefill accelerator (public 800 MHz SKU). */
+  /* Vulkan GPU: Adreno 663 prefill accelerator (calibrated to QCS9075 silicon:
+   * subgroup64, DP4A 4x8 int8 dot, 16-bit storage, packed 32-bit SSBO for 8-bit). */
   fs_dev_info_t& gpu        = topo->devices[FS_DEV_GPU_VK];
   gpu.dev                   = FS_DEV_GPU_VK;
   gpu.available             = 1;
   gpu.caps                  = base_mem | FS_CAP_VK_EXT_MEMORY_FD | FS_CAP_FP16 | FS_CAP_INT8 |
-                              FS_CAP_Q8_0 | FS_CAP_Q4_0;
+                              FS_CAP_Q8_0 | FS_CAP_Q4_0 | FS_CAP_VK_SUBGROUP_OPS |
+                              FS_CAP_VK_INT8_DOT;
   fs_copy_str(gpu.name, sizeof(gpu.name), "Adreno 663 (Vulkan)");
   gpu.peak_gflops_fp16      = 1536.0f;
   gpu.peak_tops_int8        = 3.072f;
@@ -455,6 +465,14 @@ fs_status_t fs_topology_probe_mode(fs_hw_profile_t profile_hint,
     if (access("/dev/dma_heap/system", F_OK) != 0) {
       out_topo->global_caps &= ~FS_CAP_DMABUF;
     }
+    if (out_topo->profile == FS_PROFILE_QCOM_IQ9075) {
+      if (access("/dev/fastrpc-cdsp", F_OK) != 0 && access("/dev/fastrpc-cdsp-secure", F_OK) != 0) {
+        out_topo->devices[FS_DEV_HTP0].available = 0;
+      }
+      if (access("/dev/fastrpc-cdsp1", F_OK) != 0) {
+        out_topo->devices[FS_DEV_HTP1].available = 0;
+      }
+    }
 #if defined(__aarch64__)
     unsigned long hwcap2 = getauxval(AT_HWCAP2);
     if ((hwcap2 & HWCAP2_SME2) != 0UL) {
@@ -546,6 +564,52 @@ const char* fs_op_type_name(fs_op_type_t type) {
     case FS_OP_ELEMENTWISE:  return "ELEMENTWISE";
     default:                 return "UNKNOWN_OP";
   }
+}
+
+fs_status_t fs_topology_apply_vk_caps(fs_topology_t* topo, const fs_vk_gpu_caps_t* caps) {
+  if (!topo || !caps) {
+    return FS_ERR_INVALID_ARG;
+  }
+  fs_dev_info_t& gpu = topo->devices[FS_DEV_GPU_VK];
+
+  const uint32_t managed_mask = FS_CAP_VK_SUBGROUP_OPS | FS_CAP_VK_COOP_MATRIX |
+                                FS_CAP_VK_INT8_DOT | FS_CAP_VK_STORAGE_8_16 |
+                                FS_CAP_VK_EXT_MEMORY_FD | FS_CAP_FP16 | FS_CAP_INT8 |
+                                FS_CAP_DMABUF | FS_CAP_SYNC_FILE;
+  const uint32_t mapped = fs_vk_caps_to_fs_cap_flags(caps);
+  gpu.caps              = (gpu.caps & ~managed_mask) | (mapped & managed_mask);
+
+  if (caps->device_name[0] != '\0' && !caps->is_mock) {
+    fs_copy_str(gpu.name, sizeof(gpu.name), caps->device_name);
+  }
+
+  const float base_fp16 = (topo->profile == FS_PROFILE_QCOM_IQ9075) ? 1536.0f : gpu.peak_gflops_fp16;
+  if ((mapped & FS_CAP_VK_COOP_MATRIX) != 0u) {
+    gpu.peak_gflops_fp16      = base_fp16 * 1.5f;
+    gpu.peak_tops_int8        = 3.072f;
+    topo->prefill_m_threshold = 16u;
+  } else if ((mapped & FS_CAP_VK_INT8_DOT) != 0u) {
+    gpu.peak_gflops_fp16      = base_fp16;
+    gpu.peak_tops_int8        = 3.072f;
+    topo->prefill_m_threshold = FS_DEFAULT_PREFILL_M;
+  } else {
+    gpu.peak_gflops_fp16      = base_fp16;
+    gpu.peak_tops_int8        = 1.536f;
+    topo->prefill_m_threshold = 48u;
+  }
+
+  if (caps->fence_handoff_p50_us > 0.0f) {
+    gpu.handoff_overhead_us = caps->fence_handoff_p50_us;
+  }
+
+  if ((mapped & FS_CAP_DMABUF) == 0u) {
+    gpu.caps &= ~(FS_CAP_DMABUF | FS_CAP_VK_EXT_MEMORY_FD);
+    topo->global_caps &= ~FS_CAP_VK_EXT_MEMORY_FD;
+    gpu.handoff_overhead_us += 18.0f;
+  } else {
+    topo->global_caps |= FS_CAP_VK_EXT_MEMORY_FD;
+  }
+  return FS_OK;
 }
 
 } /* extern "C" */
