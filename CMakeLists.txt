@@ -148,6 +148,12 @@ if (FREESCHED_BUILD_TESTS)
   target_compile_options(test_route_replay PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
   add_test(NAME test_route_replay COMMAND test_route_replay)
 
+  add_executable(test_ggml_zerocopy_hardening tests/test_ggml_zerocopy_hardening.cpp)
+  target_link_libraries(test_ggml_zerocopy_hardening PRIVATE freesched)
+  target_compile_features(test_ggml_zerocopy_hardening PRIVATE cxx_std_17)
+  target_compile_options(test_ggml_zerocopy_hardening PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+  add_test(NAME test_ggml_zerocopy_hardening COMMAND test_ggml_zerocopy_hardening)
+
   add_executable(test_fsbench tests/test_fsbench.cpp)
   target_compile_features(test_fsbench PRIVATE cxx_std_17)
   target_compile_options(test_fsbench PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
@@ -156,6 +162,7 @@ if (FREESCHED_BUILD_TESTS)
   set_tests_properties(test_fsbench PROPERTIES ENVIRONMENT "FSBENCH_BIN=$<TARGET_FILE:fsbench>")
 
   set_tests_properties(test_c11_abi test_freesched test_pocketcoder test_moe_stream test_route_replay
+    test_ggml_zerocopy_hardening
     PROPERTIES ENVIRONMENT "FREESCHED_MOCK=1")
 
   add_executable(bench_heterogeneous tests/bench_heterogeneous.cpp)

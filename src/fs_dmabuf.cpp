@@ -659,6 +659,9 @@ fs_status_t fs_buffer_alloc(fs_context_t* ctx,
 
   const size_t pg         = fs_page_size();
   const size_t alloc_size = fs_align_up(size_bytes, pg);
+  if (alloc_size == 0u || alloc_size < size_bytes) {
+    return FS_ERR_OVERFLOW;
+  }
 
   std::lock_guard<std::mutex> lock(ctx->mu);
 
@@ -666,7 +669,8 @@ fs_status_t fs_buffer_alloc(fs_context_t* ctx,
   if ((flags & FS_BUF_NO_POOL) == 0u) {
     for (auto it = ctx->pooled_buffers.begin(); it != ctx->pooled_buffers.end(); ++it) {
       fs_dmabuf_record* rec = *it;
-      if (rec->alloc_size >= alloc_size && rec->alloc_size <= alloc_size * 2u) {
+      if (rec->alloc_size >= alloc_size &&
+          alloc_size <= static_cast<size_t>(-1) / 2u && rec->alloc_size <= alloc_size * 2u) {
         ctx->pooled_buffers.erase(it);
         ctx->pooled_bytes -= rec->alloc_size;
         ctx->pool_hits++;

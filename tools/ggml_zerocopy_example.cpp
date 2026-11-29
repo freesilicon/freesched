@@ -28,6 +28,7 @@
 #include "ggml_freesilicon.h"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -50,29 +51,96 @@ struct mock_tensor {
 };
 
 static size_t mock_elem_bytes(fs_dtype_t dtype) {
-  return (dtype == FS_DTYPE_F16) ? 2u : 4u;
+  switch (dtype) {
+    case FS_DTYPE_F32: return 4u;
+    case FS_DTYPE_F16: return 2u;
+    case FS_DTYPE_I8: return 1u;
+    default: return 0u; /* Q8_0/Q4_0/I32 are not modeled by the example */
+  }
 }
 
-/* Fill ne/nb for a contiguous F32 2-D tensor with inner dim `inner`. */
-static void mock_init_2d(const char* name, int64_t inner, int64_t outer, fs_dmabuf_t* buf,
-                         mock_tensor* out) {
+static bool mock_mul_checked(size_t a, size_t b, size_t* out) {
+  if (a != 0u && b > static_cast<size_t>(-1) / a) {
+    return false;
+  }
+  *out = a * b;
+  return true;
+}
+
+/* Fill ne/nb for a contiguous F32 2-D tensor. Fail-closed on non-positive,
+ * overflowing, or buffer-exceeding shapes rather than wrapping strides. */
+static int mock_init_2d(const char* name, int64_t inner, int64_t outer, fs_dmabuf_t* buf,
+                        mock_tensor* out) {
+  if (!out || !buf || !buf->host_ptr || buf->owner_dev == FS_DEV_NONE || buf->refcount == 0u ||
+      inner <= 0 || outer <= 0 || inner > static_cast<int64_t>(UINT32_MAX) ||
+      outer > static_cast<int64_t>(UINT32_MAX)) {
+    return -1;
+  }
+  const size_t eb = mock_elem_bytes(FS_DTYPE_F32);
+  if (eb == 0u) {
+    return -1;
+  }
+  size_t nb1 = 0u;
+  size_t nb2 = 0u;
+  if (!mock_mul_checked(static_cast<size_t>(inner), eb, &nb1) ||
+      !mock_mul_checked(nb1, static_cast<size_t>(outer), &nb2)) {
+    return -1;
+  }
+  if (nb2 > static_cast<size_t>(-1) - buf->offset || nb2 + buf->offset > buf->size) {
+    return -1;
+  }
   std::memset(out, 0, sizeof(*out));
-  out->name     = name;
-  out->dtype    = FS_DTYPE_F32;
-  out->ne[0]    = inner;
-  out->ne[1]    = outer;
-  out->ne[2]    = 1;
-  out->ne[3]    = 1;
-  out->nb[0]    = mock_elem_bytes(FS_DTYPE_F32);
-  out->nb[1]    = static_cast<size_t>(inner) * mock_elem_bytes(FS_DTYPE_F32);
-  out->nb[2]    = out->nb[1] * static_cast<size_t>(outer);
-  out->nb[3]    = out->nb[2];
-  out->buf      = buf;
+  out->name  = name;
+  out->dtype = FS_DTYPE_F32;
+  out->ne[0] = inner;
+  out->ne[1] = outer;
+  out->ne[2] = 1;
+  out->ne[3] = 1;
+  out->nb[0] = eb;
+  out->nb[1] = nb1;
+  out->nb[2] = nb2;
+  out->nb[3] = nb2;
+  out->buf   = buf;
+  return 0;
 }
 
-/* Bind a mock tensor to the ggml_freesilicon adapter tensor view. */
+/* Bind a mock tensor to the ggml_freesilicon adapter tensor view.
+ * The view borrows the backing buffer: the caller must keep it alive (and
+ * owned) until graph_compute returns; use fs_buffer_retain if the view
+ * outlives the allocating scope. Validation mirrors the adapter: dims in
+ * [1, UINT32_MAX], exact contiguous strides, span inside the buffer. */
 static int mock_bind(const mock_tensor* mock, ggml_fs_tensor_desc_t* out) {
-  if (!mock || !mock->buf || !out) {
+  if (!mock || !mock->buf || !mock->buf->host_ptr || mock->buf->owner_dev == FS_DEV_NONE ||
+      mock->buf->refcount == 0u || !out) {
+    return -1;
+  }
+  const size_t eb = mock_elem_bytes(mock->dtype);
+  if (eb == 0u) {
+    return -1;
+  }
+  for (int i = 0; i < 4; ++i) {
+    if (mock->ne[i] <= 0 || mock->ne[i] > static_cast<int64_t>(UINT32_MAX)) {
+      return -1;
+    }
+  }
+  if (mock->nb[0] != eb) {
+    return -1;
+  }
+  for (int i = 1; i < 4; ++i) {
+    size_t expect = 0u;
+    if (!mock_mul_checked(mock->nb[i - 1], static_cast<size_t>(mock->ne[i - 1]), &expect) ||
+        mock->nb[i] != expect) {
+      return -1;
+    }
+  }
+  size_t span = 1u;
+  for (int i = 0; i < 4; ++i) {
+    if (!mock_mul_checked(span, static_cast<size_t>(mock->ne[i]), &span)) {
+      return -1;
+    }
+  }
+  if (!mock_mul_checked(span, eb, &span) || span > static_cast<size_t>(-1) - mock->buf->offset ||
+      span + mock->buf->offset > mock->buf->size) {
     return -1;
   }
   std::memset(out, 0, sizeof(*out));
@@ -187,17 +255,27 @@ static int run_self_test(int json_out) {
     px[i] = std::sin(static_cast<float>(i) * 0.03f) * 0.5f;
   }
 
-  /* 4. Mock ggml-style tensor views over the shared buffers (zero-copy bind). */
+  /* 4. Mock ggml-style tensor views over the shared buffers (zero-copy bind).
+   * Views borrow their backing buffers: b_w/b_x/b_pre/b_dec stay alive
+   * until after graph_compute below (see mock_bind ownership note). */
   mock_tensor w_mock, x_mock, pre_mock, dec_mock;
-  mock_init_2d("W", D, D, b_w, &w_mock);            /* [K, N] weights */
-  mock_init_2d("X_prefill", D, M_PRE, b_x, &x_mock); /* [K, M_PRE] activations */
-  mock_init_2d("Y_prefill", D, M_PRE, b_pre, &pre_mock); /* [N, M_PRE] prefill output */
+  if (mock_init_2d("W", D, D, b_w, &w_mock) != 0 || /* [K, N] weights */
+      mock_init_2d("X_prefill", D, M_PRE, b_x, &x_mock) != 0 || /* [K, M_PRE] */
+      mock_init_2d("Y_prefill", D, M_PRE, b_pre, &pre_mock) != 0) { /* [N, M_PRE] */
+    std::fprintf(stderr, "mock tensor init failed\n");
+    ggml_fs_backend_free(backend);
+    return 1;
+  }
 
   /* Decode input is a zero-copy VIEW of the prefill output's first row:
    * same backing dmabuf, narrowed to [K, 1] without any copy. */
   mock_tensor decode_view;
-  mock_init_2d("Y_prefill[0]", D, 1, b_pre, &decode_view);
-  mock_init_2d("Y_decode", D, M_DEC, b_dec, &dec_mock);
+  if (mock_init_2d("Y_prefill[0]", D, 1, b_pre, &decode_view) != 0 ||
+      mock_init_2d("Y_decode", D, M_DEC, b_dec, &dec_mock) != 0) {
+    std::fprintf(stderr, "mock decode view init failed\n");
+    ggml_fs_backend_free(backend);
+    return 1;
+  }
 
   ggml_fs_tensor_desc_t w_desc, x_desc, pre_desc, view_desc, dec_desc;
   if (mock_bind(&w_mock, &w_desc) != 0 || mock_bind(&x_mock, &x_desc) != 0 ||
