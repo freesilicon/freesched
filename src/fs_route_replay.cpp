@@ -316,9 +316,10 @@ void format_timestamp_utc(char out_buf[FS_TIMESTAMP_MAX]) {
   struct tm   utc;
   std::memset(&utc, 0, sizeof(utc));
   gmtime_r(&now, &utc);
-  std::snprintf(out_buf, FS_TIMESTAMP_MAX, "%04d-%02d-%02dT%02d:%02d:%02dZ",
-                utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
-                utc.tm_hour, utc.tm_min, utc.tm_sec);
+  if (std::strftime(out_buf, FS_TIMESTAMP_MAX, "%Y-%m-%dT%H:%M:%SZ", &utc) == 0) {
+    const char* fallback = "1970-01-01T00:00:00Z";
+    std::memcpy(out_buf, fallback, std::strlen(fallback) + 1);
+  }
 }
 
 void generate_run_id(const char* prefix,
@@ -1544,7 +1545,8 @@ fs_status_t fs_replay_session_finalize(const fs_replay_session_t* s,
   format_timestamp_utc(out_result->timestamp_utc);
   std::memcpy(out_result->fspack_sha256, s->fspack_sha256, FS_SHA256_HEX_SIZE);
   if (trace_sha256) {
-    std::snprintf(out_result->trace_sha256, FS_SHA256_HEX_SIZE, "%s", trace_sha256);
+    std::strncpy(out_result->trace_sha256, trace_sha256, FS_SHA256_HEX_SIZE - 1);
+    out_result->trace_sha256[FS_SHA256_HEX_SIZE - 1] = '\0';
   }
   generate_run_id("rr", out_result->fspack_sha256, out_result->trace_sha256, out_result->run_id);
 

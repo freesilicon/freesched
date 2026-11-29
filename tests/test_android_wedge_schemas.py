@@ -133,10 +133,47 @@ class TestAndroidWedgeSchemas(unittest.TestCase):
         cls.fb_schema = json.loads(
             (SCHEMAS_DIR / "fsbench_result_card.schema.json").read_text(encoding="utf-8")
         )
-        cls.rr_bin = resolve_binary("fs_route_replay")
-        cls.fb_bin = resolve_binary("fsbench")
+        try:
+            cls.rr_bin = resolve_binary("fs_route_replay")
+        except FileNotFoundError:
+            cls.rr_bin = None
+        try:
+            cls.fb_bin = resolve_binary("fsbench")
+        except FileNotFoundError:
+            cls.fb_bin = None
+
+    def _require_bin(self, bin_path, name):
+        if bin_path is None:
+            if os.environ.get("FS_REQUIRE_BINARIES") == "1":
+                raise FileNotFoundError(
+                    f"Could not find executable {name} and FS_REQUIRE_BINARIES=1"
+                )
+            self.skipTest("C++ binaries not built in Python-only environment")
+
+    def test_schema_files_are_valid(self):
+        rr_path = SCHEMAS_DIR / "route_replay_result.schema.json"
+        fb_path = SCHEMAS_DIR / "fsbench_result_card.schema.json"
+        self.assertTrue(rr_path.is_file(), f"missing {rr_path}")
+        self.assertTrue(fb_path.is_file(), f"missing {fb_path}")
+        rr = json.loads(rr_path.read_text(encoding="utf-8"))
+        fb = json.loads(fb_path.read_text(encoding="utf-8"))
+        for schema in (rr, fb):
+            self.assertEqual(schema.get("type"), "object")
+            self.assertIn("$schema", schema)
+            self.assertIn("$id", schema)
+            self.assertIn("title", schema)
+            self.assertIn("required", schema)
+        self.assertEqual(
+            rr["properties"]["schema_id"]["const"], "freesched.route_replay_result.v1"
+        )
+        self.assertFalse(rr["properties"]["io_uring_probed"]["const"])
+        self.assertEqual(
+            fb["properties"]["schema_id"]["const"], "freesched.fsbench_result_card.v1"
+        )
+        self.assertFalse(fb["properties"]["workload"]["properties"]["io_uring_probed"]["const"])
 
     def test_route_replay_json_matches_schema_and_ground_truth(self):
+        self._require_bin(self.rr_bin, "fs_route_replay")
         with tempfile.TemporaryDirectory(prefix="fs_rr_schema_") as tmp:
             fix_dir = Path(tmp) / "fixture"
             out_pread = Path(tmp) / "rr_pread.json"
@@ -220,6 +257,7 @@ class TestAndroidWedgeSchemas(unittest.TestCase):
                 validate_json_schema(bad, self.rr_schema)
 
     def test_fsbench_result_card_matches_schema(self):
+        self._require_bin(self.fb_bin, "fsbench")
         with tempfile.TemporaryDirectory(prefix="fs_fb_schema_") as tmp:
             out_json = Path(tmp) / "card.json"
             out_md = Path(tmp) / "card.md"

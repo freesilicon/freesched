@@ -164,7 +164,7 @@ smoke: $(SMOKE_BIN)
 	$(SMOKE_BIN) --profile laguna --json
 
 twin-test: $(BENCH_BIN) $(RR_BIN) $(FSB_BIN)
-	FS_BUILD_DIR=$(BUILD_DIR) python3 -m unittest discover -s $(THIS_DIR)/tests -p 'test_*.py' -v
+	FS_BUILD_DIR=$(BUILD_DIR) FS_REQUIRE_BINARIES=1 python3 -m unittest discover -s $(THIS_DIR)/tests -p 'test_*.py' -v
 
 android-arm64:
 	@if [ -z "$(ANDROID_NDK_ROOT)" ]; then \

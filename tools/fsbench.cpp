@@ -53,9 +53,10 @@ void format_utc_now(char out[FS_TIMESTAMP_MAX]) {
   struct tm   utc;
   std::memset(&utc, 0, sizeof(utc));
   gmtime_r(&now, &utc);
-  std::snprintf(out, FS_TIMESTAMP_MAX, "%04d-%02d-%02dT%02d:%02d:%02dZ",
-                utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
-                utc.tm_hour, utc.tm_min, utc.tm_sec);
+  if (std::strftime(out, FS_TIMESTAMP_MAX, "%Y-%m-%dT%H:%M:%SZ", &utc) == 0) {
+    const char* fallback = "1970-01-01T00:00:00Z";
+    std::memcpy(out, fallback, std::strlen(fallback) + 1);
+  }
 }
 
 std::string json_escape(const std::string& in) {
@@ -608,8 +609,12 @@ bool capture_checkpoint_from_session(const fs_replay_session_t* session,
   out_ckpt->hdr.slot_count       = slot_count;
   out_ckpt->hdr.committed_tokens = committed_tokens;
   out_ckpt->hdr.prefix_ctx       = prefix_ctx;
-  std::snprintf(out_ckpt->hdr.fspack_sha256, FS_SHA256_HEX_SIZE, "%s", fspack_sha256);
-  std::snprintf(out_ckpt->hdr.trace_sha256, FS_SHA256_HEX_SIZE, "%s", trace_sha256);
+  std::strncpy(out_ckpt->hdr.fspack_sha256, fspack_sha256 ? fspack_sha256 : "",
+               FS_SHA256_HEX_SIZE - 1);
+  out_ckpt->hdr.fspack_sha256[FS_SHA256_HEX_SIZE - 1] = '\0';
+  std::strncpy(out_ckpt->hdr.trace_sha256, trace_sha256 ? trace_sha256 : "",
+               FS_SHA256_HEX_SIZE - 1);
+  out_ckpt->hdr.trace_sha256[FS_SHA256_HEX_SIZE - 1] = '\0';
 
   out_ckpt->expert_freq.assign(hdr.num_experts, 0u);
   out_ckpt->slot_expert_ids.assign(slot_count, -1);
@@ -895,7 +900,8 @@ bool run_controlled_restart_verification(const std::string&              fspack_
                                                 false, 0u, 0u, nullptr, &w1);
     fs_fspack_close(p);
     const char sig = ok ? 'R' : 'E';
-    (void)write(ready_pipe[1], &sig, 1u);
+    ssize_t wrc = write(ready_pipe[1], &sig, 1u);
+    if (wrc != 1) _exit(11);
     close(ready_pipe[1]);
     if (!ok) _exit(11);
     /* Remain alive until parent sends controlled SIGKILL (safety timeout 10s). */
