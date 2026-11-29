@@ -225,17 +225,32 @@ build/freehexagon_vlut_live --mock dual --json   # hermetic, any host
 ./freehexagon_vlut_live --rows 1024 --cols 4096  # on target hardware
 ```
 
-## Host-verified vs hardware boundary
+## Host-verified vs live-silicon boundary
 
-Host-verified: everything above on the host toolchain, including
-the FastRPC transport logic against the deterministic mock kernel
-in `tests/test_freehexagon_fastrpc.c` (dual/single HTP, signed-PD
-fallback, legacy `ENOTTY` paths, `EINTR`, error injection,
-concurrent dispatch). Live-verifiable with `freehexagon_vlut_live`
-on target hardware: device probing, PD attach, DMA-BUF mapping,
-and end-to-end sharded dispatch plumbing. Not claimed: on-DSP
-HTP/HVX kernel execution - no DSP-side module ships in this tree,
-so VLUT math runs on the verified host engine (opt-in
-`allow_vlut_host_fallback`, reported as
-`exec_mode=fastrpc_verified_host_vlut` with host-fallback counters)
-and is never presented as on-DSP work.
+- **Host-verified**: all session, passport, golden-vector, and HVX
+  `vlut` simulator/oracle tests (`tests/test_freehexagon.c`, 50k
+  randomized fuzz) plus the FastRPC transport against the
+  deterministic mock kernel (`tests/test_freehexagon_fastrpc.c`:
+  dual/single HTP, signed-PD fallback, legacy `ENOTTY` paths,
+  `EINTR`, error injection, concurrent dispatch), verified on macOS
+  and `linux/arm64` (GCC + Clang + ASan/UBSan + TSan).
+- **Live-silicon verified (Dragonwing IQ-9075 / QCS9075 EVK, Qualcomm
+  Linux 1.9, kernel 6.6)**: running the standalone static `aarch64`
+  `freehexagon_vlut_live` binary (`--json` and
+  `--pd-policy unsigned-only --probe-only --json`) passed (`rc=0`)
+  against live `/dev/fastrpc-cdsp` and `/dev/fastrpc-cdsp1`:
+  - `online_htp_mask=3` (both `CDSP0` and `CDSP1` attached with
+    `effective_pd=UNSIGNED_PD` via `FASTRPC_IOCTL_INIT_CREATE` /
+    `FASTRPC_MODE_UNSIGNED_MODULE`);
+  - `FASTRPC_IOCTL_GET_DSP_INFO` reported `hvx_128b_units=4` and
+    `arch_ver=0x8173` (Hexagon v73) on both HTPs;
+  - `FASTRPC_IOCTL_MEM_MAP` / `MEM_UNMAP` zero-copy DMA-BUF roundtrip
+    passed (`mem_map_calls=1`, `mmap_fallback_calls=0`,
+    `ioctl_calls=16`, `ioctl_errors=0`, `active_mappings=0`);
+  - Dual-HTP sharded session plumbing (`rows_per_htp=[32, 32]`),
+    10/10 golden vectors, and bit-exact VLUT parity passed.
+- **Not claimed**: on-DSP HTP/HVX kernel execution — no DSP-side
+  module ships in this tree, so VLUT math runs on the verified host
+  engine (opt-in `allow_vlut_host_fallback`, reported as
+  `exec_mode=fastrpc_verified_host_vlut` with host-fallback counters)
+  and is never presented as on-DSP work.
