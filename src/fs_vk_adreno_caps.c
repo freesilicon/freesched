@@ -637,6 +637,14 @@ typedef struct fs_priv_vk {
   PFN_fsGetSemaphoreFd get_sem_fd; PFN_fsQueueSubmit queue_submit;
   PFN_fsQueueWaitIdle queue_wait_idle; PFN_fsDeviceWaitIdle device_wait_idle;
 } fs_priv_vk_t;
+static PFN_vkVoidFunction fs_priv_dlsym_fn(void* dl, const char* n) {
+  void* sym = (dl && n) ? dlsym(dl, n) : NULL;
+  PFN_vkVoidFunction fn = NULL;
+  if (sym != NULL) {
+    memcpy(&fn, &sym, sizeof(fn));
+  }
+  return fn;
+}
 static PFN_vkVoidFunction fs_priv_ipa(fs_priv_vk_t* vk, const char* n) {
   return (vk && vk->gipa) ? vk->gipa(vk->instance, n) : NULL;
 }
@@ -673,24 +681,24 @@ static int fs_priv_fence_once(fs_priv_vk_t* vk, int dmabuf_fd, VkSemaphore wait_
   return 1;
 }
 static void fs_priv_load_device_procs(fs_priv_vk_t* vk) {
-  vk->gdpa = (PFN_fsGetDeviceProcAddr)(void*)fs_priv_ipa(vk, "vkGetDeviceProcAddr");
-  if (!vk->gdpa && vk->dl) vk->gdpa = (PFN_fsGetDeviceProcAddr)(void*)dlsym(vk->dl, "vkGetDeviceProcAddr");
-  vk->destroy_device = (PFN_fsDestroyDevice)(void*)fs_priv_dpa(vk, "vkDestroyDevice");
-  vk->get_queue = (PFN_fsGetDeviceQueue)(void*)fs_priv_dpa(vk, "vkGetDeviceQueue");
-  vk->create_buffer = (PFN_fsCreateBuffer)(void*)fs_priv_dpa(vk, "vkCreateBuffer");
-  vk->destroy_buffer = (PFN_fsDestroyBuffer)(void*)fs_priv_dpa(vk, "vkDestroyBuffer");
-  vk->get_buf_reqs = (PFN_fsGetBufferMemoryRequirements)(void*)fs_priv_dpa(vk, "vkGetBufferMemoryRequirements");
-  vk->alloc_mem = (PFN_fsAllocateMemory)(void*)fs_priv_dpa(vk, "vkAllocateMemory");
-  vk->free_mem = (PFN_fsFreeMemory)(void*)fs_priv_dpa(vk, "vkFreeMemory");
-  vk->bind_mem = (PFN_fsBindBufferMemory)(void*)fs_priv_dpa(vk, "vkBindBufferMemory");
-  vk->get_mem_fd_props = (PFN_fsGetMemoryFdProperties)(void*)fs_priv_dpa(vk, "vkGetMemoryFdPropertiesKHR");
-  vk->create_sem = (PFN_fsCreateSemaphore)(void*)fs_priv_dpa(vk, "vkCreateSemaphore");
-  vk->destroy_sem = (PFN_fsDestroySemaphore)(void*)fs_priv_dpa(vk, "vkDestroySemaphore");
-  vk->import_sem_fd = (PFN_fsImportSemaphoreFd)(void*)fs_priv_dpa(vk, "vkImportSemaphoreFdKHR");
-  vk->get_sem_fd = (PFN_fsGetSemaphoreFd)(void*)fs_priv_dpa(vk, "vkGetSemaphoreFdKHR");
-  vk->queue_submit = (PFN_fsQueueSubmit)(void*)fs_priv_dpa(vk, "vkQueueSubmit");
-  vk->queue_wait_idle = (PFN_fsQueueWaitIdle)(void*)fs_priv_dpa(vk, "vkQueueWaitIdle");
-  vk->device_wait_idle = (PFN_fsDeviceWaitIdle)(void*)fs_priv_dpa(vk, "vkDeviceWaitIdle");
+  vk->gdpa = (PFN_fsGetDeviceProcAddr)fs_priv_ipa(vk, "vkGetDeviceProcAddr");
+  if (!vk->gdpa && vk->dl) vk->gdpa = (PFN_fsGetDeviceProcAddr)fs_priv_dlsym_fn(vk->dl, "vkGetDeviceProcAddr");
+  vk->destroy_device = (PFN_fsDestroyDevice)fs_priv_dpa(vk, "vkDestroyDevice");
+  vk->get_queue = (PFN_fsGetDeviceQueue)fs_priv_dpa(vk, "vkGetDeviceQueue");
+  vk->create_buffer = (PFN_fsCreateBuffer)fs_priv_dpa(vk, "vkCreateBuffer");
+  vk->destroy_buffer = (PFN_fsDestroyBuffer)fs_priv_dpa(vk, "vkDestroyBuffer");
+  vk->get_buf_reqs = (PFN_fsGetBufferMemoryRequirements)fs_priv_dpa(vk, "vkGetBufferMemoryRequirements");
+  vk->alloc_mem = (PFN_fsAllocateMemory)fs_priv_dpa(vk, "vkAllocateMemory");
+  vk->free_mem = (PFN_fsFreeMemory)fs_priv_dpa(vk, "vkFreeMemory");
+  vk->bind_mem = (PFN_fsBindBufferMemory)fs_priv_dpa(vk, "vkBindBufferMemory");
+  vk->get_mem_fd_props = (PFN_fsGetMemoryFdProperties)fs_priv_dpa(vk, "vkGetMemoryFdPropertiesKHR");
+  vk->create_sem = (PFN_fsCreateSemaphore)fs_priv_dpa(vk, "vkCreateSemaphore");
+  vk->destroy_sem = (PFN_fsDestroySemaphore)fs_priv_dpa(vk, "vkDestroySemaphore");
+  vk->import_sem_fd = (PFN_fsImportSemaphoreFd)fs_priv_dpa(vk, "vkImportSemaphoreFdKHR");
+  vk->get_sem_fd = (PFN_fsGetSemaphoreFd)fs_priv_dpa(vk, "vkGetSemaphoreFdKHR");
+  vk->queue_submit = (PFN_fsQueueSubmit)fs_priv_dpa(vk, "vkQueueSubmit");
+  vk->queue_wait_idle = (PFN_fsQueueWaitIdle)fs_priv_dpa(vk, "vkQueueWaitIdle");
+  vk->device_wait_idle = (PFN_fsDeviceWaitIdle)fs_priv_dpa(vk, "vkDeviceWaitIdle");
 }
 static void fs_priv_probe_dmabuf(fs_priv_vk_t* vk, fs_vk_gpu_caps_t* caps, const char* heap_path, uint32_t iters) {
   int heap_fd = -1; int dmabuf_fd = -1; VkBuffer buffer = 0u; VkDeviceMemory mem = 0u;
@@ -709,7 +717,7 @@ static void fs_priv_probe_dmabuf(fs_priv_vk_t* vk, fs_vk_gpu_caps_t* caps, const
     sync_req.flags = FS_PRIV_DMA_BUF_SYNC_RW | FS_PRIV_DMA_BUF_SYNC_END;
     (void)ioctl(dmabuf_fd, FS_PRIV_DMA_BUF_IOCTL_SYNC, &sync_req);
     t1 = fs_priv_now_us(); caps->dma_sync_latency_us = (float)(t1 - t0); }
-  { PFN_fsGetQueueFamilyProps get_qfp = (PFN_fsGetQueueFamilyProps)(void*)fs_priv_ipa(vk, "vkGetPhysicalDeviceQueueFamilyProperties");
+  { PFN_fsGetQueueFamilyProps get_qfp = (PFN_fsGetQueueFamilyProps)fs_priv_ipa(vk, "vkGetPhysicalDeviceQueueFamilyProperties");
     uint32_t qn = 0u; VkQueueFamilyProperties qfps[16]; int found = 0;
     if (!get_qfp) goto done;
     get_qfp(vk->phys, &qn, NULL); if (qn > 16u) qn = 16u; if (qn == 0u) goto done;
@@ -802,11 +810,11 @@ static int fs_priv_probe_linux(const char* loader_path, const char* heap_path, u
     if (!vk.dl) vk.dl = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
   }
   if (!vk.dl) goto done;
-  vk.gipa = (PFN_fsGetInstanceProcAddr)(void*)dlsym(vk.dl, "vkGetInstanceProcAddr");
-  create_inst = (PFN_fsCreateInstance)(void*)dlsym(vk.dl, "vkCreateInstance");
-  enum_iexts = (PFN_fsEnumerateInstanceExtensionProperties)(void*)dlsym(vk.dl, "vkEnumerateInstanceExtensionProperties");
+  vk.gipa = (PFN_fsGetInstanceProcAddr)fs_priv_dlsym_fn(vk.dl, "vkGetInstanceProcAddr");
+  create_inst = (PFN_fsCreateInstance)fs_priv_dlsym_fn(vk.dl, "vkCreateInstance");
+  enum_iexts = (PFN_fsEnumerateInstanceExtensionProperties)fs_priv_dlsym_fn(vk.dl, "vkEnumerateInstanceExtensionProperties");
   if (!vk.gipa && create_inst) { /* loader without GIPA export is unusable for device procs */ goto done; }
-  if (!create_inst && vk.gipa) create_inst = (PFN_fsCreateInstance)(void*)vk.gipa(NULL, "vkCreateInstance");
+  if (!create_inst && vk.gipa) create_inst = (PFN_fsCreateInstance)vk.gipa(NULL, "vkCreateInstance");
   if (!create_inst) goto done;
   if (enum_iexts && enum_iexts(NULL, &iext_n, NULL) == VK_SUCCESS && iext_n > 0u && iext_n < 1024u) {
     iexts = (VkExtensionProperties*)calloc(iext_n, sizeof(VkExtensionProperties));
@@ -825,11 +833,11 @@ static int fs_priv_probe_linux(const char* loader_path, const char* heap_path, u
       if (create_inst(&ici, NULL, &vk.instance) != VK_SUCCESS) vk.instance = NULL;
     } }
   if (!vk.instance) goto done;
-  vk.destroy_instance = (PFN_fsDestroyInstance)(void*)fs_priv_ipa(&vk, "vkDestroyInstance");
-  vk.create_device = (PFN_fsCreateDevice)(void*)fs_priv_ipa(&vk, "vkCreateDevice");
-  enum_devs = (PFN_fsEnumeratePhysicalDevices)(void*)fs_priv_ipa(&vk, "vkEnumeratePhysicalDevices");
-  get_props = (PFN_fsGetPhysicalDeviceProperties)(void*)fs_priv_ipa(&vk, "vkGetPhysicalDeviceProperties");
-  enum_exts = (PFN_fsEnumerateDeviceExtensionProperties)(void*)fs_priv_ipa(&vk, "vkEnumerateDeviceExtensionProperties");
+  vk.destroy_instance = (PFN_fsDestroyInstance)fs_priv_ipa(&vk, "vkDestroyInstance");
+  vk.create_device = (PFN_fsCreateDevice)fs_priv_ipa(&vk, "vkCreateDevice");
+  enum_devs = (PFN_fsEnumeratePhysicalDevices)fs_priv_ipa(&vk, "vkEnumeratePhysicalDevices");
+  get_props = (PFN_fsGetPhysicalDeviceProperties)fs_priv_ipa(&vk, "vkGetPhysicalDeviceProperties");
+  enum_exts = (PFN_fsEnumerateDeviceExtensionProperties)fs_priv_ipa(&vk, "vkEnumerateDeviceExtensionProperties");
   if (!enum_devs || !get_props) goto done;
   if (enum_devs(vk.instance, &dev_n, NULL) != VK_SUCCESS || dev_n == 0u || dev_n > 64u) goto done;
   devs = (VkPhysicalDevice*)calloc(dev_n, sizeof(VkPhysicalDevice)); if (!devs) goto done;
@@ -865,10 +873,10 @@ static int fs_priv_probe_linux(const char* loader_path, const char* heap_path, u
   caps->has_storage_8bit = fs_priv_has_ext(exts, ext_n, "VK_KHR_8bit_storage");
   caps->has_storage_16bit = fs_priv_has_ext(exts, ext_n, "VK_KHR_16bit_storage");
   if (fs_priv_has_ext(exts, ext_n, "VK_KHR_shader_float16_int8")) { caps->has_shader_float16 = 1; caps->has_shader_int8 = 1; }
-  { PFN_fsGetPhysicalDeviceProperties2 get_p2 = (PFN_fsGetPhysicalDeviceProperties2)(void*)fs_priv_ipa(&vk, "vkGetPhysicalDeviceProperties2");
-    PFN_fsGetPhysicalDeviceFeatures2 get_f2 = (PFN_fsGetPhysicalDeviceFeatures2)(void*)fs_priv_ipa(&vk, "vkGetPhysicalDeviceFeatures2");
-    if (!get_p2) get_p2 = (PFN_fsGetPhysicalDeviceProperties2)(void*)fs_priv_ipa(&vk, "vkGetPhysicalDeviceProperties2KHR");
-    if (!get_f2) get_f2 = (PFN_fsGetPhysicalDeviceFeatures2)(void*)fs_priv_ipa(&vk, "vkGetPhysicalDeviceFeatures2KHR");
+  { PFN_fsGetPhysicalDeviceProperties2 get_p2 = (PFN_fsGetPhysicalDeviceProperties2)fs_priv_ipa(&vk, "vkGetPhysicalDeviceProperties2");
+    PFN_fsGetPhysicalDeviceFeatures2 get_f2 = (PFN_fsGetPhysicalDeviceFeatures2)fs_priv_ipa(&vk, "vkGetPhysicalDeviceFeatures2");
+    if (!get_p2) get_p2 = (PFN_fsGetPhysicalDeviceProperties2)fs_priv_ipa(&vk, "vkGetPhysicalDeviceProperties2KHR");
+    if (!get_f2) get_f2 = (PFN_fsGetPhysicalDeviceFeatures2)fs_priv_ipa(&vk, "vkGetPhysicalDeviceFeatures2KHR");
     if (get_p2) {
       VkPhysicalDeviceSubgroupProperties sub; VkPhysicalDeviceDriverProperties drv;
       VkPhysicalDeviceShaderIntegerDotProductProperties dotp; VkPhysicalDeviceProperties2 p2;
@@ -908,7 +916,7 @@ static int fs_priv_probe_linux(const char* loader_path, const char* heap_path, u
       if (fdot.shaderIntegerDotProduct) caps->has_int8_dot_ext = 1;
     } }
   if (caps->has_coop_matrix) {
-    PFN_fsGetCoopMatrixProps get_cm = (PFN_fsGetCoopMatrixProps)(void*)fs_priv_ipa(&vk, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+    PFN_fsGetCoopMatrixProps get_cm = (PFN_fsGetCoopMatrixProps)fs_priv_ipa(&vk, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
     if (get_cm) {
       uint32_t cm_n = 0u;
       if (get_cm(vk.phys, &cm_n, NULL) == VK_SUCCESS && cm_n > 0u) {
