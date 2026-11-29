@@ -10,7 +10,22 @@ from pathlib import Path
 from typing import List, Optional
 
 from .harness import run_benchmark
+from .levers import MAX_SAMPLES
 from .report import render_json, render_markdown
+
+
+def _write(path: str, text: str) -> int:
+    """Write ``text`` to ``path`` (parent must exist). Returns 0 or 2."""
+    p = Path(path)
+    if not p.parent.exists():
+        print(f"error: output directory does not exist: {p.parent}", file=sys.stderr)
+        return 2
+    try:
+        p.write_text(text, encoding="utf-8")
+    except OSError as exc:
+        print(f"error: cannot write {path}: {exc}", file=sys.stderr)
+        return 2
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -39,16 +54,30 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.samples < 1:
         print("error: --samples must be >= 1", file=sys.stderr)
         return 2
-    report = run_benchmark(
-        profile_key=args.profile,
-        samples=args.samples,
-        seed=args.seed,
-        context_len=args.context,
-    )
+    if args.samples > MAX_SAMPLES:
+        print(f"error: --samples must be <= {MAX_SAMPLES}", file=sys.stderr)
+        return 2
+    if args.context < 1:
+        print("error: --context must be >= 1", file=sys.stderr)
+        return 2
+    try:
+        report = run_benchmark(
+            profile_key=args.profile,
+            samples=args.samples,
+            seed=args.seed,
+            context_len=args.context,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     if args.output_json:
-        Path(args.output_json).write_text(render_json(report), encoding="utf-8")
+        rc = _write(args.output_json, render_json(report))
+        if rc != 0:
+            return rc
     if args.output_md:
-        Path(args.output_md).write_text(render_markdown(report), encoding="utf-8")
+        rc = _write(args.output_md, render_markdown(report))
+        if rc != 0:
+            return rc
     if not args.output_json and not args.output_md:
         print(render_markdown(report))
     else:

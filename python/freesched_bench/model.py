@@ -13,6 +13,27 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
+def _num(name: str, value: object) -> float:
+    """Coerce ``value`` to a finite float or raise ``ValueError``."""
+    try:
+        f = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a finite number, got {value!r}") from None
+    if f != f or f in (float("inf"), float("-inf")):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return f
+
+
+def _require_pos(name: str, value: object) -> None:
+    if _num(name, value) <= 0.0:
+        raise ValueError(f"{name} must be > 0, got {value!r}")
+
+
+def _require_nonneg(name: str, value: object) -> None:
+    if _num(name, value) < 0.0:
+        raise ValueError(f"{name} must be >= 0, got {value!r}")
+
+
 @dataclass(frozen=True)
 class ModelGeometry:
     """Looped MoE serving geometry (PocketCoder-13B-A3B / Inkling-2)."""
@@ -33,6 +54,29 @@ class ModelGeometry:
     pruned_vocab_size: int = 8192
     dspark_batch: int = 4
     launch_overhead_us: float = 18.0
+
+    def __post_init__(self) -> None:
+        # Fail closed on degenerate geometry: the roofline ceilings
+        # divide by byte counts derived from these fields, so any
+        # field feeding ``active_weight_bytes_per_token`` (must be
+        # positive) or any other dimension (must be non-negative)
+        # is validated at construction.
+        for name in ("physical_blocks", "hidden_dim", "expert_ffn_dim", "num_experts", "top_k"):
+            _require_pos(name, getattr(self, name))
+        for name in (
+            "logical_visits",
+            "sliding_window_visits",
+            "full_context_visits",
+            "swa_window",
+            "kv_dim",
+            "vocab_size",
+            "pruned_vocab_size",
+            "dspark_batch",
+        ):
+            _require_nonneg(name, getattr(self, name))
+        _require_pos("kv_bytes_per_elem", self.kv_bytes_per_elem)
+        _require_pos("weight_bytes_per_elem", self.weight_bytes_per_elem)
+        _require_nonneg("launch_overhead_us", self.launch_overhead_us)
 
     @property
     def per_visit_kv_bytes_per_token(self) -> float:
@@ -71,6 +115,14 @@ class BenchProfile:
     compute_tops: float
     launch_us: float
 
+    def __post_init__(self) -> None:
+        _require_pos("mem_bw_gbps", self.mem_bw_gbps)
+        _require_pos("eff_bw_ratio", self.eff_bw_ratio)
+        _require_nonneg("launch_us", self.launch_us)
+        _require_pos("compute_tops", self.compute_tops)
+        if _num("ram_bytes", self.ram_bytes) < 1.0:
+            raise ValueError(f"ram_bytes must be >= 1, got {self.ram_bytes!r}")
+
     @property
     def eff_bw_bps(self) -> float:
         return self.mem_bw_gbps * 1e9 * self.eff_bw_ratio
@@ -81,8 +133,14 @@ class BenchProfile:
 
 
 def get_profile(key: str) -> BenchProfile:
-    """Return a supported profile by key."""
-    k = (key or "").strip().lower()
+    """Return a supported profile by key.
+
+    Raises:
+        ValueError: If ``key`` is not a string or names no profile.
+    """
+    if not isinstance(key, str):
+        raise ValueError(f"Unsupported profile {key!r}; expected apple-silicon or tensor-g5")
+    k = key.strip().lower()
     if k in ("tensor-g5", "tensor_g5", "tensor", "pixel10", "laguna"):
         return BenchProfile(
             key="tensor-g5",

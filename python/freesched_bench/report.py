@@ -62,5 +62,10 @@ def render_markdown(report: Dict[str, object]) -> str:
 
 
 def render_json(report: Dict[str, object]) -> str:
-    """Render the SOLAR benchmark report as indented JSON."""
-    return json.dumps(report, indent=2, sort_keys=True) + "\n"
+    """Render the SOLAR benchmark report as indented JSON.
+
+    Emits strict JSON (``allow_nan=False``): non-finite values
+    raise ``ValueError`` instead of producing ``NaN``/``Infinity``
+    tokens that strict JSON parsers reject.
+    """
+    return json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n"

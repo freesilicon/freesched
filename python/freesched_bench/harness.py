@@ -20,7 +20,14 @@ def run_benchmark(
     context_len: int = 32768,
     geom: ModelGeometry | None = None,
 ) -> Dict[str, object]:
-    """Run the full deterministic SOLAR hill-climb benchmark."""
+    """Run the full deterministic SOLAR hill-climb benchmark.
+
+    Raises:
+        ValueError: If ``samples``, ``seed``, or ``context_len`` is
+            invalid, or if ``profile_key`` names no supported profile.
+    """
+    if not isinstance(context_len, int) or isinstance(context_len, bool) or context_len < 1:
+        raise ValueError(f"context_len must be a positive int, got {context_len!r}")
     profile: BenchProfile = get_profile(profile_key)
     g = geom or default_geometry()
     levers = evaluate_levers(profile, g, samples=samples, seed=seed)

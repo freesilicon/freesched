@@ -12,6 +12,7 @@ from .roofline import bytes_per_token, decode_ceiling_tok_s, kv_footprint_bytes
 
 LEVER_IDS = ("lever1_swa_kv", "lever2_moe_dedup", "lever3_dspark_verify", "lever4_fused_attn")
 _PHASE_INDEX = {"control_pre": 0, "candidate": 1, "control_post": 2}
+MAX_SAMPLES = 10000
 
 
 def _jitter(rng: random.Random, base: float, spread: float = 0.01) -> float:
@@ -20,7 +21,15 @@ def _jitter(rng: random.Random, base: float, spread: float = 0.01) -> float:
 
 
 def dedup_plan(geom: ModelGeometry) -> Dict[str, float]:
-    """Deterministic DSpark dedup byte model (fixed seed)."""
+    """Deterministic DSpark dedup byte model (fixed seed).
+
+    Raises:
+        ValueError: If the geometry cannot drive a dedup plan.
+    """
+    if geom.num_experts < 1:
+        raise ValueError(f"num_experts must be >= 1, got {geom.num_experts!r}")
+    if geom.dspark_batch < 0 or geom.top_k < 0:
+        raise ValueError(f"dspark_batch/top_k must be >= 0, got {geom.dspark_batch!r}/{geom.top_k!r}")
     rng = random.Random(0xD5A9)
     ids = [rng.randrange(geom.num_experts) for _ in range(geom.dspark_batch * geom.top_k)]
     unique = len(set(ids))
@@ -62,7 +71,18 @@ def evaluate_levers(
     samples: int = 6,
     seed: int = 1337,
 ) -> Dict[str, object]:
-    """Evaluate all four levers, returning per-lever phase samples."""
+    """Evaluate all four levers, returning per-lever phase samples.
+
+    Raises:
+        ValueError: If ``samples`` is not a positive int within the
+            resource cap (:data:`MAX_SAMPLES`).
+    """
+    if not isinstance(samples, int) or isinstance(samples, bool) or samples < 1:
+        raise ValueError(f"samples must be a positive int, got {samples!r}")
+    if samples > MAX_SAMPLES:
+        raise ValueError(f"samples must be <= {MAX_SAMPLES}, got {samples!r}")
+    if not isinstance(seed, int) or isinstance(seed, bool):
+        raise ValueError(f"seed must be an int, got {seed!r}")
     bases = _lever_bases(profile, geom)
     out: Dict[str, Dict[str, Dict[str, List[float]]]] = {}
     for lever in LEVER_IDS:
