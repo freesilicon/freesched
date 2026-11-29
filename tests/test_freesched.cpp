@@ -13,6 +13,10 @@
 #include <cstring>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+
 #define CHECK(cond)                                                                    \
   do {                                                                                 \
     if (!(cond)) {                                                                     \
@@ -1136,6 +1140,382 @@ static bool test_real_backend_adapters_and_dmabuf_sync() {
   return true;
 }
 
+static int fs_ascii_contains(const char* hay, const char* needle) {
+  if (!hay || !needle || needle[0] == '\0') {
+    return 0;
+  }
+  for (const char* h = hay; *h != '\0'; ++h) {
+    const char* a = h;
+    const char* b = needle;
+    while (*a != '\0' && *b != '\0') {
+      const int ca = (*a >= 'A' && *a <= 'Z') ? (*a - 'A' + 'a') : *a;
+      const int cb = (*b >= 'A' && *b <= 'Z') ? (*b - 'A' + 'a') : *b;
+      if (ca != cb) {
+        break;
+      }
+      ++a;
+      ++b;
+    }
+    if (*b == '\0') {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int fs_text_has_vendor_runtime(const char* text) {
+  static const char* kNeedles[] = {"libqnn", "qairt", "cdsprpc", "libsnpe"};
+  if (!text) {
+    return 0;
+  }
+  for (const char* needle : kNeedles) {
+    if (fs_ascii_contains(text, needle)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static bool fs_process_has_vendor_runtime() {
+#if defined(__APPLE__)
+  const uint32_t n = _dyld_image_count();
+  for (uint32_t i = 0; i < n; ++i) {
+    if (fs_text_has_vendor_runtime(_dyld_get_image_name(i))) {
+      return true;
+    }
+  }
+  return false;
+#elif defined(__linux__)
+  FILE* maps = std::fopen("/proc/self/maps", "r");
+  if (!maps) {
+    return true;
+  }
+  char line[1024];
+  int  hit = 0;
+  while (std::fgets(line, sizeof(line), maps) != nullptr) {
+    if (fs_text_has_vendor_runtime(line)) {
+      hit = 1;
+      break;
+    }
+  }
+  std::fclose(maps);
+  return hit != 0;
+#else
+  return false;
+#endif
+}
+
+static void fs_fill_decode_op(fs_op_desc_t* op, fs_dmabuf_t* in, fs_dmabuf_t* w, fs_dmabuf_t* out) {
+  std::memset(op, 0, sizeof(*op));
+  op->type         = FS_OP_DECODE_GEMV;
+  op->phase        = FS_PHASE_DECODE;
+  op->m_dim        = 1u;
+  op->k_dim        = 32u;
+  op->n_dim        = 32u;
+  op->act_dtype    = FS_DTYPE_F32;
+  op->weight_dtype = FS_DTYPE_F32;
+  op->route_flags  = FS_ROUTE_NO_CONTINUITY_BONUS;
+  op->input_a      = in;
+  op->input_b      = w;
+  op->output       = out;
+}
+
+/* =========================================================================
+ * IQ-9075: 36 GB ECC, Adreno 663 prefill, dual Hexagon HTP decode
+ * ========================================================================= */
+static bool test_iq9075_topology_routing_and_vendor_boundary() {
+  fs_topology_t iq;
+  CHECK(fs_topology_probe(FS_PROFILE_QCOM_IQ9075, &iq) == FS_OK);
+  CHECK(iq.struct_size == static_cast<uint32_t>(sizeof(fs_topology_t)));
+  CHECK(iq.profile == FS_PROFILE_QCOM_IQ9075);
+  CHECK(std::strcmp(fs_profile_name(FS_PROFILE_QCOM_IQ9075), "iq9075") == 0);
+  CHECK(std::strcmp(iq.soc_name, "iq9075") == 0);
+  CHECK(iq.unified_ram_bytes == FS_QCOM_IQ9075_RAM_BYTES);
+  CHECK(iq.unified_ram_bytes / 1000000000ULL == 36ULL);
+  CHECK((iq.global_caps & FS_CAP_INLINE_ECC) != 0u);
+  CHECK((iq.global_caps & FS_CAP_UNIFIED_MEMORY) != 0u);
+  CHECK((iq.global_caps & FS_CAP_DMABUF) != 0u);
+  CHECK((iq.global_caps & FS_CAP_VK_EXT_MEMORY_FD) != 0u);
+  CHECK((iq.global_caps & FS_CAP_EDGETPU_MAP_DMABUF) == 0u);
+  CHECK((iq.global_caps & FS_CAP_TPU_SPLINE_0X640) == 0u);
+  CHECK(iq.prefill_m_threshold == FS_DEFAULT_PREFILL_M);
+
+  fs_topology_t laguna;
+  CHECK(fs_topology_probe(FS_PROFILE_PIXEL10_LAGUNA, &laguna) == FS_OK);
+  CHECK((laguna.global_caps & FS_CAP_INLINE_ECC) == 0u);
+  CHECK(fs_topology_has_device(&laguna, FS_DEV_HTP0) == 0);
+  CHECK(fs_topology_has_device(&laguna, FS_DEV_HTP1) == 0);
+
+  CHECK(fs_topology_has_device(&iq, FS_DEV_TPU) == 0);
+  CHECK(fs_topology_has_device(&iq, FS_DEV_CPU_SME2) == 0);
+  CHECK(fs_topology_has_device(&iq, FS_DEV_CPU_NEON) == 1);
+  CHECK(fs_topology_has_device(&iq, FS_DEV_GPU_VK) == 1);
+  CHECK(fs_topology_has_device(&iq, FS_DEV_HTP0) == 1);
+  CHECK(fs_topology_has_device(&iq, FS_DEV_HTP1) == 1);
+  CHECK(std::strcmp(iq.devices[FS_DEV_GPU_VK].name, "Adreno 663 (Vulkan)") == 0);
+  CHECK(std::strcmp(iq.devices[FS_DEV_HTP0].name, "Hexagon HTP0") == 0);
+  CHECK(std::strcmp(iq.devices[FS_DEV_HTP1].name, "Hexagon HTP1") == 0);
+  CHECK((iq.devices[FS_DEV_GPU_VK].caps & FS_CAP_VK_EXT_MEMORY_FD) != 0u);
+  CHECK((iq.devices[FS_DEV_HTP0].caps & FS_CAP_EDGETPU_MAP_DMABUF) == 0u);
+  CHECK((iq.devices[FS_DEV_HTP1].caps & FS_CAP_TPU_SPLINE_0X640) == 0u);
+  CHECK(iq.devices[FS_DEV_HTP0].peak_tops_int8 == 50.0f);
+  CHECK(iq.devices[FS_DEV_HTP1].peak_tops_int8 == 50.0f);
+  CHECK(iq.devices[FS_DEV_HTP0].peak_tops_int8 + iq.devices[FS_DEV_HTP1].peak_tops_int8 == 100.0f);
+  CHECK(iq.devices[FS_DEV_HTP0].typical_watts < iq.devices[FS_DEV_GPU_VK].typical_watts);
+  CHECK(iq.devices[FS_DEV_HTP1].typical_watts < iq.devices[FS_DEV_GPU_VK].typical_watts);
+  CHECK(iq.devices[FS_DEV_HTP0].max_inflight > 0u);
+  CHECK(iq.devices[FS_DEV_HTP1].max_inflight > 0u);
+  for (int d = FS_DEV_TPU; d < FS_DEV_COUNT; ++d) {
+    CHECK(!fs_text_has_vendor_runtime(iq.devices[d].name));
+  }
+  CHECK(!fs_process_has_vendor_runtime());
+
+  const char* saved_profile = std::getenv("FREESCHED_PROFILE");
+  const int   had_profile   = saved_profile != nullptr ? 1 : 0;
+  char        saved_buf[64];
+  saved_buf[0] = '\0';
+  if (had_profile) {
+    std::snprintf(saved_buf, sizeof(saved_buf), "%s", saved_profile);
+  }
+  CHECK(setenv("FREESCHED_PROFILE", "iq9075", 1) == 0);
+  fs_topology_t from_env;
+  const fs_status_t env_st = fs_topology_probe(FS_PROFILE_AUTO, &from_env);
+  CHECK(setenv("FREESCHED_PROFILE", "qcom_iq9075", 1) == 0);
+  fs_topology_t from_alias;
+  const fs_status_t alias_st = fs_topology_probe(FS_PROFILE_AUTO, &from_alias);
+  if (had_profile) {
+    setenv("FREESCHED_PROFILE", saved_buf, 1);
+  } else {
+    unsetenv("FREESCHED_PROFILE");
+  }
+  CHECK(env_st == FS_OK);
+  CHECK(alias_st == FS_OK);
+  CHECK(from_env.profile == FS_PROFILE_QCOM_IQ9075);
+  CHECK(from_alias.profile == FS_PROFILE_QCOM_IQ9075);
+  CHECK(from_env.unified_ram_bytes == FS_QCOM_IQ9075_RAM_BYTES);
+
+  fs_buf_attr_t shared[3] = {
+      fs_buf_attr_default(FS_DEV_GPU_VK),
+      fs_buf_attr_default(FS_DEV_HTP0),
+      fs_buf_attr_default(FS_DEV_CPU_NEON),
+  };
+  fs_buf_reconciled_t rec;
+  int                 zc_ok = 0;
+  CHECK(fs_dmabuf_reconcile(shared, 3u, &rec, &zc_ok) == FS_OK);
+  CHECK(zc_ok == 1);
+  CHECK(rec.min_align == 128u);
+
+  fs_config_t cfg = fs_config_default();
+  cfg.mock_mode   = 1;
+  cfg.profile     = FS_PROFILE_QCOM_IQ9075;
+  fs_context_t* ctx = nullptr;
+  CHECK(fs_context_create(&cfg, &ctx) == FS_OK);
+  CHECK(fs_context_is_mock(ctx) == 1);
+  const fs_topology_t* live = fs_context_topology(ctx);
+  CHECK(live != nullptr);
+  CHECK((live->global_caps & FS_CAP_INLINE_ECC) != 0u);
+  CHECK((live->global_caps & FS_CAP_MOCK) != 0u);
+
+  fs_dmabuf_t* weight = nullptr;
+  CHECK(fs_buffer_alloc(ctx, 32u * 32u * sizeof(float), FS_DEV_GPU_VK,
+                        FS_BUF_IMMUTABLE_WEIGHT | FS_BUF_ZERO_INIT, &weight) == FS_OK);
+  fs_dmabuf_t* dec_in[4]  = {};
+  fs_dmabuf_t* dec_out[4] = {};
+  fs_op_desc_t dec_ops[4];
+  for (int i = 0; i < 4; ++i) {
+    CHECK(fs_buffer_alloc(ctx, 32u * sizeof(float), FS_DEV_CPU_NEON, FS_BUF_ZERO_INIT, &dec_in[i]) ==
+          FS_OK);
+    CHECK(fs_buffer_alloc(ctx, 32u * sizeof(float), FS_DEV_CPU_NEON, FS_BUF_ZERO_INIT, &dec_out[i]) ==
+          FS_OK);
+    fs_fill_decode_op(&dec_ops[i], dec_in[i], weight, dec_out[i]);
+  }
+  fs_plan_t* dec_plan = nullptr;
+  CHECK(fs_plan_create(ctx, dec_ops, 4u, &dec_plan) == FS_OK);
+  CHECK(dec_plan->steps[0].assigned_dev == FS_DEV_HTP0);
+  CHECK(dec_plan->steps[1].assigned_dev == FS_DEV_HTP1);
+  CHECK(dec_plan->steps[2].assigned_dev == FS_DEV_HTP0);
+  CHECK(dec_plan->steps[3].assigned_dev == FS_DEV_HTP1);
+  CHECK(std::strcmp(dec_plan->steps[0].reason, "decode_htp") == 0);
+  CHECK(std::strcmp(dec_plan->steps[1].reason, "decode_htp") == 0);
+  CHECK(dec_plan->degraded_ops == 0u);
+  fs_plan_destroy(dec_plan);
+
+  fs_op_desc_t prefill;
+  std::memset(&prefill, 0, sizeof(prefill));
+  fs_dmabuf_t *pre_in = nullptr, *pre_out = nullptr;
+  CHECK(fs_buffer_alloc(ctx, 32u * 32u * sizeof(float), FS_DEV_CPU_NEON, FS_BUF_ZERO_INIT, &pre_in) ==
+        FS_OK);
+  CHECK(fs_buffer_alloc(ctx, 32u * 32u * sizeof(float), FS_DEV_GPU_VK, FS_BUF_ZERO_INIT, &pre_out) ==
+        FS_OK);
+  prefill.type         = FS_OP_PREFILL_GEMM;
+  prefill.phase        = FS_PHASE_PREFILL;
+  prefill.m_dim        = 32u;
+  prefill.k_dim        = 32u;
+  prefill.n_dim        = 32u;
+  prefill.act_dtype    = FS_DTYPE_F32;
+  prefill.weight_dtype = FS_DTYPE_F32;
+  prefill.route_flags  = FS_ROUTE_NO_CONTINUITY_BONUS;
+  prefill.input_a      = pre_in;
+  prefill.input_b      = weight;
+  prefill.output       = pre_out;
+  fs_plan_t* pre_plan = nullptr;
+  CHECK(fs_plan_create(ctx, &prefill, 1u, &pre_plan) == FS_OK);
+  CHECK(pre_plan->steps[0].assigned_dev == FS_DEV_GPU_VK);
+  CHECK(std::strcmp(pre_plan->steps[0].reason, "prefill_gpu") == 0);
+  fs_plan_destroy(pre_plan);
+
+  fs_op_desc_t vision;
+  std::memset(&vision, 0, sizeof(vision));
+  vision.type         = FS_OP_VISION_CONV;
+  vision.phase        = FS_PHASE_VISION;
+  vision.m_dim        = 64u;
+  vision.k_dim        = 32u;
+  vision.n_dim        = 32u;
+  vision.act_dtype    = FS_DTYPE_F32;
+  vision.weight_dtype = FS_DTYPE_F32;
+  vision.route_flags  = FS_ROUTE_NO_CONTINUITY_BONUS;
+  vision.input_a      = pre_in;
+  vision.input_b      = weight;
+  vision.output       = pre_out;
+  fs_plan_t* vis_plan = nullptr;
+  CHECK(fs_plan_create(ctx, &vision, 1u, &vis_plan) == FS_OK);
+  CHECK(vis_plan->steps[0].assigned_dev == FS_DEV_GPU_VK);
+  CHECK(std::strcmp(vis_plan->steps[0].reason, "vision_gpu") == 0);
+  fs_plan_destroy(vis_plan);
+
+  fs_op_desc_t attn;
+  std::memset(&attn, 0, sizeof(attn));
+  attn.type        = FS_OP_ATTN_SOFTMAX;
+  attn.phase       = FS_PHASE_CONTROL;
+  attn.m_dim       = 32u;
+  attn.n_dim       = 32u;
+  attn.act_dtype   = FS_DTYPE_F32;
+  attn.route_flags = FS_ROUTE_NO_CONTINUITY_BONUS;
+  attn.input_a     = pre_out;
+  attn.output      = pre_in;
+  fs_plan_t* attn_plan = nullptr;
+  CHECK(fs_plan_create(ctx, &attn, 1u, &attn_plan) == FS_OK);
+  CHECK(attn_plan->steps[0].assigned_dev == FS_DEV_CPU_NEON);
+  fs_plan_destroy(attn_plan);
+
+  fs_dmabuf_t *gate = nullptr, *up = nullptr, *down = nullptr, *mlp = nullptr;
+  CHECK(fs_buffer_alloc(ctx, 32u * 32u * sizeof(float), FS_DEV_HTP0, FS_BUF_IMMUTABLE_WEIGHT, &gate) ==
+        FS_OK);
+  CHECK(fs_buffer_alloc(ctx, 32u * 32u * sizeof(float), FS_DEV_HTP0, FS_BUF_IMMUTABLE_WEIGHT, &up) ==
+        FS_OK);
+  CHECK(fs_buffer_alloc(ctx, 32u * 32u * sizeof(float), FS_DEV_HTP0, FS_BUF_IMMUTABLE_WEIGHT, &down) ==
+        FS_OK);
+  CHECK(fs_buffer_alloc(ctx, 32u * sizeof(float), FS_DEV_CPU_NEON, FS_BUF_ZERO_INIT, &mlp) == FS_OK);
+  fs_op_desc_t swiglu;
+  std::memset(&swiglu, 0, sizeof(swiglu));
+  swiglu.type         = FS_OP_SWIGLU;
+  swiglu.phase        = FS_PHASE_DECODE;
+  swiglu.m_dim        = 1u;
+  swiglu.k_dim        = 32u;
+  swiglu.h_dim        = 32u;
+  swiglu.n_dim        = 32u;
+  swiglu.act_dtype    = FS_DTYPE_F32;
+  swiglu.weight_dtype = FS_DTYPE_F32;
+  swiglu.route_flags  = FS_ROUTE_NO_CONTINUITY_BONUS;
+  swiglu.input_a      = dec_in[0];
+  swiglu.input_b      = gate;
+  swiglu.input_c      = up;
+  swiglu.input_d      = down;
+  swiglu.output       = mlp;
+  fs_plan_t* sw_plan = nullptr;
+  CHECK(fs_plan_create(ctx, &swiglu, 1u, &sw_plan) == FS_OK);
+  CHECK(sw_plan->steps[0].assigned_dev == FS_DEV_HTP0 || sw_plan->steps[0].assigned_dev == FS_DEV_HTP1);
+  CHECK(std::strcmp(sw_plan->steps[0].reason, "decode_htp") == 0);
+  fs_plan_destroy(sw_plan);
+
+  dec_ops[0].route_flags   = FS_ROUTE_FORCE_DEVICE;
+  dec_ops[0].preferred_dev = FS_DEV_HTP1;
+  fs_plan_t* forced = nullptr;
+  CHECK(fs_plan_create(ctx, &dec_ops[0], 1u, &forced) == FS_OK);
+  CHECK(forced->steps[0].assigned_dev == FS_DEV_HTP1);
+  fs_plan_destroy(forced);
+
+  auto* xin = static_cast<float*>(dec_in[0]->host_ptr);
+  auto* xw  = static_cast<float*>(weight->host_ptr);
+  for (uint32_t i = 0; i < 32u; ++i) {
+    xin[i] = 1.0f;
+  }
+  for (uint32_t n = 0; n < 32u; ++n) {
+    for (uint32_t k = 0; k < 32u; ++k) {
+      xw[n * 32u + k] = static_cast<float>(n + 1u);
+    }
+  }
+  fs_fill_decode_op(&dec_ops[0], dec_in[0], weight, dec_out[0]);
+  CHECK(fs_execute_op(ctx, &dec_ops[0], nullptr) == FS_OK);
+  const auto* y = static_cast<const float*>(dec_out[0]->host_ptr);
+  for (uint32_t n = 0; n < 32u; ++n) {
+    CHECK(y[n] == static_cast<float>(32u * (n + 1u)));
+  }
+  fs_telemetry_t tel;
+  CHECK(fs_context_get_telemetry(ctx, &tel) == FS_OK);
+  CHECK(tel.htp_ops >= 1u);
+  CHECK(tel.tpu_ops == 0u);
+  CHECK(tel.fallback_copies == 0u);
+
+  fs_context_destroy(ctx);
+
+  fs_config_t dcfg = fs_config_default();
+  dcfg.mock_mode   = 1;
+  dcfg.profile     = FS_PROFILE_QCOM_IQ9075;
+  fs_context_t* dctx = nullptr;
+  CHECK(fs_context_create(&dcfg, &dctx) == FS_OK);
+  CHECK(fs_context_set_device_enabled(dctx, FS_DEV_HTP0, 0) == FS_OK);
+  fs_dmabuf_t *one_in = nullptr, *one_w = nullptr, *one_out = nullptr;
+  CHECK(fs_buffer_alloc(dctx, 32u * sizeof(float), FS_DEV_CPU_NEON, FS_BUF_ZERO_INIT, &one_in) == FS_OK);
+  CHECK(fs_buffer_alloc(dctx, 32u * 32u * sizeof(float), FS_DEV_HTP1,
+                        FS_BUF_IMMUTABLE_WEIGHT | FS_BUF_ZERO_INIT, &one_w) == FS_OK);
+  CHECK(fs_buffer_alloc(dctx, 32u * sizeof(float), FS_DEV_CPU_NEON, FS_BUF_ZERO_INIT, &one_out) == FS_OK);
+  fs_op_desc_t one;
+  fs_fill_decode_op(&one, one_in, one_w, one_out);
+  fs_plan_t* one_plan = nullptr;
+  CHECK(fs_plan_create(dctx, &one, 1u, &one_plan) == FS_OK);
+  CHECK(one_plan->steps[0].assigned_dev == FS_DEV_HTP1);
+  fs_plan_destroy(one_plan);
+
+  CHECK(fs_context_set_device_enabled(dctx, FS_DEV_HTP1, 0) == FS_OK);
+  fs_plan_t* gpu_plan = nullptr;
+  CHECK(fs_plan_create(dctx, &one, 1u, &gpu_plan) == FS_OK);
+  CHECK(gpu_plan->steps[0].assigned_dev == FS_DEV_GPU_VK);
+  CHECK(gpu_plan->steps[0].degraded == 1);
+  fs_plan_destroy(gpu_plan);
+  auto* zin = static_cast<float*>(one_in->host_ptr);
+  auto* zw  = static_cast<float*>(one_w->host_ptr);
+  for (uint32_t i = 0; i < 32u; ++i) {
+    zin[i] = 0.5f;
+  }
+  for (uint32_t i = 0; i < 32u * 32u; ++i) {
+    zw[i] = 2.0f;
+  }
+  CHECK(fs_execute_op(dctx, &one, nullptr) == FS_OK);
+  std::vector<float> ref(32u, 0.0f);
+  ref_gemm_f32(zin, zw, ref.data(), 1u, 32u, 32u);
+  fs_parity_t par;
+  CHECK(fs_compute_parity_f32(static_cast<const float*>(one_out->host_ptr), ref.data(), 32u, &par) ==
+        FS_OK);
+  CHECK(par.exact_match == 1);
+
+  CHECK(fs_context_set_device_enabled(dctx, FS_DEV_GPU_VK, 0) == FS_OK);
+  fs_op_desc_t cpu_prefill = prefill;
+  cpu_prefill.input_a      = one_in;
+  cpu_prefill.input_b      = one_w;
+  cpu_prefill.output       = one_out;
+  cpu_prefill.m_dim        = 64u;
+  fs_plan_t* cpu_plan = nullptr;
+  CHECK(fs_plan_create(dctx, &cpu_prefill, 1u, &cpu_plan) == FS_OK);
+  CHECK(cpu_plan->steps[0].assigned_dev == FS_DEV_CPU_NEON);
+  CHECK(cpu_plan->steps[0].assigned_dev != FS_DEV_GPU_VK);
+  CHECK(cpu_plan->steps[0].assigned_dev != FS_DEV_HTP0);
+  CHECK(cpu_plan->steps[0].assigned_dev != FS_DEV_HTP1);
+  fs_plan_destroy(cpu_plan);
+  fs_context_destroy(dctx);
+  return true;
+}
+
 int main() {
   struct {
     const char* name;
@@ -1148,6 +1528,7 @@ int main() {
       {"custom_vtable_and_ggml_seam", test_custom_vtable_and_ggml_seam},
       {"dmabuf_reconcile_and_router_pricing", test_dmabuf_reconcile_and_router_pricing},
       {"real_backend_adapters_and_dmabuf_sync", test_real_backend_adapters_and_dmabuf_sync},
+      {"iq9075_topology_routing_and_vendor_boundary", test_iq9075_topology_routing_and_vendor_boundary},
   };
 
   int passed = 0;

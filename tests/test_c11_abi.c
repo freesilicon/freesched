@@ -36,6 +36,24 @@ int main(void) {
   CHECK(fs_topology_has_device(&topo, FS_DEV_CPU_NEON) == 1);
   CHECK(fs_topology_has_device(&topo, FS_DEV_CPU_SME2) == 0);
 
+  fs_topology_t iq;
+  CHECK(fs_topology_probe(FS_PROFILE_QCOM_IQ9075, &iq) == FS_OK);
+  CHECK(strcmp(iq.soc_name, "iq9075") == 0);
+  CHECK(strcmp(fs_profile_name(FS_PROFILE_QCOM_IQ9075), "iq9075") == 0);
+  CHECK(iq.unified_ram_bytes == FS_QCOM_IQ9075_RAM_BYTES);
+  CHECK((iq.global_caps & FS_CAP_INLINE_ECC) != 0u);
+  CHECK((iq.global_caps & FS_CAP_EDGETPU_MAP_DMABUF) == 0u);
+  CHECK(fs_topology_has_device(&iq, FS_DEV_GPU_VK) == 1);
+  CHECK(fs_topology_has_device(&iq, FS_DEV_HTP0) == 1);
+  CHECK(fs_topology_has_device(&iq, FS_DEV_HTP1) == 1);
+  CHECK(fs_topology_has_device(&iq, FS_DEV_TPU) == 0);
+  CHECK(fs_topology_has_device(&iq, FS_DEV_CPU_SME2) == 0);
+  CHECK(strcmp(iq.devices[FS_DEV_GPU_VK].name, "Adreno 663 (Vulkan)") == 0);
+  CHECK(strcmp(iq.devices[FS_DEV_HTP0].name, "Hexagon HTP0") == 0);
+  CHECK(strcmp(iq.devices[FS_DEV_HTP1].name, "Hexagon HTP1") == 0);
+  CHECK(strcmp(fs_dev_name(FS_DEV_HTP0), "HTP0") == 0);
+  CHECK(strcmp(fs_dev_name(FS_DEV_HTP1), "HTP1") == 0);
+
   fs_config_t cfg = fs_config_default();
   cfg.mock_mode   = 1;
   cfg.profile     = FS_PROFILE_PIXEL11_MALIBU;

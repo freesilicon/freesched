@@ -20,6 +20,7 @@ CANONICAL_TARGETS = (
     "host-mock",
     "volcanic-dxt-48-1536",
     "volcanic-cxtp-48-1536",
+    "iq9075",
 )
 
 _TARGET_FILES: Dict[str, str] = {
@@ -37,6 +38,10 @@ _TARGET_FILES: Dict[str, str] = {
     "host_mock": "host_mock.json",
     "volcanic-dxt-48-1536": "volcanic_dxt_48_1536.json",
     "volcanic-cxtp-48-1536": "volcanic_cxtp_48_1536.json",
+    "iq9075": "iq9075.json",
+    "qcom_iq9075": "iq9075.json",
+    "qcom-iq9075": "iq9075.json",
+    "qcs9075": "iq9075.json",
 }
 
 

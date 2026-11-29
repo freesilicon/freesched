@@ -36,6 +36,9 @@ extern "C" {
 #define FS_MAX_NAME_LEN      64u
 #define FS_DEFAULT_PREFILL_M 32u
 
+/* Public IQ-9075 addressable memory: 36 GB LPDDR5 with inline ECC. */
+#define FS_QCOM_IQ9075_RAM_BYTES (36ULL * 1000ULL * 1000ULL * 1000ULL)
+
 /* =========================================================================
  * Status Codes
  * ========================================================================= */
@@ -67,7 +70,9 @@ typedef enum fs_dev {
   FS_DEV_GPU_VK   = 2, /* Vulkan GPU (PowerVR Volcanic DXT / CXTP) */
   FS_DEV_CPU_NEON = 3, /* ARMv9 NEON (or portable host CPU fallback) */
   FS_DEV_CPU_SME2 = 4, /* ARMv9 SME2 matrix-tile CPU extension */
-  FS_DEV_COUNT    = 5
+  FS_DEV_HTP0     = 5, /* Hexagon tensor processor 0 (decode) */
+  FS_DEV_HTP1     = 6, /* Hexagon tensor processor 1 (decode) */
+  FS_DEV_COUNT    = 7
 } fs_dev_t;
 
 /* Hardware & transport capability bitmask */
@@ -84,14 +89,16 @@ enum fs_cap_flags {
   FS_CAP_Q8_0               = (1u << 9),
   FS_CAP_Q4_0               = (1u << 10),
   FS_CAP_SME2_MATMUL        = (1u << 11),
-  FS_CAP_MOCK               = (1u << 12)
+  FS_CAP_MOCK               = (1u << 12),
+  FS_CAP_INLINE_ECC         = (1u << 13) /* Inline ECC on unified LPDDR */
 };
 
 typedef enum fs_hw_profile {
   FS_PROFILE_AUTO           = 0,
   FS_PROFILE_HOST_MOCK      = 1,
   FS_PROFILE_PIXEL10_LAGUNA = 2, /* Tensor G5 laguna: BUENOS_A0 + DXT-48-1536 + NEON */
-  FS_PROFILE_PIXEL11_MALIBU = 3  /* Tensor G6 malibu: malibu TPU + CXTP-48-1536 + SME2 */
+  FS_PROFILE_PIXEL11_MALIBU = 3, /* Tensor G6 malibu: malibu TPU + CXTP-48-1536 + SME2 */
+  FS_PROFILE_QCOM_IQ9075    = 4  /* IQ-9075: Adreno 663 + dual Hexagon HTP, 36 GB ECC */
 } fs_hw_profile_t;
 
 typedef struct fs_dev_info {
@@ -383,6 +390,8 @@ typedef struct fs_telemetry {
   float    total_energy_mj;
   uint64_t dma_sync_calls;    /* Cumulative DMA_BUF_IOCTL_SYNC / cache-sync calls */
   uint64_t sync_file_exports; /* Cumulative DMA_BUF_IOCTL_EXPORT_SYNC_FILE calls */
+  uint64_t htp_us;            /* Hexagon HTP decode time (IQ-9075); 0 on other profiles */
+  uint64_t htp_ops;
 } fs_telemetry_t;
 
 typedef struct fs_parity {

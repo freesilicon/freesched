@@ -48,6 +48,30 @@ class TestFreeSiliconTwinSDK(unittest.TestCase):
         with self.assertRaises(ValueError):
             load_profile("nonexistent_chip")
 
+        self.assertIn("iq9075", targets)
+        iq = load_profile("qcom_iq9075")
+        self.assertEqual(iq["soc"], "iq9075")
+        self.assertEqual(iq["schema_target"], "iq9075")
+        self.assertEqual(iq["ram_bytes"], 36_000_000_000)
+        self.assertTrue(iq["ecc"])
+        self.assertEqual(iq["memory"], "LPDDR5")
+        self.assertEqual(iq["gpu_name"], "Adreno 663")
+        self.assertEqual(iq["htp_count"], 2)
+        self.assertEqual(iq["htp_name"], "Hexagon HTP")
+        self.assertEqual(iq["htp_tops_each"], 50.0)
+        self.assertEqual(iq["tpu_tops"], 50.0)
+        self.assertEqual(iq["gpu_gflops"], 1536.0)
+        self.assertFalse(iq["sme2"])
+        self.assertIsNone(iq["vendor_runtime"])
+        decoded = score_kernel(
+            {"op": "DECODE_GEMV", "m": 1, "k": 64, "n": 64},
+            target="iq9075",
+        )
+        self.assertTrue(decoded.valid)
+        self.assertGreater(decoded.reward, 0.0)
+        self.assertEqual(decoded.checks["decode_dev"], "TPU")
+        self.assertEqual(validate_verdict(decoded.to_verdict()), [])
+
     def test_score_kernel_receipt_structure_and_schema(self) -> None:
         res = score_kernel(
             {

@@ -33,6 +33,7 @@ VALID_TARGETS = {
     "malibu",
     "laguna",
     "host-mock",
+    "iq9075",
 }
 
 _DATA_DIR = Path(__file__).resolve().parent / "data"
