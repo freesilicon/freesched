@@ -150,7 +150,9 @@ typedef struct fs_thermal_calendar_config {
    * selects its default:
    *   normal:    prefill 8, decode-cmp 6, decode-bw 3
    *   throttled: prefill 6, decode-cmp 4, decode-bw 2
-   *   severe:    prefill 4, decode-cmp 2, decode-bw 1 */
+   *   severe:    prefill 4, decode-cmp 2, decode-bw 1
+   * Every non-zero budget is clamped to at most 1024 threads, so an
+   * absurd value can never reach a dispatcher. */
   fs_phase_thread_budget_t threads_normal;
   fs_phase_thread_budget_t threads_throttled;
   fs_phase_thread_budget_t threads_severe;
@@ -191,7 +193,7 @@ typedef struct fs_thermal_sensors {
 typedef struct fs_thermal_decision {
   fs_thermal_pressure_t      pressure;
   fs_thermal_signal_source_t source;        /* Signal behind this decision */
-  float                      headroom;      /* Last headroom sample (NaN if unusable/never sampled) */
+  float                      headroom;      /* Last headroom sample as reported (NaN if unusable/never sampled) */
   fs_thermal_status_t        status;        /* Last status sample */
   uint32_t                   queue_depth_cap;
   fs_phase_thread_budget_t   cpu_threads;   /* Active caps for the 3 phases */
@@ -217,6 +219,7 @@ fs_thermal_calendar_config_t fs_thermal_calendar_config_default(void);
  * (including setting min_state_dwell_ms / min_poll_interval_ms to 0).
  * `sensors` may be NULL only when the caller drives the calendar
  * exclusively through fs_thermal_calendar_observe().
+ * Not thread-safe: the caller must serialize all calls on one calendar.
  */
 fs_status_t fs_thermal_calendar_create(const fs_thermal_calendar_config_t* cfg,
                                        const fs_thermal_sensors_t*         sensors,
@@ -263,7 +266,8 @@ uint32_t fs_thermal_calendar_cpu_threads(const fs_thermal_calendar_t* calendar,
 int fs_thermal_headroom_valid(float headroom);
 
 /* Maps a thermal status to its fallback pressure level:
- * NONE/LIGHT -> NORMAL, MODERATE -> THROTTLED, SEVERE+ -> SEVERE. */
+ * NONE/LIGHT -> NORMAL, MODERATE -> THROTTLED, SEVERE+ -> SEVERE.
+ * Unknown ordinals fail closed to SEVERE. */
 fs_thermal_pressure_t fs_thermal_status_to_pressure(fs_thermal_status_t status);
 
 const char* fs_thermal_status_name(fs_thermal_status_t status);

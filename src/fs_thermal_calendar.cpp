@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 
 #ifdef __ANDROID__
 #include <android/thermal.h>
@@ -28,6 +29,15 @@ uint64_t steady_now_ms() {
 bool threshold_usable(float v) { return std::isfinite(v) && v > 0.0f; }
 
 uint32_t budget_field_or(uint32_t v, uint32_t fallback) { return v == 0u ? fallback : v; }
+
+/* Ceiling for any configured CPU thread budget: absurd caps from a
+ * garbage config can never reach a dispatcher. */
+constexpr uint32_t kMaxThreads = 1024u;
+
+uint32_t budget_clamped(uint32_t v, uint32_t fallback) {
+  const uint32_t r = budget_field_or(v, fallback);
+  return (r > kMaxThreads) ? kMaxThreads : r;
+}
 
 struct CalendarState {
   fs_thermal_calendar_config_t cfg;
@@ -57,24 +67,33 @@ fs_phase_thread_budget_t threads_for(const fs_thermal_calendar_config_t& cfg,
   }
 }
 
+uint32_t depth_midpoint(const fs_thermal_calendar_config_t& cfg) {
+  /* Overflow-safe midpoint: min + (max - min) / 2. (Validated configs
+   * guarantee queue_depth_min <= queue_depth_max.) */
+  return cfg.queue_depth_min + (cfg.queue_depth_max - cfg.queue_depth_min) / 2u;
+}
+
 uint32_t queue_depth_for(const fs_thermal_calendar_config_t& cfg, fs_thermal_pressure_t pressure,
                          float headroom, int headroom_valid) {
   if (pressure == FS_PRESSURE_NORMAL) return cfg.queue_depth_max;
   if (pressure == FS_PRESSURE_SEVERE) return cfg.queue_depth_min;
   /* THROTTLED: ramp smoothly from max at enter_throttled to min at
-   * enter_severe using the last valid headroom sample. */
+   * enter_severe using the last valid headroom sample. All math is
+   * done in double so extreme queue-depth bounds cannot overflow. */
   if (!headroom_valid || cfg.queue_depth_max <= cfg.queue_depth_min) {
-    return (cfg.queue_depth_max + cfg.queue_depth_min) / 2u;
+    return (cfg.queue_depth_max <= cfg.queue_depth_min) ? cfg.queue_depth_min
+                                                        : depth_midpoint(cfg);
   }
-  const float lo = cfg.enter_throttled_headroom;
-  const float hi = cfg.enter_severe_headroom;
-  if (!(hi > lo)) return (cfg.queue_depth_max + cfg.queue_depth_min) / 2u;
-  float t = (headroom - lo) / (hi - lo);
-  if (t < 0.0f) t = 0.0f;
-  if (t > 1.0f) t = 1.0f;
-  const float span = static_cast<float>(cfg.queue_depth_max - cfg.queue_depth_min);
-  const uint32_t depth =
-      cfg.queue_depth_max - static_cast<uint32_t>(t * span + 0.5f);
+  const double lo = static_cast<double>(cfg.enter_throttled_headroom);
+  const double hi = static_cast<double>(cfg.enter_severe_headroom);
+  if (!(hi > lo)) return depth_midpoint(cfg);
+  double t = (static_cast<double>(headroom) - lo) / (hi - lo);
+  if (t < 0.0) t = 0.0;
+  if (t > 1.0) t = 1.0;
+  const double span = static_cast<double>(cfg.queue_depth_max - cfg.queue_depth_min);
+  /* t * span <= span < 2^32, exactly representable here; cast is in range. */
+  const uint32_t drop = static_cast<uint32_t>(t * span + 0.5);
+  const uint32_t depth = cfg.queue_depth_max - drop;
   if (depth < cfg.queue_depth_min) return cfg.queue_depth_min;
   if (depth > cfg.queue_depth_max) return cfg.queue_depth_max;
   return depth;
@@ -127,15 +146,18 @@ void request_transition(CalendarState* s, fs_thermal_pressure_t target, uint64_t
   if (target < s->pressure) {
     step = static_cast<fs_thermal_pressure_t>(static_cast<int>(s->pressure) - 1);
   }
+  const uint32_t needed =
+      (step > s->pressure) ? s->cfg.enter_dwell_samples : s->cfg.exit_dwell_samples;
   if (!s->has_pending || s->pending_target != step) {
     s->has_pending    = 1;
     s->pending_target = step;
     s->pending_count  = 1u;
-  } else {
+  } else if (s->pending_count < needed) {
+    /* Capped at `needed`: further samples cannot overflow the counter,
+     * and a count already at `needed` stays valid while the
+     * minimum state-dwell time is still open. */
     s->pending_count += 1u;
   }
-  const uint32_t needed =
-      (step > s->pressure) ? s->cfg.enter_dwell_samples : s->cfg.exit_dwell_samples;
   if (s->pending_count < needed) return;
   if (step < s->pressure && !dwell_time_satisfied(s, now_ms)) return;
   set_pressure(s, step, now_ms);
@@ -159,6 +181,12 @@ fs_thermal_pressure_t headroom_target(const fs_thermal_calendar_config_t& cfg,
 }
 
 void apply_sample(CalendarState* s, float headroom, fs_thermal_status_t status, uint64_t now_ms) {
+  /* Fail-closed: a status outside the defined ordinals (only possible
+   * via a sensor callback or a bad cast) is treated as SHUTDOWN. */
+  if (static_cast<int>(status) < static_cast<int>(FS_THERMAL_STATUS_NONE) ||
+      static_cast<int>(status) > static_cast<int>(FS_THERMAL_STATUS_SHUTDOWN)) {
+    status = FS_THERMAL_STATUS_SHUTDOWN;
+  }
   const int valid = fs_thermal_headroom_valid(headroom);
   s->decision.headroom       = headroom;
   s->decision.status         = status;
@@ -223,22 +251,22 @@ void resolve_config(const fs_thermal_calendar_config_t* in, fs_thermal_calendar_
   out->min_poll_interval_ms = zeroed_dwell ? def.min_poll_interval_ms : in->min_poll_interval_ms;
   out->forecast_seconds     = (in->forecast_seconds > 0) ? in->forecast_seconds : def.forecast_seconds;
   out->threads_normal.prefill =
-      budget_field_or(in->threads_normal.prefill, def.threads_normal.prefill);
+      budget_clamped(in->threads_normal.prefill, def.threads_normal.prefill);
   out->threads_normal.decode_compute_bound =
-      budget_field_or(in->threads_normal.decode_compute_bound, def.threads_normal.decode_compute_bound);
-  out->threads_normal.decode_bandwidth_bound = budget_field_or(
+      budget_clamped(in->threads_normal.decode_compute_bound, def.threads_normal.decode_compute_bound);
+  out->threads_normal.decode_bandwidth_bound = budget_clamped(
       in->threads_normal.decode_bandwidth_bound, def.threads_normal.decode_bandwidth_bound);
   out->threads_throttled.prefill =
-      budget_field_or(in->threads_throttled.prefill, def.threads_throttled.prefill);
-  out->threads_throttled.decode_compute_bound = budget_field_or(
+      budget_clamped(in->threads_throttled.prefill, def.threads_throttled.prefill);
+  out->threads_throttled.decode_compute_bound = budget_clamped(
       in->threads_throttled.decode_compute_bound, def.threads_throttled.decode_compute_bound);
-  out->threads_throttled.decode_bandwidth_bound = budget_field_or(
+  out->threads_throttled.decode_bandwidth_bound = budget_clamped(
       in->threads_throttled.decode_bandwidth_bound, def.threads_throttled.decode_bandwidth_bound);
   out->threads_severe.prefill =
-      budget_field_or(in->threads_severe.prefill, def.threads_severe.prefill);
+      budget_clamped(in->threads_severe.prefill, def.threads_severe.prefill);
   out->threads_severe.decode_compute_bound =
-      budget_field_or(in->threads_severe.decode_compute_bound, def.threads_severe.decode_compute_bound);
-  out->threads_severe.decode_bandwidth_bound = budget_field_or(
+      budget_clamped(in->threads_severe.decode_compute_bound, def.threads_severe.decode_compute_bound);
+  out->threads_severe.decode_bandwidth_bound = budget_clamped(
       in->threads_severe.decode_bandwidth_bound, def.threads_severe.decode_bandwidth_bound);
 }
 
@@ -299,7 +327,7 @@ fs_status_t fs_thermal_calendar_create(const fs_thermal_calendar_config_t* cfg,
   resolve_config(cfg, &resolved);
   if (!config_is_valid(resolved)) return FS_ERR_INVALID_ARG;
 
-  CalendarState* s = new CalendarState();
+  CalendarState* s = new (std::nothrow) CalendarState();
   if (s == nullptr) return FS_ERR_NO_MEMORY;
   s->cfg = resolved;
   if (sensors != nullptr) {
@@ -405,8 +433,10 @@ fs_thermal_pressure_t fs_thermal_status_to_pressure(fs_thermal_status_t status) 
     case FS_THERMAL_STATUS_EMERGENCY:
     case FS_THERMAL_STATUS_SHUTDOWN: return FS_PRESSURE_SEVERE;
     case FS_THERMAL_STATUS_NONE:
-    case FS_THERMAL_STATUS_LIGHT:
-    default: return FS_PRESSURE_NORMAL;
+    case FS_THERMAL_STATUS_LIGHT: return FS_PRESSURE_NORMAL;
+    default:
+      /* Unknown ordinals fail closed to the most severe pressure. */
+      return FS_PRESSURE_SEVERE;
   }
 }
 
