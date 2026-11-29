@@ -457,6 +457,22 @@ void pt_encode(const Pt* p, uint8_t out[32]) {
   out[31] |= static_cast<uint8_t>((ax.v[0] & 1u) << 7);
 }
 
+/* Identity in extended coords: x == 0 and y == z (affine (0,1)). */
+bool pt_is_identity(const Pt* p) {
+  return fe_is_zero(&p->x) && fe_equal(&p->y, &p->z);
+}
+
+/* Small-order points (order dividing 8) are never valid Ed25519 keys/R.
+ * Reject if 8P == identity: covers identity and order-2/4/8 torsion that
+ * would otherwise let an attacker forge without the secret key. */
+bool pt_is_small_order(const Pt* p) {
+  Pt p2, p4, p8;
+  pt_add(p, p, &p2);
+  pt_add(&p2, &p2, &p4);
+  pt_add(&p4, &p4, &p8);
+  return pt_is_identity(&p8);
+}
+
 void base_point(Pt* p) {
   /* By = 4/5, Bx = xrecover(By) with even x. */
   Fe four, five, inv5, by;
@@ -641,6 +657,14 @@ fs_status_t fs_profile_parse(const uint8_t canonical[FS_PROFILE_CANONICAL_SIZE],
   for (size_t i = 80; i < FS_PROFILE_CANONICAL_SIZE; ++i) {
     if (canonical[i] != 0u) return FS_ERR_INVALID_ARG;
   }
+  /* Fail closed on a name with no NUL in the canonical region. The
+   * trailing terminator assignment below must not mask a truncated
+   * label into acceptance; the encoding must already be terminated. */
+  bool canonical_terminated = false;
+  for (size_t i = 0; i < FS_PROFILE_NAME_SIZE; ++i) {
+    if (canonical[48 + i] == 0u) { canonical_terminated = true; break; }
+  }
+  if (!canonical_terminated) return FS_ERR_INVALID_ARG;
   std::memcpy(pr.name, canonical + 48, FS_PROFILE_NAME_SIZE);
   pr.name[FS_PROFILE_NAME_SIZE - 1] = '\0';
   if (!profile_fields_valid(&pr)) return FS_ERR_INVALID_ARG;
@@ -658,6 +682,8 @@ int fs_ed25519_verify(const uint8_t signature[FS_ED25519_SIGNATURE_SIZE],
   Pt a_pt, r_pt;
   if (!pt_decode(public_key, &a_pt)) return 0;
   if (!pt_decode(r_enc, &r_pt)) return 0;
+  if (pt_is_small_order(&a_pt)) return 0;
+  if (pt_is_small_order(&r_pt)) return 0;
   uint8_t hram[64];
   {
     Sha512 hs;
@@ -723,6 +749,7 @@ fs_status_t fs_profile_verify_envelope(const uint8_t* envelope, size_t envelope_
     return FS_ERR_OWNERSHIP;
   }
   if (parsed.target_dev >= static_cast<uint32_t>(FS_DEV_COUNT) ||
+      parsed.target_dev >= 32u ||
       ((available_dev_mask >> parsed.target_dev) & 1u) == 0u) {
     if (out_result) *out_result = FS_PROFILE_FALLBACK_NO_ACCELERATOR;
     return FS_ERR_NO_BACKEND;

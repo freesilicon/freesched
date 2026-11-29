@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <new>
 
 #include "fs_android_sdk.h"
 
@@ -37,6 +38,7 @@ Java_com_freesilicon_freesched_FreeSchedNative_nativeOpenSlice(
     jboolean take_ownership, jint slot_count, jint io_threads, jlong byte_budget,
     jint io_op, jboolean fadvise_dontneed) {
   (void)env;
+  if (fd < 0 || offset < 0 || length <= 0) return 0;
   fs_android_slice_t slice;
   slice.fd = fd;
   slice.offset = static_cast<uint64_t>(offset);
@@ -64,7 +66,8 @@ JNIEXPORT jint JNICALL
 Java_com_freesilicon_freesched_FreeSchedNative_nativeRead(
     JNIEnv* env, jclass /*clazz*/, jlong handle, jlong rel_offset,
     jobject dst_buffer, jint len) {
-  if (!dst_buffer || len < 0) return static_cast<jint>(FS_ERR_INVALID_ARG);
+  if (!dst_buffer || len < 0 || rel_offset < 0 || handle == 0)
+    return static_cast<jint>(FS_ERR_INVALID_ARG);
   void* dst = env->GetDirectBufferAddress(dst_buffer);
   if (!dst) return static_cast<jint>(FS_ERR_INVALID_ARG);
   const jlong cap = env->GetDirectBufferCapacity(dst_buffer);
@@ -83,7 +86,8 @@ Java_com_freesilicon_freesched_FreeSchedNative_nativeAcquireExpert(
   /* Lease storage is heap-boxed so the Kotlin side holds an opaque id;
    * meta = [generation, token_id, byte_size]. Direct expert bytes are
    * consumed natively; this returns the boxed lease pointer. */
-  auto* lease = new fs_slot_lease_t();
+  auto* lease = new (std::nothrow) fs_slot_lease_t();
+  if (!lease) return 0;
   std::memset(lease, 0, sizeof(*lease));
   const fs_status_t rc = fs_android_session_acquire_expert(
       from_handle(handle), static_cast<uint32_t>(expert_id), lease);
@@ -155,10 +159,18 @@ Java_com_freesilicon_freesched_FreeSchedNative_nativeResume(JNIEnv* env,
   }
   const jsize n = env->GetArrayLength(checkpoint);
   jlong buf[6 + FS_ANDROID_CHECKPOINT_MAX_RESIDENT];
+  std::memset(buf, 0, sizeof(buf));
   const jsize take = n > static_cast<jsize>(6 + FS_ANDROID_CHECKPOINT_MAX_RESIDENT)
                          ? static_cast<jsize>(6 + FS_ANDROID_CHECKPOINT_MAX_RESIDENT)
                          : n;
   env->GetLongArrayRegion(checkpoint, 0, take, buf);
+  if (buf[1] < 0 || buf[1] > static_cast<jlong>(FS_ANDROID_CHECKPOINT_MAX_RESIDENT) ||
+      static_cast<jsize>(6 + buf[1]) > n) {
+    return static_cast<jint>(FS_ERR_INVALID_ARG);
+  }
+  if (buf[0] < 0 || buf[0] > static_cast<jlong>(FS_ANDROID_SDK_ABI_MAJOR)) {
+    return static_cast<jint>(FS_ERR_INVALID_ARG);
+  }
   fs_android_checkpoint_t ckpt;
   std::memset(&ckpt, 0, sizeof(ckpt));
   ckpt.struct_size = static_cast<uint32_t>(sizeof(ckpt));

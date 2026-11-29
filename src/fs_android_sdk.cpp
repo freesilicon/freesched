@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <new>
 #include <mutex>
 #include <vector>
 
@@ -23,7 +25,12 @@
 
 namespace {
 
+off_t off_t_max() { return std::numeric_limits<off_t>::max(); }
+
 fs_status_t pread_exact(int fd, void* dst, size_t count, uint64_t offset) {
+  if (offset > static_cast<uint64_t>(off_t_max())) return FS_ERR_OVERFLOW;
+  if (count > 0u && offset > static_cast<uint64_t>(off_t_max()) - count)
+    return FS_ERR_OVERFLOW;
   auto* p = static_cast<uint8_t*>(dst);
   size_t done = 0;
   while (done < count) {
@@ -40,6 +47,9 @@ fs_status_t pread_exact(int fd, void* dst, size_t count, uint64_t offset) {
 }
 
 fs_status_t preadv_exact(int fd, void* dst, size_t count, uint64_t offset) {
+  if (offset > static_cast<uint64_t>(off_t_max())) return FS_ERR_OVERFLOW;
+  if (count > 0u && offset > static_cast<uint64_t>(off_t_max()) - count)
+    return FS_ERR_OVERFLOW;
 #if defined(__APPLE__)
   /* macOS has no preadv; fall through to the identical bounded pread. */
   return pread_exact(fd, dst, count, offset);
@@ -98,6 +108,7 @@ bool apply_dontneed(int fd, uint64_t offset, uint64_t len) {
   const uint64_t page = ps > 0 ? static_cast<uint64_t>(ps) : 4096ull;
   const uint64_t mask = page - 1u;
   if (offset > ~0ull - mask) return false;
+  if (len > ~0ull - offset) return false;
   const uint64_t start = (offset + mask) & ~mask;
   const uint64_t end = (offset + len) & ~mask;
   if (end <= start) return false;
@@ -167,9 +178,10 @@ fs_android_config_t fs_android_config_default(void) {
 fs_android_config_t fs_android_config_from_profile(const fs_runtime_profile_t* profile) {
   fs_android_config_t cfg = fs_android_config_default();
   if (!profile) return cfg;
-  if (profile->slot_count) cfg.slot_count = profile->slot_count;
-  if (profile->io_threads) cfg.io_threads = profile->io_threads;
-  if (profile->byte_budget) cfg.byte_budget = profile->byte_budget;
+  if (profile->slot_count && profile->slot_count <= 64u) cfg.slot_count = profile->slot_count;
+  if (profile->io_threads && profile->io_threads <= 16u) cfg.io_threads = profile->io_threads;
+  if (profile->byte_budget && profile->byte_budget <= (2ull << 30))
+    cfg.byte_budget = profile->byte_budget;
   return cfg;
 }
 
@@ -185,7 +197,7 @@ fs_status_t fs_android_session_open(const fs_android_slice_t* slice,
   if (cfg.io_threads == 0) cfg.io_threads = 4u;
   if (cfg.io_threads > 16u) return FS_ERR_INVALID_ARG;
   if (cfg.byte_budget == 0) cfg.byte_budget = 64ull * 1024ull * 1024ull;
-  if (cfg.byte_budget < 4096ull) return FS_ERR_INVALID_ARG;
+  if (cfg.byte_budget < 4096ull || cfg.byte_budget > (2ull << 30)) return FS_ERR_INVALID_ARG;
 
   int session_fd = slice->fd;
   int take = slice->take_ownership != 0 ? 1 : 0;
@@ -233,13 +245,18 @@ fs_status_t fs_android_session_open(const fs_android_slice_t* slice,
 
 void fs_android_session_close(fs_android_session_t* session) {
   if (!session) return;
-  if (session->has_pending) {
-    /* Retire the pending generation before teardown (exactly-once). */
-    fs_io_token_t tok = session->pending_io;
-    fs_slot_reservation_t res = session->pending_reservation;
-    if (tok.token_id != 0) (void)fs_moe_streamer_retire_io(session->streamer, &tok);
-    if (res.generation != 0) (void)fs_moe_streamer_cancel_reservation(session->streamer, &res);
-    session->has_pending = 0;
+  {
+    std::lock_guard<std::mutex> lock(session->mu);
+    if (session->has_pending) {
+      /* Retire the pending generation before teardown (exactly-once). */
+      fs_io_token_t tok = session->pending_io;
+      fs_slot_reservation_t res = session->pending_reservation;
+      session->pending_io = fs_io_token_t{};
+      session->pending_reservation = fs_slot_reservation_t{};
+      session->has_pending = 0;
+      if (tok.token_id != 0) (void)fs_moe_streamer_retire_io(session->streamer, &tok);
+      if (res.generation != 0) (void)fs_moe_streamer_cancel_reservation(session->streamer, &res);
+    }
   }
   fs_moe_streamer_destroy(session->streamer);
   fs_fspack_close(session->pack); /* closes the owned/duped fd */
@@ -264,6 +281,10 @@ fs_status_t fs_android_session_read(fs_android_session_t* session, uint64_t rel_
     want = static_cast<size_t>(avail);
     session->stats.clamp_events++;
   }
+  if (rel_offset > ~0ull - session->slice_offset) return FS_ERR_OVERFLOW;
+  if (session->slice_offset > static_cast<uint64_t>(off_t_max()) ||
+      session->slice_offset + rel_offset > static_cast<uint64_t>(off_t_max()))
+    return FS_ERR_OVERFLOW;
   const uint64_t abs_off = session->slice_offset + rel_offset;
   /* Bounded worker pool: split into at most io_threads chunks. */
   uint32_t nworkers = static_cast<uint32_t>((want + 4095u) / 4096u);

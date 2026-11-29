@@ -60,6 +60,14 @@ for artifact in "$@"; do
       TMP="$(mktemp -d)"
       # shellcheck disable=SC2064
       trap "rm -rf \"$TMP\"" EXIT
+      # Reject zip-slip entries before extraction (defense in depth).
+      python3 - "$artifact" <<'PY' || FAIL=1
+import sys, zipfile
+for name in zipfile.ZipFile(sys.argv[1]).namelist():
+    if name.startswith(("/", "\\")) or ".." in name.replace("\\", "/").split("/"):
+        print(f"ERROR: zip-slip entry in {sys.argv[1]}: {name}", file=sys.stderr)
+        sys.exit(1)
+PY
       unzip -o -q "$artifact" -d "$TMP"
       FOUND=0
       while IFS= read -r so; do

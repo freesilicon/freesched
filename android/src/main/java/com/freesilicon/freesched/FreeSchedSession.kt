@@ -139,14 +139,24 @@ class FreeSchedSession private constructor(
             takeOwnership: Boolean = true,
             config: FreeSchedConfig = FreeSchedConfig(),
         ): FreeSchedSession {
-            val fd = if (takeOwnership) pfd.detachFd() else pfd.fd
+            // Open in dup mode so a native failure can never leak a
+            // detached descriptor: on success the native dup is owned by
+            // the session and the caller's PFD can only be closed here
+            // when takeOwnership transferred ownership; on failure the
+            // PFD remains the caller's to close.
+            val fd = pfd.fd
             val handle = FreeSchedNative.nativeOpenSlice(
-                fd, offset, length, takeOwnership,
+                fd, offset, length, false,
                 config.slotCount, config.ioThreads, config.byteBudget,
                 config.ioOp.nativeValue, config.fadviseDontneed,
             )
-            check(handle != 0L) { "FreeSched open slice failed (fd=$fd offset=$offset length=$length)" }
-            return FreeSchedSession(handle, if (takeOwnership) null else null)
+            if (handle == 0L) {
+                check(false) { "FreeSched open slice failed (offset=$offset length=$length)" }
+            }
+            if (takeOwnership) {
+                try { pfd.close() } catch (_: Exception) {}
+            }
+            return FreeSchedSession(handle, null)
         }
 
         /** App-private file in getNoBackupFilesDir(): identical fd contract. */

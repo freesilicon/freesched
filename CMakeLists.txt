@@ -165,6 +165,12 @@ if (FREESCHED_BUILD_TESTS)
   target_compile_options(test_android_sdk PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
   add_test(NAME test_android_sdk COMMAND test_android_sdk)
 
+  add_executable(test_adversarial tests/test_adversarial.cpp)
+  target_link_libraries(test_adversarial PRIVATE freesched)
+  target_compile_features(test_adversarial PRIVATE cxx_std_17)
+  target_compile_options(test_adversarial PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+  add_test(NAME test_adversarial COMMAND test_adversarial)
+
   add_executable(test_fsbench tests/test_fsbench.cpp)
   target_compile_features(test_fsbench PRIVATE cxx_std_17)
   target_compile_options(test_fsbench PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
@@ -172,7 +178,7 @@ if (FREESCHED_BUILD_TESTS)
   add_test(NAME test_fsbench COMMAND test_fsbench)
   set_tests_properties(test_fsbench PROPERTIES ENVIRONMENT "FSBENCH_BIN=$<TARGET_FILE:fsbench>")
 
-  set_tests_properties(test_c11_abi test_freesched test_pocketcoder test_moe_stream test_slot_retirement test_route_replay test_android_sdk
+  set_tests_properties(test_c11_abi test_freesched test_pocketcoder test_moe_stream test_slot_retirement test_route_replay test_android_sdk test_adversarial
     PROPERTIES ENVIRONMENT "FREESCHED_MOCK=1")
 
   add_executable(bench_heterogeneous tests/bench_heterogeneous.cpp)
