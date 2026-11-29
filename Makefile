@@ -55,6 +55,7 @@ TEST_C11   := $(BUILD_DIR)/test_c11_abi
 TEST_CXX   := $(BUILD_DIR)/test_freesched
 TEST_PC    := $(BUILD_DIR)/test_pocketcoder
 TEST_MOE   := $(BUILD_DIR)/test_moe_stream
+TEST_RETIRE:= $(BUILD_DIR)/test_slot_retirement
 TEST_RR    := $(BUILD_DIR)/test_route_replay
 TEST_FSB   := $(BUILD_DIR)/test_fsbench
 BENCH_BIN  := $(BUILD_DIR)/bench_heterogeneous
@@ -76,7 +77,7 @@ ANDROID_OBJS     := $(patsubst $(THIS_DIR)/src/%.cpp,$(ANDROID_BUILD)/obj/%.o,$(
 
 .PHONY: all lib test twin-test smoke bench verify-headers audit verify android-arm64 clean
 
-all: lib $(TEST_C11) $(TEST_CXX) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(PC_BIN) $(RR_BIN) $(FSB_BIN)
+all: lib $(TEST_C11) $(TEST_CXX) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_FSB) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(PC_BIN) $(RR_BIN) $(FSB_BIN)
 
 lib: $(LIB)
 
@@ -102,6 +103,10 @@ $(TEST_PC): $(THIS_DIR)/tests/test_pocketcoder.cpp $(LIB) $(HDRS)
 	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
 
 $(TEST_MOE): $(THIS_DIR)/tests/test_moe_stream.cpp $(LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
+
+$(TEST_RETIRE): $(THIS_DIR)/tests/test_slot_retirement.cpp $(LIB) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
 
@@ -149,11 +154,12 @@ verify-headers: $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/ggml_freesil
 	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_route_replay.h
 	$(HOST_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_route_replay.h
 
-test: $(TEST_C11) $(TEST_CXX) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(PC_BIN) $(RR_BIN) $(FSB_BIN) twin-test
+test: $(TEST_C11) $(TEST_CXX) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_FSB) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(PC_BIN) $(RR_BIN) $(FSB_BIN) twin-test
 	FREESCHED_MOCK=1 $(TEST_C11)
 	FREESCHED_MOCK=1 $(TEST_CXX)
 	FREESCHED_MOCK=1 $(TEST_PC)
 	FREESCHED_MOCK=1 $(TEST_MOE)
+	FREESCHED_MOCK=1 $(TEST_RETIRE)
 	FREESCHED_MOCK=1 $(TEST_RR)
 	FSBENCH_BIN=$(FSB_BIN) $(TEST_FSB)
 	$(PC_BIN) --bench-synthetic --iters 20
