@@ -1516,6 +1516,77 @@ static bool test_iq9075_topology_routing_and_vendor_boundary() {
   return true;
 }
 
+static bool test_iq9075_adversarial_hardening() {
+  fs_topology_t iq;
+  CHECK(fs_topology_probe(FS_PROFILE_QCOM_IQ9075, &iq) == FS_OK);
+  /* 36 GB exceeds the 32-bit byte capacity; it must live in uint64_t end to end. */
+  CHECK((iq.unified_ram_bytes >> 32) != 0ULL);
+  CHECK(iq.unified_ram_bytes == 36000000000ULL);
+  CHECK(static_cast<uint64_t>(FS_QCOM_IQ9075_RAM_BYTES) == 36000000000ULL);
+
+  /* Invalid profile IDs fail closed instead of aliasing to host_mock. */
+  CHECK(fs_topology_probe((fs_hw_profile_t)99, &iq) == FS_ERR_INVALID_ARG);
+  CHECK(fs_topology_probe((fs_hw_profile_t)-1, &iq) == FS_ERR_INVALID_ARG);
+  CHECK(fs_topology_probe(FS_PROFILE_QCOM_IQ9075, nullptr) == FS_ERR_INVALID_ARG);
+
+  /* Every public alias resolves to the same topology. */
+  const char* aliases[] = {"iq9075", "iq-9075", "qcom_iq9075", "qcom-iq9075", "qcs9075"};
+  for (const char* alias : aliases) {
+    CHECK(setenv("FREESCHED_PROFILE", alias, 1) == 0);
+    fs_topology_t by_alias;
+    CHECK(fs_topology_probe(FS_PROFILE_AUTO, &by_alias) == FS_OK);
+    CHECK(by_alias.profile == FS_PROFILE_QCOM_IQ9075);
+    CHECK(by_alias.unified_ram_bytes == FS_QCOM_IQ9075_RAM_BYTES);
+  }
+  unsetenv("FREESCHED_PROFILE");
+
+  /* Reconcile rejects unknown devices instead of defaulting to CPU attributes. */
+  fs_buf_attr_t pair[2] = {fs_buf_attr_default(FS_DEV_GPU_VK), fs_buf_attr_default(FS_DEV_HTP0)};
+  pair[1].dev           = (fs_dev_t)99;
+  fs_buf_reconciled_t rec;
+  int                 zc_ok = 0;
+  CHECK(fs_dmabuf_reconcile(pair, 2u, &rec, &zc_ok) == FS_ERR_INVALID_ARG);
+
+  fs_config_t cfg = fs_config_default();
+  cfg.mock_mode   = 1;
+  cfg.profile     = FS_PROFILE_QCOM_IQ9075;
+  fs_context_t* ctx = nullptr;
+  CHECK(fs_context_create(&cfg, &ctx) == FS_OK);
+
+  /* Extreme allocation sizes fail closed without a crash or partial buffer. */
+  fs_dmabuf_t* huge = nullptr;
+  CHECK(fs_buffer_alloc(ctx, 0u, FS_DEV_CPU_NEON, FS_BUF_ZERO_INIT, &huge) == FS_ERR_INVALID_ARG);
+  CHECK(fs_buffer_alloc(ctx, SIZE_MAX / 2u, FS_DEV_CPU_NEON, FS_BUF_ZERO_INIT, &huge) ==
+        FS_ERR_NO_MEMORY);
+  CHECK(huge == nullptr);
+  CHECK(fs_buffer_alloc(ctx, 4096u, (fs_dev_t)99, FS_BUF_ZERO_INIT, &huge) == FS_ERR_INVALID_ARG);
+  CHECK(fs_buffer_alloc(nullptr, 4096u, FS_DEV_CPU_NEON, FS_BUF_ZERO_INIT, &huge) ==
+        FS_ERR_INVALID_ARG);
+
+  /* Forced decode onto the unavailable EdgeTPU is an execution error, not a silent run. */
+  fs_dmabuf_t *in = nullptr, *w = nullptr, *o = nullptr;
+  CHECK(fs_buffer_alloc(ctx, 32u * sizeof(float), FS_DEV_CPU_NEON, FS_BUF_ZERO_INIT, &in) == FS_OK);
+  CHECK(fs_buffer_alloc(ctx, 32u * 32u * sizeof(float), FS_DEV_CPU_NEON, FS_BUF_IMMUTABLE_WEIGHT,
+                        &w) == FS_OK);
+  CHECK(fs_buffer_alloc(ctx, 32u * sizeof(float), FS_DEV_CPU_NEON, FS_BUF_ZERO_INIT, &o) == FS_OK);
+  fs_op_desc_t op;
+  fs_fill_decode_op(&op, in, w, o);
+  op.route_flags   = FS_ROUTE_FORCE_DEVICE;
+  op.preferred_dev = FS_DEV_TPU;
+  fs_plan_t* tpu_plan = nullptr;
+  CHECK(fs_plan_create(ctx, &op, 1u, &tpu_plan) == FS_ERR_NO_BACKEND);
+  CHECK(tpu_plan == nullptr);
+  CHECK(fs_execute_op(ctx, &op, nullptr) == FS_ERR_NO_BACKEND);
+  op.preferred_dev = FS_DEV_HTP1;
+  fs_plan_t* htp_plan = nullptr;
+  CHECK(fs_plan_create(ctx, &op, 1u, &htp_plan) == FS_OK);
+  CHECK(htp_plan->steps[0].assigned_dev == FS_DEV_HTP1);
+  fs_plan_destroy(htp_plan);
+
+  fs_context_destroy(ctx);
+  return true;
+}
+
 int main() {
   struct {
     const char* name;
@@ -1529,6 +1600,7 @@ int main() {
       {"dmabuf_reconcile_and_router_pricing", test_dmabuf_reconcile_and_router_pricing},
       {"real_backend_adapters_and_dmabuf_sync", test_real_backend_adapters_and_dmabuf_sync},
       {"iq9075_topology_routing_and_vendor_boundary", test_iq9075_topology_routing_and_vendor_boundary},
+      {"iq9075_adversarial_hardening", test_iq9075_adversarial_hardening},
   };
 
   int passed = 0;

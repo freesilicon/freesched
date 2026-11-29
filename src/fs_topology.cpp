@@ -347,7 +347,9 @@ static fs_hw_profile_t fs_detect_profile_from_env_or_os(int* out_is_mock) {
       *out_is_mock = 1;
       return FS_PROFILE_HOST_MOCK;
     }
-    if (std::strcmp(prof_env, "iq9075") == 0 || std::strcmp(prof_env, "qcom_iq9075") == 0) {
+    if (std::strcmp(prof_env, "iq9075") == 0 || std::strcmp(prof_env, "iq-9075") == 0 ||
+        std::strcmp(prof_env, "qcom_iq9075") == 0 || std::strcmp(prof_env, "qcom-iq9075") == 0 ||
+        std::strcmp(prof_env, "qcs9075") == 0) {
       *out_is_mock = env_mock;
       return FS_PROFILE_QCOM_IQ9075;
     }
@@ -396,6 +398,9 @@ fs_status_t fs_topology_probe_mode(fs_hw_profile_t profile_hint,
                                    int             force_mock,
                                    fs_topology_t*  out_topo) {
   if (!out_topo) {
+    return FS_ERR_INVALID_ARG;
+  }
+  if (profile_hint < FS_PROFILE_AUTO || profile_hint > FS_PROFILE_QCOM_IQ9075) {
     return FS_ERR_INVALID_ARG;
   }
 

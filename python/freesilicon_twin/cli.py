@@ -417,7 +417,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "Usage:\n"
             "  freesilicon-twin [--freepvr-dir DIR] [--freetile-bin PATH] [--freesched-bin PATH] <command> [args...]\n\n"
             "Commands:\n"
-            "  sched [--target tensor_g5|laguna|malibu] [--native]  Evaluate Layer 2 freesched schedule\n"
+            "  sched [--target tensor_g5|laguna|malibu|iq9075] [--native]  Evaluate Layer 2 freesched schedule\n"
             "  score <JSON | FILE> [--target tensor_g5]             Score a kernel spec via SolarReceipt\n"
             "  targets                                              List supported hardware target profiles\n"
             "  freecs [args...]                                     Run FreePVR command-stream/FW-ABI validator\n"
@@ -459,7 +459,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if cmd == "sched":
         p = argparse.ArgumentParser(prog="freesilicon-twin sched")
-        p.add_argument("--target", default="laguna", choices=["tensor_g5", "laguna", "malibu", "host-mock"])
+        p.add_argument("--target", default="laguna", choices=["tensor_g5", "laguna", "malibu", "host-mock", "iq9075"])
         p.add_argument("--workload", default="prefill-decode-attn")
         p.add_argument("--m-prefill", type=int, default=512)
         p.add_argument("--m-decode", type=int, default=1)

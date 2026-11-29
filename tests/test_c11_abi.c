@@ -54,6 +54,26 @@ int main(void) {
   CHECK(strcmp(fs_dev_name(FS_DEV_HTP0), "HTP0") == 0);
   CHECK(strcmp(fs_dev_name(FS_DEV_HTP1), "HTP1") == 0);
 
+  /* Adversarial: invalid profile IDs must fail closed, never alias to a real profile. */
+  CHECK((FS_QCOM_IQ9075_RAM_BYTES >> 32) != 0ULL);
+  CHECK(fs_topology_probe((fs_hw_profile_t)99, &iq) == FS_ERR_INVALID_ARG);
+  CHECK(fs_topology_probe((fs_hw_profile_t)-1, &iq) == FS_ERR_INVALID_ARG);
+  CHECK(fs_topology_probe(FS_PROFILE_QCOM_IQ9075, NULL) == FS_ERR_INVALID_ARG);
+  CHECK(fs_topology_has_device(&iq, (fs_dev_t)99) == 0);
+  CHECK(fs_topology_has_device(NULL, FS_DEV_GPU_VK) == 0);
+  CHECK(strcmp(fs_dev_name((fs_dev_t)99), "UNKNOWN") == 0);
+  CHECK(strcmp(fs_profile_name((fs_hw_profile_t)99), "unknown") == 0);
+
+  /* Adversarial: every public IQ-9075 alias resolves via the environment. */
+  CHECK(setenv("FREESCHED_PROFILE", "qcs9075", 1) == 0);
+  fs_topology_t via_alias;
+  CHECK(fs_topology_probe(FS_PROFILE_AUTO, &via_alias) == FS_OK);
+  CHECK(via_alias.profile == FS_PROFILE_QCOM_IQ9075);
+  CHECK(setenv("FREESCHED_PROFILE", "qcom-iq9075", 1) == 0);
+  CHECK(fs_topology_probe(FS_PROFILE_AUTO, &via_alias) == FS_OK);
+  CHECK(via_alias.profile == FS_PROFILE_QCOM_IQ9075);
+  CHECK(unsetenv("FREESCHED_PROFILE") == 0);
+
   fs_config_t cfg = fs_config_default();
   cfg.mock_mode   = 1;
   cfg.profile     = FS_PROFILE_PIXEL11_MALIBU;

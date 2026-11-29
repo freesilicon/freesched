@@ -69,8 +69,40 @@ class TestFreeSiliconTwinSDK(unittest.TestCase):
         )
         self.assertTrue(decoded.valid)
         self.assertGreater(decoded.reward, 0.0)
-        self.assertEqual(decoded.checks["decode_dev"], "TPU")
+        self.assertEqual(decoded.checks["decode_dev"], "HTP")
         self.assertEqual(validate_verdict(decoded.to_verdict()), [])
+
+    def test_iq9075_adversarial_hardening(self) -> None:
+        from freesilicon_twin.profiles import _validate_profile
+
+        base = load_profile("iq9075")
+        self.assertGreater(base["ram_bytes"], 2**32)
+        for alias in ("iq9075", "iq-9075", "qcom_iq9075", "qcom-iq9075", "qcs9075"):
+            self.assertEqual(load_profile(alias)["schema_target"], "iq9075")
+        # Tampered profiles must fail closed with ValueError, never crash the scorer.
+        for mutate in (
+            lambda p: p.pop("tpu_tops"),
+            lambda p: p.update({"mem_bw_gbps": "fast"}),
+            lambda p: p.update({"ram_bytes": -1}),
+            lambda p: p.update({"eff_bw_ratio": 2.0}),
+            lambda p: p.update({"sram_limit_bytes": 0}),
+            lambda p: p.update({"sme2": "yes"}),
+            lambda p: p.update({"schema_target": ""}),
+        ):
+            tampered = dict(base)
+            mutate(tampered)
+            with self.assertRaises(ValueError):
+                _validate_profile(tampered, "iq9075")
+        with self.assertRaises(ValueError):
+            _validate_profile(["not", "a", "dict"], "iq9075")  # type: ignore[list-item]
+        _validate_profile(base, "iq9075")
+        # Adversarial specs never raise; extremes stay bounded and schema-valid.
+        res = score_kernel(
+            {"op": "DECODE_GEMV", "m": 1, "k": 2**40, "n": 2**40, "sram_bytes": 0},
+            target="iq9075",
+        )
+        self.assertEqual(validate_verdict(res.to_verdict()), [])
+        self.assertEqual(res.checks["decode_dev"], "HTP")
 
     def test_score_kernel_receipt_structure_and_schema(self) -> None:
         res = score_kernel(
