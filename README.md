@@ -93,6 +93,10 @@ make bench
 
 See [twin/README.md](twin/README.md) for `FREEPVR_TWIN_DIR` and `FREETILE_TWIN_BIN` plugin discovery, and [CONTRIBUTING.md](CONTRIBUTING.md) for clean-room rules, open issues, and hardware bounties.
 
+## Stock Android Playbook
+
+Running on a phone? [docs/ANDROID_PLAYBOOK.md](docs/ANDROID_PLAYBOOK.md) is the 60-second setup and operations guide: **Tier 1** unrooted, locked stock Android (`.fspack` flash-streamed MoE + finite-dispatch Vulkan via Termux or NDK/JNI) and **Tier 2** rooted direct EdgeTPU + zero-copy DMA-BUF, plus the prebuilt ARM64 release checklist. Verify every documented host command offline with `./scripts/verify-android-playbook-smoke.sh`.
+
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE).
