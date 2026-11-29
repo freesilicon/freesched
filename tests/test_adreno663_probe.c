@@ -152,6 +152,9 @@ int main(void) {
   CHECK(evk.has_storage_8bit == 0 && evk.has_storage_16bit == 1);
   CHECK(evk.dmabuf_memory_type_bits == 0x0Au);
   CHECK(evk.dma_sync_latency_us == 3.0f);
+  CHECK(evk.fence_handoff_min_us == 31.0f && evk.fence_handoff_p50_us == 41.0f);
+  CHECK(evk.fence_handoff_p95_us == 94.0f && evk.fence_handoff_max_us == 94.0f);
+  CHECK(evk.measured_iters == 16u);
   CHECK(evk.has_kgsl_node == 1 && evk.has_dri_render_node == 1 && evk.has_dma_heap_system == 1);
   CHECK(evk.has_fastrpc_cdsp0 == 1 && evk.has_fastrpc_cdsp1 == 1);
   flags = fs_vk_caps_to_fs_cap_flags(&evk);

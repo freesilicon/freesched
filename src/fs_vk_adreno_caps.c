@@ -175,10 +175,12 @@ fs_vk_gpu_caps_t fs_vk_adreno663_mock_caps(fs_vk_adreno_fixture_t fixture) {
     case FS_ADRENO663_FIXTURE_QCS9075_EVK:
       /* Matches measured QCS9075 EVK Adreno 663 Vulkan 1.3.295 hardware truth:
        * subgroup=64 (ops 0xBF, no CLUSTERED), DP4A 4x8 s/u/mixed, 16-bit storage,
-       * no 8-bit storage (use packed 32-bit SSBO words), no coop_matrix, 3.0 us dma_sync. */
+       * no 8-bit storage (use packed 32-bit SSBO words), no coop_matrix,
+       * 3.0 us dma_sync, 31/41/94 us sync_file fence round-trip (16 iters). */
       fs_vk_mock_fill_full(&caps);
       caps.device_id = 0x06060300u;
       caps.api_version = ((1u << 22) | (3u << 12) | 295u);
+      caps.driver_version = 2150985731u;
       caps.driver_id = 8u;
       fs_vk_copy_name(caps.device_name, sizeof(caps.device_name), "Adreno (TM) 663 (Mock)");
       fs_vk_copy_name(caps.driver_name, sizeof(caps.driver_name),
@@ -189,6 +191,11 @@ fs_vk_gpu_caps_t fs_vk_adreno663_mock_caps(fs_vk_adreno_fixture_t fixture) {
       caps.has_storage_16bit = 1;
       caps.dmabuf_memory_type_bits = 0x0Au;
       caps.dma_sync_latency_us = 3.0f;
+      caps.fence_handoff_min_us = 31.0f;
+      caps.fence_handoff_p50_us = 41.0f;
+      caps.fence_handoff_p95_us = 94.0f;
+      caps.fence_handoff_max_us = 94.0f;
+      caps.measured_iters = 16u;
       caps.has_kgsl_node = 1;
       caps.has_dri_render_node = 1;
       caps.has_dma_heap_system = 1;
