@@ -11,6 +11,7 @@ add_library(freesched STATIC
   src/fs_topology.cpp
   src/fs_dmabuf.cpp
   src/fs_router.cpp
+  src/fs_solar_selector.cpp
   src/fs_executor.cpp
   src/fs_backend_openbuenos.cpp
   src/fs_backend_vulkan_dmabuf.cpp
@@ -142,6 +143,12 @@ if (FREESCHED_BUILD_TESTS)
   target_compile_options(test_route_replay PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
   add_test(NAME test_route_replay COMMAND test_route_replay)
 
+  add_executable(test_solar_selector tests/test_solar_selector.cpp)
+  target_link_libraries(test_solar_selector PRIVATE freesched)
+  target_compile_features(test_solar_selector PRIVATE cxx_std_17)
+  target_compile_options(test_solar_selector PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+  add_test(NAME test_solar_selector COMMAND test_solar_selector)
+
   add_executable(test_fsbench tests/test_fsbench.cpp)
   target_compile_features(test_fsbench PRIVATE cxx_std_17)
   target_compile_options(test_fsbench PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
@@ -149,7 +156,7 @@ if (FREESCHED_BUILD_TESTS)
   add_test(NAME test_fsbench COMMAND test_fsbench)
   set_tests_properties(test_fsbench PROPERTIES ENVIRONMENT "FSBENCH_BIN=$<TARGET_FILE:fsbench>")
 
-  set_tests_properties(test_c11_abi test_freesched test_pocketcoder test_moe_stream test_route_replay
+  set_tests_properties(test_c11_abi test_freesched test_pocketcoder test_moe_stream test_route_replay test_solar_selector
     PROPERTIES ENVIRONMENT "FREESCHED_MOCK=1")
 
   add_executable(bench_heterogeneous tests/bench_heterogeneous.cpp)
