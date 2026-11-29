@@ -25,12 +25,14 @@ add_library(freesched STATIC
   src/fs_route_replay.cpp
   src/freehexagon_session.c
   src/freehexagon_vlut.c
+  src/freehexagon_fastrpc.c
 )
 
 add_library(freesched::freesched ALIAS freesched)
 
 target_compile_features(freesched PRIVATE cxx_std_17 c_std_11)
 set_source_files_properties(src/freehexagon_session.c src/freehexagon_vlut.c
+  src/freehexagon_fastrpc.c
   PROPERTIES COMPILE_OPTIONS "-pedantic")
 target_compile_options(freesched PRIVATE
   -Wall -Wextra -Werror
@@ -107,6 +109,31 @@ if (ANDROID)
   target_link_options(fsbench PRIVATE -Wl,-z,max-page-size=16384)
 endif()
 
+# Standalone live-silicon test tool: links only the FreeHexagon C11
+# translation units so it also cross-compiles on its own for aarch64.
+add_executable(freehexagon_vlut_live
+  tools/freehexagon_vlut_live.c
+  src/freehexagon_session.c
+  src/freehexagon_vlut.c
+  src/freehexagon_fastrpc.c
+)
+target_include_directories(freehexagon_vlut_live PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+set_target_properties(freehexagon_vlut_live PROPERTIES
+  C_STANDARD 11
+  C_STANDARD_REQUIRED ON
+  C_EXTENSIONS OFF
+)
+target_compile_options(freehexagon_vlut_live PRIVATE -Wall -Wextra -Werror -pedantic)
+if (UNIX AND NOT APPLE)
+  if (ANDROID)
+    target_link_libraries(freehexagon_vlut_live PRIVATE m)
+  else()
+    target_link_libraries(freehexagon_vlut_live PRIVATE m pthread)
+  endif()
+elseif (APPLE)
+  target_link_libraries(freehexagon_vlut_live PRIVATE m)
+endif()
+
 if (FREESCHED_BUILD_TESTS)
   enable_testing()
   add_test(NAME freesched_dmabuf_smoke COMMAND freesched_dmabuf_smoke --profile laguna --mock --json)
@@ -132,6 +159,18 @@ if (FREESCHED_BUILD_TESTS)
   )
   target_compile_options(test_freehexagon PRIVATE -Wall -Wextra -Werror -pedantic)
   add_test(NAME test_freehexagon COMMAND test_freehexagon)
+
+  add_executable(test_freehexagon_fastrpc tests/test_freehexagon_fastrpc.c)
+  target_link_libraries(test_freehexagon_fastrpc PRIVATE freesched)
+  set_target_properties(test_freehexagon_fastrpc PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(test_freehexagon_fastrpc PRIVATE -Wall -Wextra -Werror -pedantic)
+  add_test(NAME test_freehexagon_fastrpc COMMAND test_freehexagon_fastrpc)
+  add_test(NAME freehexagon_vlut_live_mock_dual
+    COMMAND freehexagon_vlut_live --mock dual --json)
 
   add_executable(test_freesched tests/test_freesched.cpp)
   target_link_libraries(test_freesched PRIVATE freesched)

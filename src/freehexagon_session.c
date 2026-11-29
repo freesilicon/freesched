@@ -19,7 +19,11 @@ struct fh_session {
   fh_backend_ops_t backend;
   int has_backend;
   fh_buf_reg_t bufs[FH_MAX_REGISTERED_BUFS];
+  /* DSP vaddrs live in a parallel array so fh_buf_reg_t stays stable. */
+  uint64_t dsp_vaddrs[FH_MAX_REGISTERED_BUFS];
+  uint8_t mapped[FH_MAX_REGISTERED_BUFS];
   uint32_t nbufs;
+  fh_session_degradation_t deg;
   uint64_t next_reg_id;
   uint64_t next_job_id;
   fh_job_t *queue; /* ring of cfg.queue_depth jobs */
@@ -101,12 +105,24 @@ fs_status_t fh_session_create(const fh_session_config_t *cfg, fh_session_t **out
   s->next_reg_id = 1u;
   s->next_job_id = 1u;
   fill_probe(cfg->mock_mode, cfg->enable_mask, &s->probe);
+  s->deg.struct_size = (uint32_t)sizeof(s->deg);
+  for (uint32_t i = 0; i < FH_HTP_COUNT; i++) {
+    if (s->probe.htps[i].available) s->deg.active_htp_mask |= (1u << i);
+    s->deg.effective_pd[i] = cfg->pd_type;
+  }
   *out = s;
   return FS_OK;
 }
 
 void fh_session_destroy(fh_session_t *s) {
   if (!s) return;
+  /* Destroy must not race with other calls, so unmap directly. */
+  if (s->has_backend && s->backend.unmap_buf) {
+    for (uint32_t i = 0; i < s->nbufs; i++) {
+      if (s->mapped[i])
+        s->backend.unmap_buf(s->backend.user_data, &s->bufs[i], s->dsp_vaddrs[i]);
+    }
+  }
   free(s->queue);
   pthread_mutex_destroy(&s->lock);
   free(s);
@@ -153,14 +169,32 @@ fs_status_t fh_session_register_buf(fh_session_t *s, int dmabuf_fd, void *host_p
     pthread_mutex_unlock(&s->lock);
     return FS_ERR_BUSY;
   }
-  fh_buf_reg_t *b = &s->bufs[s->nbufs++];
-  b->reg_id = s->next_reg_id++;
-  b->dmabuf_fd = dmabuf_fd;
-  b->host_ptr = host_ptr;
-  b->size = size;
-  b->align = align;
-  b->owner = owner;
-  *out = *b;
+  fh_buf_reg_t cand;
+  memset(&cand, 0, sizeof(cand));
+  cand.reg_id = s->next_reg_id;
+  cand.dmabuf_fd = dmabuf_fd;
+  cand.host_ptr = host_ptr;
+  cand.size = size;
+  cand.align = align;
+  cand.owner = owner;
+  /* Map into the DSP before committing; fail closed on error. The
+   * map hook runs under the (recursive) session lock, like exec. */
+  uint64_t dsp_vaddr = 0u;
+  int needs_map = (s->has_backend && s->backend.map_buf && dmabuf_fd >= 0) ? 1 : 0;
+  if (needs_map) {
+    fs_status_t mst = s->backend.map_buf(s->backend.user_data, &cand, &dsp_vaddr);
+    if (mst != FS_OK) {
+      pthread_mutex_unlock(&s->lock);
+      return mst;
+    }
+  }
+  uint32_t idx = s->nbufs++;
+  s->next_reg_id++;
+  s->bufs[idx] = cand;
+  s->dsp_vaddrs[idx] = dsp_vaddr;
+  s->mapped[idx] = (uint8_t)needs_map;
+  if (needs_map) s->deg.dmabuf_maps++;
+  *out = cand;
   pthread_mutex_unlock(&s->lock);
   return FS_OK;
 }
@@ -170,7 +204,14 @@ fs_status_t fh_session_unregister_buf(fh_session_t *s, uint64_t reg_id) {
   pthread_mutex_lock(&s->lock);
   for (uint32_t i = 0; i < s->nbufs; i++) {
     if (s->bufs[i].reg_id == reg_id) {
-      memmove(&s->bufs[i], &s->bufs[i + 1u], (s->nbufs - i - 1u) * sizeof(fh_buf_reg_t));
+      if (s->mapped[i] && s->has_backend && s->backend.unmap_buf) {
+        s->backend.unmap_buf(s->backend.user_data, &s->bufs[i], s->dsp_vaddrs[i]);
+        s->deg.dmabuf_unmaps++;
+      }
+      uint32_t tail = s->nbufs - i - 1u;
+      memmove(&s->bufs[i], &s->bufs[i + 1u], tail * sizeof(fh_buf_reg_t));
+      memmove(&s->dsp_vaddrs[i], &s->dsp_vaddrs[i + 1u], tail * sizeof(uint64_t));
+      memmove(&s->mapped[i], &s->mapped[i + 1u], tail * sizeof(uint8_t));
       s->nbufs--;
       pthread_mutex_unlock(&s->lock);
       return FS_OK;
@@ -178,6 +219,79 @@ fs_status_t fh_session_unregister_buf(fh_session_t *s, uint64_t reg_id) {
   }
   pthread_mutex_unlock(&s->lock);
   return FS_ERR_NOT_FOUND;
+}
+
+fs_status_t fh_session_register_fs_dmabuf(fh_session_t *s, const fs_dmabuf_t *buf,
+                                          fh_htp_id_t owner, fh_buf_reg_t *out) {
+  if (!s || !buf || !out || buf->size == 0u) return FS_ERR_INVALID_ARG;
+  size_t align = buf->min_align ? buf->min_align : (size_t)FH_HVX_VECTOR_BYTES;
+  if (align < (size_t)FH_HVX_VECTOR_BYTES || !is_pow2_size(align))
+    return FS_ERR_INVALID_ARG;
+  return fh_session_register_buf(s, buf->dmabuf_fd, buf->host_ptr, buf->size, align,
+                                 owner, out);
+}
+
+fs_status_t fh_session_degradation(const fh_session_t *s, fh_session_degradation_t *out) {
+  if (!s || !out) return FS_ERR_INVALID_ARG;
+  pthread_mutex_lock((pthread_mutex_t *)&s->lock);
+  *out = s->deg;
+  out->struct_size = (uint32_t)sizeof(*out);
+  pthread_mutex_unlock((pthread_mutex_t *)&s->lock);
+  return FS_OK;
+}
+
+static uint64_t u64_max(uint64_t a, uint64_t b) { return a > b ? a : b; }
+
+fs_status_t fh_session_update_runtime(fh_session_t *s, const fh_probe_t *probe,
+                                      const fh_session_degradation_t *deg) {
+  if (!s || (!probe && !deg)) return FS_ERR_INVALID_ARG;
+  if (deg) {
+    if (deg->active_htp_mask & ~((1u << FH_HTP_COUNT) - 1u)) return FS_ERR_INVALID_ARG;
+    for (uint32_t i = 0; i < FH_HTP_COUNT; i++) {
+      if (deg->effective_pd[i] != FH_PD_UNSIGNED && deg->effective_pd[i] != FH_PD_SIGNED)
+        return FS_ERR_INVALID_ARG;
+    }
+  }
+  pthread_mutex_lock(&s->lock);
+  if (probe) s->probe = *probe;
+  if (deg) {
+    s->deg.degrade_flags |= deg->degrade_flags;
+    if (deg->active_htp_mask != 0u) s->deg.active_htp_mask = deg->active_htp_mask;
+    for (uint32_t i = 0; i < FH_HTP_COUNT; i++) s->deg.effective_pd[i] = deg->effective_pd[i];
+    s->deg.single_htp_dispatches =
+        u64_max(s->deg.single_htp_dispatches, deg->single_htp_dispatches);
+    s->deg.dual_htp_sharded_dispatches =
+        u64_max(s->deg.dual_htp_sharded_dispatches, deg->dual_htp_sharded_dispatches);
+    s->deg.signed_pd_fallbacks =
+        u64_max(s->deg.signed_pd_fallbacks, deg->signed_pd_fallbacks);
+    s->deg.host_fallback_dispatches =
+        u64_max(s->deg.host_fallback_dispatches, deg->host_fallback_dispatches);
+    s->deg.dmabuf_maps = u64_max(s->deg.dmabuf_maps, deg->dmabuf_maps);
+    s->deg.dmabuf_unmaps = u64_max(s->deg.dmabuf_unmaps, deg->dmabuf_unmaps);
+    if (deg->diag[0] != '\0') {
+      memcpy(s->deg.diag, deg->diag, sizeof(s->deg.diag));
+      s->deg.diag[sizeof(s->deg.diag) - 1u] = '\0';
+    }
+  }
+  pthread_mutex_unlock(&s->lock);
+  return FS_OK;
+}
+
+fs_status_t fh_session_record_dispatch(fh_session_t *s, int sharded_dual,
+                                       int degraded_single, int host_fallback) {
+  if (!s) return FS_ERR_INVALID_ARG;
+  pthread_mutex_lock(&s->lock);
+  if (sharded_dual) s->deg.dual_htp_sharded_dispatches++;
+  if (degraded_single) {
+    s->deg.single_htp_dispatches++;
+    s->deg.degrade_flags |= (uint32_t)FH_DEGRADE_SINGLE_HTP;
+  }
+  if (host_fallback) {
+    s->deg.host_fallback_dispatches++;
+    s->deg.degrade_flags |= (uint32_t)FH_DEGRADE_HOST_FALLBACK;
+  }
+  pthread_mutex_unlock(&s->lock);
+  return FS_OK;
 }
 
 fs_status_t fh_session_find_buf(const fh_session_t *s, uint64_t reg_id, fh_buf_reg_t *out) {

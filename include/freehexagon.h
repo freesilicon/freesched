@@ -9,11 +9,12 @@
  * Pure C11 / C++17 header. This file defines only public, clean-room
  * abstractions: a protection-domain session descriptor, capability
  * probing, a bounded dual-HTP dispatch queue, and DMA-BUF fd
- * registration bookkeeping. It contains no vendor ioctl numbers, no
- * DSP module loader, and no FastRPC wire encoding; a hardware backend
- * binds through the fh_backend_ops_t vtable. The built-in host-mock
- * backend executes queued jobs synchronously so every lifecycle and
- * error path is testable offline without hardware.
+ * registration bookkeeping. It contains no vendor ioctl numbers and
+ * no DSP module loader; the clean-room FastRPC transport lives in
+ * freehexagon_fastrpc.h and binds through the fh_backend_ops_t
+ * vtable declared here. The built-in host-mock backend executes
+ * queued jobs synchronously so every lifecycle and error path is
+ * testable offline without hardware.
  *
  * Profile alignment: mirrors FS_PROFILE_QCOM_IQ9075 (value 4) from the
  * IQ-9075 topology profile work - 36 GB LPDDR5 with inline ECC, dual
@@ -69,7 +70,9 @@ enum fh_cap_flags {
   FH_CAP_UNSIGNED_PD = (1u << 2),
   FH_CAP_DMABUF_FD = (1u << 3),
   FH_CAP_INLINE_ECC = (1u << 4),
-  FH_CAP_MOCK = (1u << 5)
+  FH_CAP_MOCK = (1u << 5),
+  FH_CAP_SIGNED_PD = (1u << 6), /* engine attached as a signed PD */
+  FH_CAP_FASTRPC_LIVE = (1u << 7) /* live FastRPC transport attached */
 };
 
 typedef struct fh_htp_info {
@@ -150,13 +153,47 @@ typedef struct fh_telemetry {
 
 /* Pluggable backend. exec returns FS_ERR_UNSUPPORTED for job kinds it
  * does not implement; the default mock backend handles NOP inline and
- * delegates VLUT_GEMV through fh_mock_vlut_hook (set by the vlut TU). */
+ * delegates VLUT_GEMV through fh_mock_vlut_hook (set by the vlut TU).
+ * map_buf/unmap_buf are optional: when map_buf is non-NULL and a
+ * registered buffer carries a DMA-BUF fd, the session asks the
+ * backend to map it into the DSP address space before committing the
+ * registration (failing closed on error) and to unmap it on
+ * unregister/destroy. Zero-initialised tables keep them NULL. */
 typedef struct fh_backend_ops {
   uint32_t struct_size;
   const char *name;
   void *user_data;
   fs_status_t (*exec)(void *user_data, fh_htp_id_t htp, fh_job_t *job);
+  fs_status_t (*map_buf)(void *user_data, const fh_buf_reg_t *reg, uint64_t *out_dsp_vaddr);
+  void (*unmap_buf)(void *user_data, const fh_buf_reg_t *reg, uint64_t dsp_vaddr);
 } fh_backend_ops_t;
+
+/* Runtime degradation telemetry: records how a live session degraded
+ * from the ideal dual-HTP unsigned-PD configuration (single HTP
+ * online, signed-PD fallback, host-verified fallback dispatch, or
+ * legacy ioctl fallbacks) so callers can report it honestly instead
+ * of silently presenting degraded execution as full function. */
+enum fh_degrade_flags {
+  FH_DEGRADE_NONE = 0u,
+  FH_DEGRADE_SINGLE_HTP = (1u << 0),
+  FH_DEGRADE_SIGNED_PD = (1u << 1),
+  FH_DEGRADE_HOST_FALLBACK = (1u << 2),
+  FH_DEGRADE_LEGACY_IOCTL = (1u << 3)
+};
+
+typedef struct fh_session_degradation {
+  uint32_t struct_size;
+  uint32_t active_htp_mask; /* bit (1u<<htp) set when that HTP is online */
+  uint32_t degrade_flags; /* enum fh_degrade_flags */
+  fh_pd_type_t effective_pd[FH_HTP_COUNT];
+  uint64_t single_htp_dispatches;
+  uint64_t dual_htp_sharded_dispatches;
+  uint64_t signed_pd_fallbacks;
+  uint64_t host_fallback_dispatches;
+  uint64_t dmabuf_maps;
+  uint64_t dmabuf_unmaps;
+  char diag[128];
+} fh_session_degradation_t;
 
 /* Probe: fills IQ-9075 dual-HTP capabilities. mock_mode=1 always
  * succeeds offline; mock_mode=0 currently behaves identically (no
@@ -188,6 +225,26 @@ fs_status_t fh_session_register_buf(fh_session_t *s, int dmabuf_fd, void *host_p
                                     fh_buf_reg_t *out);
 fs_status_t fh_session_unregister_buf(fh_session_t *s, uint64_t reg_id);
 fs_status_t fh_session_find_buf(const fh_session_t *s, uint64_t reg_id, fh_buf_reg_t *out);
+
+/* Zero-copy bridge from a freesched fs_dmabuf_t: enforces the 128B
+ * HVX base-alignment contract needed for zero-copy GPU/CPU handoff
+ * (effective alignment is buf->min_align, or FH_HVX_VECTOR_BYTES
+ * when zero; it must be a power of two >= FH_HVX_VECTOR_BYTES and
+ * the host pointer, when present, must honour it), then delegates
+ * to fh_session_register_buf. Fails closed before any backend map. */
+fs_status_t fh_session_register_fs_dmabuf(fh_session_t *s, const fs_dmabuf_t *buf,
+                                          fh_htp_id_t owner, fh_buf_reg_t *out);
+
+/* Degradation telemetry accessors. fh_session_update_runtime lets a
+ * live backend sync probed availability and degradation state into
+ * the session (either argument may be NULL to update only the
+ * other; degrade_flags are OR-merged and counters never decrease).
+ * fh_session_record_dispatch counts one sharded-dispatch outcome. */
+fs_status_t fh_session_degradation(const fh_session_t *s, fh_session_degradation_t *out);
+fs_status_t fh_session_update_runtime(fh_session_t *s, const fh_probe_t *probe,
+                                      const fh_session_degradation_t *deg);
+fs_status_t fh_session_record_dispatch(fh_session_t *s, int sharded_dual,
+                                       int degraded_single, int host_fallback);
 
 /* Dispatch queue. Submit enqueues (FS_ERR_BUSY when full); in mock
  * mode fh_session_drain executes FIFO, per engine, synchronously.
