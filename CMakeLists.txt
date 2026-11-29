@@ -23,11 +23,15 @@ add_library(freesched STATIC
   src/fs_moe_stream.cpp
   src/fs_kv_slack_ring.cpp
   src/fs_route_replay.cpp
+  src/freehexagon_session.c
+  src/freehexagon_vlut.c
 )
 
 add_library(freesched::freesched ALIAS freesched)
 
-target_compile_features(freesched PRIVATE cxx_std_17)
+target_compile_features(freesched PRIVATE cxx_std_17 c_std_11)
+set_source_files_properties(src/freehexagon_session.c src/freehexagon_vlut.c
+  PROPERTIES COMPILE_OPTIONS "-pedantic")
 target_compile_options(freesched PRIVATE
   -Wall -Wextra -Werror -fno-exceptions -fno-rtti
 )
@@ -117,6 +121,16 @@ if (FREESCHED_BUILD_TESTS)
   )
   target_compile_options(test_c11_abi PRIVATE -Wall -Wextra -Werror)
   add_test(NAME test_c11_abi COMMAND test_c11_abi)
+
+  add_executable(test_freehexagon tests/test_freehexagon.c)
+  target_link_libraries(test_freehexagon PRIVATE freesched)
+  set_target_properties(test_freehexagon PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(test_freehexagon PRIVATE -Wall -Wextra -Werror -pedantic)
+  add_test(NAME test_freehexagon COMMAND test_freehexagon)
 
   add_executable(test_freesched tests/test_freesched.cpp)
   target_link_libraries(test_freesched PRIVATE freesched)
