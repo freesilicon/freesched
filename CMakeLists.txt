@@ -23,9 +23,20 @@ add_library(freesched STATIC
   src/fs_moe_stream.cpp
   src/fs_kv_slack_ring.cpp
   src/fs_route_replay.cpp
+  src/fs_android_sdk.cpp
+  src/fs_profile_loader.cpp
 )
 
 add_library(freesched::freesched ALIAS freesched)
+
+if (ANDROID)
+  add_library(freesched_jni SHARED android/src/main/cpp/fs_jni.cpp)
+  target_link_libraries(freesched_jni PRIVATE freesched log)
+  target_compile_features(freesched_jni PRIVATE cxx_std_17)
+  target_compile_options(freesched_jni PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+  target_link_options(freesched_jni PRIVATE -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
+  set_target_properties(freesched_jni PROPERTIES OUTPUT_NAME freesched)
+endif()
 
 target_compile_features(freesched PRIVATE cxx_std_17)
 target_compile_options(freesched PRIVATE
@@ -91,7 +102,7 @@ target_link_libraries(fs_route_replay PRIVATE freesched)
 target_compile_features(fs_route_replay PRIVATE cxx_std_17)
 target_compile_options(fs_route_replay PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
 if (ANDROID)
-  target_link_options(fs_route_replay PRIVATE -Wl,-z,max-page-size=16384)
+  target_link_options(fs_route_replay PRIVATE -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
 endif()
 
 add_executable(fsbench tools/fsbench.cpp)
@@ -99,7 +110,7 @@ target_link_libraries(fsbench PRIVATE freesched)
 target_compile_features(fsbench PRIVATE cxx_std_17)
 target_compile_options(fsbench PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
 if (ANDROID)
-  target_link_options(fsbench PRIVATE -Wl,-z,max-page-size=16384)
+  target_link_options(fsbench PRIVATE -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
 endif()
 
 if (FREESCHED_BUILD_TESTS)
@@ -148,6 +159,12 @@ if (FREESCHED_BUILD_TESTS)
   target_compile_options(test_route_replay PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
   add_test(NAME test_route_replay COMMAND test_route_replay)
 
+  add_executable(test_android_sdk tests/test_android_sdk.cpp)
+  target_link_libraries(test_android_sdk PRIVATE freesched)
+  target_compile_features(test_android_sdk PRIVATE cxx_std_17)
+  target_compile_options(test_android_sdk PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+  add_test(NAME test_android_sdk COMMAND test_android_sdk)
+
   add_executable(test_fsbench tests/test_fsbench.cpp)
   target_compile_features(test_fsbench PRIVATE cxx_std_17)
   target_compile_options(test_fsbench PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
@@ -155,7 +172,7 @@ if (FREESCHED_BUILD_TESTS)
   add_test(NAME test_fsbench COMMAND test_fsbench)
   set_tests_properties(test_fsbench PROPERTIES ENVIRONMENT "FSBENCH_BIN=$<TARGET_FILE:fsbench>")
 
-  set_tests_properties(test_c11_abi test_freesched test_pocketcoder test_moe_stream test_slot_retirement test_route_replay
+  set_tests_properties(test_c11_abi test_freesched test_pocketcoder test_moe_stream test_slot_retirement test_route_replay test_android_sdk
     PROPERTIES ENVIRONMENT "FREESCHED_MOCK=1")
 
   add_executable(bench_heterogeneous tests/bench_heterogeneous.cpp)

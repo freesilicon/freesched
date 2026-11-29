@@ -6,6 +6,8 @@
  */
 #include "freesched.h"
 #include "fs_moe_stream.h"
+#include "fs_android_sdk.h"
+#include "fs_profile_loader.h"
 #include "fs_route_replay.h"
 #include "ggml_freesilicon.h"
 #include "pocketcoder_runner.h"
@@ -207,6 +209,29 @@ int main(void) {
   fs_sha256_final(&sha, dig);
   fs_sha256_hex(dig, hex);
   CHECK(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
+
+  /* Verify fs_android_sdk + fs_profile_loader C11 ABI (#19) */
+  CHECK(fs_android_sdk_abi_version() == ((FS_ANDROID_SDK_ABI_MAJOR << 16) | FS_ANDROID_SDK_ABI_MINOR));
+  fs_android_config_t a_cfg = fs_android_config_default();
+  CHECK(a_cfg.slot_count == 24u && a_cfg.io_threads == 4u);
+  CHECK(FS_ANDROID_SDK_PAGE_SIZE_16K == 16384u);
+  CHECK(fs_android_session_open(NULL, NULL, NULL) == FS_ERR_INVALID_ARG);
+  CHECK(fs_android_session_read(NULL, 0u, NULL, 0u, NULL) == FS_ERR_INVALID_ARG);
+  fs_android_session_close(NULL);
+  fs_runtime_profile_t dflt = fs_profile_default();
+  CHECK(dflt.target_dev == (uint32_t)FS_DEV_CPU_NEON);
+  CHECK(dflt.version == FS_PROFILE_VERSION);
+  fs_runtime_profile_t loaded;
+  fs_profile_result_t pres = FS_PROFILE_ACCEPTED;
+  CHECK(fs_profile_load_or_default(NULL, 0u, NULL, 0u, 0u, &loaded, &pres) == FS_OK);
+  CHECK(pres == FS_PROFILE_FALLBACK_MISSING);
+  CHECK(loaded.slot_count == dflt.slot_count);
+  CHECK(strcmp(fs_profile_result_name(FS_PROFILE_ACCEPTED), "accepted") == 0);
+  uint8_t canon[FS_PROFILE_CANONICAL_SIZE];
+  CHECK(fs_profile_serialize(&dflt, canon) == FS_OK);
+  fs_runtime_profile_t parsed;
+  CHECK(fs_profile_parse(canon, &parsed) == FS_OK);
+  CHECK(parsed.slot_count == dflt.slot_count);
 
   printf("[PASS] test_c11_abi: pure C11 header + runtime ABI verified.\n");
   return 0;
