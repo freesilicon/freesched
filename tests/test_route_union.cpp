@@ -609,6 +609,59 @@ bool test_public_fixture_meter_comparison() {
   return true;
 }
 
+bool test_contradictory_duplicate_layer_rejected() {
+  const uint64_t S = 4096ull;
+  fs_route_union_layer_t layers[2];
+  std::memset(layers, 0, sizeof(layers));
+  layers[0].layer_id          = 0u;
+  layers[0].num_experts       = 32u;
+  layers[0].extent_bytes      = S;
+  layers[0].base_file_offset  = 0u;
+  uint8_t res[32];
+  std::memset(res, 0, sizeof(res));
+  res[5]                = 1u;
+  layers[0].resident    = res;
+  layers[1].layer_id          = 0u;
+  layers[1].num_experts       = 32u;
+  layers[1].extent_bytes      = S;
+  layers[1].base_file_offset  = 0u;
+  layers[1].resident          = nullptr;
+  const uint32_t ids[2] = {5u, 5u};
+  fs_route_union_batch_t batch;
+  std::memset(&batch, 0, sizeof(batch));
+  batch.k_tokens   = 1u;
+  batch.top_k      = 1u;
+  batch.num_layers = 2u;
+  batch.layers     = layers;
+  batch.expert_ids = ids;
+  fs_route_union_config_t cfg = fs_route_union_config_default();
+  cfg.io_byte_budget          = UINT64_MAX;
+  fs_route_union_extent_t     ext[8];
+  fs_route_union_decision_t   dec;
+  CHECK(fs_route_union_admit(&cfg, &batch, &dec, ext, 8u, nullptr) == FS_ERR_INVALID_ARG);
+  /* Consistent duplicate (same residency) still dedups cleanly. */
+  layers[1].resident = res;
+  CHECK(fs_route_union_admit(&cfg, &batch, &dec, ext, 8u, nullptr) == FS_OK);
+  CHECK(dec.union_miss_bytes == 0u);
+  CHECK(dec.requested_extent_count == 0u);
+  std::printf("[PASS] test_contradictory_duplicate_layer_rejected\n");
+  return true;
+}
+
+bool test_huge_groups_rejected_without_touching_heap() {
+  const uint32_t bad[] = {1073741824u, 4294967295u, 100001u};
+  for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+    fs_route_union_fixture_spec_t spec = fs_route_union_public_fixture_spec();
+    spec.num_groups                  = bad[i];
+    fs_route_trace_t trace;
+    std::memset(&trace, 0, sizeof(trace));
+    CHECK(fs_route_union_generate_public_trace(&spec, &trace) == FS_ERR_INVALID_ARG);
+    CHECK(trace.expert_ids == nullptr);
+  }
+  std::printf("[PASS] test_huge_groups_rejected_without_touching_heap\n");
+  return true;
+}
+
 } /* namespace */
 
 int main() {
@@ -627,6 +680,12 @@ int main() {
   if (!test_public_fixture_meter_comparison()) {
     return 1;
   }
-  std::printf("All 5 freesched Route-Union admission test suites PASSED.\n");
+  if (!test_contradictory_duplicate_layer_rejected()) {
+    return 1;
+  }
+  if (!test_huge_groups_rejected_without_touching_heap()) {
+    return 1;
+  }
+  std::printf("All 7 freesched Route-Union admission test suites PASSED.\n");
   return 0;
 }

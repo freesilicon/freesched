@@ -214,11 +214,16 @@ int spec_is_public_pattern(const fs_route_union_fixture_spec_t* spec) {
   if (!spec) {
     return 0;
   }
-  const uint32_t need = 2u + spec->num_groups * 8u;
+  /* Cap groups like check_replay_spec(): num_tokens = groups * draft_k must
+   * not wrap when widened to the caller-owned trace array. */
+  if (spec->num_groups == 0u || spec->num_groups > 100000u) {
+    return 0;
+  }
+  const uint64_t need = 2ull + static_cast<uint64_t>(spec->num_groups) * 8ull;
   if (spec->draft_k != 4u || spec->top_k != 4u || spec->accept_prefix != 1u) {
     return 0;
   }
-  if (spec->num_groups == 0u || spec->num_experts < need ||
+  if (static_cast<uint64_t>(spec->num_experts) < need ||
       spec->num_experts > FS_MOE_MAX_EXPERTS) {
     return 0;
   }
@@ -378,17 +383,21 @@ fs_status_t fs_route_union_admit(const fs_route_union_config_t* cfg,
           goto done;
         }
 
+        const int missing = layer_is_resident(layer, eid) ? 0 : 1;
         if (found < 0) {
-          fs_ru_span* span   = &spans[nspans++];
-          span->layer_index  = layer_i;
-          span->layer_id     = layer->layer_id;
-          span->expert_id    = eid;
-          span->file_offset  = off;
-          span->byte_size    = size;
-          span->token_mask   = 0u;
-          span->first_token  = token;
-          span->missing      = layer_is_resident(layer, eid) ? 0 : 1;
-        } else if (spans[found].file_offset != off || spans[found].byte_size != size) {
+          fs_ru_span* span  = &spans[nspans++];
+          span->layer_index = layer_i;
+          span->layer_id    = layer->layer_id;
+          span->expert_id   = eid;
+          span->file_offset = off;
+          span->byte_size   = size;
+          span->token_mask  = 0u;
+          span->first_token = token;
+          span->missing     = missing;
+        } else if (spans[found].file_offset != off || spans[found].byte_size != size ||
+                   spans[found].missing != missing) {
+          /* Duplicate (layer_id, expert_id) with disagreeing extent or
+           * residency is a contradictory layer entry: fail closed. */
           st = FS_ERR_INVALID_ARG;
           goto done;
         }
@@ -610,7 +619,10 @@ fs_status_t fs_route_union_generate_public_trace(const fs_route_union_fixture_sp
   const uint32_t num_tokens = spec->num_groups * spec->draft_k;
   const uint32_t top_k      = spec->top_k;
   const size_t   total      = static_cast<size_t>(num_tokens) * top_k;
-  uint32_t*      ids        = static_cast<uint32_t*>(std::malloc(total * sizeof(uint32_t)));
+  if (total > SIZE_MAX / sizeof(uint32_t)) {
+    return FS_ERR_OVERFLOW;
+  }
+  uint32_t* ids = static_cast<uint32_t*>(std::malloc(total * sizeof(uint32_t)));
   if (!ids) {
     return FS_ERR_NO_MEMORY;
   }
@@ -888,10 +900,14 @@ fs_status_t fs_route_union_compare_replay(const fs_fspack_file_t*              p
     return st;
   }
 
-  out_result->io_byte_budget_used =
-      spec->derive_cold_verified_budget ? out_result->fixed_batch.expert_stride_bytes *
-                                              unique_ids(trace->expert_ids, spec->top_k)
-                                        : spec->io_byte_budget;
+  out_result->io_byte_budget_used = spec->io_byte_budget;
+  if (spec->derive_cold_verified_budget) {
+    if (!mul_u64(out_result->fixed_batch.expert_stride_bytes,
+                 unique_ids(trace->expert_ids, spec->top_k),
+                 &out_result->io_byte_budget_used)) {
+      return FS_ERR_OVERFLOW;
+    }
+  }
   out_result->waste_gate_percent = FS_ROUTE_UNION_WASTE_GATE_PERCENT;
 
   const uint64_t fixed_miss = out_result->fixed_batch.useful_miss_bytes;
