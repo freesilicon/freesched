@@ -492,6 +492,260 @@ bool test_concurrent_stress() {
   return true;
 }
 
+/* 8. Generation/token monotonicity + stale-handle rejection across many
+ * recycles (wraparound-shaped stress: generations must strictly advance,
+ * never hit 0, and early handles must never validate against a later cycle). */
+bool test_generation_monotonicity() {
+  Fixture fx;
+  CHECK(fx.open_pack());
+  CHECK(fx.make_streamer(1u, 1u));
+
+  fs_slot_reservation_t first;
+  {
+    fs_io_token_t tok;
+    CHECK(fs_moe_streamer_reserve_expert(fx.s, 0u, 0, &first, &tok) == FS_OK);
+    fake_read(tok);
+    CHECK(fs_moe_streamer_complete_io(fx.s, &tok, FS_OK) == FS_OK);
+  }
+  const uint64_t first_gen = first.generation;
+  CHECK(first_gen != 0u);
+
+  uint64_t prev_gen = first_gen;
+  uint64_t prev_tok = 0u;
+  for (uint32_t i = 0; i < 2000u; ++i) {
+    const uint32_t eid = (i % kNumExperts);
+    /* Evict the expert about to be reserved so every round forces a fresh
+     * miss + generation bump (a hit would keep the first handle live). */
+    (void)fs_moe_streamer_evict_expert(fx.s, eid);
+    fs_slot_reservation_t res;
+    fs_io_token_t         tok;
+    if (fs_moe_streamer_reserve_expert(fx.s, eid, 0, &res, &tok) != FS_OK) {
+      continue; /* Evicted expert may still be draining; not a failure */
+    }
+    CHECK(res.generation != 0u);
+    if (res.needs_io) {
+      /* Misses always bump the slot generation and mint a fresh token. */
+      CHECK(res.generation > prev_gen);
+      prev_gen = res.generation;
+      CHECK(tok.token_id != 0u);
+      CHECK(tok.token_id > prev_tok || prev_tok == 0u);
+      prev_tok = tok.token_id;
+      fake_read(tok);
+      CHECK(fs_moe_streamer_complete_io(fx.s, &tok, FS_OK) == FS_OK);
+    } else {
+      /* Hits name the current generation without bumping it. */
+      CHECK(res.generation == prev_gen);
+    }
+    /* Stale first-generation lease must never attach. */
+    fs_slot_lease_t stale;
+    CHECK(fs_moe_streamer_acquire_accel_lease(fx.s, &first, &stale) == FS_ERR_OWNERSHIP);
+  }
+  fx.close_all();
+  std::printf("[PASS] test_generation_monotonicity\n");
+  return true;
+}
+
+/* 9. Invalid slot IDs / garbage handles fail closed without crashing. */
+bool test_invalid_handles() {
+  Fixture fx;
+  CHECK(fx.open_pack());
+  CHECK(fx.make_streamer(2u, 2u));
+
+  fs_slot_reservation_t res;
+  fs_io_token_t         tok;
+  CHECK(fs_moe_streamer_reserve_expert(fx.s, 2u, 0, &res, &tok) == FS_OK);
+  fake_read(tok);
+  CHECK(fs_moe_streamer_complete_io(fx.s, &tok, FS_OK) == FS_OK);
+
+  /* Out-of-range slot indices on every handle-taking API. */
+  fs_slot_reservation_t bad_res = res;
+  bad_res.slot_idx = 0xFFFFFFFFu;
+  fs_slot_lease_t bad_lease;
+  CHECK(fs_moe_streamer_acquire_accel_lease(fx.s, &bad_res, &bad_lease) == FS_ERR_OWNERSHIP);
+  fs_slot_reservation_t bad_cancel = res;
+  bad_cancel.slot_idx = 0xFFFFFFFFu;
+  CHECK(fs_moe_streamer_cancel_reservation(fx.s, &bad_cancel) == FS_ERR_OWNERSHIP);
+
+  fs_io_token_t bad_tok;
+  std::memset(&bad_tok, 0, sizeof(bad_tok));
+  bad_tok.slot_idx = 0xFFFFFFFFu;
+  bad_tok.token_id = 999999u;
+  bad_tok.generation = 1u;
+  CHECK(fs_moe_streamer_complete_io(fx.s, &bad_tok, FS_OK) == FS_ERR_OWNERSHIP);
+  fs_io_token_t bad_retire = bad_tok;
+  CHECK(fs_moe_streamer_retire_io(fx.s, &bad_retire) == FS_ERR_OWNERSHIP);
+  CHECK(fs_moe_streamer_read_reserved(fx.s, &bad_tok) == FS_ERR_INVALID_ARG);
+
+  fs_slot_lease_t bad_rel;
+  std::memset(&bad_rel, 0, sizeof(bad_rel));
+  bad_rel.slot_idx = 0xFFFFFFFEu;
+  bad_rel.generation = 1u;
+  bad_rel.token_id = 1u;
+  CHECK(fs_moe_streamer_release_lease(fx.s, &bad_rel, nullptr) == FS_ERR_OWNERSHIP);
+
+  /* Zero-generation / zero-token handles. */
+  fs_slot_reservation_t zero_res;
+  std::memset(&zero_res, 0, sizeof(zero_res));
+  CHECK(fs_moe_streamer_cancel_reservation(fx.s, &zero_res) == FS_ERR_OWNERSHIP);
+  CHECK(fs_moe_streamer_acquire_accel_lease(fx.s, &zero_res, &bad_lease) == FS_ERR_OWNERSHIP);
+  fs_io_token_t zero_tok;
+  std::memset(&zero_tok, 0, sizeof(zero_tok));
+  CHECK(fs_moe_streamer_complete_io(fx.s, &zero_tok, FS_OK) == FS_ERR_OWNERSHIP);
+  CHECK(fs_moe_streamer_retire_io(fx.s, &zero_tok) == FS_ERR_OWNERSHIP);
+
+  /* Out-of-range expert IDs. */
+  fs_slot_reservation_t r2;
+  fs_io_token_t         t2;
+  CHECK(fs_moe_streamer_reserve_expert(fx.s, kNumExperts, 0, &r2, &t2) == FS_ERR_INVALID_ARG);
+  CHECK(fs_moe_streamer_reserve_expert(fx.s, 0xFFFFFFFFu, 0, &r2, &t2) == FS_ERR_INVALID_ARG);
+  CHECK(fs_moe_streamer_evict_expert(fx.s, kNumExperts) == FS_ERR_INVALID_ARG);
+  CHECK(fs_moe_streamer_evict_expert(fx.s, 0xFFFFFFFFu) == FS_ERR_INVALID_ARG);
+  CHECK(fs_moe_streamer_is_resident(fx.s, kNumExperts) == 0);
+
+  /* Mutated expert_id on a live token must not publish wrong bytes. */
+  fs_slot_reservation_t res3;
+  fs_io_token_t         tok3;
+  CHECK(fs_moe_streamer_reserve_expert(fx.s, 4u, 0, &res3, &tok3) == FS_OK);
+  const fs_io_token_t good = tok3;
+  fake_read(tok3);
+  tok3.expert_id = 6u; /* Forge: token_id still live, expert mismatched */
+  CHECK(fs_moe_streamer_complete_io(fx.s, &tok3, FS_OK) == FS_ERR_OWNERSHIP);
+  CHECK(fs_moe_streamer_is_resident(fx.s, 4u) == 0);
+  CHECK(fs_moe_streamer_is_resident(fx.s, 6u) == 0);
+  /* Forged expert on read is likewise rejected (token already retired). */
+  fs_io_token_t forged = good;
+  forged.expert_id = 6u;
+  CHECK(fs_moe_streamer_read_reserved(fx.s, &forged) == FS_ERR_OWNERSHIP);
+
+  fx.close_all();
+  std::printf("[PASS] test_invalid_handles\n");
+  return true;
+}
+
+/* 10. Max-capacity saturation: every slot leased/loading blocks new misses. */
+bool test_capacity_saturation() {
+  Fixture fx;
+  CHECK(fx.open_pack());
+  CHECK(fx.make_streamer(2u, 2u));
+
+  /* Fill both committed slots with live consumer leases. */
+  fs_slot_reservation_t r1, r2;
+  fs_io_token_t         t1, t2;
+  CHECK(fs_moe_streamer_reserve_expert(fx.s, 0u, 0, &r1, &t1) == FS_OK);
+  fake_read(t1);
+  CHECK(fs_moe_streamer_complete_io(fx.s, &t1, FS_OK) == FS_OK);
+  CHECK(fs_moe_streamer_reserve_expert(fx.s, 1u, 0, &r2, &t2) == FS_OK);
+  fake_read(t2);
+  CHECK(fs_moe_streamer_complete_io(fx.s, &t2, FS_OK) == FS_OK);
+  fs_slot_lease_t l1, l2;
+  CHECK(fs_moe_streamer_acquire_accel_lease(fx.s, &r1, &l1) == FS_OK);
+  CHECK(fs_moe_streamer_acquire_accel_lease(fx.s, &r2, &l2) == FS_OK);
+
+  /* A third distinct expert cannot reserve: no recyclable victim. */
+  fs_slot_reservation_t r3;
+  fs_io_token_t         t3;
+  CHECK(fs_moe_streamer_reserve_expert(fx.s, 2u, 0, &r3, &t3) == FS_ERR_BUSY);
+  /* But hits on the leased experts still reserve (needs_io = 0). */
+  fs_slot_reservation_t hit;
+  fs_io_token_t         no_io;
+  CHECK(fs_moe_streamer_reserve_expert(fx.s, 0u, 0, &hit, &no_io) == FS_OK);
+  CHECK(hit.needs_io == 0 && no_io.token_id == 0u);
+
+  /* Release one lease + evict: saturation lifts. */
+  CHECK(fs_moe_streamer_release_lease(fx.s, &l1, nullptr) == FS_OK);
+  CHECK(fs_moe_streamer_evict_expert(fx.s, 0u) == FS_OK);
+  CHECK(fs_moe_streamer_reserve_expert(fx.s, 2u, 0, &r3, &t3) == FS_OK);
+  fake_read(t3);
+  CHECK(fs_moe_streamer_complete_io(fx.s, &t3, FS_OK) == FS_OK);
+  fs_slot_lease_t l3;
+  CHECK(fs_moe_streamer_acquire_accel_lease(fx.s, &r3, &l3) == FS_OK);
+  CHECK(bytes_match(l3.data_ptr, l3.byte_size, 2u, SIZE_MAX));
+  CHECK(fs_moe_streamer_release_lease(fx.s, &l2, nullptr) == FS_OK);
+  CHECK(fs_moe_streamer_release_lease(fx.s, &l3, nullptr) == FS_OK);
+
+  fs_moe_stream_stats_t st;
+  CHECK(fs_moe_streamer_get_stats(fx.s, &st) == FS_OK);
+  CHECK(st.active_leases == 0u);
+  CHECK(st.pending_retire_slots == 0u);
+
+  fx.close_all();
+  std::printf("[PASS] test_capacity_saturation\n");
+  return true;
+}
+
+/* 11. Concurrent read+complete/retire on ONE live token: exactly one wins,
+ * the other fails closed (BUSY while the read is in flight, OWNERSHIP after
+ * retirement). No staging memcpy may race a read; no token retires twice. */
+bool test_concurrent_read_complete_race() {
+  Fixture fx;
+  CHECK(fx.open_pack());
+  CHECK(fx.make_streamer(2u, 2u));
+
+  for (uint32_t round = 0u; round < 40u; ++round) {
+    fs_slot_reservation_t res;
+    fs_io_token_t         tok;
+    const uint32_t        eid = round % kNumExperts;
+    CHECK(fs_moe_streamer_reserve_expert(fx.s, eid, 0, &res, &tok) == FS_OK);
+    if (!res.needs_io) {
+      (void)fs_moe_streamer_evict_expert(fx.s, eid);
+      (void)fs_moe_streamer_cancel_reservation(fx.s, &res);
+      continue;
+    }
+    std::atomic<int>    read_rc{FS_ERR_BUSY};
+    std::atomic<int>    complete_rc{-999};
+    std::atomic<int>    retired{0};
+    const fs_io_token_t racer_tok = tok;
+    std::thread reader([&]() {
+      const fs_status_t rc = fs_moe_streamer_read_reserved(fx.s, &tok);
+      read_rc.store(static_cast<int>(rc));
+      /* The reader finishes its read; completion may proceed afterwards. */
+      const fs_status_t crc = fs_moe_streamer_complete_io(fx.s, &tok, rc);
+      complete_rc.store(static_cast<int>(crc));
+      if (crc == FS_OK) retired.fetch_add(1);
+    });
+    /* Racer: attempt early retire without waiting for the read. Whichever
+     * side wins, the token retires exactly once: racer OK XOR read+complete
+     * OK. Scheduling decides which; this test only asserts the invariant. */
+    fs_io_token_t racer = racer_tok;
+    const fs_status_t early = fs_moe_streamer_retire_io(fx.s, &racer);
+    reader.join();
+    const int rrc = read_rc.load();
+    const int crc = complete_rc.load();
+    CHECK(early == FS_OK || early == FS_ERR_BUSY || early == FS_ERR_OWNERSHIP);
+    if (early == FS_OK) {
+      /* Racer retired first: the reader's complete can no longer retire.
+       * The read itself is either rejected (retire before read) or succeeded
+       * (retire between read and complete) -- both are safe orderings. */
+      CHECK(rrc == FS_OK || rrc == FS_ERR_OWNERSHIP);
+      CHECK(crc == FS_ERR_OWNERSHIP);
+      CHECK(retired.load() == 0);
+      retired.fetch_add(1);
+    } else {
+      /* Read won (or is in flight): the read ran and its complete retired. */
+      CHECK(rrc == FS_OK);
+      CHECK(crc == FS_OK);
+      CHECK(retired.load() == 1);
+    }
+    /* Token retired exactly once overall. */
+    CHECK(retired.load() == 1);
+    fs_slot_lease_t l;
+    if (fs_moe_streamer_acquire_accel_lease(fx.s, &res, &l) == FS_OK) {
+      CHECK(bytes_match(l.data_ptr, l.byte_size, eid, kPayloadBytes));
+      CHECK(fs_moe_streamer_release_lease(fx.s, &l, nullptr) == FS_OK);
+    }
+    (void)fs_moe_streamer_evict_expert(fx.s, eid);
+  }
+
+  fs_moe_stream_stats_t st;
+  CHECK(fs_moe_streamer_get_stats(fx.s, &st) == FS_OK);
+  CHECK(st.active_leases == 0u);
+  CHECK(st.pending_retire_slots == 0u);
+
+  fx.close_all();
+  std::printf("[PASS] test_concurrent_read_complete_race\n");
+  return true;
+}
+
 } /* namespace */
 
 int main() {
@@ -502,6 +756,10 @@ int main() {
   if (!test_read_reserved_real_io()) return 1;
   if (!test_permutation_matrix()) return 1;
   if (!test_concurrent_stress()) return 1;
-  std::printf("All 7 generation-safe slot retirement test suites PASSED.\n");
+  if (!test_generation_monotonicity()) return 1;
+  if (!test_invalid_handles()) return 1;
+  if (!test_capacity_saturation()) return 1;
+  if (!test_concurrent_read_complete_race()) return 1;
+  std::printf("All 11 generation-safe slot retirement test suites PASSED.\n");
   return 0;
 }
