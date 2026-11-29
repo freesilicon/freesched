@@ -33,7 +33,8 @@ target_compile_features(freesched PRIVATE cxx_std_17 c_std_11)
 set_source_files_properties(src/freehexagon_session.c src/freehexagon_vlut.c
   PROPERTIES COMPILE_OPTIONS "-pedantic")
 target_compile_options(freesched PRIVATE
-  -Wall -Wextra -Werror -fno-exceptions -fno-rtti
+  -Wall -Wextra -Werror
+  $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions;-fno-rtti>
 )
 
 target_include_directories(freesched
