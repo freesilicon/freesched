@@ -245,6 +245,26 @@ typedef struct fh_vlut_gemv_job {
  * by the caller (sets ops->exec); returns FS_ERR_INVALID_ARG on NULL. */
 fs_status_t fh_vlut_mock_backend(fh_backend_ops_t *ops);
 
+/* --- Dual-HTP sharded session dispatch --- */
+typedef struct fh_vlut_sharded_result {
+  uint32_t active_htp_mask;
+  uint32_t rows_per_htp[FH_HTP_COUNT];
+  int degraded_single_htp;
+  int used_dual_htp;
+  fh_htp_id_t primary_htp;
+} fh_vlut_sharded_result_t;
+
+/* Run one GEMV through a session, sharding rows across online HTPs.
+ * With both HTPs online and rows >= 2 the rows split per
+ * fh_shard_rows (shard 0 to CDSP0, shard 1 to CDSP1); with a single
+ * HTP online (or a single row) all rows go to that HTP and a
+ * single-HTP degradation is recorded. With no HTP online this
+ * returns FS_ERR_DEVICE. The descriptor is fully validated before
+ * any output byte is written; out_res may be NULL. */
+fs_status_t fh_vlut_session_submit_sharded(fh_session_t *s,
+                                           const fh_vlut_gemv_desc_t *desc, float *out,
+                                           fh_vlut_sharded_result_t *out_res);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

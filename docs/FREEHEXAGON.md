@@ -1,17 +1,23 @@
-# FreeHexagon: clean-room C11 scaffold + HVX 4-bit `vlut` simulator
+# FreeHexagon: clean-room C11 scaffold + HVX 4-bit `vlut` simulator + FastRPC live transport
 
 Public, Apache-2.0, clean-room userspace kit for the IQ-9075 profile's
 dual Hexagon HTP engines (`CDSP0`/`CDSP1`): a C11 session scaffold with
-a host-mock backend, plus a bit-exact host simulator and golden-vector
-verifier for 4-bit codebook vector lookup on 128-byte HVX vectors.
+a host-mock backend, a bit-exact host simulator and golden-vector
+verifier for 4-bit codebook vector lookup on 128-byte HVX vectors, and
+a clean-room Linux FastRPC userspace transport plus a standalone
+live-silicon test tool.
 
-This kit contains **no vendor shared libraries, no DSP module loader,
-no FastRPC wire encoding, and no device access**: the session layer
-models an unsigned protection domain (`UNSIGNED_PD`), capability
-probing, a bounded dual-HTP dispatch queue, and DMA-BUF fd
-registration bookkeeping; the `vlut` layer is a host model whose
-contract is specified below. Hardware binding is left to a backend
-vtable (`fh_backend_ops_t`).
+This kit contains **no vendor shared libraries and no DSP module**:
+the session layer models protection domains (`UNSIGNED_PD` /
+`SIGNED_PD`), capability probing, a bounded dual-HTP dispatch queue,
+and DMA-BUF fd registration; the FastRPC layer implements only the
+public mainline Linux UAPI client side (device open, capability
+probe, PD attach, DMA-BUF mapping, generic invoke) behind the
+session backend vtable (`fh_backend_ops_t`); the `vlut` layer is a
+host model whose contract is specified below. Because no DSP-side
+module ships here, VLUT jobs on the live transport run on the
+verified host engine only when the caller explicitly opts in, and
+are always reported as host fallbacks - see the boundary section.
 
 ## Files
 
@@ -21,7 +27,11 @@ vtable (`fh_backend_ops_t`).
 | `src/freehexagon_session.c` | Host-mock dual-HTP session |
 | `include/freehexagon_vlut.h` | Passport mirror + lookup/GEMV ABI |
 | `src/freehexagon_vlut.c` | HVX simulator, scalar oracle, golden suite |
+| `include/freehexagon_fastrpc.h` | FastRPC UAPI structs/ioctls + backend ABI |
+| `src/freehexagon_fastrpc.c` | Probe/PD attach, DMA-BUF map, invoke |
+| `tools/freehexagon_vlut_live.c` | Standalone live/mock silicon test tool |
 | `tests/test_freehexagon.c` | Host tests + 50,000-case property fuzz |
+| `tests/test_freehexagon_fastrpc.c` | Hermetic mock-ioctl FastRPC suite |
 
 ## Profile constants (IQ-9075)
 
@@ -36,9 +46,16 @@ self-contained so this kit builds against trees without that profile.
 
 - `fh_probe(mock, &info)` reports per-HTP caps
   (`HVX_128B | VLUT4 | UNSIGNED_PD | DMABUF_FD | INLINE_ECC | MOCK`).
-- `fh_session_create/destroy`: the mock backend is the only backend in
-  this scaffold; `fh_session_set_backend` installs an executor vtable
-  (`fh_vlut_mock_backend` provides NOP + `VLUT_GEMV` execution).
+- `fh_session_create/destroy`: `fh_session_set_backend` installs an
+  executor vtable (`fh_vlut_mock_backend` provides host NOP +
+  `VLUT_GEMV` execution; the FastRPC backend below provides the live
+  transport). The vtable's optional `map_buf`/`unmap_buf` hooks map
+  registered DMA-BUF fds into the DSP before commit and unmap them
+  on unregister/destroy.
+- `fh_session_degradation/update_runtime/record_dispatch`: runtime
+  degradation telemetry (single-HTP, signed-PD, host-fallback, and
+  legacy-ioctl flags with dispatch/map counters) synced by live
+  backends and readable by callers.
 - `fh_session_register_buf/unregister_buf/find_buf`: DMA-BUF fd
   bookkeeping. Fails closed on size 0, `fd < -1`, non-power-of-two
   alignment, misaligned host pointer, duplicate `(fd, ptr, size)`, or
@@ -141,10 +158,84 @@ safety contract (per-session recursive mutex; `destroy` must not race);
 all dimensions use checked 64-bit arithmetic (no 32-bit wrap on
 `UINT32_MAX` row/element counts).
 
+## FastRPC live transport (`freehexagon_fastrpc.h`)
+
+The structs, ioctl numbers (`ALLOC_DMA_BUFF` `1` through `INVOKE2`
+`14`, family `'R'`), capability attribute ids, map flags, and the
+scalars encoding mirror the mainline Linux UAPI in
+`include/uapi/misc/fastrpc.h`; sizes are pinned with static asserts
+(16/24/32/48/64-byte ABIs, 28-byte capability struct). On Linux the
+request codes come from the system `_IOWR`; off Linux the header
+encodes the identical Linux-generic values so mock-ioctl tests are
+bit-identical on every host. All `open`/`close`/`ioctl` traffic goes
+through the injectable `fh_fastrpc_syscalls_t` vtable (`NULL` = the
+real Linux syscalls, `EINTR`-retried; `ENOSYS` off Linux).
+
+- **Probe** (`fh_fastrpc_probe`, also the first phase of
+  `fh_fastrpc_backend_create`): opens `/dev/fastrpc-cdsp0` (falling
+  back to `/dev/fastrpc-cdsp` on `ENOENT`) and `/dev/fastrpc-cdsp1`
+  (configurable), queries domain/unsigned-PD/HVX-128B/VTCM/arch
+  capabilities via `GET_DSP_INFO` (`ENOTTY` recorded, not fatal),
+  then attaches per PD policy. `unsigned-only` requires an unsigned
+  PD (`INIT_CREATE` with the unsigned-module mode) and fails closed;
+  `fallback-signed` (default) retries via `INIT_ATTACH` as a signed
+  PD and records the degradation with the refusing errno in the
+  diagnostic; `signed-only` attaches signed directly. Backend
+  creation succeeds with any single HTP attached
+  (`single_htp_degraded`), and fails closed with `FS_ERR_DEVICE`
+  when none do.
+- **DMA-BUF mapping** (`fh_fastrpc_map_dmabuf` /
+  `fh_fastrpc_unmap_dmabuf`): prefers `MEM_MAP`/`MEM_UNMAP` and
+  falls back to the legacy `MMAP`/`MUNMAP` pair on `ENOTTY`
+  (`used_legacy_mmap` keeps the unmap path matched).
+  `fh_fastrpc_invoke2` similarly falls back to `INVOKE` on `ENOTTY`.
+  Every fallback is counted in `fh_fastrpc_stats_t` and, once a
+  session is attached, flagged as `FH_DEGRADE_LEGACY_IOCTL`.
+- **Session binding** (`fh_fastrpc_backend_attach_session`): installs
+  `exec`/`map_buf`/`unmap_buf` backend hooks and syncs live
+  availability plus degradation state into the session. Registering
+  a DMA-BUF fd (`fh_session_register_buf`, or
+  `fh_session_register_fs_dmabuf` for an `fs_dmabuf_t`, which
+  enforces the 128-byte HVX alignment contract for zero-copy
+  handoff) maps it into the DSP before the registration commits and
+  unmaps it on unregister/destroy; backend destroy unmaps and
+  closes everything left. Destroy sessions before their backend.
+- **Sharded dispatch** (`fh_vlut_session_submit_sharded`): with both
+  HTPs online, rows split across CDSP0/CDSP1; with one HTP online,
+  all rows route there and the single-HTP degradation is recorded
+  in `fh_session_degradation_t` (flags, per-kind dispatch counters,
+  DMA-BUF map/unmap counts, effective PDs, diagnostic string).
+
+## Live-silicon test tool (`freehexagon_vlut_live`)
+
+Standalone C11 binary linking only the three FreeHexagon
+translation units (cross-compiles for aarch64 Linux). It probes the
+FastRPC devices, attaches per `--pd-policy`, round-trips a real
+DMA-BUF allocation (`ALLOC_DMA_BUFF`, or the system dma-heap) through
+`MEM_MAP`/`MEM_UNMAP`, then runs sharded VLUT GEMV plus the golden
+suite against the scalar oracle bit-exactly. `--mock
+<dual|single|signed-pd|enotty>` replays a deterministic kernel
+scenario on any host; `--probe-only` stops after probing; `--json`
+switches the stable `key=value` report to JSON. Exit codes: `0`
+pass, `1` failure, `2` degraded / no device (host engines still
+verified, reported as `exec_mode=host_vlut_verifier_only`).
+
+```sh
+build/freehexagon_vlut_live --mock dual --json   # hermetic, any host
+./freehexagon_vlut_live --rows 1024 --cols 4096  # on target hardware
+```
+
 ## Host-verified vs hardware boundary
 
-Host-verified: everything above on the host toolchain. Not claimed:
-on-device HTP/HVX execution, FastRPC session establishment, or any
-vendor-ABI compatibility - those require an authorized hardware
-backend behind `fh_backend_ops_t`, which this clean-room scaffold
-deliberately does not ship.
+Host-verified: everything above on the host toolchain, including
+the FastRPC transport logic against the deterministic mock kernel
+in `tests/test_freehexagon_fastrpc.c` (dual/single HTP, signed-PD
+fallback, legacy `ENOTTY` paths, `EINTR`, error injection,
+concurrent dispatch). Live-verifiable with `freehexagon_vlut_live`
+on target hardware: device probing, PD attach, DMA-BUF mapping,
+and end-to-end sharded dispatch plumbing. Not claimed: on-DSP
+HTP/HVX kernel execution - no DSP-side module ships in this tree,
+so VLUT math runs on the verified host engine (opt-in
+`allow_vlut_host_fallback`, reported as
+`exec_mode=fastrpc_verified_host_vlut` with host-fallback counters)
+and is never presented as on-DSP work.

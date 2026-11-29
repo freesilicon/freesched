@@ -48,11 +48,13 @@ HDRS := \
 	$(THIS_DIR)/include/fs_route_replay.h \
 	$(THIS_DIR)/include/freehexagon.h \
 	$(THIS_DIR)/include/freehexagon_vlut.h \
+	$(THIS_DIR)/include/freehexagon_fastrpc.h \
 	$(THIS_DIR)/src/fs_internal.h
 
 CSRCS := \
 	$(THIS_DIR)/src/freehexagon_session.c \
-	$(THIS_DIR)/src/freehexagon_vlut.c
+	$(THIS_DIR)/src/freehexagon_vlut.c \
+	$(THIS_DIR)/src/freehexagon_fastrpc.c
 
 OBJS := $(patsubst $(THIS_DIR)/src/%.cpp,$(BUILD_DIR)/obj/%.o,$(SRCS)) \
 	$(patsubst $(THIS_DIR)/src/%.c,$(BUILD_DIR)/obj/%.o,$(CSRCS))
@@ -65,6 +67,9 @@ TEST_MOE   := $(BUILD_DIR)/test_moe_stream
 TEST_RR    := $(BUILD_DIR)/test_route_replay
 TEST_FSB   := $(BUILD_DIR)/test_fsbench
 TEST_FH    := $(BUILD_DIR)/test_freehexagon
+TEST_FHFR  := $(BUILD_DIR)/test_freehexagon_fastrpc
+FH_LIVE    := $(BUILD_DIR)/freehexagon_vlut_live
+FH_OBJS    := $(BUILD_DIR)/obj/freehexagon_session.o $(BUILD_DIR)/obj/freehexagon_vlut.o $(BUILD_DIR)/obj/freehexagon_fastrpc.o
 BENCH_BIN  := $(BUILD_DIR)/bench_heterogeneous
 MOE_BENCH  := $(BUILD_DIR)/freesched_moe_bench
 SMOKE_BIN  := $(BUILD_DIR)/freesched_dmabuf_smoke
@@ -84,7 +89,7 @@ ANDROID_OBJS     := $(patsubst $(THIS_DIR)/src/%.cpp,$(ANDROID_BUILD)/obj/%.o,$(
 
 .PHONY: all lib test twin-test smoke bench verify-headers audit verify android-arm64 clean
 
-all: lib $(TEST_C11) $(TEST_CXX) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(TEST_FH) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(PC_BIN) $(RR_BIN) $(FSB_BIN)
+all: lib $(TEST_C11) $(TEST_CXX) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(TEST_FH) $(TEST_FHFR) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(PC_BIN) $(RR_BIN) $(FSB_BIN)
 
 lib: $(LIB)
 
@@ -109,6 +114,17 @@ $(TEST_FH): $(THIS_DIR)/tests/test_freehexagon.c $(LIB) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(CFLAGS) -c $< -o $(BUILD_DIR)/obj/test_freehexagon.o
 	$(HOST_CXX) $(BUILD_DIR)/obj/test_freehexagon.o $(LIB) -o $@ $(LDFLAGS)
+
+$(TEST_FHFR): $(THIS_DIR)/tests/test_freehexagon_fastrpc.c $(LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(CFLAGS) -c $< -o $(BUILD_DIR)/obj/test_freehexagon_fastrpc.o
+	$(HOST_CXX) $(BUILD_DIR)/obj/test_freehexagon_fastrpc.o $(LIB) -o $@ $(LDFLAGS)
+
+# Standalone live-silicon tool: links only the FreeHexagon C11 objects.
+$(FH_LIVE): $(THIS_DIR)/tools/freehexagon_vlut_live.c $(FH_OBJS) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(CFLAGS) -c $< -o $(BUILD_DIR)/obj/freehexagon_vlut_live.o
+	$(HOST_CC) $(BUILD_DIR)/obj/freehexagon_vlut_live.o $(FH_OBJS) -o $@ -lm -lpthread
 
 $(TEST_CXX): $(THIS_DIR)/tests/test_freesched.cpp $(LIB) $(HDRS)
 	@mkdir -p $(dir $@)
@@ -169,11 +185,18 @@ verify-headers: $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/ggml_freesil
 	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon.h
 	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_vlut.h
 	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_vlut.h
+	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_fastrpc.h
+	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_fastrpc.h
 
-test: $(TEST_C11) $(TEST_CXX) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(TEST_FH) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(PC_BIN) $(RR_BIN) $(FSB_BIN) twin-test
+test: $(TEST_C11) $(TEST_CXX) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(TEST_FH) $(TEST_FHFR) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(PC_BIN) $(RR_BIN) $(FSB_BIN) twin-test
 	FREESCHED_MOCK=1 $(TEST_C11)
 	FREESCHED_MOCK=1 $(TEST_CXX)
 	$(TEST_FH)
+	$(TEST_FHFR)
+	$(FH_LIVE) --mock dual --json
+	$(FH_LIVE) --mock single
+	$(FH_LIVE) --mock signed-pd
+	$(FH_LIVE) --mock enotty
 	FREESCHED_MOCK=1 $(TEST_PC)
 	FREESCHED_MOCK=1 $(TEST_MOE)
 	FREESCHED_MOCK=1 $(TEST_RR)

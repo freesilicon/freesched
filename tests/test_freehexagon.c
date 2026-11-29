@@ -546,6 +546,72 @@ static void test_concurrency(void) {
   printf("[PASS] concurrent Dual-HTP session stress (8x2000 submit_sync) + golden\n");
 }
 
+/* Degradation defaults, the fs_dmabuf alignment bridge (host path),
+ * and sharded submit over the mock backend (new live-ready APIs). */
+static void test_degradation_and_sharded(void) {
+  CHECK(FH_CAP_SIGNED_PD == (1u << 6) && FH_CAP_FASTRPC_LIVE == (1u << 7));
+  fh_session_t *s = NULL;
+  fh_session_config_t cfg = fh_session_config_default();
+  CHECK(fh_session_create(&cfg, &s) == FS_OK);
+  fh_session_degradation_t deg;
+  CHECK(fh_session_degradation(s, &deg) == FS_OK);
+  CHECK(deg.struct_size == sizeof(deg) && deg.active_htp_mask == 3u);
+  CHECK(deg.degrade_flags == FH_DEGRADE_NONE);
+  CHECK(deg.effective_pd[0] == FH_PD_UNSIGNED && deg.effective_pd[1] == FH_PD_UNSIGNED);
+  CHECK(fh_session_degradation(NULL, &deg) == FS_ERR_INVALID_ARG);
+  CHECK(fh_session_record_dispatch(s, 0, 1, 0) == FS_OK);
+  CHECK(fh_session_degradation(s, &deg) == FS_OK && deg.single_htp_dispatches == 1u);
+  CHECK((deg.degrade_flags & FH_DEGRADE_SINGLE_HTP) != 0u);
+
+  /* fs_dmabuf bridge: 128B contract enforced before registration. */
+  _Alignas(128) static uint8_t mem[512];
+  fs_dmabuf_t buf;
+  memset(&buf, 0, sizeof(buf));
+  buf.dmabuf_fd = -1;
+  buf.host_ptr = mem;
+  buf.size = 256u;
+  buf.min_align = 64u;
+  fh_buf_reg_t reg;
+  CHECK(fh_session_register_fs_dmabuf(s, &buf, FH_HTP_ANY, &reg) == FS_ERR_INVALID_ARG);
+  buf.min_align = 0u; /* defaults to 128B HVX alignment */
+  CHECK(fh_session_register_fs_dmabuf(s, &buf, FH_HTP_ANY, &reg) == FS_OK);
+  CHECK(reg.align == (size_t)FH_HVX_VECTOR_BYTES);
+  CHECK(fh_session_unregister_buf(s, reg.reg_id) == FS_OK);
+
+  /* Sharded submit over the mock backend equals the scalar oracle. */
+  fh_backend_ops_t ops;
+  CHECK(fh_vlut_mock_backend(&ops) == FS_OK);
+  CHECK(ops.map_buf == NULL && ops.unmap_buf == NULL); /* appended hooks */
+  CHECK(fh_session_set_backend(s, &ops) == FS_OK);
+  fh_codebook_t cb;
+  memset(&cb, 0, sizeof(cb));
+  cb.kind = FH_CB_FP32;
+  for (int i = 0; i < 16; i++) cb.e.f32[i] = (float)i - 8.0f;
+  uint8_t idx[4 * 32], packed[4 * 16];
+  float act[32], scales[4];
+  for (int i = 0; i < 4 * 32; i++) idx[i] = 9u; /* value 1 */
+  for (int r = 0; r < 4; r++)
+    CHECK(fh_pack4(idx + r * 32, 32, FH_LUT_NIBBLE_LOW_FIRST, packed + r * 16, 16) ==
+          FS_OK);
+  for (int k = 0; k < 32; k++) act[k] = 1.0f;
+  for (int i = 0; i < 4; i++) scales[i] = 1.0f;
+  fh_vlut_gemv_desc_t d;
+  memset(&d, 0, sizeof(d));
+  d.rows = 4; d.cols = 32; d.group_size = 32; d.cb = &cb;
+  d.packed = packed; d.packed_len = sizeof(packed); d.row_stride_bytes = 16;
+  d.scales = scales; d.act_f32 = act;
+  float out[4] = {0, 0, 0, 0};
+  fh_vlut_sharded_result_t shard;
+  CHECK(fh_vlut_session_submit_sharded(s, &d, out, &shard) == FS_OK);
+  for (int r = 0; r < 4; r++) CHECK(out[r] == 32.0f);
+  CHECK(shard.used_dual_htp == 1 && shard.rows_per_htp[0] == 2u &&
+        shard.rows_per_htp[1] == 2u);
+  CHECK(fh_session_degradation(s, &deg) == FS_OK &&
+        deg.dual_htp_sharded_dispatches == 1u);
+  fh_session_destroy(s);
+  printf("[PASS] degradation defaults + sharded submit\n");
+}
+
 int main(void) {
   test_session();
   test_formats();
@@ -555,6 +621,7 @@ int main(void) {
   test_iq4_style();
   test_fuzz();
   test_concurrency();
+  test_degradation_and_sharded();
   if (g_fail) {
     fprintf(stderr, "[FAIL] test_freehexagon: %d failing groups\n", g_fail);
     return 1;

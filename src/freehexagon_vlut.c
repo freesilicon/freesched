@@ -745,3 +745,79 @@ fs_status_t fh_vlut_mock_backend(fh_backend_ops_t *ops) {
   return FS_OK;
 }
 
+/* ---------- dual-HTP sharded session dispatch ---------- */
+static fs_status_t submit_shard(fh_session_t *s, const fh_vlut_gemv_desc_t *desc,
+                                uint32_t begin, uint32_t shard_rows, fh_htp_id_t htp,
+                                float *out) {
+  fh_vlut_gemv_job_t gj;
+  memset(&gj, 0, sizeof(gj));
+  gj.desc = *desc;
+  gj.desc.rows = shard_rows;
+  if (begin != 0u) {
+    /* Extents were checked by gemv_validate, so these 64-bit offsets
+     * address inside the caller's packed/scale buffers. */
+    uint64_t byte_off = (uint64_t)gemv_row_bytes(desc) * (uint64_t)begin;
+    gj.desc.packed = desc->packed + (size_t)byte_off;
+    gj.desc.packed_len = desc->packed_len - (size_t)byte_off;
+    uint64_t grp_off = gemv_groups_u64(desc) * (uint64_t)begin;
+    if (desc->scales) gj.desc.scales = desc->scales + (size_t)grp_off;
+    if (desc->zero_points) gj.desc.zero_points = desc->zero_points + (size_t)grp_off;
+  }
+  gj.out = out;
+  fh_job_t job = {0u, FH_JOB_VLUT_GEMV, htp, &gj, FH_JOB_QUEUED, FS_OK, 0u};
+  return fh_session_submit_sync(s, &job);
+}
+
+fs_status_t fh_vlut_session_submit_sharded(fh_session_t *s,
+                                           const fh_vlut_gemv_desc_t *desc, float *out,
+                                           fh_vlut_sharded_result_t *out_res) {
+  if (!s || !desc || !out) return FS_ERR_INVALID_ARG;
+  /* Fail closed on any malformed descriptor before writing out. */
+  fs_status_t st = gemv_validate(desc, 0);
+  if (st != FS_OK) return st;
+  fh_probe_t pr;
+  st = fh_session_probe_info(s, &pr);
+  if (st != FS_OK) return st;
+  fh_vlut_sharded_result_t res;
+  memset(&res, 0, sizeof(res));
+  res.primary_htp = FH_HTP_CDSP0;
+  uint32_t online = 0u;
+  for (uint32_t i = 0; i < FH_HTP_COUNT; i++) {
+    if (pr.htps[i].available) {
+      res.active_htp_mask |= (1u << i);
+      online++;
+    }
+  }
+  if (res.active_htp_mask == 0u) {
+    if (out_res) *out_res = res;
+    return FS_ERR_DEVICE;
+  }
+  if (online == FH_HTP_COUNT && desc->rows >= 2u) {
+    uint32_t begin[FH_HTP_COUNT], end[FH_HTP_COUNT];
+    fh_shard_rows(desc->rows, begin, end);
+    for (uint32_t h = 0; h < FH_HTP_COUNT; h++) {
+      if (end[h] <= begin[h]) continue;
+      st = submit_shard(s, desc, begin[h], end[h] - begin[h], (fh_htp_id_t)h,
+                        out + begin[h]);
+      if (st != FS_OK) return st;
+      res.rows_per_htp[h] = end[h] - begin[h];
+    }
+    res.used_dual_htp = 1;
+    res.primary_htp = FH_HTP_CDSP0;
+    (void)fh_session_record_dispatch(s, 1, 0, 0);
+  } else {
+    res.primary_htp = (res.active_htp_mask & (1u << FH_HTP_CDSP0)) ? FH_HTP_CDSP0
+                                                                   : FH_HTP_CDSP1;
+    st = submit_shard(s, desc, 0u, desc->rows, res.primary_htp, out);
+    if (st != FS_OK) return st;
+    res.rows_per_htp[res.primary_htp] = desc->rows;
+    /* A single row on a dual-HTP session is not a degradation. */
+    if (online == 1u) {
+      res.degraded_single_htp = 1;
+      (void)fh_session_record_dispatch(s, 0, 1, 0);
+    }
+  }
+  if (out_res) *out_res = res;
+  return FS_OK;
+}
+
