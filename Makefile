@@ -37,13 +37,15 @@ SRCS := \
 	$(THIS_DIR)/src/pc_dmabuf_graph.cpp \
 	$(THIS_DIR)/src/fs_fspack.cpp \
 	$(THIS_DIR)/src/fs_moe_stream.cpp \
-	$(THIS_DIR)/src/fs_kv_slack_ring.cpp
+	$(THIS_DIR)/src/fs_kv_slack_ring.cpp \
+	$(THIS_DIR)/src/fs_route_replay.cpp
 
 HDRS := \
 	$(THIS_DIR)/include/freesched.h \
 	$(THIS_DIR)/include/ggml_freesilicon.h \
 	$(THIS_DIR)/include/pocketcoder_runner.h \
 	$(THIS_DIR)/include/fs_moe_stream.h \
+	$(THIS_DIR)/include/fs_route_replay.h \
 	$(THIS_DIR)/src/fs_internal.h
 
 OBJS := $(patsubst $(THIS_DIR)/src/%.cpp,$(BUILD_DIR)/obj/%.o,$(SRCS))
@@ -53,14 +55,28 @@ TEST_C11   := $(BUILD_DIR)/test_c11_abi
 TEST_CXX   := $(BUILD_DIR)/test_freesched
 TEST_PC    := $(BUILD_DIR)/test_pocketcoder
 TEST_MOE   := $(BUILD_DIR)/test_moe_stream
+TEST_RR    := $(BUILD_DIR)/test_route_replay
+TEST_FSB   := $(BUILD_DIR)/test_fsbench
 BENCH_BIN  := $(BUILD_DIR)/bench_heterogeneous
 MOE_BENCH  := $(BUILD_DIR)/freesched_moe_bench
 SMOKE_BIN  := $(BUILD_DIR)/freesched_dmabuf_smoke
 PC_BIN     := $(BUILD_DIR)/pocketcoder-run
+RR_BIN     := $(BUILD_DIR)/fs_route_replay
+FSB_BIN    := $(BUILD_DIR)/fsbench
 
-.PHONY: all lib test twin-test smoke bench verify-headers audit verify clean
+ANDROID_API      ?= 29
+ANDROID_NDK_ROOT := $(if $(NDK),$(NDK),$(ANDROID_NDK_HOME))
+ANDROID_BUILD    := $(BUILD_DIR)/android-arm64
+ANDROID_SRCS     := \
+	$(THIS_DIR)/src/fs_topology.cpp \
+	$(THIS_DIR)/src/fs_fspack.cpp \
+	$(THIS_DIR)/src/fs_moe_stream.cpp \
+	$(THIS_DIR)/src/fs_route_replay.cpp
+ANDROID_OBJS     := $(patsubst $(THIS_DIR)/src/%.cpp,$(ANDROID_BUILD)/obj/%.o,$(ANDROID_SRCS))
 
-all: lib $(TEST_C11) $(TEST_CXX) $(TEST_PC) $(TEST_MOE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(PC_BIN)
+.PHONY: all lib test twin-test smoke bench verify-headers audit verify android-arm64 clean
+
+all: lib $(TEST_C11) $(TEST_CXX) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(PC_BIN) $(RR_BIN) $(FSB_BIN)
 
 lib: $(LIB)
 
@@ -72,7 +88,7 @@ $(LIB): $(OBJS)
 	@mkdir -p $(dir $@)
 	$(HOST_AR) rcs $@ $(OBJS)
 
-$(TEST_C11): $(THIS_DIR)/tests/test_c11_abi.c $(LIB) $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/ggml_freesilicon.h $(THIS_DIR)/include/pocketcoder_runner.h $(THIS_DIR)/include/fs_moe_stream.h
+$(TEST_C11): $(THIS_DIR)/tests/test_c11_abi.c $(LIB) $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/ggml_freesilicon.h $(THIS_DIR)/include/pocketcoder_runner.h $(THIS_DIR)/include/fs_moe_stream.h $(THIS_DIR)/include/fs_route_replay.h
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(CFLAGS) -c $< -o $(BUILD_DIR)/obj/test_c11_abi.o
 	$(HOST_CXX) $(BUILD_DIR)/obj/test_c11_abi.o $(LIB) -o $@ $(LDFLAGS)
@@ -88,6 +104,14 @@ $(TEST_PC): $(THIS_DIR)/tests/test_pocketcoder.cpp $(LIB) $(HDRS)
 $(TEST_MOE): $(THIS_DIR)/tests/test_moe_stream.cpp $(LIB) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
+
+$(TEST_RR): $(THIS_DIR)/tests/test_route_replay.cpp $(LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
+
+$(TEST_FSB): $(THIS_DIR)/tests/test_fsbench.cpp $(FSB_BIN) $(RR_BIN) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
 $(BENCH_BIN): $(THIS_DIR)/tests/bench_heterogeneous.cpp $(LIB) $(HDRS)
 	@mkdir -p $(dir $@)
@@ -105,7 +129,15 @@ $(PC_BIN): $(THIS_DIR)/tools/pocketcoder_run.cpp $(LIB) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
 
-verify-headers: $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/ggml_freesilicon.h $(THIS_DIR)/include/pocketcoder_runner.h $(THIS_DIR)/include/fs_moe_stream.h
+$(RR_BIN): $(THIS_DIR)/tools/fs_route_replay.cpp $(LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
+
+$(FSB_BIN): $(THIS_DIR)/tools/fsbench.cpp $(LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
+
+verify-headers: $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/ggml_freesilicon.h $(THIS_DIR)/include/pocketcoder_runner.h $(THIS_DIR)/include/fs_moe_stream.h $(THIS_DIR)/include/fs_route_replay.h
 	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freesched.h
 	$(HOST_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freesched.h
 	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/ggml_freesilicon.h
@@ -114,12 +146,16 @@ verify-headers: $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/ggml_freesil
 	$(HOST_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/pocketcoder_runner.h
 	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_moe_stream.h
 	$(HOST_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_moe_stream.h
+	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_route_replay.h
+	$(HOST_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_route_replay.h
 
-test: $(TEST_C11) $(TEST_CXX) $(TEST_PC) $(TEST_MOE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(PC_BIN) twin-test
+test: $(TEST_C11) $(TEST_CXX) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(PC_BIN) $(RR_BIN) $(FSB_BIN) twin-test
 	FREESCHED_MOCK=1 $(TEST_C11)
 	FREESCHED_MOCK=1 $(TEST_CXX)
 	FREESCHED_MOCK=1 $(TEST_PC)
 	FREESCHED_MOCK=1 $(TEST_MOE)
+	FREESCHED_MOCK=1 $(TEST_RR)
+	FSBENCH_BIN=$(FSB_BIN) $(TEST_FSB)
 	$(PC_BIN) --bench-synthetic --iters 20
 	$(SMOKE_BIN) --profile laguna --json
 	$(SMOKE_BIN) --profile malibu --mock --json
@@ -127,8 +163,34 @@ test: $(TEST_C11) $(TEST_CXX) $(TEST_PC) $(TEST_MOE) $(BENCH_BIN) $(MOE_BENCH) $
 smoke: $(SMOKE_BIN)
 	$(SMOKE_BIN) --profile laguna --json
 
-twin-test: $(BENCH_BIN)
-	python3 -m unittest discover -s $(THIS_DIR)/tests -p 'test_*.py' -v
+twin-test: $(BENCH_BIN) $(RR_BIN) $(FSB_BIN)
+	FS_BUILD_DIR=$(BUILD_DIR) python3 -m unittest discover -s $(THIS_DIR)/tests -p 'test_*.py' -v
+
+android-arm64:
+	@if [ -z "$(ANDROID_NDK_ROOT)" ]; then \
+		echo "ERROR: set NDK or ANDROID_NDK_HOME to your Android NDK path" >&2; \
+		exit 1; \
+	fi
+	@TOOLCHAIN="$$(ls -d "$(ANDROID_NDK_ROOT)"/toolchains/llvm/prebuilt/* 2>/dev/null | head -n 1)"; \
+	if [ -z "$$TOOLCHAIN" ] || [ ! -x "$$TOOLCHAIN/bin/aarch64-linux-android$(ANDROID_API)-clang++" ]; then \
+		echo "ERROR: Android NDK clang++ not found under $(ANDROID_NDK_ROOT)" >&2; \
+		exit 1; \
+	fi; \
+	CXX="$$TOOLCHAIN/bin/aarch64-linux-android$(ANDROID_API)-clang++"; \
+	AR="$$TOOLCHAIN/bin/llvm-ar"; \
+	AFLAGS="-std=c++17 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti $(INCS) -fPIE"; \
+	ALDFLAGS="-Wl,-z,max-page-size=16384 -pie -static-libstdc++ -lm -ldl"; \
+	mkdir -p "$(ANDROID_BUILD)/obj"; \
+	for src in $(ANDROID_SRCS); do \
+		base="$$(basename "$$src" .cpp)"; \
+		echo "  NDK CXX $$base.o"; \
+		"$$CXX" $$AFLAGS -c "$$src" -o "$(ANDROID_BUILD)/obj/$$base.o"; \
+	done; \
+	"$$AR" rcs "$(ANDROID_BUILD)/libfreesched_wedge.a" $(ANDROID_OBJS); \
+	echo "  NDK LINK $(ANDROID_BUILD)/fs_route_replay"; \
+	"$$CXX" $$AFLAGS "$(THIS_DIR)/tools/fs_route_replay.cpp" "$(ANDROID_BUILD)/libfreesched_wedge.a" -o "$(ANDROID_BUILD)/fs_route_replay" $$ALDFLAGS; \
+	echo "  NDK LINK $(ANDROID_BUILD)/fsbench"; \
+	"$$CXX" $$AFLAGS "$(THIS_DIR)/tools/fsbench.cpp" "$(ANDROID_BUILD)/libfreesched_wedge.a" -o "$(ANDROID_BUILD)/fsbench" $$ALDFLAGS
 
 bench: $(BENCH_BIN) $(MOE_BENCH)
 	FREESCHED_MOCK=1 $(BENCH_BIN)

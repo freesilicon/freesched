@@ -1,0 +1,220 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://freesilicon.org/schemas/freesched/route_replay_result.schema.json",
+  "title": "freesched Route Replay Meter Result",
+  "description": "Deterministic MoE route-trace replay measurement emitted by fs_route_replay using fd-native .fspack access and bounded 64-bit pread/preadv without io_uring.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_id",
+    "schema_version",
+    "run_id",
+    "timestamp_utc",
+    "lane",
+    "storage_class",
+    "cache_state",
+    "io_op",
+    "fadvise_requested",
+    "fadvise_applied",
+    "io_uring_probed",
+    "fspack_sha256",
+    "trace_sha256",
+    "fspack_base_offset",
+    "fspack_byte_length",
+    "expert_stride_bytes",
+    "num_experts",
+    "top_k",
+    "slot_count",
+    "io_threads",
+    "tokens_replayed",
+    "total_expert_requests",
+    "cache_hits",
+    "cache_misses",
+    "hit_rate_pct",
+    "useful_miss_bytes",
+    "useful_miss_bytes_per_token",
+    "io_ops",
+    "drain_violations",
+    "payload_checksum_hex",
+    "elapsed_ms",
+    "throughput_gb_s",
+    "miss_stall_us",
+    "token_stall_us"
+  ],
+  "properties": {
+    "schema_id": {
+      "const": "freesched.route_replay_result.v1"
+    },
+    "schema_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 63
+    },
+    "timestamp_utc": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "lane": {
+      "type": "string",
+      "enum": ["adb_shell", "termux_app", "host_cli"]
+    },
+    "storage_class": {
+      "type": "string",
+      "enum": ["app_private", "saf_fd", "host_path"]
+    },
+    "cache_state": {
+      "type": "string",
+      "enum": [
+        "first_pass_unknown_residency",
+        "warm_repeat",
+        "fadvise_dontneed"
+      ]
+    },
+    "io_op": {
+      "type": "string",
+      "enum": ["pread", "preadv"]
+    },
+    "fadvise_requested": {
+      "type": "boolean"
+    },
+    "fadvise_applied": {
+      "type": "boolean"
+    },
+    "io_uring_probed": {
+      "type": "boolean",
+      "const": false
+    },
+    "fspack_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "trace_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "fspack_base_offset": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "fspack_byte_length": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "expert_stride_bytes": {
+      "type": "integer",
+      "minimum": 4096
+    },
+    "num_experts": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 256
+    },
+    "top_k": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 16
+    },
+    "slot_count": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "io_threads": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 16
+    },
+    "tokens_replayed": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "total_expert_requests": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "cache_hits": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "cache_misses": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "hit_rate_pct": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100
+    },
+    "useful_miss_bytes": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "useful_miss_bytes_per_token": {
+      "type": "number",
+      "minimum": 0
+    },
+    "io_ops": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "drain_violations": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 0
+    },
+    "payload_checksum_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$"
+    },
+    "elapsed_ms": {
+      "type": "number",
+      "minimum": 0
+    },
+    "throughput_gb_s": {
+      "type": "number",
+      "minimum": 0
+    },
+    "miss_stall_us": {
+      "$ref": "#/$defs/stall_percentiles"
+    },
+    "token_stall_us": {
+      "$ref": "#/$defs/stall_percentiles"
+    }
+  },
+  "$defs": {
+    "stall_percentiles": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["samples", "p50", "p95", "p99", "max", "mean"],
+      "properties": {
+        "samples": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "p50": {
+          "type": "number",
+          "minimum": 0
+        },
+        "p95": {
+          "type": "number",
+          "minimum": 0
+        },
+        "p99": {
+          "type": "number",
+          "minimum": 0
+        },
+        "max": {
+          "type": "number",
+          "minimum": 0
+        },
+        "mean": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

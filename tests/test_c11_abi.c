@@ -6,6 +6,7 @@
  */
 #include "freesched.h"
 #include "fs_moe_stream.h"
+#include "fs_route_replay.h"
 #include "ggml_freesilicon.h"
 #include "pocketcoder_runner.h"
 
@@ -172,6 +173,23 @@ int main(void) {
   CHECK(fs_compute_meth01_parity(ref_l, ref_l, 4u, 1u, &m01) == FS_OK);
   CHECK(m01.top1_exact_match == 1);
   CHECK(m01.delta_nll == 0.0);
+
+  /* Verify fs_route_replay C11 ABI defaults, enums & built-in SHA-256 */
+  fs_route_replay_config_t rr_cfg = fs_route_replay_config_default();
+  CHECK(rr_cfg.slot_count == FS_MOE_DEFAULT_SLOTS);
+  CHECK(rr_cfg.io_op == FS_REPLAY_IO_PREAD);
+  CHECK(strcmp(fs_exec_lane_name(FS_LANE_ADB_SHELL), "adb_shell") == 0);
+  CHECK(strcmp(fs_exec_lane_name(FS_LANE_TERMUX_APP), "termux_app") == 0);
+  CHECK(strcmp(fs_cache_state_name(FS_CACHE_FADVISE_DONTNEED), "fadvise_dontneed") == 0);
+  CHECK(strcmp(fs_storage_class_name(FS_STORAGE_SAF_FD), "saf_fd") == 0);
+  fs_sha256_ctx_t sha;
+  fs_sha256_init(&sha);
+  fs_sha256_update(&sha, "abc", 3u);
+  uint8_t dig[FS_SHA256_DIGEST_SIZE];
+  char    hex[FS_SHA256_HEX_SIZE];
+  fs_sha256_final(&sha, dig);
+  fs_sha256_hex(dig, hex);
+  CHECK(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
 
   printf("[PASS] test_c11_abi: pure C11 header + runtime ABI verified.\n");
   return 0;

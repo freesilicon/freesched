@@ -20,9 +20,14 @@
 
 struct fs_fspack_file {
   int                         fd;
+  int                         owns_fd;
+  uint64_t                    base_offset;
+  uint64_t                    byte_length;
   fs_fspack_header_t          hdr;
   fs_fspack_subtensor_desc_t  subtensors[FS_FSPACK_MAX_SUBTENSORS];
 };
+
+static_assert(sizeof(off_t) >= 8, "fs_fspack requires 64-bit off_t for pread");
 
 namespace {
 
@@ -302,6 +307,85 @@ fs_status_t fs_fspack_pack_layer(const char*                  out_path,
   return FS_OK;
 }
 
+fs_status_t fs_fspack_open_fd(int                fd,
+                              uint64_t           base_offset,
+                              uint64_t           byte_length,
+                              int                take_ownership,
+                              fs_fspack_file_t** out_file) {
+  if (fd < 0 || !out_file) {
+    return FS_ERR_INVALID_ARG;
+  }
+  *out_file = nullptr;
+
+  if (byte_length < sizeof(fs_fspack_header_t)) {
+    return FS_ERR_INVALID_ARG;
+  }
+  const uint64_t max_off = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+  uint64_t       end_off = 0u;
+  if (base_offset > max_off || !add_u64_checked(base_offset, byte_length, &end_off) ||
+      end_off > max_off) {
+    return FS_ERR_OVERFLOW;
+  }
+
+  struct stat st_buf;
+  if (fstat(fd, &st_buf) != 0) {
+    return FS_ERR_IO;
+  }
+  if (S_ISDIR(st_buf.st_mode) || S_ISFIFO(st_buf.st_mode) || S_ISSOCK(st_buf.st_mode)) {
+    return FS_ERR_INVALID_ARG;
+  }
+  /* Verify descriptor is seekable (pread-compatible, e.g., regular file or SAF fd). */
+  if (lseek(fd, 0, SEEK_CUR) < 0 && errno == ESPIPE) {
+    return FS_ERR_INVALID_ARG;
+  }
+  if (S_ISREG(st_buf.st_mode)) {
+    if (st_buf.st_size < 0 || end_off > static_cast<uint64_t>(st_buf.st_size)) {
+      return FS_ERR_INVALID_ARG;
+    }
+  }
+
+  auto* f = new fs_fspack_file();
+  std::memset(f, 0, sizeof(*f));
+  f->fd          = fd;
+  f->owns_fd     = take_ownership ? 1 : 0;
+  f->base_offset = base_offset;
+  f->byte_length = byte_length;
+
+  fs_status_t rc = pread_full(fd, &f->hdr, sizeof(f->hdr), base_offset);
+  if (rc != FS_OK) {
+    delete f;
+    return rc;
+  }
+  if (f->hdr.num_subtensors == 0u || f->hdr.num_subtensors > FS_FSPACK_MAX_SUBTENSORS) {
+    delete f;
+    return FS_ERR_INVALID_ARG;
+  }
+  const size_t sub_bytes = static_cast<size_t>(f->hdr.num_subtensors) * sizeof(fs_fspack_subtensor_desc_t);
+  if (sizeof(fs_fspack_header_t) + sub_bytes > byte_length) {
+    delete f;
+    return FS_ERR_INVALID_ARG;
+  }
+  uint64_t sub_off = 0u;
+  if (!add_u64_checked(base_offset, sizeof(fs_fspack_header_t), &sub_off)) {
+    delete f;
+    return FS_ERR_OVERFLOW;
+  }
+  rc = pread_full(fd, f->subtensors, sub_bytes, sub_off);
+  if (rc != FS_OK) {
+    delete f;
+    return rc;
+  }
+
+  rc = validate_layout(f->hdr, f->subtensors, byte_length);
+  if (rc != FS_OK) {
+    delete f;
+    return rc;
+  }
+
+  *out_file = f;
+  return FS_OK;
+}
+
 fs_status_t fs_fspack_open(const char* path, fs_fspack_file_t** out_file) {
   if (!path || !out_file) {
     return FS_ERR_INVALID_ARG;
@@ -314,56 +398,24 @@ fs_status_t fs_fspack_open(const char* path, fs_fspack_file_t** out_file) {
   }
 
   struct stat st_buf;
-  if (fstat(fd, &st_buf) != 0 || !S_ISREG(st_buf.st_mode) || st_buf.st_size < static_cast<off_t>(sizeof(fs_fspack_header_t))) {
+  if (fstat(fd, &st_buf) != 0 || !S_ISREG(st_buf.st_mode) ||
+      st_buf.st_size < static_cast<off_t>(sizeof(fs_fspack_header_t))) {
     close(fd);
     return FS_ERR_INVALID_ARG;
   }
   const uint64_t actual_size = static_cast<uint64_t>(st_buf.st_size);
-
-  auto* f = new fs_fspack_file();
-  std::memset(f, 0, sizeof(*f));
-  f->fd = fd;
-
-  fs_status_t rc = pread_full(fd, &f->hdr, sizeof(f->hdr), 0u);
+  const fs_status_t rc = fs_fspack_open_fd(fd, 0u, actual_size, 1, out_file);
   if (rc != FS_OK) {
     close(fd);
-    delete f;
-    return rc;
   }
-  if (f->hdr.num_subtensors == 0u || f->hdr.num_subtensors > FS_FSPACK_MAX_SUBTENSORS) {
-    close(fd);
-    delete f;
-    return FS_ERR_INVALID_ARG;
-  }
-  const size_t sub_bytes = static_cast<size_t>(f->hdr.num_subtensors) * sizeof(fs_fspack_subtensor_desc_t);
-  if (sizeof(fs_fspack_header_t) + sub_bytes > actual_size) {
-    close(fd);
-    delete f;
-    return FS_ERR_INVALID_ARG;
-  }
-  rc = pread_full(fd, f->subtensors, sub_bytes, sizeof(fs_fspack_header_t));
-  if (rc != FS_OK) {
-    close(fd);
-    delete f;
-    return rc;
-  }
-
-  rc = validate_layout(f->hdr, f->subtensors, actual_size);
-  if (rc != FS_OK) {
-    close(fd);
-    delete f;
-    return rc;
-  }
-
-  *out_file = f;
-  return FS_OK;
+  return rc;
 }
 
 void fs_fspack_close(fs_fspack_file_t* file) {
   if (!file) {
     return;
   }
-  if (file->fd >= 0) {
+  if (file->owns_fd && file->fd >= 0) {
     close(file->fd);
   }
   delete file;
@@ -384,6 +436,14 @@ int fs_fspack_fd(const fs_fspack_file_t* file) {
   return file ? file->fd : -1;
 }
 
+uint64_t fs_fspack_base_offset(const fs_fspack_file_t* file) {
+  return file ? file->base_offset : 0u;
+}
+
+uint64_t fs_fspack_byte_length(const fs_fspack_file_t* file) {
+  return file ? file->byte_length : 0u;
+}
+
 fs_status_t fs_fspack_expert_offset(const fs_fspack_file_t* file,
                                     uint32_t                expert_idx,
                                     uint64_t*               out_file_offset,
@@ -391,16 +451,19 @@ fs_status_t fs_fspack_expert_offset(const fs_fspack_file_t* file,
   if (!file || expert_idx >= file->hdr.num_experts || !out_file_offset) {
     return FS_ERR_INVALID_ARG;
   }
-  uint64_t rel = 0u;
-  uint64_t off = 0u;
+  uint64_t rel         = 0u;
+  uint64_t off_in_pack = 0u;
+  uint64_t end_in_pack = 0u;
+  uint64_t abs_off     = 0u;
   if (!mul_u64_checked(static_cast<uint64_t>(expert_idx), file->hdr.expert_stride, &rel) ||
-      !add_u64_checked(file->hdr.data_offset, rel, &off)) {
+      !add_u64_checked(file->hdr.data_offset, rel, &off_in_pack) ||
+      !add_u64_checked(off_in_pack, file->hdr.expert_stride, &end_in_pack) ||
+      end_in_pack > file->hdr.total_file_bytes ||
+      end_in_pack > file->byte_length ||
+      !add_u64_checked(file->base_offset, off_in_pack, &abs_off)) {
     return FS_ERR_OVERFLOW;
   }
-  if (off + file->hdr.expert_stride > file->hdr.total_file_bytes) {
-    return FS_ERR_OVERFLOW;
-  }
-  *out_file_offset = off;
+  *out_file_offset = abs_off;
   if (out_stride) {
     *out_stride = file->hdr.expert_stride;
   }

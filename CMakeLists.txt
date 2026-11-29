@@ -22,6 +22,7 @@ add_library(freesched STATIC
   src/fs_fspack.cpp
   src/fs_moe_stream.cpp
   src/fs_kv_slack_ring.cpp
+  src/fs_route_replay.cpp
 )
 
 add_library(freesched::freesched ALIAS freesched)
@@ -85,6 +86,22 @@ target_link_libraries(freesched_moe_bench PRIVATE freesched)
 target_compile_features(freesched_moe_bench PRIVATE cxx_std_17)
 target_compile_options(freesched_moe_bench PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
 
+add_executable(fs_route_replay tools/fs_route_replay.cpp)
+target_link_libraries(fs_route_replay PRIVATE freesched)
+target_compile_features(fs_route_replay PRIVATE cxx_std_17)
+target_compile_options(fs_route_replay PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+if (ANDROID)
+  target_link_options(fs_route_replay PRIVATE -Wl,-z,max-page-size=16384)
+endif()
+
+add_executable(fsbench tools/fsbench.cpp)
+target_link_libraries(fsbench PRIVATE freesched)
+target_compile_features(fsbench PRIVATE cxx_std_17)
+target_compile_options(fsbench PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+if (ANDROID)
+  target_link_options(fsbench PRIVATE -Wl,-z,max-page-size=16384)
+endif()
+
 if (FREESCHED_BUILD_TESTS)
   enable_testing()
   add_test(NAME freesched_dmabuf_smoke COMMAND freesched_dmabuf_smoke --profile laguna --mock --json)
@@ -119,7 +136,20 @@ if (FREESCHED_BUILD_TESTS)
   target_compile_options(test_moe_stream PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
   add_test(NAME test_moe_stream COMMAND test_moe_stream)
 
-  set_tests_properties(test_c11_abi test_freesched test_pocketcoder test_moe_stream
+  add_executable(test_route_replay tests/test_route_replay.cpp)
+  target_link_libraries(test_route_replay PRIVATE freesched)
+  target_compile_features(test_route_replay PRIVATE cxx_std_17)
+  target_compile_options(test_route_replay PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+  add_test(NAME test_route_replay COMMAND test_route_replay)
+
+  add_executable(test_fsbench tests/test_fsbench.cpp)
+  target_compile_features(test_fsbench PRIVATE cxx_std_17)
+  target_compile_options(test_fsbench PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+  add_dependencies(test_fsbench fsbench fs_route_replay)
+  add_test(NAME test_fsbench COMMAND test_fsbench)
+  set_tests_properties(test_fsbench PROPERTIES ENVIRONMENT "FSBENCH_BIN=$<TARGET_FILE:fsbench>")
+
+  set_tests_properties(test_c11_abi test_freesched test_pocketcoder test_moe_stream test_route_replay
     PROPERTIES ENVIRONMENT "FREESCHED_MOCK=1")
 
   add_executable(bench_heterogeneous tests/bench_heterogeneous.cpp)
@@ -133,5 +163,6 @@ if (FREESCHED_BUILD_TESTS)
       NAME test_twin
       COMMAND ${Python3_EXECUTABLE} -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p "test_*.py" -v
     )
+    set_tests_properties(test_twin PROPERTIES ENVIRONMENT "FS_BUILD_DIR=$<TARGET_FILE_DIR:fsbench>")
   endif()
 endif()

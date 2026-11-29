@@ -1,0 +1,411 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://freesilicon.org/schemas/freesched/fsbench_result_card.schema.json",
+  "title": "freesched fsbench Reproducible Result Card",
+  "description": "Deduplicable JSON result card emitted by fsbench for stock unrooted Android (adb_shell / termux_app) and host_cli proof runs.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_id",
+    "schema_version",
+    "run_id",
+    "timestamp_utc",
+    "lane",
+    "lane_auto_detected",
+    "uid",
+    "device",
+    "workload",
+    "metrics",
+    "checkpoint",
+    "restart_verification",
+    "disclaimers"
+  ],
+  "properties": {
+    "schema_id": {
+      "const": "freesched.fsbench_result_card.v1"
+    },
+    "schema_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 63
+    },
+    "timestamp_utc": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "lane": {
+      "type": "string",
+      "enum": ["adb_shell", "termux_app", "host_cli"]
+    },
+    "lane_auto_detected": {
+      "type": "string",
+      "enum": ["adb_shell", "termux_app", "host_cli"]
+    },
+    "uid": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "device": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "android_build_fingerprint",
+        "product_model",
+        "android_release",
+        "arch"
+      ],
+      "properties": {
+        "android_build_fingerprint": {
+          "type": "string",
+          "minLength": 1
+        },
+        "product_model": {
+          "type": "string",
+          "minLength": 1
+        },
+        "android_release": {
+          "type": "string",
+          "minLength": 1
+        },
+        "arch": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "workload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "backend",
+        "quant_label",
+        "io_op",
+        "storage_class",
+        "cache_state",
+        "fadvise_requested",
+        "fadvise_applied",
+        "io_uring_probed",
+        "fspack_sha256",
+        "trace_sha256",
+        "num_experts",
+        "expert_stride_bytes",
+        "top_k",
+        "slot_count",
+        "io_threads"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["synthetic", "artifact"]
+        },
+        "backend": {
+          "type": "string",
+          "minLength": 1
+        },
+        "quant_label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "io_op": {
+          "type": "string",
+          "enum": ["pread", "preadv"]
+        },
+        "storage_class": {
+          "type": "string",
+          "enum": ["app_private", "saf_fd", "host_path"]
+        },
+        "cache_state": {
+          "type": "string",
+          "enum": [
+            "first_pass_unknown_residency",
+            "warm_repeat",
+            "fadvise_dontneed"
+          ]
+        },
+        "fadvise_requested": {
+          "type": "boolean"
+        },
+        "fadvise_applied": {
+          "type": "boolean"
+        },
+        "io_uring_probed": {
+          "type": "boolean",
+          "const": false
+        },
+        "fspack_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "trace_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "num_experts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
+        "expert_stride_bytes": {
+          "type": "integer",
+          "minimum": 4096
+        },
+        "top_k": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16
+        },
+        "slot_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "io_threads": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16
+        }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "elapsed_sec",
+        "tokens_committed",
+        "overall_tok_s",
+        "min_1_tok_s",
+        "min_5_tok_s",
+        "min_10_tok_s",
+        "terminal_status",
+        "peak_pss_kib",
+        "peak_rss_kib",
+        "memory_metric_source",
+        "cache_hits",
+        "cache_misses",
+        "hit_rate_pct",
+        "useful_miss_bytes",
+        "useful_miss_bytes_per_token",
+        "drain_violations",
+        "miss_stall_us",
+        "token_stall_us",
+        "token_prefix_sha256",
+        "payload_checksum_hex"
+      ],
+      "properties": {
+        "elapsed_sec": {
+          "type": "number",
+          "minimum": 0
+        },
+        "tokens_committed": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "overall_tok_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "min_1_tok_s": {
+          "type": ["number", "null"],
+          "minimum": 0
+        },
+        "min_5_tok_s": {
+          "type": ["number", "null"],
+          "minimum": 0
+        },
+        "min_10_tok_s": {
+          "type": ["number", "null"],
+          "minimum": 0
+        },
+        "terminal_status": {
+          "type": "string",
+          "enum": ["completed", "duration_reached", "resumed_completed", "error"]
+        },
+        "peak_pss_kib": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "peak_rss_kib": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "memory_metric_source": {
+          "type": "string",
+          "enum": ["proc_smaps_rollup", "proc_status_vmrss", "getrusage_maxrss"]
+        },
+        "cache_hits": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cache_misses": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hit_rate_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "useful_miss_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "useful_miss_bytes_per_token": {
+          "type": "number",
+          "minimum": 0
+        },
+        "drain_violations": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 0
+        },
+        "miss_stall_us": {
+          "$ref": "#/$defs/stall_percentiles"
+        },
+        "token_stall_us": {
+          "$ref": "#/$defs/stall_percentiles"
+        },
+        "token_prefix_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "payload_checksum_hex": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{16}$"
+        }
+      }
+    },
+    "checkpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "resumed",
+        "committed_tokens",
+        "state_hash_sha256"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "resumed": {
+          "type": "boolean"
+        },
+        "committed_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "state_hash_sha256": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "restart_verification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "performed",
+        "checkpoint_tokens",
+        "total_tokens",
+        "worker_kill_signal",
+        "prefix_sha256_match",
+        "continuation_sha256_match",
+        "passed"
+      ],
+      "properties": {
+        "performed": {
+          "type": "boolean"
+        },
+        "checkpoint_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "worker_kill_signal": {
+          "type": ["string", "null"]
+        },
+        "prefix_sha256_match": {
+          "type": "boolean"
+        },
+        "continuation_sha256_match": {
+          "type": "boolean"
+        },
+        "passed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "disclaimers": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "controlled_restart_not_lmkd",
+        "termux_not_embedding_apk_proof",
+        "no_kill_immunity_claimed",
+        "notes"
+      ],
+      "properties": {
+        "controlled_restart_not_lmkd": {
+          "type": "boolean",
+          "const": true
+        },
+        "termux_not_embedding_apk_proof": {
+          "type": "boolean",
+          "const": true
+        },
+        "no_kill_immunity_claimed": {
+          "type": "boolean",
+          "const": true
+        },
+        "notes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "stall_percentiles": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["samples", "p50", "p95", "p99", "max", "mean"],
+      "properties": {
+        "samples": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "p50": {
+          "type": "number",
+          "minimum": 0
+        },
+        "p95": {
+          "type": "number",
+          "minimum": 0
+        },
+        "p99": {
+          "type": "number",
+          "minimum": 0
+        },
+        "max": {
+          "type": "number",
+          "minimum": 0
+        },
+        "mean": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}
