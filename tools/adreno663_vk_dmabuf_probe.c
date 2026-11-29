@@ -19,7 +19,7 @@
 static void print_usage(const char* argv0) {
   printf("Usage: %s [options]\n", argv0 ? argv0 : "adreno663_vk_dmabuf_probe");
   printf("  --mock                 Use mock fixture (default: full)\n");
-  printf("  --fixture NAME         full|coop|minimal|no-dmabuf (implies --mock)\n");
+  printf("  --fixture NAME         full|coop|minimal|no-dmabuf|qcs9075 (implies --mock)\n");
   printf("  --heap PATH            DMA heap path (default: /dev/dma_heap/system)\n");
   printf("  --loader PATH          Vulkan loader path (default: libvulkan.so.1)\n");
   printf("  --iters N              Timed fence iterations (default: 16, max: 256)\n");
@@ -36,6 +36,9 @@ static int parse_fixture(const char* s, fs_vk_adreno_fixture_t* out) {
   }
   if (strcmp(s, "minimal") == 0) { *out = FS_ADRENO663_FIXTURE_MINIMAL; return 1; }
   if (strcmp(s, "no-dmabuf") == 0) { *out = FS_ADRENO663_FIXTURE_NO_DMABUF; return 1; }
+  if (strcmp(s, "qcs9075") == 0 || strcmp(s, "qcs9075-evk") == 0) {
+    *out = FS_ADRENO663_FIXTURE_QCS9075_EVK; return 1;
+  }
   return 0;
 }
 

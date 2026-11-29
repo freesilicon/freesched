@@ -61,7 +61,7 @@ static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_SUBMIT_INFO                
 static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO          = 5u;
 static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO         = 9u;
 static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO            = 12u;
-static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_EXT_MEM_BUFFER_CREATE_INFO    = 1000072008u;
+static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_EXT_MEM_BUFFER_CREATE_INFO    = 1000072000u;
 static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR     = 1000074000u;
 static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR      = 1000074001u;
 static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO  = 1000077000u;
@@ -88,8 +88,8 @@ static constexpr uint32_t FS_VK_SEMAPHORE_IMPORT_TEMPORARY_BIT             = 0x0
 static constexpr uint32_t FS_VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT          = 0x00000800u;
 static constexpr uint32_t FS_VK_VENDOR_ID_IMAGINATION                      = 0x1010u;
 static constexpr uint32_t FS_VK_VENDOR_ID_QUALCOMM                         = 0x5143u;
-static constexpr uint32_t FS_VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES2 = 1000471000u;
-static constexpr uint32_t FS_VK_STRUCTURE_TYPE_PHYS_DEVICE_SUBGROUP_PROPS  = 1000471002u;
+static constexpr uint32_t FS_VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES2 = 1000059001u;
+static constexpr uint32_t FS_VK_STRUCTURE_TYPE_PHYS_DEVICE_SUBGROUP_PROPS  = 1000094000u;
 
 struct fs_vk_application_info {
   uint32_t    sType;

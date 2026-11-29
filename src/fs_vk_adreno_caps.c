@@ -172,6 +172,29 @@ fs_vk_gpu_caps_t fs_vk_adreno663_mock_caps(fs_vk_adreno_fixture_t fixture) {
       caps.fence_handoff_max_us = 0.0f;
       caps.measured_iters = 0u;
       break;
+    case FS_ADRENO663_FIXTURE_QCS9075_EVK:
+      /* Matches measured QCS9075 EVK Adreno 663 Vulkan 1.3.295 hardware truth:
+       * subgroup=64 (ops 0xBF, no CLUSTERED), DP4A 4x8 s/u/mixed, 16-bit storage,
+       * no 8-bit storage (use packed 32-bit SSBO words), no coop_matrix, 3.0 us dma_sync. */
+      fs_vk_mock_fill_full(&caps);
+      caps.device_id = 0x06060300u;
+      caps.api_version = ((1u << 22) | (3u << 12) | 295u);
+      caps.driver_id = 8u;
+      fs_vk_copy_name(caps.device_name, sizeof(caps.device_name), "Adreno (TM) 663 (Mock)");
+      fs_vk_copy_name(caps.driver_name, sizeof(caps.driver_name),
+                      "Qualcomm Technologies Inc. Adreno Vulkan Driver (Mock)");
+      caps.subgroup_stages = 0x30u;
+      caps.subgroup_ops = 0xBFu;
+      caps.has_storage_8bit = 0;
+      caps.has_storage_16bit = 1;
+      caps.dmabuf_memory_type_bits = 0x0Au;
+      caps.dma_sync_latency_us = 3.0f;
+      caps.has_kgsl_node = 1;
+      caps.has_dri_render_node = 1;
+      caps.has_dma_heap_system = 1;
+      caps.has_fastrpc_cdsp0 = 1;
+      caps.has_fastrpc_cdsp1 = 1;
+      break;
     case FS_ADRENO663_FIXTURE_MINIMAL:
     default:
       fs_vk_mock_fill_minimal(&caps);
@@ -393,7 +416,7 @@ typedef void (*PFN_vkVoidFunction)(void);
 #define VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO 5
 #define VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO 9
 #define VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO 12
-#define VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO 1000072008
+#define VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO 1000072000
 #define VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR 1000074000
 #define VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR 1000074001
 #define VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO 1000077000

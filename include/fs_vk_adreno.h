@@ -74,7 +74,8 @@ typedef enum fs_vk_adreno_fixture {
   FS_ADRENO663_FIXTURE_FULL        = 0, /* Subgroup64 + DP4A/u8dot + 8/16b + DMA-BUF + sync_fd */
   FS_ADRENO663_FIXTURE_COOP_MATRIX = 1, /* FULL + VK_KHR_cooperative_matrix FP16/INT8 tiles */
   FS_ADRENO663_FIXTURE_MINIMAL     = 2, /* Subgroup64 + FP16 + DMA-BUF, no DP4A/coop-matrix */
-  FS_ADRENO663_FIXTURE_NO_DMABUF   = 3  /* Compute only, missing DMA-BUF/sync_fd (fail-closed) */
+  FS_ADRENO663_FIXTURE_NO_DMABUF   = 3, /* Compute only, missing DMA-BUF/sync_fd (fail-closed) */
+  FS_ADRENO663_FIXTURE_QCS9075_EVK = 4  /* Calibrated to measured QCS9075 EVK Adreno 663 silicon */
 } fs_vk_adreno_fixture_t;
 
 typedef struct fs_vk_gpu_caps {

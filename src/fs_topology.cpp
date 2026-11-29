@@ -282,13 +282,14 @@ static void fs_fill_profile_iq9075(fs_topology_t* topo, int is_mock) {
   tpu.caps                  = mock_bit;
   fs_copy_str(tpu.name, sizeof(tpu.name), "EdgeTPU (unavailable)");
 
-  /* Vulkan GPU: Adreno 663 prefill accelerator (public 800 MHz SKU). */
+  /* Vulkan GPU: Adreno 663 prefill accelerator (calibrated to QCS9075 silicon:
+   * subgroup64, DP4A 4x8 int8 dot, 16-bit storage, packed 32-bit SSBO for 8-bit). */
   fs_dev_info_t& gpu        = topo->devices[FS_DEV_GPU_VK];
   gpu.dev                   = FS_DEV_GPU_VK;
   gpu.available             = 1;
   gpu.caps                  = base_mem | FS_CAP_VK_EXT_MEMORY_FD | FS_CAP_FP16 | FS_CAP_INT8 |
                               FS_CAP_Q8_0 | FS_CAP_Q4_0 | FS_CAP_VK_SUBGROUP_OPS |
-                              FS_CAP_VK_INT8_DOT | FS_CAP_VK_STORAGE_8_16;
+                              FS_CAP_VK_INT8_DOT;
   fs_copy_str(gpu.name, sizeof(gpu.name), "Adreno 663 (Vulkan)");
   gpu.peak_gflops_fp16      = 1536.0f;
   gpu.peak_tops_int8        = 3.072f;

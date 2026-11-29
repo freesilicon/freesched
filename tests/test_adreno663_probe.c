@@ -138,6 +138,29 @@ int main(void) {
   CHECK((flags & FS_CAP_SYNC_FILE) == 0u);
   CHECK((flags & FS_CAP_VK_EXT_MEMORY_FD) == 0u);
 
+  /* QCS9075_EVK fixture: calibrated to measured physical Adreno 663 silicon */
+  fs_vk_gpu_caps_t evk = fs_vk_adreno663_mock_caps(FS_ADRENO663_FIXTURE_QCS9075_EVK);
+  CHECK(evk.vendor_id == 0x5143u);
+  CHECK(evk.device_id == 0x06060300u);
+  CHECK(evk.api_version == 4206887u);
+  CHECK(evk.driver_id == 8u);
+  CHECK(evk.subgroup_size == 64u);
+  CHECK(evk.subgroup_stages == 0x30u);
+  CHECK(evk.subgroup_ops == 0xBFu);
+  CHECK(evk.has_coop_matrix == 0);
+  CHECK(evk.has_int8_dot_ext == 1 && evk.has_int8_dot_4x8_signed == 1);
+  CHECK(evk.has_storage_8bit == 0 && evk.has_storage_16bit == 1);
+  CHECK(evk.dmabuf_memory_type_bits == 0x0Au);
+  CHECK(evk.dma_sync_latency_us == 3.0f);
+  CHECK(evk.has_kgsl_node == 1 && evk.has_dri_render_node == 1 && evk.has_dma_heap_system == 1);
+  CHECK(evk.has_fastrpc_cdsp0 == 1 && evk.has_fastrpc_cdsp1 == 1);
+  flags = fs_vk_caps_to_fs_cap_flags(&evk);
+  CHECK((flags & FS_CAP_VK_SUBGROUP_OPS) != 0u);
+  CHECK((flags & FS_CAP_VK_INT8_DOT) != 0u);
+  CHECK((flags & FS_CAP_VK_COOP_MATRIX) == 0u);
+  CHECK((flags & FS_CAP_VK_STORAGE_8_16) == 0u);
+  CHECK((flags & FS_CAP_DMABUF) != 0u);
+
   /* Unknown fixture falls back to MINIMAL without UB */
   fs_vk_gpu_caps_t unk = fs_vk_adreno663_mock_caps((fs_vk_adreno_fixture_t)99);
   CHECK(unk.subgroup_size == 64u);
