@@ -38,7 +38,8 @@ SRCS := \
 	$(THIS_DIR)/src/fs_fspack.cpp \
 	$(THIS_DIR)/src/fs_moe_stream.cpp \
 	$(THIS_DIR)/src/fs_kv_slack_ring.cpp \
-	$(THIS_DIR)/src/fs_route_replay.cpp
+	$(THIS_DIR)/src/fs_route_replay.cpp \
+	$(THIS_DIR)/src/fs_lut_passport.cpp
 
 HDRS := \
 	$(THIS_DIR)/include/freesched.h \
@@ -46,6 +47,7 @@ HDRS := \
 	$(THIS_DIR)/include/pocketcoder_runner.h \
 	$(THIS_DIR)/include/fs_moe_stream.h \
 	$(THIS_DIR)/include/fs_route_replay.h \
+	$(THIS_DIR)/include/fs_lut_passport.h \
 	$(THIS_DIR)/src/fs_internal.h
 
 OBJS := $(patsubst $(THIS_DIR)/src/%.cpp,$(BUILD_DIR)/obj/%.o,$(SRCS))
@@ -56,6 +58,7 @@ TEST_CXX   := $(BUILD_DIR)/test_freesched
 TEST_PC    := $(BUILD_DIR)/test_pocketcoder
 TEST_MOE   := $(BUILD_DIR)/test_moe_stream
 TEST_RR    := $(BUILD_DIR)/test_route_replay
+TEST_LUT   := $(BUILD_DIR)/test_lut_passport
 TEST_FSB   := $(BUILD_DIR)/test_fsbench
 BENCH_BIN  := $(BUILD_DIR)/bench_heterogeneous
 MOE_BENCH  := $(BUILD_DIR)/freesched_moe_bench
@@ -76,7 +79,7 @@ ANDROID_OBJS     := $(patsubst $(THIS_DIR)/src/%.cpp,$(ANDROID_BUILD)/obj/%.o,$(
 
 .PHONY: all lib test twin-test smoke bench verify-headers audit verify android-arm64 clean
 
-all: lib $(TEST_C11) $(TEST_CXX) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(PC_BIN) $(RR_BIN) $(FSB_BIN)
+all: lib $(TEST_C11) $(TEST_CXX) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_LUT) $(TEST_FSB) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(PC_BIN) $(RR_BIN) $(FSB_BIN)
 
 lib: $(LIB)
 
@@ -109,6 +112,10 @@ $(TEST_RR): $(THIS_DIR)/tests/test_route_replay.cpp $(LIB) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
 
+$(TEST_LUT): $(THIS_DIR)/tests/test_lut_passport.cpp $(LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
+
 $(TEST_FSB): $(THIS_DIR)/tests/test_fsbench.cpp $(FSB_BIN) $(RR_BIN) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
@@ -137,7 +144,7 @@ $(FSB_BIN): $(THIS_DIR)/tools/fsbench.cpp $(LIB) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
 
-verify-headers: $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/ggml_freesilicon.h $(THIS_DIR)/include/pocketcoder_runner.h $(THIS_DIR)/include/fs_moe_stream.h $(THIS_DIR)/include/fs_route_replay.h
+verify-headers: $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/ggml_freesilicon.h $(THIS_DIR)/include/pocketcoder_runner.h $(THIS_DIR)/include/fs_moe_stream.h $(THIS_DIR)/include/fs_route_replay.h $(THIS_DIR)/include/fs_lut_passport.h
 	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freesched.h
 	$(HOST_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freesched.h
 	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/ggml_freesilicon.h
@@ -148,13 +155,16 @@ verify-headers: $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/ggml_freesil
 	$(HOST_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_moe_stream.h
 	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_route_replay.h
 	$(HOST_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_route_replay.h
+	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_lut_passport.h
+	$(HOST_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_lut_passport.h
 
-test: $(TEST_C11) $(TEST_CXX) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(PC_BIN) $(RR_BIN) $(FSB_BIN) twin-test
+test: $(TEST_C11) $(TEST_CXX) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_LUT) $(TEST_FSB) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(PC_BIN) $(RR_BIN) $(FSB_BIN) twin-test
 	FREESCHED_MOCK=1 $(TEST_C11)
 	FREESCHED_MOCK=1 $(TEST_CXX)
 	FREESCHED_MOCK=1 $(TEST_PC)
 	FREESCHED_MOCK=1 $(TEST_MOE)
 	FREESCHED_MOCK=1 $(TEST_RR)
+	FREESCHED_MOCK=1 $(TEST_LUT)
 	FSBENCH_BIN=$(FSB_BIN) $(TEST_FSB)
 	$(PC_BIN) --bench-synthetic --iters 20
 	$(SMOKE_BIN) --profile laguna --json

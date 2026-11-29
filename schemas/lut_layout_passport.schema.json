@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://freesilicon.org/schemas/freesched/lut_layout_passport.schema.json",
+  "title": "freesched LUT Layout Passport (freesilicon/freesched#20)",
+  "description": "Versioned public layout descriptor describing one quantized .fspack expert payload so multiple consumers (PowerVR Volcanic DOT8, ARMv9 SME2 LUTI4 with NEON fallback, Hexagon HVX packing constraints) can read it without a private repack step. Mirrors fs_lut_passport_t in include/fs_lut_passport.h. Synthetic descriptors only; no vendor unpublished packing specs.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "quant_format",
+    "nibble_order",
+    "scale_layout",
+    "rounding_mode",
+    "block_size",
+    "scale_element_bytes",
+    "data_align_bytes",
+    "scale_align_bytes",
+    "row_stride_bytes",
+    "num_elements"
+  ],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Strictly checked; unknown versions are rejected."
+    },
+    "quant_format": {
+      "type": "string",
+      "enum": ["Q4_0", "Q4_K", "Q8_0", "LUT4", "INT8"]
+    },
+    "nibble_order": {
+      "type": "string",
+      "enum": ["LOW_FIRST", "HIGH_FIRST", "SPLIT_PLANE"]
+    },
+    "scale_layout": {
+      "type": "string",
+      "enum": ["INLINE_FP16", "INLINE_E8M0", "SEPARATED_FP16", "SEPARATED_E8M0"]
+    },
+    "rounding_mode": {
+      "type": "string",
+      "enum": ["RNE", "HALF_AWAY", "TRUNCATE"]
+    },
+    "block_size": {
+      "type": "integer",
+      "enum": [8, 16, 32, 64, 128, 256]
+    },
+    "scale_element_bytes": {
+      "type": "integer",
+      "enum": [1, 2],
+      "description": "2 for FP16 scales, 1 for E8M0 scales; must agree with scale_layout."
+    },
+    "data_align_bytes": {
+      "type": "integer",
+      "enum": [1, 2, 4, 8, 16, 32, 64, 128],
+      "description": "Payload base alignment. Volcanic DOT8 paths need >=4 (16B recommended); SME2 LUTI4 needs the host vector length; HVX needs 128."
+    },
+    "scale_align_bytes": {
+      "type": "integer",
+      "enum": [1, 2, 4, 8, 16, 32, 64, 128]
+    },
+    "row_stride_bytes": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "0 = unconstrained; otherwise a multiple of data_align_bytes."
+    },
+    "num_elements": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Total quantized elements in the tensor. Odd counts are supported."
+    }
+  }
+}
