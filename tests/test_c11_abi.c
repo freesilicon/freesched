@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 /*
  * Strict C11 ABI verification test for freesched.h and ggml_freesilicon.h.
  *
