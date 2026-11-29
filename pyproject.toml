@@ -54,6 +54,7 @@ Issues = "https://github.com/freesilicon/freesched/issues"
 
 [project.scripts]
 freesilicon-twin = "freesilicon_twin.cli:main"
+freesched-bench = "freesched_bench.cli:main"
 
 [tool.setuptools]
 package-dir = {"" = "python"}
@@ -61,7 +62,7 @@ include-package-data = true
 
 [tool.setuptools.packages.find]
 where = ["python"]
-include = ["freesilicon_twin*"]
+include = ["freesilicon_twin*", "freesched_bench*"]
 
 [tool.setuptools.package-data]
 freesilicon_twin = [

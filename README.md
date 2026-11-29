@@ -82,6 +82,28 @@ FREESCHED_MOCK=1 ./build-cmake/bench_heterogeneous
 `freesched` ships an offline, zero-dependency functional smoke validator ([twin/freesilicon-twin](twin/freesilicon-twin)) so contributors can verify `DMA-BUF` routing, ABI invariants, SRAM/layout bounds, and mock parity on any macOS or Linux laptop without physical hardware attached:
 
 ```bash
+## Host-Runnable SOLAR Serving Benchmark (offline, no device)
+
+`python/freesched_bench/` is a zero-dependency Control–Candidate–Control
+(A/B/A) hill-climb harness for PocketCoder-13B-A3B / Inkling-2 looped
+serving. It computes SOLAR roofline ceilings, evaluates four candidate
+levers independently with a strict A/B/A gate (>= 6 samples, candidate
+must beat both controls, <= 3% guardrail regression), and runs parity,
+needle, and memory-cap soak checks — fully offline on the host:
+
+```bash
+# Apple Silicon host profile (synthetic, <2s)
+PYTHONPATH=python python3 -m freesched_bench --profile apple-silicon --samples 6 \
+  --output-json bench.json --output-md bench.md
+
+# Tensor G5 mobile profile (16 GB LPDDR5X cap)
+PYTHONPATH=python python3 -m freesched_bench --profile tensor-g5 --samples 6 \
+  --output-json bench.json --output-md bench.md
+
+# Unit tests
+python3 -m unittest discover -s tests -p "test_*.py"
+```
+
 # Run offline functional & ABI smoke verification
 ./twin/freesilicon-twin self-test
 
