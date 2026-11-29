@@ -308,6 +308,122 @@ bool test_microbench_and_json() {
   return true;
 }
 
+/* 8. Adversarial hardening: degenerate floats, flags, dims, overflow. */
+bool test_adversarial_failsafe() {
+  const fs_solar_calibration_t good =
+      fs_solar_calibration_default(FS_PROFILE_HOST_MOCK);
+
+  /* 8a. Non-finite / degenerate calibration fields are rejected outright. */
+  const float degenerate[] = {0.0f, -0.0f, -1.0f, NAN, INFINITY, -INFINITY,
+                              1e-45f /* subnormal but positive: allowed */};
+  for (size_t i = 0; i < sizeof(degenerate) / sizeof(degenerate[0]); ++i) {
+    const float v = degenerate[i];
+    fs_solar_calibration_t c = good;
+    c.gpu_gflops_fp16 = v;
+    CHECK(fs_solar_calibration_validate(&c) ==
+          (v > 0.0f && std::isfinite(v) ? FS_OK : FS_ERR_INVALID_ARG));
+    c = good;
+    c.submit_overhead_us = v;
+    CHECK(fs_solar_calibration_validate(&c) ==
+          (v >= 0.0f && std::isfinite(v) ? FS_OK : FS_ERR_INVALID_ARG));
+    c = good;
+    c.compositor_threshold = v;
+    CHECK(fs_solar_calibration_validate(&c) ==
+          (v > 0.0f && v <= 1.0f && std::isfinite(v) ? FS_OK : FS_ERR_INVALID_ARG));
+    c = good;
+    c.cpu_mem_bw_gbps = v;
+    CHECK(fs_solar_calibration_validate(&c) ==
+          (v > 0.0f && std::isfinite(v) ? FS_OK : FS_ERR_INVALID_ARG));
+  }
+
+  /* 8b. GPU flags must be exactly 1: 2 / -1 / 7 fail closed to CPU. */
+  fs_solar_request_t req = fs_solar_request_default();
+  req.m_dim                 = 256u;
+  req.k_dim = req.n_dim = 1024u;
+  req.compositor_contention = 0.0f;
+  fs_solar_decision_t dec;
+  const int bad_flags[] = {2, -1, 7};
+  for (size_t i = 0; i < sizeof(bad_flags) / sizeof(bad_flags[0]); ++i) {
+    req.gpu_available = bad_flags[i];
+    req.gpu_healthy   = 1;
+    CHECK(fs_solar_select(&good, &req, &dec) == FS_OK);
+    CHECK(dec.backend == FS_UNPACK_BACKEND_CPU);
+    CHECK(dec.reason == FS_SOLAR_REASON_GPU_UNAVAILABLE);
+    req.gpu_available = 1;
+    req.gpu_healthy   = bad_flags[i];
+    CHECK(fs_solar_select(&good, &req, &dec) == FS_OK);
+    CHECK(dec.backend == FS_UNPACK_BACKEND_CPU);
+    CHECK(dec.reason == FS_SOLAR_REASON_GPU_UNHEALTHY);
+    req.gpu_healthy = 1;
+  }
+
+  /* 8c. Out-of-range contention (negative / NaN / Inf) fails closed. */
+  req.gpu_available = 1;
+  req.gpu_healthy   = 1;
+  const float bad_contention[] = {-0.5f, -100.0f, NAN, INFINITY, -INFINITY};
+  for (size_t i = 0; i < sizeof(bad_contention) / sizeof(bad_contention[0]); ++i) {
+    req.compositor_contention = bad_contention[i];
+    CHECK(fs_solar_select(&good, &req, &dec) == FS_OK);
+    CHECK(dec.backend == FS_UNPACK_BACKEND_CPU);
+    CHECK(dec.reason == FS_SOLAR_REASON_COMPOSITOR_BUSY);
+  }
+
+  /* 8d. Extreme shapes: finite times, deterministic, never UB. */
+  req.compositor_contention = 0.0f;
+  req.m_dim = req.k_dim = req.n_dim = 4294967295u; /* UINT32_MAX */
+  CHECK(fs_solar_select(&good, &req, &dec) == FS_OK);
+  CHECK(dec.backend == FS_UNPACK_BACKEND_CPU ||
+        dec.backend == FS_UNPACK_BACKEND_GPU_VK);
+  CHECK(std::isfinite(dec.cpu_time_us) && dec.cpu_time_us >= 0.0f);
+  CHECK(std::isfinite(dec.gpu_compute_us) && dec.gpu_compute_us >= 0.0f);
+  CHECK(std::isfinite(dec.gpu_time_us) && dec.gpu_time_us >= 0.0f);
+  if (dec.backend == FS_UNPACK_BACKEND_GPU_VK) {
+    CHECK(dec.gpu_time_us < dec.cpu_time_us);
+  }
+  fs_solar_decision_t dec2;
+  CHECK(fs_solar_select(&good, &req, &dec2) == FS_OK);
+  CHECK(std::memcmp(&dec, &dec2, sizeof(dec)) == 0); /* deterministic */
+
+  req.payload_bytes = 18446744073709551615ull; /* UINT64_MAX */
+  CHECK(fs_solar_select(&good, &req, &dec) == FS_OK);
+  CHECK(std::isfinite(dec.cpu_time_us) && std::isfinite(dec.gpu_time_us));
+
+  /* 8e. Estimate APIs stay finite/non-negative with a garbage calibration. */
+  fs_solar_calibration_t broken = good;
+  broken.gpu_gflops_fp16 = NAN;
+  broken.cpu_mem_bw_gbps = INFINITY;
+  broken.submit_overhead_us = -INFINITY;
+  CHECK(std::isfinite(fs_solar_estimate_cpu_us(&broken, &req)) &&
+        fs_solar_estimate_cpu_us(&broken, &req) >= 0.0f);
+  CHECK(std::isfinite(fs_solar_estimate_gpu_compute_us(&broken, &req)) &&
+        fs_solar_estimate_gpu_compute_us(&broken, &req) >= 0.0f);
+  CHECK(fs_solar_estimate_cpu_us(nullptr, &req) == 0.0f);
+  CHECK(fs_solar_estimate_gpu_compute_us(&broken, nullptr) == 0.0f);
+
+  /* 8f. Staging overflow: absurd block counts are rejected, never wrapped. */
+  float* dst = static_cast<float*>(std::calloc(1024, sizeof(float)));
+  CHECK(dst != nullptr);
+  fs_block_q8_0_t blk;
+  std::memset(&blk, 0, sizeof(blk));
+  blk.d = 0x3C00u;
+  CHECK(fs_solar_cpu_unpack_staging(&blk, FS_DTYPE_Q8_0, 4294967295u, dst,
+                                    1024u * sizeof(float)) == FS_ERR_INVALID_ARG);
+  void* backing = std::calloc(1, 256);
+  CHECK(backing != nullptr);
+  fs_dmabuf_t buf;
+  std::memset(&buf, 0, sizeof(buf));
+  buf.host_ptr = backing;
+  buf.size     = 256;
+  CHECK(fs_solar_stage_into_dmabuf(&buf, 0, &blk, FS_DTYPE_Q8_0, 4294967295u) ==
+        FS_ERR_INVALID_ARG);
+  CHECK(fs_solar_stage_into_dmabuf(&buf, ~static_cast<size_t>(0), &blk,
+                                   FS_DTYPE_Q8_0, 1u) == FS_ERR_INVALID_ARG);
+  std::free(dst);
+  std::free(backing);
+  std::printf("[PASS] test_adversarial_failsafe\n");
+  return true;
+}
+
 } /* namespace */
 
 int main(void) {
@@ -319,6 +435,7 @@ int main(void) {
   ok = test_gpu_unavailable_unhealthy_forces_cpu() && ok;
   ok = test_cpu_unpack_bit_exact() && ok;
   ok = test_microbench_and_json() && ok;
+  ok = test_adversarial_failsafe() && ok;
   if (!ok) {
     std::printf("SOLAR SELECTOR TESTS FAILED\n");
     return 1;

@@ -97,9 +97,9 @@ typedef struct fs_solar_request {
   uint32_t   n_dim;                 /* Output dimension N (ignored when payload_bytes != 0) */
   uint64_t   payload_bytes;         /* Exact staging payload bytes; 0 -> derive from dims */
   fs_dtype_t weight_dtype;          /* Weight dtype for bytes-per-elem estimate */
-  int        gpu_available;         /* 1 = GPU backend online, 0 = offline/headless */
-  int        gpu_healthy;           /* 1 = GPU fault-free, 0 = faulted/errored fence */
-  float      compositor_contention; /* Current contention fraction [0,1] */
+  int        gpu_available;         /* exactly 1 = GPU online; any other value fails closed */
+  int        gpu_healthy;           /* exactly 1 = fault-free; any other value fails closed */
+  float      compositor_contention; /* Contention fraction; must be finite and in [0,threshold) */
 } fs_solar_request_t;
 
 typedef struct fs_solar_decision {

@@ -49,8 +49,13 @@ fs_solar_calibration_t make_calibration(fs_hw_profile_t profile,
   return cal;
 }
 
-double dtype_bytes_per_elem(fs_dtype_t dtype) {
-  switch (dtype) {
+/* Returns a device-free fail-safe estimate when rates are degenerate
+ * (non-finite/non-positive): the payload is treated as arbitrarily slow
+ * instead of propagating NaN/negative times into the dispatch rule. */
+constexpr float kEstimateFailSafeUs = 1.0e30f;
+
+double dtype_bytes_per_elem(uint32_t raw) {
+  switch (raw) {
     case FS_DTYPE_F32:  return 4.0;
     case FS_DTYPE_I32:  return 4.0;
     case FS_DTYPE_F16:  return 2.0;
@@ -61,7 +66,9 @@ double dtype_bytes_per_elem(fs_dtype_t dtype) {
   }
 }
 
-/* Roofline estimate: max(compute_time, memory_time) + dispatch overhead. */
+/* Roofline estimate: max(compute_time, memory_time) + dispatch overhead.
+ * Always returns a finite, non-negative time (kEstimateFailSafeUs when the
+ * calibration rates or overhead are degenerate). */
 float estimate_us(const fs_solar_calibration_t* cal,
                   const fs_solar_request_t*     req,
                   int                           gpu) {
@@ -74,7 +81,12 @@ float estimate_us(const fs_solar_calibration_t* cal,
     const double m = static_cast<double>(req->m_dim > 0u ? req->m_dim : 1u);
     const double k = static_cast<double>(req->k_dim > 0u ? req->k_dim : 1u);
     const double n = static_cast<double>(req->n_dim > 0u ? req->n_dim : 1u);
-    const double wb = dtype_bytes_per_elem(req->weight_dtype);
+    /* Copy raw bytes so an out-of-range caller dtype never load-UBs. */
+    uint32_t dtype_raw = 0u;
+    static_assert(sizeof(dtype_raw) == sizeof(req->weight_dtype),
+                  "fs_dtype_t must be 32-bit");
+    std::memcpy(&dtype_raw, &req->weight_dtype, sizeof(dtype_raw));
+    const double wb = dtype_bytes_per_elem(dtype_raw);
     flops = 2.0 * m * k * n;
     bytes = (m * k + n * k) * wb + 2.0 * m * n * 4.0;
   }
@@ -82,12 +94,23 @@ float estimate_us(const fs_solar_calibration_t* cal,
                                : static_cast<double>(cal->cpu_gflops_fp16);
   const double bw_gbps   = gpu ? static_cast<double>(cal->gpu_mem_bw_gbps)
                                : static_cast<double>(cal->cpu_mem_bw_gbps);
+  const double overhead   = gpu ? static_cast<double>(cal->submit_overhead_us)
+                                : static_cast<double>(cal->cpu_launch_overhead_us);
+  if (!(peak_gops > 0.0) || !std::isfinite(peak_gops) ||
+      !(bw_gbps > 0.0) || !std::isfinite(bw_gbps) ||
+      !(overhead >= 0.0) || !std::isfinite(overhead)) {
+    return kEstimateFailSafeUs;
+  }
   const double compute_us = (flops / (peak_gops * 1e9)) * 1e6;
   const double mem_us     = (bytes / (bw_gbps * 1e9)) * 1e6;
   const double base       = compute_us > mem_us ? compute_us : mem_us;
-  const double overhead   = gpu ? static_cast<double>(cal->submit_overhead_us)
-                                : static_cast<double>(cal->cpu_launch_overhead_us);
-  return static_cast<float>(base + overhead);
+  const double total      = base + overhead;
+  /* Anything beyond the fail-safe bound (or non-finite/negative) collapses
+   * to it, so the float result can never be Inf/NaN/negative. */
+  if (!std::isfinite(total) || !(total >= 0.0) || total > kEstimateFailSafeUs) {
+    return kEstimateFailSafeUs;
+  }
+  return static_cast<float>(total);
 }
 
 /* ---- Scalar reference unpack kernels (always available, bit-exact) ---- */
@@ -191,9 +214,15 @@ fs_status_t fs_solar_calibration_validate(const fs_solar_calibration_t* cal) {
   if (!cal) {
     return FS_ERR_INVALID_ARG;
   }
-  if (!(cal->cpu_gflops_fp16 > 0.0f) || !(cal->cpu_mem_bw_gbps > 0.0f) ||
-      !(cal->gpu_gflops_fp16 > 0.0f) || !(cal->gpu_mem_bw_gbps > 0.0f) ||
-      !(cal->submit_overhead_us >= 0.0f) || !(cal->cpu_launch_overhead_us >= 0.0f) ||
+  /* All six fields must be finite: NaN/Inf must never survive validation,
+   * since the roofline estimator would otherwise emit Inf/NaN times. */
+  if (!std::isfinite(cal->cpu_gflops_fp16) || !(cal->cpu_gflops_fp16 > 0.0f) ||
+      !std::isfinite(cal->cpu_mem_bw_gbps) || !(cal->cpu_mem_bw_gbps > 0.0f) ||
+      !std::isfinite(cal->gpu_gflops_fp16) || !(cal->gpu_gflops_fp16 > 0.0f) ||
+      !std::isfinite(cal->gpu_mem_bw_gbps) || !(cal->gpu_mem_bw_gbps > 0.0f) ||
+      !std::isfinite(cal->submit_overhead_us) || !(cal->submit_overhead_us >= 0.0f) ||
+      !std::isfinite(cal->cpu_launch_overhead_us) || !(cal->cpu_launch_overhead_us >= 0.0f) ||
+      !std::isfinite(cal->compositor_threshold) ||
       !(cal->compositor_threshold > 0.0f) || !(cal->compositor_threshold <= 1.0f)) {
     return FS_ERR_INVALID_ARG;
   }
@@ -208,6 +237,10 @@ fs_status_t fs_solar_microbench_calibrate(fs_solar_calibration_t* out_cal,
   }
   if (iters == 0u) {
     iters = 64u;
+  }
+  /* Bound the host benchmark so absurd iteration counts can't hang CI. */
+  if (iters > 1000000u) {
+    iters = 1000000u;
   }
   fs_solar_calibration_t cal = fs_solar_calibration_default(profile_hint);
 
@@ -307,7 +340,12 @@ float fs_solar_estimate_gpu_compute_us(const fs_solar_calibration_t* cal,
   if (!cal || !req) {
     return 0.0f;
   }
-  return estimate_us(cal, req, 1) - cal->submit_overhead_us;
+  const double wrapped = static_cast<double>(estimate_us(cal, req, 1)) -
+                         static_cast<double>(cal->submit_overhead_us);
+  if (!std::isfinite(wrapped) || !(wrapped >= 0.0)) {
+    return 0.0f;
+  }
+  return static_cast<float>(wrapped);
 }
 
 fs_status_t fs_solar_select(const fs_solar_calibration_t* cal,
@@ -321,7 +359,13 @@ fs_status_t fs_solar_select(const fs_solar_calibration_t* cal,
   }
   std::memset(out_decision, 0, sizeof(*out_decision));
   out_decision->cpu_time_us          = estimate_us(cal, req, 0);
-  out_decision->gpu_compute_us       = estimate_us(cal, req, 1) - cal->submit_overhead_us;
+  /* Clamp the derived compute time below at 0: with a fail-safe/saturated
+   * GPU estimate and a very large overhead the subtraction must never
+   * produce a negative compute time. */
+  const double gpu_compute = static_cast<double>(estimate_us(cal, req, 1)) -
+                             static_cast<double>(cal->submit_overhead_us);
+  out_decision->gpu_compute_us       = static_cast<float>(
+      gpu_compute > 0.0 ? gpu_compute : 0.0);
   out_decision->gpu_time_us          = out_decision->gpu_compute_us + cal->submit_overhead_us;
   out_decision->submit_overhead_us   = cal->submit_overhead_us;
   out_decision->compositor_contention = req->compositor_contention;
@@ -334,16 +378,27 @@ fs_status_t fs_solar_select(const fs_solar_calibration_t* cal,
   if (req->m_dim == 0u && req->payload_bytes == 0u) {
     return FS_OK; /* No work: stay on CPU. */
   }
-  if (!req->gpu_available) {
+  /* GPU flags are a strict ==1 contract: any other value (0, 2, -1, ...)
+   * means the caller did not positively confirm availability/health. */
+  if (req->gpu_available != 1) {
     out_decision->reason = FS_SOLAR_REASON_GPU_UNAVAILABLE;
     return FS_OK;
   }
-  if (!req->gpu_healthy) {
+  if (req->gpu_healthy != 1) {
     out_decision->reason = FS_SOLAR_REASON_GPU_UNHEALTHY;
     return FS_OK;
   }
-  if (!(req->compositor_contention < cal->compositor_threshold)) {
+  /* Contention must be a well-formed fraction strictly below the threshold:
+   * NaN, negative, or >= threshold all fail closed to CPU. */
+  if (!(req->compositor_contention >= 0.0f) ||
+      !(req->compositor_contention < cal->compositor_threshold)) {
     out_decision->reason = FS_SOLAR_REASON_COMPOSITOR_BUSY;
+    return FS_OK;
+  }
+  /* Belt-and-braces: degenerate estimates never permit a GPU dispatch. */
+  if (!std::isfinite(out_decision->cpu_time_us) ||
+      !std::isfinite(out_decision->gpu_time_us)) {
+    out_decision->reason = FS_SOLAR_REASON_CPU_FASTER;
     return FS_OK;
   }
   if (!(out_decision->gpu_time_us < out_decision->cpu_time_us)) {
@@ -411,21 +466,29 @@ fs_status_t fs_solar_cpu_unpack_staging(const void*    src_packed,
   if (!src_packed || !dst_staging || num_blocks == 0u) {
     return FS_ERR_INVALID_ARG;
   }
-  const size_t need = static_cast<size_t>(num_blocks) * FS_QK8_0 * sizeof(float);
+  /* Overflow guard: on 32-bit size_t the byte count could wrap. */
+  constexpr size_t kBlockBytes = FS_QK8_0 * sizeof(float);
+  if (static_cast<size_t>(num_blocks) > SIZE_MAX / kBlockBytes) {
+    return FS_ERR_INVALID_ARG;
+  }
+  const size_t need = static_cast<size_t>(num_blocks) * kBlockBytes;
   if (dst_capacity_bytes < need) {
     return FS_ERR_INVALID_ARG;
   }
-  if (dtype == FS_DTYPE_Q8_0) {
+  /* Compare raw dtype bytes: an out-of-range dtype must never load-UB. */
+  uint32_t dtype_raw = 0u;
+  std::memcpy(&dtype_raw, &dtype, sizeof(dtype_raw));
+  if (dtype_raw == FS_DTYPE_Q8_0) {
     return fs_solar_cpu_unpack_q8_0(static_cast<const fs_block_q8_0_t*>(src_packed),
                                     num_blocks,
                                     static_cast<float*>(dst_staging));
   }
-  if (dtype == FS_DTYPE_Q4_0) {
+  if (dtype_raw == FS_DTYPE_Q4_0) {
     return fs_solar_cpu_unpack_q4_0(static_cast<const fs_block_q4_0_t*>(src_packed),
                                     num_blocks,
                                     static_cast<float*>(dst_staging));
   }
-  if (dtype == FS_DTYPE_F32) {
+  if (dtype_raw == FS_DTYPE_F32) {
     std::memcpy(dst_staging, src_packed, need);
     return FS_OK;
   }
@@ -440,7 +503,11 @@ fs_status_t fs_solar_stage_into_dmabuf(fs_dmabuf_t* dst_buf,
   if (!dst_buf || !dst_buf->host_ptr || !src_packed || num_blocks == 0u) {
     return FS_ERR_INVALID_ARG;
   }
-  const size_t need = static_cast<size_t>(num_blocks) * FS_QK8_0 * sizeof(float);
+  constexpr size_t kBlockBytes = FS_QK8_0 * sizeof(float);
+  if (static_cast<size_t>(num_blocks) > SIZE_MAX / kBlockBytes) {
+    return FS_ERR_INVALID_ARG;
+  }
+  const size_t need = static_cast<size_t>(num_blocks) * kBlockBytes;
   if (byte_offset > dst_buf->size || need > dst_buf->size - byte_offset) {
     return FS_ERR_INVALID_ARG;
   }
