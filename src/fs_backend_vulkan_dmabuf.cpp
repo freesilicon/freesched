@@ -574,7 +574,7 @@ static fs_status_t fs_vulkan_dmabuf_init(void* user_data, const fs_topology_t* t
                   /* Support Qualcomm Adreno (0x5143) + PowerVR Volcanic (0x1010). */
                   int score = 1;
                   const int is_iq9075 = (topo && topo->profile == FS_PROFILE_QCOM_IQ9075) ? 1 : 0;
-                  const int is_adreno = (props.vendorID == 0x5143u ||
+                  const int is_adreno = (props.vendorID == FS_VK_VENDOR_ID_QUALCOMM ||
                                          std::strstr(props.deviceName, "Adreno") != nullptr ||
                                          std::strstr(props.deviceName, "Turnip") != nullptr ||
                                          std::strstr(props.deviceName, "Freedreno") != nullptr)
