@@ -176,6 +176,13 @@ fs_status_t fh_session_set_backend(fh_session_t *s, const fh_backend_ops_t *ops)
  * misaligned vs align, duplicate (fd,host_ptr,size) triple, registry
  * full (FH_MAX_REGISTERED_BUFS). Unregister by reg_id; unknown ids
  * return FS_ERR_NOT_FOUND. */
+/* Thread safety: distinct sessions are independent; a single session's
+ * API is safe to call concurrently from multiple threads (an internal
+ * recursive mutex serializes queue/registry/telemetry mutations).
+ * fh_session_destroy must not race with other calls on the same session.
+ * Backend exec runs under the session lock: it may re-enter the session
+ * on the calling thread but must not block on another thread that calls
+ * into the same session. */
 fs_status_t fh_session_register_buf(fh_session_t *s, int dmabuf_fd, void *host_ptr,
                                     size_t size, size_t align, fh_htp_id_t owner,
                                     fh_buf_reg_t *out);

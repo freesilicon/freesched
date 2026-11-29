@@ -3,13 +3,17 @@
  * Copyright 2026 FreeSilicon Contributors
  * SPDX-License-Identifier: Apache-2.0
  */
+#define _POSIX_C_SOURCE 200809L
+
 #include "freehexagon.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 struct fh_session {
+  pthread_mutex_t lock; /* guards all mutable state below */
   fh_session_config_t cfg;
   fh_probe_t probe;
   fh_backend_ops_t backend;
@@ -80,6 +84,18 @@ fs_status_t fh_session_create(const fh_session_config_t *cfg, fh_session_t **out
     free(s);
     return FS_ERR_NO_MEMORY;
   }
+  {
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    if (pthread_mutex_init(&s->lock, &attr) != 0) {
+      pthread_mutexattr_destroy(&attr);
+      free(s->queue);
+      free(s);
+      return FS_ERR_NO_MEMORY;
+    }
+    pthread_mutexattr_destroy(&attr);
+  }
   s->cfg = *cfg;
   s->cfg.queue_depth = depth;
   s->next_reg_id = 1u;
@@ -92,6 +108,7 @@ fs_status_t fh_session_create(const fh_session_config_t *cfg, fh_session_t **out
 void fh_session_destroy(fh_session_t *s) {
   if (!s) return;
   free(s->queue);
+  pthread_mutex_destroy(&s->lock);
   free(s);
 }
 
@@ -99,14 +116,18 @@ int fh_session_is_mock(const fh_session_t *s) { return (s && s->cfg.mock_mode) ?
 
 fs_status_t fh_session_probe_info(const fh_session_t *s, fh_probe_t *out) {
   if (!s || !out) return FS_ERR_INVALID_ARG;
+  pthread_mutex_lock((pthread_mutex_t *)&s->lock);
   *out = s->probe;
+  pthread_mutex_unlock((pthread_mutex_t *)&s->lock);
   return FS_OK;
 }
 
 fs_status_t fh_session_set_backend(fh_session_t *s, const fh_backend_ops_t *ops) {
   if (!s || !ops || !ops->exec) return FS_ERR_INVALID_ARG;
+  pthread_mutex_lock(&s->lock);
   s->backend = *ops;
   s->has_backend = 1;
+  pthread_mutex_unlock(&s->lock);
   return FS_OK;
 }
 
@@ -120,12 +141,18 @@ fs_status_t fh_session_register_buf(fh_session_t *s, int dmabuf_fd, void *host_p
   if (!is_pow2_size(align)) return FS_ERR_INVALID_ARG;
   if (host_ptr && ((uintptr_t)host_ptr % align) != 0u) return FS_ERR_INVALID_ARG;
   if (dmabuf_fd < 0 && !host_ptr) return FS_ERR_INVALID_ARG;
+  pthread_mutex_lock(&s->lock);
   for (uint32_t i = 0; i < s->nbufs; i++) {
     const fh_buf_reg_t *b = &s->bufs[i];
-    if (b->dmabuf_fd == dmabuf_fd && b->host_ptr == host_ptr && b->size == size)
+    if (b->dmabuf_fd == dmabuf_fd && b->host_ptr == host_ptr && b->size == size) {
+      pthread_mutex_unlock(&s->lock);
       return FS_ERR_OWNERSHIP;
+    }
   }
-  if (s->nbufs >= FH_MAX_REGISTERED_BUFS) return FS_ERR_BUSY;
+  if (s->nbufs >= FH_MAX_REGISTERED_BUFS) {
+    pthread_mutex_unlock(&s->lock);
+    return FS_ERR_BUSY;
+  }
   fh_buf_reg_t *b = &s->bufs[s->nbufs++];
   b->reg_id = s->next_reg_id++;
   b->dmabuf_fd = dmabuf_fd;
@@ -134,28 +161,35 @@ fs_status_t fh_session_register_buf(fh_session_t *s, int dmabuf_fd, void *host_p
   b->align = align;
   b->owner = owner;
   *out = *b;
+  pthread_mutex_unlock(&s->lock);
   return FS_OK;
 }
 
 fs_status_t fh_session_unregister_buf(fh_session_t *s, uint64_t reg_id) {
   if (!s || reg_id == 0u) return FS_ERR_INVALID_ARG;
+  pthread_mutex_lock(&s->lock);
   for (uint32_t i = 0; i < s->nbufs; i++) {
     if (s->bufs[i].reg_id == reg_id) {
       memmove(&s->bufs[i], &s->bufs[i + 1u], (s->nbufs - i - 1u) * sizeof(fh_buf_reg_t));
       s->nbufs--;
+      pthread_mutex_unlock(&s->lock);
       return FS_OK;
     }
   }
+  pthread_mutex_unlock(&s->lock);
   return FS_ERR_NOT_FOUND;
 }
 
 fs_status_t fh_session_find_buf(const fh_session_t *s, uint64_t reg_id, fh_buf_reg_t *out) {
   if (!s || !out || reg_id == 0u) return FS_ERR_INVALID_ARG;
+  pthread_mutex_lock((pthread_mutex_t *)&s->lock);
   for (uint32_t i = 0; i < s->nbufs; i++)
     if (s->bufs[i].reg_id == reg_id) {
       *out = s->bufs[i];
+      pthread_mutex_unlock((pthread_mutex_t *)&s->lock);
       return FS_OK;
     }
+  pthread_mutex_unlock((pthread_mutex_t *)&s->lock);
   return FS_ERR_NOT_FOUND;
 }
 
@@ -198,8 +232,10 @@ fs_status_t fh_session_submit(fh_session_t *s, fh_job_t *job) {
   if (job->target != FH_HTP_CDSP0 && job->target != FH_HTP_CDSP1 && job->target != FH_HTP_ANY)
     return FS_ERR_INVALID_ARG;
   if (job->kind == FH_JOB_VLUT_GEMV && !job->payload) return FS_ERR_INVALID_ARG;
+  pthread_mutex_lock(&s->lock);
   if (s->q_count >= s->cfg.queue_depth) {
     s->tel.queue_full_rejects++;
+    pthread_mutex_unlock(&s->lock);
     return FS_ERR_BUSY;
   }
   job->job_id = s->next_job_id++;
@@ -210,11 +246,13 @@ fs_status_t fh_session_submit(fh_session_t *s, fh_job_t *job) {
   s->queue[tail] = *job; /* queued copy; submit_sync reflects results back */
   s->q_count++;
   s->tel.submitted++;
+  pthread_mutex_unlock(&s->lock);
   return FS_OK;
 }
 
 fs_status_t fh_session_drain(fh_session_t *s, uint32_t *out_executed) {
   if (!s) return FS_ERR_INVALID_ARG;
+  pthread_mutex_lock(&s->lock);
   uint32_t n = 0;
   fs_status_t first_err = FS_OK;
   while (s->q_count > 0u) {
@@ -225,14 +263,25 @@ fs_status_t fh_session_drain(fh_session_t *s, uint32_t *out_executed) {
     if (st != FS_OK && first_err == FS_OK) first_err = st;
     n++;
   }
+  pthread_mutex_unlock(&s->lock);
   if (out_executed) *out_executed = n;
   return first_err;
 }
 
 fs_status_t fh_session_submit_sync(fh_session_t *s, fh_job_t *job) {
   if (!s || !job) return FS_ERR_INVALID_ARG;
+  /* The whole submit+drain of this job is atomic w.r.t. other
+   * sessions API calls on this session (recursive lock lets the
+   * submit below re-enter on the same thread). The backend exec
+   * runs under the lock, so it may itself re-enter the session on
+   * the calling thread but must never block on another thread
+   * calling into this session. */
+  pthread_mutex_lock(&s->lock);
   fs_status_t st = fh_session_submit(s, job);
-  if (st != FS_OK) return st;
+  if (st != FS_OK) {
+    pthread_mutex_unlock(&s->lock);
+    return st;
+  }
   /* Execute this job in FIFO order (draining earlier jobs first). */
   uint64_t want = job->job_id;
   fs_status_t result = FS_ERR_NOT_FOUND;
@@ -247,19 +296,24 @@ fs_status_t fh_session_submit_sync(fh_session_t *s, fh_job_t *job) {
       break;
     }
   }
+  pthread_mutex_unlock(&s->lock);
   return result;
 }
 
 fs_status_t fh_session_pending(const fh_session_t *s, uint32_t *out_pending) {
   if (!s || !out_pending) return FS_ERR_INVALID_ARG;
+  pthread_mutex_lock((pthread_mutex_t *)&s->lock);
   *out_pending = s->q_count;
+  pthread_mutex_unlock((pthread_mutex_t *)&s->lock);
   return FS_OK;
 }
 
 fs_status_t fh_session_telemetry(const fh_session_t *s, fh_telemetry_t *out) {
   if (!s || !out) return FS_ERR_INVALID_ARG;
+  pthread_mutex_lock((pthread_mutex_t *)&s->lock);
   *out = s->tel;
   out->registered_bufs = s->nbufs;
+  pthread_mutex_unlock((pthread_mutex_t *)&s->lock);
   return FS_OK;
 }
 
@@ -278,7 +332,8 @@ const char *fh_pd_name(fh_pd_type_t pd) {
 
 void fh_shard_rows(uint32_t n_rows, uint32_t out_begin[FH_HTP_COUNT],
                    uint32_t out_end[FH_HTP_COUNT]) {
-  uint32_t half = (n_rows + 1u) / 2u;
+  /* ceil(n/2) without the +1 overflow when n == UINT32_MAX. */
+  uint32_t half = n_rows / 2u + (n_rows % 2u);
   if (out_begin) {
     out_begin[0] = 0u;
     out_begin[1] = half;

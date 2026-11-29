@@ -227,7 +227,8 @@ typedef struct fh_golden_case {
 /* Built-in deterministic suite (storage owned by the library). */
 const fh_golden_case_t *fh_golden_cases(uint32_t *out_count);
 /* Runs every case through fh_passport_dot and both GEMV engines where
- * applicable; returns FS_OK only if all match bit-for-bit. */
+ * applicable; returns FS_OK only if all match bit-for-bit. Reentrant:
+ * safe to call concurrently (no shared mutable state). */
 fs_status_t fh_golden_verify(uint32_t *out_passed, uint32_t *out_failed);
 
 /* Deterministic xorshift64* generator for property tests. */

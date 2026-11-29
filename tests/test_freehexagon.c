@@ -3,10 +3,13 @@
  * Copyright 2026 FreeSilicon Contributors
  * SPDX-License-Identifier: Apache-2.0
  */
+#define _POSIX_C_SOURCE 200809L
+
 #include "freehexagon.h"
 #include "freehexagon_vlut.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -111,6 +114,8 @@ static void test_session(void) {
   CHECK(b[0] == 0u && e[0] == 4u && b[1] == 4u && e[1] == 7u);
   fh_shard_rows(0u, b, e);
   CHECK(e[0] == 0u && e[1] == 0u);
+  fh_shard_rows(0xFFFFFFFFu, b, e);
+  CHECK(b[0] == 0u && b[1] == 2147483648u && e[0] == 2147483648u && e[1] == 0xFFFFFFFFu);
   printf("[PASS] session scaffold\n");
 }
 
@@ -175,6 +180,16 @@ static void test_passport(void) {
   CHECK(fh_passport_validate(&v) != FS_OK);
   size_t bytes = 0;
   CHECK(fh_passport_payload_bytes(&d, &bytes) == FS_OK && bytes == 18u); /* 1 blk: 2+16 */
+  /* Maximal num_elements: 32-bit (num+block-1) once wrapped to 0
+   * bytes; the fixed 64-bit accounting is nblk*2 + ceil(n/2). */
+  {
+    fh_passport_t big = d;
+    big.num_elements = 0xFFFFFFFFu;
+    big.block_size = 8u;
+    bytes = 0;
+    CHECK(fh_passport_payload_bytes(&big, &bytes) == FS_OK);
+    CHECK(bytes == (size_t)3221225472ULL);
+  }
 
   uint32_t np = 0, nf = 0, nc = 0;
   CHECK(fh_golden_verify(&np, &nf) == FS_OK && nf == 0u);
@@ -311,7 +326,7 @@ static void test_fuzz(void) {
   uint64_t rng = 0xC0FFEE123456789ull;
   static const uint32_t col_choices[] = {1, 5, 7, 8, 31, 32, 33, 63, 64, 100, 255, 256, 257, 300};
   static const uint32_t grp_choices[] = {8, 16, 32, 64, 128, 256};
-  uint32_t iters = 10000u;
+  uint32_t iters = 50000u;
   for (uint32_t t = 0; t < iters; t++) {
     uint32_t rows = 1u + (uint32_t)(fh_rng_next(&rng) % 4u);
     uint32_t cols = col_choices[fh_rng_next(&rng) % 14u];
@@ -421,13 +436,125 @@ static void test_iq4_style(void) {
   printf("[PASS] IQ4-style codebook + nearest-index\n");
 }
 
+/* Adversarial edge dims + malformed descriptors must fail closed
+ * without writing outputs or reading out of bounds (run under
+ * ASan/UBSan: any OOB here aborts the suite). */
+static void test_adversarial(void) {
+  fh_codebook_t cb;
+  memset(&cb, 0, sizeof(cb));
+  cb.kind = FH_CB_FP32;
+  for (int i = 0; i < 16; i++) cb.e.f32[i] = (float)i - 8.0f;
+  uint8_t packed[128];
+  memset(packed, 0, sizeof(packed));
+  float act[256], scales[4];
+  for (int i = 0; i < 256; i++) act[i] = 1.0f;
+  for (int i = 0; i < 4; i++) scales[i] = 1.0f;
+  float sentinel[2] = {9.0f, 9.0f};
+  fh_vlut_gemv_desc_t d;
+  memset(&d, 0, sizeof(d));
+  d.rows = 1; d.cols = 256; d.group_size = 256; d.cb = &cb;
+  d.packed = packed; d.packed_len = sizeof(packed);
+  d.scales = scales; d.act_f32 = act;
+  /* Zero / huge dims. */
+  fh_vlut_gemv_desc_t z = d;
+  z.rows = 0;
+  CHECK(fh_vlut_gemv_ref(&z, sentinel) == FS_ERR_INVALID_ARG && sentinel[0] == 9.0f);
+  z = d;
+  z.cols = 0;
+  CHECK(fh_vlut_gemv_ref(&z, sentinel) == FS_ERR_INVALID_ARG && sentinel[0] == 9.0f);
+  z = d;
+  z.rows = 0xFFFFFFF0u;
+  CHECK(fh_vlut_gemv_ref(&z, sentinel) == FS_ERR_INVALID_ARG && sentinel[0] == 9.0f);
+  z = d;
+  z.cols = 0xFFFFFFF0u;
+  CHECK(fh_vlut_gemv_hvx(&z, sentinel) == FS_ERR_INVALID_ARG && sentinel[0] == 9.0f);
+  /* Invalid order / group size / NaN codebook entry. */
+  z = d;
+  z.order = (fh_lut_nibble_order_t)99;
+  CHECK(fh_vlut_gemv_ref(&z, sentinel) == FS_ERR_INVALID_ARG);
+  z = d;
+  z.group_size = 24u;
+  CHECK(fh_vlut_gemv_ref(&z, sentinel) == FS_ERR_INVALID_ARG);
+  fh_codebook_t nan_cb = cb;
+  nan_cb.e.f32[3] = NAN;
+  z = d;
+  z.cb = &nan_cb;
+  CHECK(fh_vlut_gemv_hvx(&z, sentinel) == FS_ERR_INVALID_ARG && sentinel[0] == 9.0f);
+  /* Malformed passport descriptors: single-field mutations of a
+   * valid default must all fail closed. */
+  fh_passport_t good;
+  CHECK(fh_passport_default(&good) == FS_OK);
+  for (uint32_t f = 0; f < 10u; f++) {
+    fh_passport_t v = good;
+    uint32_t *fields[10] = {&v.version, &v.quant_format, &v.nibble_order, &v.scale_layout,
+                            &v.rounding_mode, &v.block_size, &v.scale_element_bytes,
+                            &v.data_align_bytes, &v.scale_align_bytes, &v.num_elements};
+    *fields[f] ^= 0xFFFFu;
+    if (fh_passport_validate(&v) == FS_OK) {
+      size_t nb;
+      CHECK(fh_passport_payload_bytes(&v, &nb) == FS_OK); /* must not crash on "valid" */
+      continue;
+    }
+    size_t nb = 777;
+    CHECK(fh_passport_payload_bytes(&v, &nb) == FS_ERR_INVALID_ARG && nb == 777u);
+  }
+  /* E8M0 edge bytes: only 0xFF is non-finite (+Inf). */
+  for (uint32_t b8 = 0; b8 < 256u; b8++) {
+    float f = fh_e8m0_to_f32((uint8_t)b8);
+    if (b8 == 0xFFu) CHECK(isinf(f));
+    else CHECK(fh_f32_is_finite(f));
+  }
+  printf("[PASS] adversarial edge dims + malformed descriptors\n");
+}
+
+/* Concurrent Dual-HTP session stress + reentrant golden verify.
+ * Under TSan this surfaces any unsynchronized shared-state access. */
+static void *worker_submit_sync(void *arg) {
+  fh_session_t *s = (fh_session_t *)arg;
+  for (int i = 0; i < 2000; i++) {
+    fh_job_t j = {0, FH_JOB_NOP, FH_HTP_ANY, NULL, FH_JOB_QUEUED, FS_OK, 0};
+    if (fh_session_submit_sync(s, &j) != FS_OK) return (void *)1;
+    if (j.state != FH_JOB_DONE) return (void *)1;
+  }
+  return NULL;
+}
+static void *worker_golden(void *arg) {
+  (void)arg;
+  for (int i = 0; i < 500; i++) {
+    uint32_t p = 0, f = 0;
+    if (fh_golden_verify(&p, &f) != FS_OK || f != 0u) return (void *)1;
+  }
+  return NULL;
+}
+static void test_concurrency(void) {
+  fh_session_config_t cfg = fh_session_config_default();
+  cfg.queue_depth = 64u;
+  fh_session_t *s = NULL;
+  CHECK(fh_session_create(&cfg, &s) == FS_OK);
+  pthread_t th[12];
+  for (int i = 0; i < 8; i++) CHECK(pthread_create(&th[i], NULL, worker_submit_sync, s) == 0);
+  for (int i = 8; i < 12; i++) CHECK(pthread_create(&th[i], NULL, worker_golden, NULL) == 0);
+  for (int i = 0; i < 12; i++) {
+    void *ret = NULL;
+    CHECK(pthread_join(th[i], &ret) == 0 && ret == NULL);
+  }
+  fh_telemetry_t tel;
+  CHECK(fh_session_telemetry(s, &tel) == FS_OK);
+  CHECK(tel.submitted == 16000u && tel.completed == 16000u && tel.failed == 0u);
+  CHECK(tel.per_htp_completed[0] + tel.per_htp_completed[1] == 16000u);
+  fh_session_destroy(s);
+  printf("[PASS] concurrent Dual-HTP session stress (8x2000 submit_sync) + golden\n");
+}
+
 int main(void) {
   test_session();
   test_formats();
   test_passport();
   test_gemv_known();
+  test_adversarial();
   test_iq4_style();
   test_fuzz();
+  test_concurrency();
   if (g_fail) {
     fprintf(stderr, "[FAIL] test_freehexagon: %d failing groups\n", g_fail);
     return 1;

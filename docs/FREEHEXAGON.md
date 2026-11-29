@@ -21,7 +21,7 @@ vtable (`fh_backend_ops_t`).
 | `src/freehexagon_session.c` | Host-mock dual-HTP session |
 | `include/freehexagon_vlut.h` | Passport mirror + lookup/GEMV ABI |
 | `src/freehexagon_vlut.c` | HVX simulator, scalar oracle, golden suite |
-| `tests/test_freehexagon.c` | Host tests + 10,000-case property fuzz |
+| `tests/test_freehexagon.c` | Host tests + 50,000-case property fuzz |
 
 ## Profile constants (IQ-9075)
 
@@ -131,10 +131,15 @@ roundtrip over all 65536 patterns, pack/unpack roundtrips, passport
 negatives, golden vectors against an independent naive oracle,
 known-answer GEMV (symmetric/affine/integer), an IQ4-style
 non-uniform 16-entry codebook over a 256-element block, end-to-end
-dual-HTP sharded execution, and 10,000 randomized cases (all codebook
-kinds, nibble orders, group sizes, tail dimensions) requiring
-bit-exact `memcmp` equality between the HVX simulator and the scalar
-oracle.
+dual-HTP sharded execution, adversarial edge dims (zero/huge/NaN) and
+malformed descriptors, a concurrent Dual-HTP session stress (8 threads
+x 2000 `submit_sync` plus concurrent golden verification), and 50,000
+randomized cases (all codebook kinds, nibble orders, group sizes, tail
+dimensions) requiring bit-exact `memcmp` equality between the HVX
+simulator and the scalar oracle. The session API documents its thread
+safety contract (per-session recursive mutex; `destroy` must not race);
+all dimensions use checked 64-bit arithmetic (no 32-bit wrap on
+`UINT32_MAX` row/element counts).
 
 ## Host-verified vs hardware boundary
 

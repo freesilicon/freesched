@@ -148,25 +148,38 @@ fs_status_t fh_passport_validate(const fh_passport_t *d) {
 
 static size_t align_up_size(size_t v, size_t a) { return a <= 1u ? v : ((v + a - 1u) / a) * a; }
 
+static uint64_t passport_nblocks(const fh_passport_t *d) {
+  return (uint64_t)(((uint64_t)d->num_elements + d->block_size - 1u) / d->block_size);
+}
+
 fs_status_t fh_passport_payload_bytes(const fh_passport_t *d, size_t *out) {
   if (!out) return FS_ERR_INVALID_ARG;
   fs_status_t st = fh_passport_validate(d);
   if (st != FS_OK) return st;
-  uint32_t nblk = (d->num_elements + d->block_size - 1u) / d->block_size;
+  /* 64-bit block count: num_elements may be UINT32_MAX, where the
+   * 32-bit (num+block-1) sum wraps and previously reported 0 bytes. */
+  uint64_t nblk = passport_nblocks(d);
   size_t bytes;
   if (is_inline_layout(d->scale_layout)) {
-    size_t total = 0;
-    for (uint32_t b = 0; b < nblk; b++) {
-      uint32_t cnt = d->block_size;
-      if (b == nblk - 1u) cnt = d->num_elements - b * d->block_size;
-      total += d->scale_element_bytes + (is_4bit(d->quant_format) ? (cnt + 1u) / 2u : cnt);
-    }
-    bytes = total;
+    /* Closed form: block_size is even, so the per-block ceil(cnt/2)
+     * sums to ceil(num/2); 8-bit data sums to num. Avoid a 500M
+     * iteration loop for maximal num_elements. */
+    uint64_t data = is_4bit(d->quant_format)
+                        ? (((uint64_t)d->num_elements + 1u) / 2u)
+                        : (uint64_t)d->num_elements;
+    uint64_t total = nblk * d->scale_element_bytes + data;
+    if (total > ~(uint64_t)0u / 2u) return FS_ERR_OVERFLOW;
+    bytes = (size_t)total;
+    if ((uint64_t)bytes != total) return FS_ERR_OVERFLOW;
   } else {
-    size_t data = is_4bit(d->quant_format) ? (d->num_elements + 1u) / 2u : d->num_elements;
-    size_t scales_at = align_up_size(data, d->data_align_bytes);
+    uint64_t data = is_4bit(d->quant_format)
+                        ? (((uint64_t)d->num_elements + 1u) / 2u)
+                        : (uint64_t)d->num_elements;
+    uint64_t scales_at = align_up_size((size_t)data, d->data_align_bytes);
     scales_at = align_up_size(scales_at, d->scale_align_bytes);
-    bytes = scales_at + (size_t)nblk * d->scale_element_bytes;
+    uint64_t total = scales_at + nblk * d->scale_element_bytes;
+    if ((uint64_t)sizeof(size_t) < 8u && total > (uint64_t)SIZE_MAX) return FS_ERR_OVERFLOW;
+    bytes = (size_t)total;
   }
   *out = bytes;
   return FS_OK;
@@ -326,9 +339,9 @@ fs_status_t fh_vlut_nearest_index(const fh_codebook_t *cb, float v, float scale,
 }
 
 /* ---------- GEMV validation ---------- */
-static uint32_t gemv_groups(const fh_vlut_gemv_desc_t *d) {
-  uint32_t g = d->group_size ? d->group_size : d->cols;
-  return (d->cols + g - 1u) / g;
+static uint64_t gemv_groups_u64(const fh_vlut_gemv_desc_t *d) {
+  uint64_t g = d->group_size ? d->group_size : d->cols;
+  return (((uint64_t)d->cols + g - 1u) / g);
 }
 static size_t gemv_row_bytes(const fh_vlut_gemv_desc_t *d) {
   return d->row_stride_bytes ? d->row_stride_bytes
@@ -343,9 +356,15 @@ static fs_status_t gemv_validate(const fh_vlut_gemv_desc_t *d, int int_path) {
                               d->group_size > 256u))
     return FS_ERR_INVALID_ARG;
   size_t rb = gemv_row_bytes(d);
-  if (rb < fh_packed4_plane_bytes(d->cols, d->order)) return FS_ERR_INVALID_ARG;
-  if (d->packed_len < rb * (size_t)(d->rows - 1u) + fh_packed4_plane_bytes(d->cols, d->order))
-    return FS_ERR_INVALID_ARG;
+  size_t plane = fh_packed4_plane_bytes(d->cols, d->order);
+  if (rb < plane) return FS_ERR_INVALID_ARG;
+  /* Checked packed extent: rb*(rows-1)+plane must not wrap size_t. */
+  {
+    uint64_t need = (uint64_t)rb * (uint64_t)(d->rows - 1u) + (uint64_t)plane;
+    if (rb != 0u && (uint64_t)(d->rows - 1u) > (SIZE_MAX - (uint64_t)plane) / (uint64_t)rb)
+      return FS_ERR_OVERFLOW;
+    if ((uint64_t)d->packed_len < need) return FS_ERR_INVALID_ARG;
+  }
   fs_status_t st = cb_validate_finite(d->cb);
   if (st != FS_OK) return st;
   if (int_path) {
@@ -354,8 +373,11 @@ static fs_status_t gemv_validate(const fh_vlut_gemv_desc_t *d, int int_path) {
   }
   if (d->cb->kind == FH_CB_INT8 || !d->act_f32 || !d->scales) return FS_ERR_INVALID_ARG;
   if (d->affine && !d->zero_points) return FS_ERR_INVALID_ARG;
-  uint32_t ng = gemv_groups(d) * d->rows;
-  for (uint32_t i = 0; i < ng; i++) {
+  /* Checked scale-group count: groups_per_row*rows must fit 64 bits
+   * and addressable index range. */
+  uint64_t ng = gemv_groups_u64(d) * (uint64_t)d->rows;
+  if (ng > (uint64_t)SIZE_MAX / sizeof(float)) return FS_ERR_OVERFLOW;
+  for (uint64_t i = 0; i < ng; i++) {
     if (!fh_f32_is_finite(d->scales[i])) return FS_ERR_INVALID_ARG;
     if (d->affine && !fh_f32_is_finite(d->zero_points[i])) return FS_ERR_INVALID_ARG;
   }
@@ -366,7 +388,7 @@ static fs_status_t gemv_validate(const fh_vlut_gemv_desc_t *d, int int_path) {
 
 static float dequant_at(const fh_vlut_gemv_desc_t *d, uint32_t row, uint32_t k, float cbv) {
   uint32_t gsz = d->group_size ? d->group_size : d->cols;
-  uint32_t gi = row * gemv_groups(d) + k / gsz;
+  uint64_t gi = (uint64_t)row * gemv_groups_u64(d) + (uint64_t)k / gsz;
   float zp = d->affine ? d->zero_points[gi] : 0.0f;
   return (float)((double)d->scales[gi] * ((double)cbv - (double)zp));
 }
@@ -585,18 +607,18 @@ fs_status_t fh_passport_dot(const fh_passport_t *desc, const uint8_t *payload, s
 
   const int is4 = is_4bit(desc->quant_format);
   const int inl = is_inline_layout(desc->scale_layout);
-  uint32_t nblk = (desc->num_elements + desc->block_size - 1u) / desc->block_size;
+  uint64_t nblk = passport_nblocks(desc);
   size_t data_bytes = is4 ? (desc->num_elements + 1u) / 2u : desc->num_elements;
   size_t scale_off = inl ? 0u : align_up_size(align_up_size(data_bytes, desc->data_align_bytes),
                                               desc->scale_align_bytes);
 
   /* Pass 1: validate every scale before writing anything. */
   size_t ioff = 0;
-  for (uint32_t b = 0; b < nblk; b++) {
+  for (uint64_t b = 0; b < nblk; b++) {
     uint32_t cnt = desc->block_size;
-    if (b == nblk - 1u) cnt = desc->num_elements - b * desc->block_size;
+    if (b == nblk - 1u) cnt = desc->num_elements - (uint32_t)(b * desc->block_size);
     const uint8_t *sp = inl ? payload + ioff
-                            : payload + scale_off + (size_t)b * desc->scale_element_bytes;
+                            : payload + scale_off + (size_t)(b * desc->scale_element_bytes);
     int ok = 1;
     (void)passport_read_scale(sp, desc->scale_layout, &ok);
     if (!ok) return FS_ERR_INVALID_ARG;
@@ -606,16 +628,16 @@ fs_status_t fh_passport_dot(const fh_passport_t *desc, const uint8_t *payload, s
   /* Pass 2: decode (per-block inline / per-plane separated nibbles). */
   int64_t acc = 0;
   ioff = 0;
-  for (uint32_t b = 0; b < nblk; b++) {
+  for (uint64_t b = 0; b < nblk; b++) {
     uint32_t cnt = desc->block_size;
-    if (b == nblk - 1u) cnt = desc->num_elements - b * desc->block_size;
+    if (b == nblk - 1u) cnt = desc->num_elements - (uint32_t)(b * desc->block_size);
     int ok = 1;
     const uint8_t *sp = inl ? payload + ioff
-                            : payload + scale_off + (size_t)b * desc->scale_element_bytes;
+                            : payload + scale_off + (size_t)(b * desc->scale_element_bytes);
     float scale = passport_read_scale(sp, desc->scale_layout, &ok);
     const uint8_t *dp = inl ? payload + ioff + desc->scale_element_bytes : payload;
     for (uint32_t k = 0; k < cnt; k++) {
-      uint32_t idx = b * desc->block_size + k;
+      uint32_t idx = (uint32_t)(b * desc->block_size) + k;
       int32_t w;
       if (!is4) {
         w = (int8_t)dp[inl ? k : idx];
@@ -682,8 +704,9 @@ const fh_golden_case_t *fh_golden_cases(uint32_t *out_count) {
 fs_status_t fh_golden_verify(uint32_t *out_passed, uint32_t *out_failed) {
   uint32_t passed = 0, failed = 0, n = 0;
   const fh_golden_case_t *cs = fh_golden_cases(&n);
-  /* Payloads with data_align>1 need an aligned copy. */
-  static _Alignas(128) uint8_t aligned_buf[256];
+  /* Payloads with data_align>1 need an aligned copy. Stack-local so
+   * concurrent calls do not race (previously a shared static). */
+  _Alignas(128) uint8_t aligned_buf[256];
   for (uint32_t i = 0; i < n; i++) {
     const uint8_t *pl = cs[i].payload;
     if (cs[i].desc.data_align_bytes > 1u) {
