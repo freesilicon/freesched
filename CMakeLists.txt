@@ -102,11 +102,17 @@ if (ANDROID)
   target_link_options(fsbench PRIVATE -Wl,-z,max-page-size=16384)
 endif()
 
+add_executable(ggml_zerocopy_example tools/ggml_zerocopy_example.cpp)
+target_link_libraries(ggml_zerocopy_example PRIVATE freesched)
+target_compile_features(ggml_zerocopy_example PRIVATE cxx_std_17)
+target_compile_options(ggml_zerocopy_example PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+
 if (FREESCHED_BUILD_TESTS)
   enable_testing()
   add_test(NAME freesched_dmabuf_smoke COMMAND freesched_dmabuf_smoke --profile laguna --mock --json)
   add_test(NAME pocketcoder_run_bench_synthetic COMMAND pocketcoder-run --bench-synthetic --iters 20)
   add_test(NAME freesched_moe_bench_smoke COMMAND freesched_moe_bench --experts 80 --expert-kib 256 --steps 60)
+  add_test(NAME ggml_zerocopy_example COMMAND ggml_zerocopy_example --self-test)
 
   add_executable(test_c11_abi tests/test_c11_abi.c)
   target_link_libraries(test_c11_abi PRIVATE freesched)
