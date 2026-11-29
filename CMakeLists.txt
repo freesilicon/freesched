@@ -19,6 +19,7 @@ add_library(freesched STATIC
   src/pc_kv_ring.cpp
   src/pc_soa_neon.cpp
   src/pc_dmabuf_graph.cpp
+  src/pc_openai.cpp
   src/fs_fspack.cpp
   src/fs_moe_stream.cpp
   src/fs_kv_slack_ring.cpp
@@ -106,6 +107,7 @@ if (FREESCHED_BUILD_TESTS)
   enable_testing()
   add_test(NAME freesched_dmabuf_smoke COMMAND freesched_dmabuf_smoke --profile laguna --mock --json)
   add_test(NAME pocketcoder_run_bench_synthetic COMMAND pocketcoder-run --bench-synthetic --iters 20)
+  add_test(NAME pocketcoder_run_self_test COMMAND pocketcoder-run --self-test)
   add_test(NAME freesched_moe_bench_smoke COMMAND freesched_moe_bench --experts 80 --expert-kib 256 --steps 60)
 
   add_executable(test_c11_abi tests/test_c11_abi.c)

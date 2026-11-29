@@ -9,24 +9,24 @@
  */
 #include "pocketcoder_runner.h"
 
+#include <cstdlib>
 #include <cstring>
-#include <vector>
 
 struct pc_kv_visit_ring {
-  uint32_t              capacity;
-  uint32_t              is_sliding;
-  uint32_t              total_written;
-  std::vector<uint32_t> slot_abs_pos;
-  std::vector<float>    k_buf;
-  std::vector<float>    v_buf;
+  uint32_t capacity;
+  uint32_t is_sliding;
+  uint32_t total_written;
+  uint32_t* slot_abs_pos;
+  float*    k_buf;
+  float*    v_buf;
 };
 
 struct pc_kv_cache {
-  uint32_t                      n_visits;
-  uint32_t                      kv_dim;
-  uint32_t                      max_full_context;
-  uint64_t                      total_bytes;
-  std::vector<pc_kv_visit_ring> visits;
+  uint32_t            n_visits;
+  uint32_t            kv_dim;
+  uint32_t            max_full_context;
+  uint64_t            total_bytes;
+  pc_kv_visit_ring*   visits;
 };
 
 extern "C" {
@@ -44,9 +44,25 @@ fs_status_t pc_kv_compute_footprint(const pc_inkling2_config_t* cfg,
 
   const uint32_t swa_cap = cfg->sliding_window > 0u ? cfg->sliding_window : PC_DEFAULT_SWA_WINDOW;
   const uint32_t eff_swa = (context_len < swa_cap) ? context_len : swa_cap;
-  const uint64_t per_tok_bytes =
-      2ULL * static_cast<uint64_t>(cfg->head_count_kv) * static_cast<uint64_t>(cfg->key_length) *
-      static_cast<uint64_t>(bytes_per_elem);
+  auto checked_mul = [](uint64_t a, uint64_t b, uint64_t* out) -> bool {
+    if (b != 0u && a > UINT64_MAX / b) return false;
+    *out = a * b;
+    return true;
+  };
+  uint64_t per_tok = 0u;
+  if (!checked_mul(2ULL, cfg->head_count_kv, &per_tok) ||
+      !checked_mul(per_tok, cfg->key_length, &per_tok) ||
+      !checked_mul(per_tok, bytes_per_elem, &per_tok)) {
+    return FS_ERR_OVERFLOW;
+  }
+  const uint64_t per_tok_bytes = per_tok;
+  uint64_t guard = 0u;
+  if (!checked_mul(cfg->sliding_window_visits, eff_swa, &guard) ||
+      !checked_mul(guard, per_tok_bytes, &guard) ||
+      !checked_mul(cfg->full_context_visits, context_len, &guard) ||
+      !checked_mul(guard, per_tok_bytes, &guard)) {
+    return FS_ERR_OVERFLOW;
+  }
 
   const uint64_t swa_bytes =
       static_cast<uint64_t>(cfg->sliding_window_visits) * eff_swa * per_tok_bytes;
@@ -83,7 +99,17 @@ fs_status_t pc_kv_cache_create(const pc_inkling2_config_t* cfg,
   }
   *out_cache = nullptr;
 
-  const uint32_t kv_dim  = cfg->head_count_kv * cfg->key_length;
+  /* kv_dim from untrusted GGUF metadata: checked 64-bit multiply, then a
+   * generous architectural envelope (real PocketCoder: 8x128 = 1024). */
+  const uint64_t kv_dim64 =
+      static_cast<uint64_t>(cfg->head_count_kv) * static_cast<uint64_t>(cfg->key_length);
+  if (kv_dim64 == 0u || kv_dim64 > (1ULL << 20u)) {
+    return FS_ERR_INVALID_ARG;
+  }
+  if (max_full_context > (1u << 22u)) {
+    return FS_ERR_OVERFLOW;
+  }
+  const uint32_t kv_dim  = static_cast<uint32_t>(kv_dim64);
   const uint32_t swa_cap = cfg->sliding_window > 0u ? cfg->sliding_window : PC_DEFAULT_SWA_WINDOW;
 
   auto* cache = new pc_kv_cache();
@@ -91,18 +117,46 @@ fs_status_t pc_kv_cache_create(const pc_inkling2_config_t* cfg,
   cache->kv_dim           = kv_dim;
   cache->max_full_context = max_full_context;
   cache->total_bytes      = 0u;
-  cache->visits.resize(cache->n_visits);
+  cache->visits           = static_cast<pc_kv_visit_ring*>(
+      std::calloc(cache->n_visits, sizeof(pc_kv_visit_ring)));
+  if (!cache->visits) {
+    delete cache;
+    return FS_ERR_NO_MEMORY;
+  }
 
-  for (uint32_t v = 0; v < cache->n_visits; ++v) {
+  fs_status_t fail = FS_OK;
+  for (uint32_t v = 0; v < cache->n_visits && fail == FS_OK; ++v) {
     pc_kv_visit_ring& r = cache->visits[v];
     r.is_sliding        = cfg->visits[v].is_sliding_window;
     r.capacity          = r.is_sliding ? (max_full_context < swa_cap ? max_full_context : swa_cap)
                                        : max_full_context;
     r.total_written     = 0u;
-    r.slot_abs_pos.assign(r.capacity, UINT32_MAX);
-    r.k_buf.assign(static_cast<size_t>(r.capacity) * kv_dim, 0.0f);
-    r.v_buf.assign(static_cast<size_t>(r.capacity) * kv_dim, 0.0f);
-    cache->total_bytes += static_cast<uint64_t>(r.capacity) * kv_dim * 2ULL * sizeof(float);
+    const uint64_t elems64 = static_cast<uint64_t>(r.capacity) * kv_dim;
+    uint64_t visit_bytes = 0u;
+    if (elems64 > static_cast<uint64_t>(SIZE_MAX / (2u * sizeof(float)))) {
+      fail = FS_ERR_OVERFLOW;
+      break;
+    }
+    visit_bytes = elems64 * 2ULL * sizeof(float);
+    if (visit_bytes > UINT64_MAX - cache->total_bytes) {
+      fail = FS_ERR_OVERFLOW;
+      break;
+    }
+    cache->total_bytes += visit_bytes;
+    const size_t elems = static_cast<size_t>(elems64);
+    r.slot_abs_pos      = static_cast<uint32_t*>(
+        std::malloc(static_cast<size_t>(r.capacity) * sizeof(uint32_t)));
+    r.k_buf = static_cast<float*>(std::calloc(elems, sizeof(float)));
+    r.v_buf = static_cast<float*>(std::calloc(elems, sizeof(float)));
+    if (!r.slot_abs_pos || !r.k_buf || !r.v_buf) {
+      fail = FS_ERR_NO_MEMORY;
+      break;
+    }
+    std::memset(r.slot_abs_pos, 0xffu, static_cast<size_t>(r.capacity) * sizeof(uint32_t));
+  }
+  if (fail != FS_OK) {
+    pc_kv_cache_destroy(cache);
+    return fail;
   }
 
   *out_cache = cache;
@@ -110,6 +164,17 @@ fs_status_t pc_kv_cache_create(const pc_inkling2_config_t* cfg,
 }
 
 void pc_kv_cache_destroy(pc_kv_cache_t* cache) {
+  if (!cache) {
+    return;
+  }
+  if (cache->visits) {
+    for (uint32_t v = 0; v < cache->n_visits; ++v) {
+      std::free(cache->visits[v].slot_abs_pos);
+      std::free(cache->visits[v].k_buf);
+      std::free(cache->visits[v].v_buf);
+    }
+    std::free(cache->visits);
+  }
   delete cache;
 }
 
@@ -117,9 +182,10 @@ void pc_kv_cache_reset(pc_kv_cache_t* cache) {
   if (!cache) {
     return;
   }
-  for (auto& r : cache->visits) {
-    r.total_written = 0u;
-    std::fill(r.slot_abs_pos.begin(), r.slot_abs_pos.end(), UINT32_MAX);
+  for (uint32_t v = 0; v < cache->n_visits; ++v) {
+    pc_kv_visit_ring& r = cache->visits[v];
+    r.total_written     = 0u;
+    std::memset(r.slot_abs_pos, 0xffu, static_cast<size_t>(r.capacity) * sizeof(uint32_t));
   }
 }
 
@@ -137,8 +203,8 @@ fs_status_t pc_kv_cache_append(pc_kv_cache_t* cache,
   }
   const uint32_t slot = abs_pos % r.capacity;
   const size_t   off  = static_cast<size_t>(slot) * cache->kv_dim;
-  std::memcpy(r.k_buf.data() + off, k_vec, static_cast<size_t>(cache->kv_dim) * sizeof(float));
-  std::memcpy(r.v_buf.data() + off, v_vec, static_cast<size_t>(cache->kv_dim) * sizeof(float));
+  std::memcpy(r.k_buf + off, k_vec, static_cast<size_t>(cache->kv_dim) * sizeof(float));
+  std::memcpy(r.v_buf + off, v_vec, static_cast<size_t>(cache->kv_dim) * sizeof(float));
   r.slot_abs_pos[slot] = abs_pos;
   r.total_written++;
   return FS_OK;
@@ -175,6 +241,9 @@ fs_status_t pc_kv_cache_read_window(const pc_kv_cache_t* cache,
     return FS_ERR_INVALID_ARG;
   }
   const pc_kv_visit_ring& r = cache->visits[visit_idx];
+  if (current_abs_pos == UINT32_MAX) {
+    return FS_ERR_OVERFLOW;
+  }
   if (!r.is_sliding && current_abs_pos >= r.capacity) {
     return FS_ERR_OVERFLOW;
   }
@@ -193,11 +262,11 @@ fs_status_t pc_kv_cache_read_window(const pc_kv_cache_t* cache,
     const size_t src_off = static_cast<size_t>(slot) * cache->kv_dim;
     const size_t dst_off = static_cast<size_t>(i) * cache->kv_dim;
     if (out_k) {
-      std::memcpy(out_k + dst_off, r.k_buf.data() + src_off,
+      std::memcpy(out_k + dst_off, r.k_buf + src_off,
                   static_cast<size_t>(cache->kv_dim) * sizeof(float));
     }
     if (out_v) {
-      std::memcpy(out_v + dst_off, r.v_buf.data() + src_off,
+      std::memcpy(out_v + dst_off, r.v_buf + src_off,
                   static_cast<size_t>(cache->kv_dim) * sizeof(float));
     }
     if (out_abs_positions) {

@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -22,6 +23,7 @@ struct pc_run_options {
   bool        inspect         = false;
   bool        bench           = false;
   bool        bench_synthetic = false;
+  bool        self_test       = false;
   const char* gguf_path       = nullptr;
   uint32_t    iters           = 200u;
   int         mock_mode       = 1;
@@ -36,8 +38,9 @@ void print_usage(const char* argv0) {
       "Usage:\n"
       "  %s --inspect <model.gguf>\n"
       "  %s --bench <model.gguf> [--iters N] [--live|--mock] [--strict-hw] [--dive-interp PATH] [--perf-mode 0..5]\n"
-      "  %s --bench-synthetic [--iters N] [--live|--mock] [--strict-hw] [--dive-interp PATH] [--perf-mode 0..5]\n",
-      argv0, argv0, argv0);
+      "  %s --bench-synthetic [--iters N] [--live|--mock] [--strict-hw] [--dive-interp PATH] [--perf-mode 0..5]\n"
+      "  %s --self-test\n",
+      argv0, argv0, argv0, argv0);
 }
 
 void build_synthetic_q4_0(uint32_t n_dim, uint32_t k_dim, std::vector<uint8_t>* out) {
@@ -396,6 +399,350 @@ int run_bench(const pc_run_options& opts) {
              : 1;
 }
 
+/* -------------------------------------------------------------------------
+ * --self-test: offline scientific integrity harness (zero external weights).
+ * Parity thresholds mirror tests/test_pocketcoder.cpp so the CLI gate and the
+ * unit suite can never disagree.
+ * ----------------------------------------------------------------------- */
+
+uint32_t argmax_first(const float* v, uint32_t n) {
+  uint32_t best = 0u;
+  for (uint32_t i = 1u; i < n; ++i) {
+    if (v[i] > v[best]) best = i;
+  }
+  return best;
+}
+
+struct selftest_ctx {
+  int failures = 0;
+  int checks   = 0;
+
+  void check(bool ok, const char* name) {
+    checks++;
+    std::printf("  [%s] %s\n", ok ? "PASS" : "FAIL", name);
+    if (!ok) failures++;
+  }
+};
+
+bool write_temp_gguf(const uint8_t* bytes, size_t len, char* path, size_t cap) {
+  std::snprintf(path, cap, "/tmp/pocketcoder-selftest-XXXXXX");
+  const int fd = mkstemp(path);
+  if (fd < 0) {
+    return false;
+  }
+  const bool ok = (::write(fd, bytes, len) == static_cast<ssize_t>(len));
+  if (close(fd) != 0) {
+    return false;
+  }
+  return ok;
+}
+
+int run_self_test(const pc_run_options& opts) {
+  selftest_ctx st;
+  std::printf("pocketcoder-run --self-test (backend=%s)\n", pc_soa_kernel_backend_name());
+
+  /* 1. Synthetic fixture: deterministic round-trip */
+  {
+    std::printf("fixture:\n");
+    uint8_t* fa = nullptr;
+    uint8_t* fb = nullptr;
+    size_t   la = 0u, lb = 0u;
+    const bool ok = (pc_gguf_build_synthetic_fixture(nullptr, &fa, &la) == FS_OK &&
+                     pc_gguf_build_synthetic_fixture(nullptr, &fb, &lb) == FS_OK &&
+                     la == lb && la > 0u && std::memcmp(fa, fb, la) == 0);
+    st.check(ok, "deterministic synthetic fixture");
+
+    char tpath[256] = "";
+    const bool wok = ok && write_temp_gguf(fa, la, tpath, sizeof(tpath));
+    st.check(wok, "write synthetic fixture");
+    pc_gguf_file_t* gf = nullptr;
+    const bool gok = wok && (pc_gguf_open(tpath, &gf) == FS_OK) && (gf != nullptr);
+    st.check(gok, "open synthetic fixture");
+    if (gok) {
+      char err[256];
+      st.check(pc_gguf_validate_pocketcoder(gf, err, sizeof(err)) == FS_OK,
+               "validate inkling2_loop geometry");
+      const pc_inkling2_config_t* cfg = pc_gguf_config(gf);
+      st.check(cfg->logical_visits == 48u && cfg->sliding_window_visits == 40u &&
+                   cfg->full_context_visits == 8u,
+               "48 visits (40 SWA + 8 full)");
+      st.check(cfg->embedding_length == 2304u && cfg->expert_feed_forward_length == 1152u &&
+                   cfg->expert_count == 64u && cfg->sliding_window == 1024u,
+               "2304x1152, 64 experts, 1024 SWA");
+      pc_soa_matrix_t mat{};
+      const bool rep =
+          (pc_soa_repack_expert_from_gguf(gf, "blk.0.ffn_down_exps.weight", 0u, &mat) == FS_OK);
+      st.check(rep, "repack expert from GGUF");
+      pc_soa_free(&mat);
+      pc_gguf_close(gf);
+    }
+    std::remove(tpath);
+    pc_fixture_free(fa);
+    pc_fixture_free(fb);
+  }
+
+  /* 2. Loader bounds: truncation / bad magic fail closed */
+  {
+    std::printf("bounds:\n");
+    uint8_t* fa = nullptr;
+    size_t   la = 0u;
+    st.check(pc_gguf_build_synthetic_fixture(nullptr, &fa, &la) == FS_OK, "build for bounds");
+    char tpath[256] = "";
+    bool ok = write_temp_gguf(fa, la, tpath, sizeof(tpath));
+    st.check(ok, "write for bounds");
+    std::vector<uint8_t> trunc(fa, fa + 64);
+    char p2[256] = "";
+    ok = write_temp_gguf(trunc.data(), trunc.size(), p2, sizeof(p2));
+    pc_gguf_file_t* gf = nullptr;
+    st.check(ok && (pc_gguf_open(p2, &gf) != FS_OK), "truncated header rejected");
+    if (gf) pc_gguf_close(gf);
+    gf = nullptr;
+    std::remove(p2);
+
+    std::vector<uint8_t> bad(fa, fa + la);
+    bad[0] = 'X';
+    char p3[256] = "";
+    ok = write_temp_gguf(bad.data(), bad.size(), p3, sizeof(p3));
+    st.check(ok && (pc_gguf_open(p3, &gf) != FS_OK), "bad magic rejected");
+    if (gf) pc_gguf_close(gf);
+    gf = nullptr;
+    std::remove(p3);
+
+    /* truncated payload -> OVERFLOW (tensor span exceeds file) */
+    std::vector<uint8_t> short_data(fa, fa + (la - 64));
+    char p4[256] = "";
+    ok = write_temp_gguf(short_data.data(), short_data.size(), p4, sizeof(p4));
+    const fs_status_t rc = ok ? pc_gguf_open(p4, &gf) : FS_OK;
+    st.check(ok && (rc == FS_ERR_OVERFLOW), "truncated payload -> OVERFLOW");
+    if (gf) pc_gguf_close(gf);
+    std::remove(p4);
+    std::remove(tpath);
+    pc_fixture_free(fa);
+  }
+
+  /* 3. SoA parity + greedy argmax parity (Q4_0 / IQ4_NL / IQ4_XS / POCKET) */
+  {
+    std::printf("soa-parity:\n");
+    const uint32_t n_dim = 256u, k_dim = 256u, nb = k_dim / 32u;
+    std::vector<float> x(k_dim);
+    for (uint32_t i = 0; i < k_dim; ++i) x[i] = std::sin(static_cast<float>(i) * 0.05f);
+
+    std::vector<uint8_t> raw(static_cast<size_t>(n_dim) * nb * 18u);
+    for (uint32_t r = 0; r < n_dim; ++r) {
+      for (uint32_t b = 0; b < nb; ++b) {
+        uint8_t* blk = raw.data() + (static_cast<size_t>(r) * nb + b) * 18u;
+        const uint16_t d16 = fs_f32_to_f16(0.02f + 0.001f * static_cast<float>((r + b) % 5u));
+        std::memcpy(blk, &d16, 2u);
+        for (uint32_t j = 0; j < 16u; ++j) {
+          blk[2u + j] = static_cast<uint8_t>(((r + j) & 0x0fu) | (((b * 3u + j) & 0x0fu) << 4u));
+        }
+      }
+    }
+    pc_soa_matrix_t mat{};
+    st.check(pc_soa_repack_q4_0(raw.data(), n_dim, k_dim, &mat) == FS_OK, "repack Q4_0");
+    st.check(((reinterpret_cast<uintptr_t>(mat.scales) & 15u) == 0u) &&
+                 ((reinterpret_cast<uintptr_t>(mat.qs) & 15u) == 0u),
+             "scales/qs 16-byte aligned");
+    std::vector<float> yr(n_dim), ys(n_dim), yn(n_dim), yd(n_dim);
+    st.check(pc_gemv_ref_raw_f32(raw.data(), PC_GGML_TYPE_Q4_0, x.data(), yr.data(), n_dim, k_dim) ==
+                 FS_OK,
+             "ref Q4_0");
+    st.check(pc_gemv_soa_scalar_f32(&mat, x.data(), ys.data()) == FS_OK, "scalar Q4_0");
+    st.check(pc_gemv_soa_f32(&mat, x.data(), yn.data()) == FS_OK, "fused Q4_0");
+    st.check(pc_gemv_soa_sdot(&mat, x.data(), yd.data()) == FS_OK, "sdot Q4_0");
+    fs_parity_t ps{}, pn{}, pd{};
+    fs_compute_parity_f32(ys.data(), yr.data(), n_dim, &ps);
+    fs_compute_parity_f32(yn.data(), yr.data(), n_dim, &pn);
+    fs_compute_parity_f32(yd.data(), yr.data(), n_dim, &pd);
+    st.check(ps.nmse < 1e-11 && pn.nmse < 1e-11 && pd.nmse < 5e-4, "Q4_0 parity (nmse)");
+    st.check(argmax_first(yn.data(), n_dim) == argmax_first(yr.data(), n_dim),
+             "greedy argmax parity vs scalar ref");
+    pc_soa_free(&mat);
+
+    /* POCKET_Q8LOOP_IQ4XS aliases the IQ4_XS superblock layout */
+    const uint32_t n_super = k_dim / 256u;
+    std::vector<uint8_t> xs(static_cast<size_t>(n_dim) * n_super * 136u);
+    for (uint32_t r = 0; r < n_dim; ++r) {
+      for (uint32_t sb = 0; sb < n_super; ++sb) {
+        uint8_t* sblk = xs.data() + (static_cast<size_t>(r) * n_super + sb) * 136u;
+        const uint16_t d16 = fs_f32_to_f16(0.001f);
+        const uint16_t sh = static_cast<uint16_t>((r + sb) & 0xffffu);
+        std::memcpy(sblk, &d16, 2u);
+        std::memcpy(sblk + 2u, &sh, 2u);
+        for (uint32_t i = 0; i < 4u; ++i) sblk[4u + i] = static_cast<uint8_t>(r + i * 17u);
+        for (uint32_t i = 0; i < 128u; ++i) sblk[8u + i] = static_cast<uint8_t>(r + sb + i);
+      }
+    }
+    pc_soa_matrix_t mx{};
+    st.check(pc_soa_repack_iq4_xs(xs.data(), n_dim, k_dim, &mx) == FS_OK, "repack IQ4_XS");
+    std::vector<float> xr(n_dim), xn(n_dim);
+    st.check(pc_gemv_ref_raw_f32(xs.data(), PC_GGML_TYPE_POCKET_Q8LOOP_IQ4XS, x.data(), xr.data(),
+                                  n_dim, k_dim) == FS_OK,
+             "ref POCKET_Q8LOOP_IQ4XS");
+    st.check(pc_gemv_soa_f32(&mx, x.data(), xn.data()) == FS_OK, "fused IQ4_XS");
+    fs_parity_t px{};
+    fs_compute_parity_f32(xn.data(), xr.data(), n_dim, &px);
+    st.check(px.nmse < 1e-11, "IQ4_XS parity (nmse)");
+    pc_soa_free(&mx);
+  }
+
+  /* 4. KV ring + footprint */
+  {
+    std::printf("kv-ring:\n");
+    pc_fixture_options_t fo = pc_fixture_options_default();
+    uint8_t* fa = nullptr;
+    size_t   la = 0u;
+    pc_gguf_build_synthetic_fixture(&fo, &fa, &la);
+    char     tpath[256] = "";
+    write_temp_gguf(fa, la, tpath, sizeof(tpath));
+    pc_gguf_file_t* gf = nullptr;
+    pc_gguf_open(tpath, &gf);
+    const pc_inkling2_config_t* cfg = pc_gguf_config(gf);
+    pc_kv_footprint_t fp{};
+    st.check(pc_kv_compute_footprint(cfg, 32768u, 2u, &fp) == FS_OK &&
+                 fp.total_kv_bytes == (160ULL + 1024ULL) * 1024ULL * 1024ULL,
+             "footprint 32K (160S+1024F MiB)");
+    pc_kv_cache_t* cache = nullptr;
+    st.check(pc_kv_cache_create(cfg, 2048u, &cache) == FS_OK, "create cache");
+    st.check(pc_kv_cache_visit_capacity(cache, 0u) == 1024u &&
+                 pc_kv_cache_visit_capacity(cache, 5u) == 2048u,
+             "capacities 1024 SWA / 2048 full");
+    const uint32_t       kv_dim = cfg->head_count_kv * cfg->key_length;
+    std::vector<float>   kin(kv_dim), vin(kv_dim);
+    const uint32_t       N = 1500u;
+    bool                 ok = true;
+    for (uint32_t p = 0; p < N; ++p) {
+      kin[0] = static_cast<float>(p);
+      vin[0] = -static_cast<float>(p);
+      ok = ok && (pc_kv_cache_append(cache, 0u, p, kin.data(), vin.data()) == FS_OK);
+      ok = ok && (pc_kv_cache_append(cache, 5u, p, kin.data(), vin.data()) == FS_OK);
+    }
+    st.check(ok, "append 1500 tokens");
+    st.check(pc_kv_cache_visit_len(cache, 0u) == 1024u, "SWA evicted to 1024");
+    std::vector<float>    ko(1024u * kv_dim);
+    std::vector<uint32_t> po(1024u);
+    uint32_t              cnt = 0u;
+    ok = (pc_kv_cache_read_window(cache, 0u, N - 1u, 1024u, ko.data(), nullptr, po.data(), &cnt) ==
+          FS_OK) &&
+         (cnt == 1024u) && (po[0] == N - 1024u) && (po[1023] == N - 1u);
+    st.check(ok, "chronological window read");
+    st.check(pc_kv_cache_read_window(cache, 0u, UINT32_MAX, 8u, nullptr, nullptr, nullptr, &cnt) ==
+                 FS_ERR_OVERFLOW,
+             "UINT32_MAX position fails closed");
+    pc_kv_cache_destroy(cache);
+    pc_gguf_close(gf);
+    std::remove(tpath);
+    pc_fixture_free(fa);
+  }
+
+  /* 5. DSpark dedup + MoE parity */
+  {
+    std::printf("dspark:\n");
+    const uint32_t ne = 16u, nd = 32u, kd = 64u, nb = kd / 32u;
+    std::vector<pc_soa_matrix_t> experts(ne);
+    bool ok = true;
+    for (uint32_t e = 0; e < ne; ++e) {
+      std::vector<uint8_t> r(static_cast<size_t>(nd) * nb * 18u);
+      for (uint32_t row = 0; row < nd; ++row) {
+        for (uint32_t b = 0; b < nb; ++b) {
+          uint8_t* blk = r.data() + (static_cast<size_t>(row) * nb + b) * 18u;
+          const uint16_t d16 = fs_f32_to_f16(0.02f + 0.003f * static_cast<float>(e));
+          std::memcpy(blk, &d16, 2u);
+          for (uint32_t j = 0; j < 16u; ++j) {
+            blk[2u + j] =
+                static_cast<uint8_t>(((e + row + j) & 0x0fu) | (((e * 3u + b + j) & 0x0fu) << 4u));
+          }
+        }
+      }
+      ok = ok && (pc_soa_repack_q4_0(r.data(), nd, kd, &experts[e]) == FS_OK);
+    }
+    st.check(ok, "build experts");
+    const uint32_t routed[4u * 8u] = {0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 8,
+                                      0, 1, 2, 3, 4, 9, 6, 7, 0, 1, 2, 10, 4, 5, 6, 7};
+    pc_dspark_dedup_plan_t plan{};
+    st.check(pc_dspark_plan_experts(routed, 4u, 8u, ne, 1492992ULL, &plan) == FS_OK &&
+                 plan.naive_expert_loads == 32u && plan.dedup_expert_loads == 11u,
+             "MAX_DUP=4 dedup counts");
+    for (uint32_t e = 0; e < ne; ++e) pc_soa_free(&experts[e]);
+  }
+
+  /* 6. DMA-BUF graph: bind once, step with zero fallback copies */
+  {
+    std::printf("graph:\n");
+    pc_graph_config_t gcfg = pc_graph_config_default();
+    gcfg.hidden_dim        = 128u;
+    gcfg.expert_ffn_dim    = 64u;
+    gcfg.mock_mode         = opts.mock_mode;
+    pc_graph_t* graph      = nullptr;
+    st.check(pc_graph_create(&gcfg, &graph) == FS_OK && (graph != nullptr), "create graph");
+    std::vector<float>   gx(128u, 0.5f), gr(128u, 1.0f), gy(64u, 0.0f);
+    std::vector<uint8_t> gw(64u * 4u * 18u, 0u);
+    for (uint32_t r = 0; r < 64u; ++r) {
+      for (uint32_t b = 0; b < 4u; ++b) {
+        uint8_t* blk = gw.data() + (r * 4u + b) * 18u;
+        const uint16_t d16 = fs_f32_to_f16(0.05f);
+        std::memcpy(blk, &d16, 2u);
+        for (uint32_t j = 0; j < 16u; ++j) blk[2u + j] = 0x97u;
+      }
+    }
+    st.check(pc_graph_step_bound(graph, gx.data(), gy.data(), nullptr) == FS_ERR_INVALID_ARG,
+             "step before bind fails closed");
+    pc_graph_stats_t gs{};
+    const bool ok = (pc_graph_bind_weights(graph, gw.data(), gr.data()) == FS_OK) &&
+                    (pc_graph_step_bound(graph, gx.data(), gy.data(), &gs) == FS_OK);
+    st.check(ok && gs.reconciled_zero_copy == 1 && gs.fallback_copies == 0u && gs.nmse < 1e-10,
+             "bind+step parity, zero fallback copies");
+    pc_graph_destroy(graph);
+  }
+
+  /* 7. OpenAI framing round-trip */
+  {
+    std::printf("openai-framing:\n");
+    const char* req_json =
+        "{\"model\":\"test\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+        "\"max_tokens\":16,\"temperature\":0.0}";
+    pc_oai_request_t req{};
+    st.check(pc_oai_parse_request(req_json, std::strlen(req_json), &req) == FS_OK &&
+                 req.n_messages == 1u && std::strcmp(req.model, "test") == 0 &&
+                 std::strcmp(req.messages[0].content, "hi") == 0 &&
+                 req.max_tokens == 16,
+             "parse chat request");
+    pc_oai_request_free(&req);
+
+    const char* req_parts =
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":"
+        "\"hello\"},{\"type\":\"text\",\"text\":\"world\"}]}]}";
+    pc_oai_request_t req2{};
+    st.check(pc_oai_parse_request(req_parts, std::strlen(req_parts), &req2) == FS_OK &&
+                 std::strcmp(req2.messages[0].content, "hello\nworld") == 0,
+             "parse text-parts content");
+    pc_oai_request_free(&req2);
+
+    const char* req_stream = "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":true}";
+    pc_oai_request_t req3{};
+    st.check(pc_oai_parse_request(req_stream, std::strlen(req_stream), &req3) ==
+                 FS_ERR_UNSUPPORTED,
+             "stream:true rejected");
+    const char* req_bad = "{\"messages\":";
+    pc_oai_request_t req4{};
+    st.check(pc_oai_parse_request(req_bad, std::strlen(req_bad), &req4) == FS_ERR_INVALID_ARG,
+             "malformed JSON rejected");
+
+    char* resp = nullptr;
+    const bool ok = (pc_oai_format_response("pocketcoder-13b-a3b", "chatcmpl-test", 1700000000,
+                                            "done \"ok\"", "stop", 12u, 3u, &resp) == FS_OK) &&
+                    std::strstr(resp, "\"object\":\"chat.completion\"") != nullptr &&
+                    std::strstr(resp, "done \\\"ok\\\"") != nullptr &&
+                    std::strstr(resp, "\"total_tokens\":15") != nullptr;
+    st.check(ok, "format chat.completion response");
+    pc_fixture_free(reinterpret_cast<uint8_t*>(resp));
+    st.check(pc_oai_estimate_tokens("abcdefgh", 8u) == 2u, "token estimate");
+  }
+
+  std::printf("\nself-test: %d/%d checks passed\n", st.checks - st.failures, st.checks);
+  return (st.failures == 0) ? 0 : 1;
+}
+
 } /* namespace */
 
 int main(int argc, char** argv) {
@@ -415,6 +762,8 @@ int main(int argc, char** argv) {
       opts.gguf_path = argv[++i];
     } else if (std::strcmp(arg, "--bench-synthetic") == 0) {
       opts.bench_synthetic = true;
+    } else if (std::strcmp(arg, "--self-test") == 0) {
+      opts.self_test = true;
     } else if (std::strcmp(arg, "--iters") == 0 && i + 1 < argc) {
       opts.iters = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
       if (opts.iters == 0u) opts.iters = 1u;
@@ -443,8 +792,11 @@ int main(int argc, char** argv) {
   if (opts.bench && !opts.inspect && !opts.bench_synthetic && opts.gguf_path) {
     return run_bench(opts);
   }
-  if (opts.bench_synthetic && !opts.inspect && !opts.bench) {
+  if (opts.bench_synthetic && !opts.inspect && !opts.bench && !opts.self_test) {
     return run_bench(opts);
+  }
+  if (opts.self_test && !opts.inspect && !opts.bench && !opts.bench_synthetic) {
+    return run_self_test(opts);
   }
 
   print_usage(argv[0]);

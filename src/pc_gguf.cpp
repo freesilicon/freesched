@@ -76,7 +76,7 @@ struct Cursor {
     if (!read_le(&len)) {
       return false;
     }
-    if (len > size - pos) {
+    if (pos > size || len > size - pos) {
       return false;
     }
     if (out_len) {
@@ -209,7 +209,7 @@ bool skip_gguf_value(Cursor* c, uint32_t vtype, uint32_t depth) {
     }
     size_t elem_sz = 0u;
     if (gguf_scalar_size(elem_type, &elem_sz)) {
-      if (count > (c->size - c->pos) / elem_sz) {
+      if (c->pos > c->size || count > (c->size - c->pos) / elem_sz) {
         return false;
       }
       return c->skip(static_cast<size_t>(count) * elem_sz);
@@ -409,6 +409,7 @@ size_t pc_ggml_type_block_elems(uint32_t ggml_type) {
     case PC_GGML_TYPE_Q6_K:   return 256u;
     case PC_GGML_TYPE_IQ4_NL: return 32u;
     case PC_GGML_TYPE_IQ4_XS: return 256u;
+    case PC_GGML_TYPE_POCKET_Q8LOOP_IQ4XS: return 256u;
     default:                  return 0u;
   }
 }
@@ -422,6 +423,7 @@ size_t pc_ggml_type_block_bytes(uint32_t ggml_type) {
     case PC_GGML_TYPE_Q6_K:   return 210u;
     case PC_GGML_TYPE_IQ4_NL: return 18u;
     case PC_GGML_TYPE_IQ4_XS: return 136u;
+    case PC_GGML_TYPE_POCKET_Q8LOOP_IQ4XS: return 136u;
     default:                  return 0u;
   }
 }
@@ -444,6 +446,7 @@ const char* pc_ggml_type_name(uint32_t ggml_type) {
     case PC_GGML_TYPE_Q6_K:   return "Q6_K";
     case PC_GGML_TYPE_IQ4_NL: return "IQ4_NL";
     case PC_GGML_TYPE_IQ4_XS: return "IQ4_XS";
+    case PC_GGML_TYPE_POCKET_Q8LOOP_IQ4XS: return "POCKET_Q8LOOP_IQ4XS";
     default:                  return "UNKNOWN";
   }
 }
@@ -677,15 +680,229 @@ fs_status_t pc_gguf_validate_pocketcoder(const pc_gguf_file_t* file,
     set_err("expected 64 routed experts with top-8 active");
     return FS_ERR_UNSUPPORTED;
   }
-  if (!pc_gguf_find_tensor(file, "blk.0.ffn_down_exps.weight") ||
-      !pc_gguf_find_tensor(file, "blk.0.ffn_gate_up_exps.weight") ||
+  const pc_gguf_tensor_t* down = pc_gguf_find_tensor(file, "blk.0.ffn_down_exps.weight");
+  const pc_gguf_tensor_t* gate = pc_gguf_find_tensor(file, "blk.0.ffn_gate_up_exps.weight");
+  if (!down || !gate ||
       !pc_gguf_find_tensor(file, "blk.6.loop_ffn_ctrl_gain.weight")) {
     set_err("missing required PocketCoder expert or loop tensors");
     return FS_ERR_NOT_FOUND;
   }
+  auto expert_quant_supported = [](uint32_t t) {
+    return t == PC_GGML_TYPE_Q4_0 || t == PC_GGML_TYPE_IQ4_NL ||
+           t == PC_GGML_TYPE_IQ4_XS || t == PC_GGML_TYPE_POCKET_Q8LOOP_IQ4XS;
+  };
+  if (!expert_quant_supported(down->ggml_type) || !expert_quant_supported(gate->ggml_type)) {
+    set_err("unsupported expert weight quantization (expected Q4_0/IQ4_NL/IQ4_XS/POCKET_Q8LOOP_IQ4XS)");
+    return FS_ERR_UNSUPPORTED;
+  }
   if (err_buf && err_cap > 0u) {
     err_buf[0] = '\0';
   }
+  return FS_OK;
+}
+
+pc_fixture_options_t pc_fixture_options_default(void) {
+  pc_fixture_options_t opt;
+  std::memset(&opt, 0, sizeof(opt));
+  opt.struct_size                  = static_cast<uint32_t>(sizeof(opt));
+  opt.block_count                  = 24u;
+  opt.loop_start                   = 6u;
+  opt.loop_end                     = 18u;
+  opt.loop_count                   = 3u;
+  opt.embedding_length             = 2304u;
+  opt.expert_feed_forward_length   = 1152u;
+  opt.sliding_window               = 1024u;
+  opt.expert_count                 = 64u;
+  opt.expert_used_count            = 8u;
+  opt.context_length               = 1048576u;
+  opt.head_count                   = 24u;
+  opt.head_count_kv                = 8u;
+  opt.key_length                   = 128u;
+  opt.value_length                 = 128u;
+  opt.feed_forward_length          = 1152u;
+  opt.vocab_size                   = 151552u;
+  opt.file_type                    = 7u;
+  opt.alignment                    = 32u;
+  opt.payload_seed                 = 0x9e3779b97f4a7c15ULL;
+  opt.full_layer_bitmap            = nullptr;
+  return opt;
+}
+
+void pc_fixture_free(uint8_t* bytes) {
+  std::free(bytes);
+}
+
+} /* extern "C" */
+
+namespace {
+
+void fx_u32(std::vector<uint8_t>* b, uint32_t v) {
+  uint8_t t[4];
+  std::memcpy(t, &v, sizeof(t));
+  b->insert(b->end(), t, t + sizeof(t));
+}
+
+void fx_u64(std::vector<uint8_t>* b, uint64_t v) {
+  uint8_t t[8];
+  std::memcpy(t, &v, sizeof(t));
+  b->insert(b->end(), t, t + sizeof(t));
+}
+
+void fx_str(std::vector<uint8_t>* b, const char* s) {
+  fx_u64(b, static_cast<uint64_t>(std::strlen(s)));
+  b->insert(b->end(), reinterpret_cast<const uint8_t*>(s),
+            reinterpret_cast<const uint8_t*>(s) + std::strlen(s));
+}
+
+void fx_kv_str(std::vector<uint8_t>* b, const char* key, const char* val) {
+  fx_str(b, key);
+  fx_u32(b, kGgufTypeStr);
+  fx_str(b, val);
+}
+
+void fx_kv_u32(std::vector<uint8_t>* b, const char* key, uint32_t val) {
+  fx_str(b, key);
+  fx_u32(b, kGgufTypeU32);
+  fx_u32(b, val);
+}
+
+void fx_kv_bool_arr(std::vector<uint8_t>* b, const char* key,
+                    const uint8_t* vals, uint64_t n) {
+  fx_str(b, key);
+  fx_u32(b, kGgufTypeArr);
+  fx_u32(b, kGgufTypeBool);
+  fx_u64(b, n);
+  b->insert(b->end(), vals, vals + n);
+}
+
+void fx_tensor(std::vector<uint8_t>* b, const char* name, uint32_t nd,
+               uint64_t d0, uint64_t d1, uint64_t d2, uint32_t type, uint64_t off) {
+  fx_str(b, name);
+  fx_u32(b, nd);
+  if (nd >= 1u) fx_u64(b, d0);
+  if (nd >= 2u) fx_u64(b, d1);
+  if (nd >= 3u) fx_u64(b, d2);
+  fx_u32(b, type);
+  fx_u64(b, off);
+}
+
+uint64_t fx_next(uint64_t* st) {
+  uint64_t x = *st;
+  x ^= x >> 12u;
+  x ^= x << 25u;
+  x ^= x >> 27u;
+  *st = x;
+  return x * 0x2545f4914f6cdd1dULL;
+}
+
+} /* namespace */
+
+extern "C" {
+
+fs_status_t pc_gguf_build_synthetic_fixture(const pc_fixture_options_t* opts,
+                                            uint8_t**                   out_bytes,
+                                            size_t*                     out_len) {
+  if (!out_bytes || !out_len) {
+    return FS_ERR_INVALID_ARG;
+  }
+  *out_bytes = nullptr;
+  *out_len   = 0u;
+
+  pc_fixture_options_t eff = pc_fixture_options_default();
+  if (opts) {
+    const size_t copy_sz = (opts->struct_size > 0u &&
+                            opts->struct_size < sizeof(eff))
+                               ? static_cast<size_t>(opts->struct_size)
+                               : sizeof(eff);
+    std::memcpy(&eff, opts, copy_sz);
+    if (eff.alignment == 0u) {
+      eff.alignment = 32u;
+    }
+  }
+  if (eff.block_count == 0u || eff.block_count > PC_MAX_PHYS_LAYERS ||
+      eff.loop_end > eff.block_count || eff.loop_start > eff.loop_end ||
+      eff.embedding_length == 0u || eff.expert_feed_forward_length == 0u ||
+      eff.sliding_window == 0u || eff.expert_count == 0u ||
+      eff.expert_used_count == 0u || eff.context_length == 0u ||
+      eff.head_count == 0u || eff.head_count_kv == 0u || eff.key_length == 0u ||
+      eff.value_length == 0u || eff.feed_forward_length == 0u) {
+    return FS_ERR_INVALID_ARG;
+  }
+  if (eff.alignment == 0u || (eff.alignment & (eff.alignment - 1u)) != 0u) {
+    return FS_ERR_INVALID_ARG;
+  }
+  uint64_t seed = eff.payload_seed ? eff.payload_seed : 0x9e3779b97f4a7c15ULL;
+
+  std::vector<uint8_t> b;
+  b.reserve(8192u);
+  fx_u32(&b, kGgufMagic);
+  fx_u32(&b, 3u); /* GGUF v3 */
+  fx_u64(&b, 3u); /* tensors */
+  fx_u64(&b, 20u); /* KVs */
+
+  fx_kv_str(&b, "general.architecture", "inkling2_loop");
+  fx_kv_str(&b, "general.name", "PocketCoder-Synthetic");
+  fx_kv_u32(&b, "general.file_type", eff.file_type);
+  fx_kv_u32(&b, "general.alignment", eff.alignment);
+  fx_kv_u32(&b, "inkling2_loop.block_count", eff.block_count);
+  fx_kv_u32(&b, "inkling2_loop.context_length", eff.context_length);
+  fx_kv_u32(&b, "inkling2_loop.embedding_length", eff.embedding_length);
+  fx_kv_u32(&b, "inkling2_loop.feed_forward_length", eff.feed_forward_length);
+  fx_kv_u32(&b, "inkling2_loop.expert_feed_forward_length",
+            eff.expert_feed_forward_length);
+  fx_kv_u32(&b, "inkling2_loop.attention.head_count", eff.head_count);
+  fx_kv_u32(&b, "inkling2_loop.attention.head_count_kv", eff.head_count_kv);
+  fx_kv_u32(&b, "inkling2_loop.attention.key_length", eff.key_length);
+  fx_kv_u32(&b, "inkling2_loop.attention.value_length", eff.value_length);
+  fx_kv_u32(&b, "inkling2_loop.expert_count", eff.expert_count);
+  fx_kv_u32(&b, "inkling2_loop.expert_used_count", eff.expert_used_count);
+  fx_kv_u32(&b, "inkling2_loop.attention.sliding_window", eff.sliding_window);
+  fx_kv_u32(&b, "inkling2_loop.loop.start", eff.loop_start);
+  fx_kv_u32(&b, "inkling2_loop.loop.end", eff.loop_end);
+  fx_kv_u32(&b, "inkling2_loop.loop.count", (eff.loop_count != 0u) ? eff.loop_count : 1u);
+
+  /* Sliding pattern: 1 = SWA, 0 = full-context. Default: {5,11,17,23} full. */
+  uint8_t pattern[PC_MAX_PHYS_LAYERS];
+  for (uint32_t i = 0; i < PC_MAX_PHYS_LAYERS; ++i) {
+    pattern[i] = 1u;
+  }
+  if (eff.full_layer_bitmap) {
+    for (uint32_t i = 0; i < eff.block_count; ++i) {
+      pattern[i] = eff.full_layer_bitmap[i] ? 0u : 1u;
+    }
+  } else if (eff.block_count == 24u) {
+    pattern[5] = pattern[11] = pattern[17] = pattern[23] = 0u;
+  }
+  fx_kv_bool_arr(&b, "inkling2_loop.attention.sliding_window_pattern", pattern,
+                 eff.block_count);
+
+  const uint64_t t0_bytes = 32u * 18u;  /* Q4_0: 32 elems */
+  const uint64_t t1_bytes = 136u;       /* IQ4_XS: 256 elems */
+  const uint64_t t2_bytes = 64u * 4u;   /* F32: 64 elems */
+  fx_tensor(&b, "blk.0.ffn_down_exps.weight", 3u, 32u, 1u, 1u,
+            PC_GGML_TYPE_Q4_0, 0u);
+  fx_tensor(&b, "blk.0.ffn_gate_up_exps.weight", 3u, 256u, 1u, 1u,
+            PC_GGML_TYPE_IQ4_XS, t0_bytes);
+  fx_tensor(&b, "blk.6.loop_ffn_ctrl_gain.weight", 2u, 64u, 1u, 1u,
+            PC_GGML_TYPE_F32, t0_bytes + t1_bytes);
+
+  while ((b.size() & static_cast<size_t>(eff.alignment - 1u)) != 0u) {
+    b.push_back(0u);
+  }
+  const size_t payload = static_cast<size_t>(t0_bytes + t1_bytes + t2_bytes);
+  const size_t base    = b.size();
+  b.resize(base + payload, 0u);
+  for (size_t i = 0; i < payload; ++i) {
+    b[base + i] = static_cast<uint8_t>(fx_next(&seed) >> 32u);
+  }
+
+  uint8_t* out = static_cast<uint8_t*>(std::malloc(b.size()));
+  if (!out) {
+    return FS_ERR_NO_MEMORY;
+  }
+  std::memcpy(out, b.data(), b.size());
+  *out_bytes = out;
+  *out_len   = b.size();
   return FS_OK;
 }
 

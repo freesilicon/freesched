@@ -9,6 +9,8 @@
  *   2. 1024-token sliding-window KV ring buffer (40/48 looped visits)
  *   3. 16-byte SoA expert repacker (Q4_0, IQ4_NL, IQ4_XS) + ARM64 NEON/sdot GEMV
  *   4. Pre-baked zero-copy DMA-BUF execution graph + openbuenos & DSpark dedup
+ *   5. Deterministic synthetic GGUF fixture generator (offline harness)
+ *   6. Minimal OpenAI-compatible /v1/chat/completions framing (no network deps)
  */
 #ifndef POCKETCODER_RUNNER_H_
 #define POCKETCODER_RUNNER_H_
@@ -38,15 +40,23 @@ extern "C" {
 #define PC_GGUF_SUPERBLK_SIZE  256u
 #define PC_GGUF_NAME_MAX       128u
 
-/* GGUF tensor quantization type IDs (subset used by PocketCoder-13B-A3B) */
+/*
+ * GGUF tensor quantization type IDs (subset used by PocketCoder-13B-A3B).
+ *
+ * IDs 0..23 match upstream GGML ordering. PC_GGML_TYPE_POCKET_Q8LOOP_IQ4XS is
+ * a project extension (id 34, above the standard range) that shares the
+ * IQ4_XS 256-element / 136-byte superblock layout for the looped expert
+ * weights; the SoA repacker and reference GEMV handle it identically.
+ */
 typedef enum pc_ggml_type {
-  PC_GGML_TYPE_F32    = 0,
-  PC_GGML_TYPE_F16    = 1,
-  PC_GGML_TYPE_Q4_0   = 2,
-  PC_GGML_TYPE_Q8_0   = 8,
-  PC_GGML_TYPE_Q6_K   = 14,
-  PC_GGML_TYPE_IQ4_NL = 20,
-  PC_GGML_TYPE_IQ4_XS = 23
+  PC_GGML_TYPE_F32                = 0,
+  PC_GGML_TYPE_F16                = 1,
+  PC_GGML_TYPE_Q4_0               = 2,
+  PC_GGML_TYPE_Q8_0               = 8,
+  PC_GGML_TYPE_Q6_K               = 14,
+  PC_GGML_TYPE_IQ4_NL             = 20,
+  PC_GGML_TYPE_IQ4_XS             = 23,
+  PC_GGML_TYPE_POCKET_Q8LOOP_IQ4XS = 34
 } pc_ggml_type_t;
 
 typedef struct pc_visit_desc {
@@ -371,6 +381,107 @@ fs_status_t pc_graph_run_prebaked_step(pc_graph_t*       graph,
                                        const float*      rms_weight,
                                        float*            y_out,
                                        pc_graph_stats_t* out_stats);
+
+/* =========================================================================
+ * 5. Deterministic Synthetic GGUF Fixture Generator (offline harness)
+ *
+ * Builds a byte-exact inkling2_loop PocketCoder-shaped GGUF in memory so the
+ * loader, SoA, KV-ring, graph, and framing code can be exercised with zero
+ * external weights or hardware. Output is deterministic for a fixed option
+ * set (xorshift64 payload stream) and passes pc_gguf_validate_pocketcoder.
+ * ========================================================================= */
+
+typedef struct pc_fixture_options {
+  uint32_t        struct_size;   /* sizeof(pc_fixture_options_t) or 0 (full copy) */
+  uint32_t        block_count;
+  uint32_t        loop_start;
+  uint32_t        loop_end;
+  uint32_t        loop_count;
+  uint32_t        embedding_length;
+  uint32_t        expert_feed_forward_length;
+  uint32_t        sliding_window;
+  uint32_t        expert_count;
+  uint32_t        expert_used_count;
+  uint32_t        context_length;
+  uint32_t        head_count;
+  uint32_t        head_count_kv;
+  uint32_t        key_length;
+  uint32_t        value_length;
+  uint32_t        feed_forward_length;
+  uint32_t        vocab_size;
+  uint32_t        file_type;
+  uint32_t        alignment;
+  uint64_t        payload_seed;  /* 0 -> fixed default seed */
+  uint8_t*        full_layer_bitmap; /* [block_count] phys layers with full-context attention (1 = full, 0 = SWA); NULL -> default {5,11,17,23} */
+} pc_fixture_options_t;
+
+pc_fixture_options_t pc_fixture_options_default(void);
+
+/*
+ * Allocates a deterministic synthetic GGUF image. On success *out_bytes owns
+ * a malloc'd buffer (release with pc_fixture_free) and size is exact.
+ */
+fs_status_t pc_gguf_build_synthetic_fixture(const pc_fixture_options_t* opts,
+                                            uint8_t**                   out_bytes,
+                                            size_t*                     out_len);
+void        pc_fixture_free(uint8_t* bytes);
+
+/* =========================================================================
+ * 6. Minimal OpenAI-Compatible /v1/chat/completions Framing (no network deps)
+ *
+ * Pure bounded JSON parse/format for the chat-completions subset a local
+ * client needs: {model, messages[{role, content}], max_tokens, temperature,
+ * top_p, seed}. Content may be a plain string or an array of text parts;
+ * multi-part content is concatenated with '\n'. Unknown top-level fields are
+ * ignored. Streaming (stream:true) is rejected as FS_ERR_UNSUPPORTED: this
+ * endpoint is non-streaming by design.
+ *
+ * Formatting emits the OpenAI v1 chat.completion shape (id/object/created/
+ * model/choices/usage). Token counts are caller-supplied; use
+ * pc_oai_estimate_tokens() for a deterministic 4-chars-per-token estimate.
+ * ========================================================================= */
+
+#define PC_OAI_MAX_MESSAGES    64u
+#define PC_OAI_MAX_INPUT_BYTES (1024u * 1024u)
+#define PC_OAI_DEFAULT_MODEL   "pocketcoder-13b-a3b"
+
+typedef struct pc_oai_message {
+  char* role;    /* malloc'd, e.g. "system" | "user" | "assistant" */
+  char* content; /* malloc'd, text parts joined with '\n' */
+} pc_oai_message_t;
+
+typedef struct pc_oai_request {
+  char*            model;          /* malloc'd (defaults to PC_OAI_DEFAULT_MODEL) */
+  uint32_t         n_messages;
+  pc_oai_message_t messages[PC_OAI_MAX_MESSAGES];
+  int64_t          max_tokens;     /* -1 if absent */
+  double           temperature;    /* -1.0 if absent */
+  double           top_p;          /* -1.0 if absent */
+  int64_t          seed;           /* 0 if absent */
+  int              stream;         /* 1 => streaming requested (rejected) */
+} pc_oai_request_t;
+
+fs_status_t pc_oai_parse_request(const char*  json,
+                                 size_t       json_len,
+                                 pc_oai_request_t* out_req);
+void        pc_oai_request_free(pc_oai_request_t* req);
+
+/* Estimates tokens as ceil(byte_count / 4), minimum 1 for non-empty input. */
+uint32_t    pc_oai_estimate_tokens(const char* text, size_t len);
+
+/*
+ * Formats a chat.completion response. `id` and `content` must be non-NULL;
+ * `finish_reason` must be "stop" or "length". On success *out_json owns a
+ * malloc'd NUL-terminated string (release with pc_fixture_free).
+ */
+fs_status_t pc_oai_format_response(const char*  model,
+                                   const char*  id,
+                                   int64_t      created_unix,
+                                   const char*  content,
+                                   const char*  finish_reason,
+                                   uint32_t     prompt_tokens,
+                                   uint32_t     completion_tokens,
+                                   char**       out_json);
 
 #ifdef __cplusplus
 } /* extern "C" */

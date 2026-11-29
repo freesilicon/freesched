@@ -457,6 +457,7 @@ fs_status_t pc_soa_repack_expert_from_gguf(const pc_gguf_file_t* file,
     case PC_GGML_TYPE_IQ4_NL:
       return pc_soa_repack_iq4_nl(exp_ptr, n_dim, k_dim, out_mat);
     case PC_GGML_TYPE_IQ4_XS:
+    case PC_GGML_TYPE_POCKET_Q8LOOP_IQ4XS:
       return pc_soa_repack_iq4_xs(exp_ptr, n_dim, k_dim, out_mat);
     default:
       return FS_ERR_UNSUPPORTED;
@@ -509,7 +510,7 @@ fs_status_t pc_gemv_ref_raw_f32(const void*  src_blocks,
     return FS_OK;
   }
 
-  if (ggml_type == PC_GGML_TYPE_IQ4_XS) {
+  if (ggml_type == PC_GGML_TYPE_IQ4_XS || ggml_type == PC_GGML_TYPE_POCKET_Q8LOOP_IQ4XS) {
     if ((k_dim % PC_GGUF_SUPERBLK_SIZE) != 0u) {
       return FS_ERR_INVALID_ARG;
     }
@@ -541,8 +542,27 @@ fs_status_t pc_gemv_ref_raw_f32(const void*  src_blocks,
   return FS_ERR_UNSUPPORTED;
 }
 
+bool soa_consistent(const pc_soa_matrix_t* mat) {
+  if (!mat || !mat->scales || !mat->qs || mat->n_dim == 0u || mat->k_dim == 0u ||
+      (mat->k_dim % PC_GGUF_BLK_SIZE) != 0u) {
+    return false;
+  }
+  const uint32_t expect_tiles = (mat->n_dim + PC_SOA_TILE_ROWS - 1u) / PC_SOA_TILE_ROWS;
+  const uint32_t expect_blocks = mat->k_dim / PC_GGUF_BLK_SIZE;
+  if (mat->n_tiles != expect_tiles || mat->n_blocks != expect_blocks) {
+    return false;
+  }
+  const size_t expect_scales = static_cast<size_t>(expect_tiles) *
+                               static_cast<size_t>(expect_blocks) * PC_SOA_TILE_ROWS * sizeof(float);
+  const size_t expect_qs = static_cast<size_t>(expect_tiles) *
+                           static_cast<size_t>(expect_blocks) * PC_SOA_TILE_ROWS * 16u;
+  return mat->scales_bytes == expect_scales && mat->qs_bytes == expect_qs &&
+         (reinterpret_cast<uintptr_t>(mat->scales) & 15u) == 0u &&
+         (reinterpret_cast<uintptr_t>(mat->qs) & 15u) == 0u;
+}
+
 fs_status_t pc_gemv_soa_scalar_f32(const pc_soa_matrix_t* mat, const float* x, float* y) {
-  if (!mat || !mat->scales || !mat->qs || !x || !y) {
+  if (!x || !y || !soa_consistent(mat)) {
     return FS_ERR_INVALID_ARG;
   }
   gemv_soa_scalar_f32_impl(mat, x, y);
@@ -550,7 +570,7 @@ fs_status_t pc_gemv_soa_scalar_f32(const pc_soa_matrix_t* mat, const float* x, f
 }
 
 fs_status_t pc_gemv_soa_f32(const pc_soa_matrix_t* mat, const float* x, float* y) {
-  if (!mat || !mat->scales || !mat->qs || !x || !y) {
+  if (!x || !y || !soa_consistent(mat)) {
     return FS_ERR_INVALID_ARG;
   }
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -562,7 +582,7 @@ fs_status_t pc_gemv_soa_f32(const pc_soa_matrix_t* mat, const float* x, float* y
 }
 
 fs_status_t pc_gemv_soa_sdot(const pc_soa_matrix_t* mat, const float* x, float* y) {
-  if (!mat || !mat->scales || !mat->qs || !x || !y) {
+  if (!x || !y || !soa_consistent(mat)) {
     return FS_ERR_INVALID_ARG;
   }
   std::vector<int8_t> xq_split(static_cast<size_t>(mat->n_blocks) * 32u);

@@ -576,6 +576,167 @@ bool test_dspark_dedup_and_dmabuf_graph() {
   return true;
 }
 
+bool test_synthetic_fixture_roundtrip() {
+  uint8_t* a = nullptr;
+  uint8_t* b = nullptr;
+  size_t   la = 0u, lb = 0u;
+  CHECK(pc_gguf_build_synthetic_fixture(nullptr, &a, &la) == FS_OK);
+  CHECK(pc_gguf_build_synthetic_fixture(nullptr, &b, &lb) == FS_OK);
+  CHECK(la == lb && la > 0u && std::memcmp(a, b, la) == 0);
+  pc_fixture_free(a);
+  pc_fixture_free(b);
+
+  /* Different seed -> different payload, same valid container. */
+  pc_fixture_options_t alt = pc_fixture_options_default();
+  alt.payload_seed          = 0x12345678ULL;
+  uint8_t* c = nullptr;
+  size_t   lc = 0u;
+  CHECK(pc_gguf_build_synthetic_fixture(&alt, &c, &lc) == FS_OK);
+  std::string path = write_temp_file(std::vector<uint8_t>(c, c + lc), "fixture");
+  pc_gguf_file_t* gf = nullptr;
+  CHECK(pc_gguf_open(path.c_str(), &gf) == FS_OK);
+  char err[256];
+  CHECK(pc_gguf_validate_pocketcoder(gf, err, sizeof(err)) == FS_OK);
+  const pc_inkling2_config_t* cfg = pc_gguf_config(gf);
+  CHECK(cfg->block_count == 24u && cfg->logical_visits == 48u);
+  pc_soa_matrix_t mat{};
+  CHECK(pc_soa_repack_expert_from_gguf(gf, "blk.0.ffn_down_exps.weight", 0u, &mat) == FS_OK);
+  CHECK(mat.n_dim == 1u && mat.k_dim == 32u);
+  pc_soa_free(&mat);
+  pc_gguf_close(gf);
+  std::remove(path.c_str());
+  pc_fixture_free(c);
+
+  /* Invalid options fail closed. */
+  pc_fixture_options_t bad = pc_fixture_options_default();
+  bad.block_count            = 0u;
+  uint8_t* dead = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(1u));
+  size_t dead_len             = 99u;
+  CHECK(pc_gguf_build_synthetic_fixture(&bad, &dead, &dead_len) == FS_ERR_INVALID_ARG);
+  CHECK(dead == nullptr && dead_len == 0u);
+
+  /* POCKET_Q8LOOP_IQ4XS block geometry alias. */
+  CHECK(pc_ggml_type_block_elems(PC_GGML_TYPE_POCKET_Q8LOOP_IQ4XS) == 256u);
+  CHECK(pc_ggml_type_block_bytes(PC_GGML_TYPE_POCKET_Q8LOOP_IQ4XS) == 136u);
+  CHECK(std::strcmp(pc_ggml_type_name(PC_GGML_TYPE_POCKET_Q8LOOP_IQ4XS),
+                    "POCKET_Q8LOOP_IQ4XS") == 0);
+
+  std::printf("[PASS] test_synthetic_fixture_roundtrip\n");
+  return true;
+}
+
+bool test_openai_framing() {
+  const char* req_json =
+      "{\"model\":\"test\",\"messages\":[{\"role\":\"system\",\"content\":\"s\"},"
+      "{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":16,\"temperature\":0.7,"
+      "\"top_p\":0.9,\"seed\":42,\"stream\":false,\"unknown_field\":[1,2,3]}";
+  pc_oai_request_t req{};
+  CHECK(pc_oai_parse_request(req_json, std::strlen(req_json), &req) == FS_OK);
+  CHECK(req.n_messages == 2u);
+  CHECK(std::strcmp(req.model, "test") == 0);
+  CHECK(std::strcmp(req.messages[0].role, "system") == 0);
+  CHECK(std::strcmp(req.messages[1].content, "hi") == 0);
+  CHECK(req.max_tokens == 16 && req.seed == 42 && req.stream == 0);
+  CHECK(std::fabs(req.temperature - 0.7) < 1e-9 && std::fabs(req.top_p - 0.9) < 1e-9);
+  pc_oai_request_free(&req);
+
+  /* Default model when absent; unicode escape decoding. */
+  const char* req_u = "{\"messages\":[{\"role\":\"user\",\"content\":\"\\u0041\\u00e9\"}]}";
+  pc_oai_request_t req_u2{};
+  CHECK(pc_oai_parse_request(req_u, std::strlen(req_u), &req_u2) == FS_OK);
+  CHECK(std::strcmp(req_u2.model, PC_OAI_DEFAULT_MODEL) == 0);
+  CHECK(std::memcmp(req_u2.messages[0].content, "A\xc3\xa9", 3u) == 0);
+  pc_oai_request_free(&req_u2);
+
+  /* Rejections. */
+  pc_oai_request_t rej{};
+  const char* empty = "{\"messages\":[]}";
+  CHECK(pc_oai_parse_request(empty, std::strlen(empty), &rej) == FS_ERR_INVALID_ARG);
+  const char* nostream = "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":true}";
+  CHECK(pc_oai_parse_request(nostream, std::strlen(nostream), &rej) == FS_ERR_UNSUPPORTED);
+  const char* image_part =
+      "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\"}]}]}";
+  CHECK(pc_oai_parse_request(image_part, std::strlen(image_part), &rej) == FS_ERR_UNSUPPORTED);
+  const char* bad_temp =
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"temperature\":9.0}";
+  CHECK(pc_oai_parse_request(bad_temp, std::strlen(bad_temp), &rej) == FS_ERR_INVALID_ARG);
+  const char* trailing =
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]} garbage";
+  CHECK(pc_oai_parse_request(trailing, std::strlen(trailing), &rej) == FS_ERR_INVALID_ARG);
+  const char* missing_role = "{\"messages\":[{\"content\":\"x\"}]}";
+  CHECK(pc_oai_parse_request(missing_role, std::strlen(missing_role), &rej) == FS_ERR_INVALID_ARG);
+
+  /* Formatting: escaping + usage totals. */
+  char* resp = nullptr;
+  CHECK(pc_oai_format_response("m", "chatcmpl-1", 1700000000, "a\"b\\c\nd", "length", 10u, 5u,
+                               &resp) == FS_OK);
+  CHECK(std::strstr(resp, "\"content\":\"a\\\"b\\\\c\\nd\"") != nullptr);
+  CHECK(std::strstr(resp, "\"finish_reason\":\"length\"") != nullptr);
+  CHECK(std::strstr(resp, "\"total_tokens\":15") != nullptr);
+  CHECK(std::strstr(resp, "\"created\":1700000000") != nullptr);
+  pc_fixture_free(reinterpret_cast<uint8_t*>(resp));
+  CHECK(pc_oai_format_response("m", "id", 0, "x", "bogus", 0u, 0u, &resp) == FS_ERR_INVALID_ARG);
+  CHECK(pc_oai_estimate_tokens("abcd", 4u) == 1u);
+  CHECK(pc_oai_estimate_tokens("", 0u) == 0u);
+
+  std::printf("[PASS] test_openai_framing\n");
+  return true;
+}
+
+bool test_fail_closed_hardening() {
+  /* Corrupt SoA descriptor must fail closed, never read out of bounds. */
+  const uint32_t n_dim = 64u, k_dim = 64u, nb = k_dim / 32u;
+  std::vector<uint8_t> raw(static_cast<size_t>(n_dim) * nb * 18u, 0x36u);
+  std::vector<float>   x(k_dim, 0.5f), y(n_dim, 0.0f);
+  pc_soa_matrix_t mat{};
+  CHECK(pc_soa_repack_q4_0(raw.data(), n_dim, k_dim, &mat) == FS_OK);
+  pc_soa_matrix_t bad = mat;
+  bad.n_tiles            = mat.n_tiles + 1u;
+  CHECK(pc_gemv_soa_f32(&bad, x.data(), y.data()) == FS_ERR_INVALID_ARG);
+  CHECK(pc_gemv_soa_scalar_f32(&bad, x.data(), y.data()) == FS_ERR_INVALID_ARG);
+  CHECK(pc_gemv_soa_sdot(&bad, x.data(), y.data()) == FS_ERR_INVALID_ARG);
+  pc_soa_matrix_t bad2 = mat;
+  bad2.qs_bytes           = 0u;
+  CHECK(pc_gemv_soa_f32(&bad2, x.data(), y.data()) == FS_ERR_INVALID_ARG);
+  CHECK(pc_gemv_soa_f32(&mat, nullptr, y.data()) == FS_ERR_INVALID_ARG);
+  pc_soa_free(&mat);
+
+  /* KV ring gap detection: read beyond appended range -> NOT_FOUND. */
+  std::vector<uint8_t> rawgguf;
+  build_synthetic_inkling2_gguf(&rawgguf);
+  std::string path = write_temp_file(rawgguf, "gap");
+  pc_gguf_file_t* gf = nullptr;
+  CHECK(pc_gguf_open(path.c_str(), &gf) == FS_OK);
+  const pc_inkling2_config_t* cfg = pc_gguf_config(gf);
+  pc_kv_cache_t* cache = nullptr;
+  CHECK(pc_kv_cache_create(cfg, 4096u, &cache) == FS_OK);
+  const uint32_t kv_dim = cfg->head_count_kv * cfg->key_length;
+  std::vector<float> kin(kv_dim, 1.0f), vin(kv_dim, 1.0f);
+  CHECK(pc_kv_cache_append(cache, 0u, 0u, kin.data(), vin.data()) == FS_OK);
+  CHECK(pc_kv_cache_append(cache, 0u, 2u, kin.data(), vin.data()) == FS_OK); /* gap at 1 */
+  uint32_t cnt = 0u;
+  CHECK(pc_kv_cache_read_window(cache, 0u, 2u, 3u, nullptr, nullptr, nullptr, &cnt) ==
+        FS_ERR_NOT_FOUND);
+  CHECK(pc_kv_cache_append(cache, 99u, 0u, kin.data(), vin.data()) == FS_ERR_INVALID_ARG);
+  pc_kv_cache_destroy(cache);
+  pc_gguf_close(gf);
+  std::remove(path.c_str());
+
+  /* Absurd footprint dimensions overflow closed, not wrapped. */
+  pc_inkling2_config_t huge;
+  std::memset(&huge, 0, sizeof(huge));
+  huge.logical_visits    = 48u;
+  huge.sliding_window_visits = 40u;
+  huge.full_context_visits   = 8u;
+  huge.head_count_kv     = 0xffffffffu;
+  huge.key_length        = 0xffffffffu;
+  pc_kv_footprint_t fp{};
+  CHECK(pc_kv_compute_footprint(&huge, 0xffffffffu, 4u, &fp) == FS_ERR_OVERFLOW);
+
+  std::printf("[PASS] test_fail_closed_hardening\n");
+  return true;
+}
+
 } /* namespace */
 
 int main(void) {
@@ -583,6 +744,9 @@ int main(void) {
   if (!test_kv_sliding_window_ring()) return 1;
   if (!test_soa_repack_and_neon_parity()) return 1;
   if (!test_dspark_dedup_and_dmabuf_graph()) return 1;
-  std::printf("All 4 PocketCoder runner test suites PASSED.\n");
+  if (!test_synthetic_fixture_roundtrip()) return 1;
+  if (!test_openai_framing()) return 1;
+  if (!test_fail_closed_hardening()) return 1;
+  std::printf("All 7 PocketCoder runner test suites PASSED.\n");
   return 0;
 }

@@ -35,6 +35,7 @@ SRCS := \
 	$(THIS_DIR)/src/pc_kv_ring.cpp \
 	$(THIS_DIR)/src/pc_soa_neon.cpp \
 	$(THIS_DIR)/src/pc_dmabuf_graph.cpp \
+	$(THIS_DIR)/src/pc_openai.cpp \
 	$(THIS_DIR)/src/fs_fspack.cpp \
 	$(THIS_DIR)/src/fs_moe_stream.cpp \
 	$(THIS_DIR)/src/fs_kv_slack_ring.cpp \
