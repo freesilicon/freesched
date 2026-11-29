@@ -117,16 +117,28 @@ The benchmark CLI supports `--json`, `--mock`, `--no-fallback`,
 
 ## Sanitized Hardware Verification Summary
 
-Measured on QCS9075 Adreno 663 hardware with Vulkan 1.3.295:
+Measured on QCS9075 Adreno 663 hardware (Vulkan 1.3.295, `subgroup_size = 64`,
+`has_storage_8bit = false`, `has_int8_dot_ext = true`, `has_storage_16bit = true`,
+`has_shader_float16 = true`, `--batch-dispatches 16`):
 
-| Benchmark | Result |
-| --- | --- |
-| `dp4a_gemv_subgroup64` | 117.3 us min / 121.4 us p50 = 17.28 GOPS |
-| Coalesced M=16 prefill (FP16) | 1.34 ms |
-| Coalesced M=16 prefill (DP4A) | 1.60 ms |
-| Full 3-way zero-copy DMA-BUF pass | 0 mismatches, bit-exact |
+| Benchmark | Shape | Sustained Min / p50 (`x16`) | Sustained Throughput | Parity |
+| --- | --- | --- | --- | --- |
+| `dp4a_gemm_prefill` (packed int8 DP4A) | `[16, 1024] x [1024, 1024]` | `695.2 us` / `756.0 us` | `44.38 GOPS` (`1.50 GB/s`) | `0` mismatches (bit-exact) |
+| `fp16_gemm_prefill` (`f16vec4` ALU) | `[16, 1024] x [1024, 1024]` | `966.0 us` / `1108.8 us` | `30.26 GFLOPS` (`1.98 GB/s`) | `max_abs_err = 0`, `nmse = 0` |
+| `dp4a_gemv_subgroup64` (packed int8 DP4A) | `[1, 1024] x [1024, 1024]` | `164.7 us` / `202.1 us` (peak single-submit `117.3 us` / `121.4 us`) | `10.38 GOPS` (`17.28 GOPS` / `8.68 GB/s` single-submit peak) | `0` mismatches (bit-exact) |
+| `fp16_gemv` (`f16vec4` ALU) | `[1, 1024] x [1024, 1024]` | `245.4 us` / `288.0 us` | `7.28 GFLOPS` (`7.30 GB/s`) | `max_abs_err = 0`, `nmse = 0` |
+
+### 3-Way Zero-Copy DMA-BUF Handoff (`CPU -> Adreno 663 -> Hexagon FastRPC -> CPU`)
+
+| Stage | Observed Latency | Result |
+| --- | --- | --- |
+| `/dev/dma_heap/system` alloc (A, B, C) | `180.3 us` | 3 DMA-BUF fds |
+| Vulkan `VK_EXT_external_memory_dma_buf` import | `295.5 us` | zero-copy `VkDeviceMemory` |
+| `VK_KHR_external_semaphore_fd` (`SYNC_FD`) poll | `40.8 us` | GPU fence signaled |
+| `/dev/fastrpc-cdsp` `INIT_CREATE` + `MEM_MAP` / `MEM_UNMAP` | `1187.1 us` map / `347.8 us` unmap | `fastrpc_map_ok = true`, `dsp_vaddrout = 0x2010000` |
+| CPU `DMA_BUF_IOCTL_SYNC` readback + parity | `46.9 us` | `bit_exact = true`, `0` mismatches (`pass = true`) |
 
 Offline verification covers SPIR-V structure (magic `0x07230203`,
 version, `requires_storage_8bit == 0`, `local_size_x == 64`), packed
-int8 boundaries, exhaustive FP16 roundtrips, and bit-exact DP4A GEMM
+int8 boundaries, exhaustive 65,536-value FP16 roundtrips, and bit-exact DP4A GEMM
 (16x64x128), GEMV (1x64x128), and FP16 parity on the host.
