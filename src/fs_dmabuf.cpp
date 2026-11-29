@@ -595,6 +595,10 @@ fs_status_t fs_fence_signal(fs_fence_t* fence, int sync_file_fd) {
   if (fence->state == FS_FENCE_ERROR) {
     return FS_ERR_FENCE;
   }
+  if (fence->state == FS_FENCE_SIGNALED) {
+    /* Duplicate signal: reject cleanly without overwriting the original sync_file. */
+    return FS_ERR_FENCE;
+  }
   fence->sync_file_fd   = sync_file_fd;
   fence->state          = FS_FENCE_SIGNALED;
   fence->signaled_at_us = fs_now_us();
@@ -894,6 +898,12 @@ fs_status_t fs_buffer_handoff(fs_context_t* ctx,
 
   const uint64_t t0 = fs_now_us();
 
+  /* Snapshot for atomic rollback if target mapping fails after the transfer. */
+  fs_dev_t   prev_owner   = from_dev;
+  uint64_t   prev_gen     = 1u;
+  fs_fence_t prev_fence   = fs_fence_init(from_dev);
+  bool       have_prev    = false;
+
   {
     std::lock_guard<std::mutex> lock(ctx->mu);
     fs_dmabuf_record*           rec = fs_record_from_pub(buf);
@@ -954,6 +964,20 @@ fs_status_t fs_buffer_handoff(fs_context_t* ctx,
                      static_cast<unsigned long long>(rec->pub.buf_id));
         return FS_ERR_FENCE;
       }
+      /* Strict monotonic sync_file ordering: a pre-sequenced fence that is not
+       * strictly newer than the buffer's last fence is duplicate/stale and is
+       * rejected without touching ownership or generation. seq == 0 means the
+       * caller signaled without allocating a sequence (fs_fence_signal leaves
+       * seq untouched); such fences are upgraded to a fresh sequence below so
+       * they stay compatible with backend-produced signal fences. */
+      if (io_fence->state == FS_FENCE_SIGNALED && io_fence->seq != 0u &&
+          io_fence->seq <= rec->last_fence.seq) {
+        fs_set_error(ctx, "stale/duplicate fence on buf %llu: seq %llu <= last %llu",
+                     static_cast<unsigned long long>(rec->pub.buf_id),
+                     static_cast<unsigned long long>(io_fence->seq),
+                     static_cast<unsigned long long>(rec->last_fence.seq));
+        return FS_ERR_FENCE;
+      }
       if (io_fence->sync_file_fd >= 0) {
         fs_status_t wst = fs_fence_wait(io_fence, 5000u);
         if (wst != FS_OK) {
@@ -962,11 +986,13 @@ fs_status_t fs_buffer_handoff(fs_context_t* ctx,
           return wst;
         }
       }
-      if (io_fence->state == FS_FENCE_UNSIGNALED) {
+      if (io_fence->state == FS_FENCE_UNSIGNALED || io_fence->seq == 0u) {
         io_fence->producer_dev   = from_dev;
         io_fence->seq            = ++ctx->next_fence_seq;
         io_fence->state          = FS_FENCE_SIGNALED;
         io_fence->signaled_at_us = fs_now_us();
+      } else if (io_fence->seq > ctx->next_fence_seq) {
+        ctx->next_fence_seq = io_fence->seq;
       }
       rec->last_fence       = *io_fence;
       rec->pub.sync_file_fd = io_fence->sync_file_fd;
@@ -1047,6 +1073,10 @@ fs_status_t fs_buffer_handoff(fs_context_t* ctx,
       ctx->telemetry.zero_copy_handoffs++;
     }
 
+    prev_owner = rec->pub.owner_dev;
+    prev_gen   = rec->pub.generation;
+    prev_fence = rec->last_fence;
+    have_prev  = true;
     rec->pub.owner_dev       = to_dev;
     rec->pub.generation     += 1u;
     rec->pub.last_handoff_us = fs_now_us();
@@ -1058,11 +1088,15 @@ fs_status_t fs_buffer_handoff(fs_context_t* ctx,
   /* Ensure target device has zero-copy mapping (EDGETPU_MAP_DMABUF / VK_KHR_external_memory_fd) */
   fs_status_t map_st = fs_dmabuf_ensure_mapped(ctx, buf, to_dev);
   if (map_st != FS_OK) {
-    /* Roll back ownership atomically if backend import rejects the buffer */
+    /* Roll back ownership, generation, and fence atomically if backend import
+     * rejects the buffer, so a failed handoff leaves no state change behind. */
     std::lock_guard<std::mutex> lock(ctx->mu);
     fs_dmabuf_record*           rec = fs_record_from_pub(buf);
-    if (rec && rec->owner_ctx == ctx) {
-      rec->pub.owner_dev = from_dev;
+    if (have_prev && rec && rec->owner_ctx == ctx) {
+      rec->pub.owner_dev   = prev_owner;
+      rec->pub.generation  = prev_gen;
+      rec->last_fence      = prev_fence;
+      rec->pub.sync_file_fd = prev_fence.sync_file_fd;
     }
   }
   return map_st;

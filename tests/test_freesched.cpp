@@ -7,10 +7,12 @@
 #include "freesched.h"
 #include "ggml_freesilicon.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #define CHECK(cond)                                                                    \
@@ -1136,6 +1138,203 @@ static bool test_real_backend_adapters_and_dmabuf_sync() {
   return true;
 }
 
+/* =========================================================================
+ * Test 8: DMA-BUF sync_file Fence Ordering Stress (Issue #15)
+ *
+ * Deterministic multi-handoff stress across GPU <-> TPU <-> CPU:
+ *   - 1,000+ sequential handoffs cycling GPU_VK -> TPU -> CPU_NEON,
+ *   - strict FS_ERR_OWNERSHIP on stale writer handoffs and stale consumer
+ *     accesses after ownership moved on,
+ *   - monotonic fence ordering: duplicate/out-of-order/stale fence signals
+ *     rejected with FS_ERR_FENCE and no ownership corruption,
+ *   - concurrent multi-threaded handoffs (one buffer per worker thread
+ *     sharing a single context mutex) under TSan.
+ * Verifies fallback_copies == 0 across every transition.
+ * ========================================================================= */
+static bool test_dmabuf_fence_ordering_stress() {
+  fs_config_t cfg = fs_config_default();
+  cfg.mock_mode   = 1;
+  cfg.profile     = FS_PROFILE_PIXEL11_MALIBU;
+
+  fs_context_t* ctx = nullptr;
+  CHECK(fs_context_create(&cfg, &ctx) == FS_OK);
+
+  /* Reconciled linear non-coherent attrs: zero-copy eligible on all 3 devices. */
+  fs_buf_attr_t cycle_attrs[3] = {
+      fs_buf_attr_default(FS_DEV_GPU_VK),
+      fs_buf_attr_default(FS_DEV_TPU),
+      fs_buf_attr_default(FS_DEV_CPU_NEON),
+  };
+  const fs_dev_t cyc[3] = {FS_DEV_GPU_VK, FS_DEV_TPU, FS_DEV_CPU_NEON};
+
+  fs_dmabuf_t* buf = nullptr;
+  CHECK(fs_buffer_alloc_reconciled(ctx, 4096u, cycle_attrs, 3u, FS_DEV_GPU_VK, FS_BUF_ZERO_INIT,
+                                   &buf, nullptr) == FS_OK);
+  CHECK(buf->zero_copy_compatible == 1);
+  CHECK(buf->generation == 1u);
+
+  /* Phase A: 1,000 deterministic sequential handoffs GPU -> TPU -> CPU_NEON -> ... */
+  constexpr int kSeqHandoffs = 1000;
+  for (int i = 0; i < kSeqHandoffs; ++i) {
+    const fs_dev_t from = cyc[i % 3];
+    const fs_dev_t to   = cyc[(i + 1) % 3];
+    CHECK(buf->owner_dev == from);
+    fs_fence_t fence = fs_fence_init(from);
+    CHECK(fs_buffer_handoff(ctx, buf, from, to, &fence) == FS_OK);
+    CHECK(fence.state == FS_FENCE_SIGNALED);
+    CHECK(buf->owner_dev == to);
+    CHECK(buf->generation == static_cast<uint64_t>(i) + 2u);
+  }
+  fs_telemetry_t tel;
+  CHECK(fs_context_get_telemetry(ctx, &tel) == FS_OK);
+  CHECK(tel.zero_copy_handoffs == static_cast<uint64_t>(kSeqHandoffs));
+  CHECK(tel.fallback_copies == 0u);
+
+  /* Phase B: stale generation / stale writer traps (ownership moved on). */
+  const uint64_t cur_gen   = buf->generation;
+  const fs_dev_t cur_owner = buf->owner_dev;
+  const fs_dev_t old_owner = cyc[(kSeqHandoffs - 1) % 3]; /* owner before last handoff */
+  CHECK(cur_owner != old_owner);
+  /* Stale writer: previously-owning device attempts handoff. */
+  CHECK(fs_buffer_handoff(ctx, buf, old_owner, FS_DEV_CPU_NEON == cur_owner ? FS_DEV_GPU_VK
+                                                                              : FS_DEV_CPU_NEON,
+                          nullptr) == FS_ERR_OWNERSHIP);
+  CHECK(buf->owner_dev == cur_owner);
+  CHECK(buf->generation == cur_gen);
+  /* Stale consumer: previous device and stale generation both trapped. */
+  CHECK(fs_buffer_acquire_access(ctx, buf, old_owner, cur_gen) == FS_ERR_OWNERSHIP);
+  CHECK(fs_buffer_acquire_access(ctx, buf, cur_owner, cur_gen - 1u) == FS_ERR_OWNERSHIP);
+  CHECK(buf->owner_dev == cur_owner);
+  CHECK(buf->generation == cur_gen);
+  /* Current owner + current generation still succeeds. */
+  CHECK(fs_buffer_acquire_access(ctx, buf, cur_owner, cur_gen) == FS_OK);
+  CHECK(fs_buffer_release_access(ctx, buf, cur_owner) == FS_OK);
+
+  /* Phase C: monotonic fence ordering. Export a real sequenced fence. */
+  fs_fence_t exp = fs_fence_init(cur_owner);
+  CHECK(fs_buffer_export_sync_file(ctx, buf, FS_DMA_SYNC_RW, &exp) == FS_OK);
+  CHECK(exp.state == FS_FENCE_SIGNALED);
+  CHECK(exp.seq > 0u);
+  const uint64_t exp_seq = exp.seq;
+  const fs_dev_t nxt     = (cur_owner == FS_DEV_GPU_VK) ? FS_DEV_TPU : FS_DEV_GPU_VK;
+  /* Fresh exported fence is strictly newer: handoff succeeds. */
+  fs_fence_t exp_copy = exp;
+  CHECK(fs_buffer_handoff(ctx, buf, cur_owner, nxt, &exp_copy) == FS_OK);
+  CHECK(buf->owner_dev == nxt);
+  CHECK(buf->generation == cur_gen + 1u);
+  fs_fence_close(&exp);
+  fs_fence_close(&exp_copy);
+  /* Replaying the exact same fence (duplicate) is rejected, state intact. */
+  fs_fence_t dup = fs_fence_init(cur_owner);
+  dup.state      = FS_FENCE_SIGNALED;
+  dup.seq        = exp_seq;
+  CHECK(fs_buffer_handoff(ctx, buf, nxt, cur_owner, &dup) == FS_ERR_FENCE);
+  CHECK(buf->owner_dev == nxt);
+  CHECK(buf->generation == cur_gen + 1u);
+  /* Out-of-order ancient seq also rejected. */
+  fs_fence_t stale = fs_fence_init(cur_owner);
+  stale.state      = FS_FENCE_SIGNALED;
+  stale.seq        = 1u;
+  CHECK(fs_buffer_handoff(ctx, buf, nxt, cur_owner, &stale) == FS_ERR_FENCE);
+  CHECK(buf->owner_dev == nxt);
+  CHECK(buf->generation == cur_gen + 1u);
+  /* Errored fence rejected. */
+  fs_fence_t bad = fs_fence_init(cur_owner);
+  bad.state      = FS_FENCE_ERROR;
+  CHECK(fs_buffer_handoff(ctx, buf, nxt, cur_owner, &bad) == FS_ERR_FENCE);
+  CHECK(buf->owner_dev == nxt);
+  CHECK(buf->generation == cur_gen + 1u);
+  /* Unsignaled fence gets a fresh monotonic seq and succeeds. */
+  fs_fence_t fresh = fs_fence_init(nxt);
+  CHECK(fs_buffer_handoff(ctx, buf, nxt, cur_owner, &fresh) == FS_OK);
+  CHECK(fresh.seq > exp_seq);
+  CHECK(buf->owner_dev == cur_owner);
+  CHECK(buf->generation == cur_gen + 2u);
+  /* Manually signaled seq==0 fence (backend-style) is upgraded and accepted. */
+  fs_fence_t manual = fs_fence_init(cur_owner);
+  CHECK(fs_fence_signal(&manual, -1) == FS_OK);
+  CHECK(fs_buffer_handoff(ctx, buf, cur_owner, nxt, &manual) == FS_OK);
+  CHECK(manual.seq > fresh.seq);
+  CHECK(buf->owner_dev == nxt);
+  /* Duplicate fs_fence_signal is rejected without overwriting. */
+  fs_fence_t once = fs_fence_init(nxt);
+  CHECK(fs_fence_signal(&once, -1) == FS_OK);
+  CHECK(fs_fence_signal(&once, -1) == FS_ERR_FENCE);
+  CHECK(once.state == FS_FENCE_SIGNALED);
+  CHECK(fs_context_get_telemetry(ctx, &tel) == FS_OK);
+  CHECK(tel.fallback_copies == 0u);
+  fs_buffer_release(ctx, buf);
+
+  /* Phase D: concurrent handoffs, one buffer per thread on a shared context. */
+  constexpr int kThreads   = 4;
+  constexpr int kPerThread = 250; /* 4 * 250 = 1,000 more transitions */
+  fs_dmabuf_t* cbufs[kThreads] = {nullptr, nullptr, nullptr, nullptr};
+  for (int t = 0; t < kThreads; ++t) {
+    CHECK(fs_buffer_alloc_reconciled(ctx, 4096u, cycle_attrs, 3u, FS_DEV_GPU_VK, FS_BUF_ZERO_INIT,
+                                     &cbufs[t], nullptr) == FS_OK);
+  }
+  std::atomic<int> err_count{0};
+  auto worker = [&](int w) {
+    fs_dmabuf_t* wb = cbufs[w];
+    fs_dev_t     wcur = FS_DEV_GPU_VK;
+    for (int i = 0; i < kPerThread; ++i) {
+      const fs_dev_t wfrom = cyc[i % 3];
+      const fs_dev_t wto   = cyc[(i + 1) % 3];
+      if (wfrom != wcur) { err_count.fetch_add(1); return; }
+      fs_fence_t wf = fs_fence_init(wfrom);
+      if (fs_buffer_handoff(ctx, wb, wfrom, wto, &wf) != FS_OK) {
+        err_count.fetch_add(1);
+        return;
+      }
+      if (wb->owner_dev != wto) { err_count.fetch_add(1); return; }
+      if (wb->generation != static_cast<uint64_t>(i) + 2u) { err_count.fetch_add(1); return; }
+      wcur = wto;
+    }
+  };
+  std::vector<std::thread> pool;
+  for (int t = 0; t < kThreads; ++t) pool.emplace_back(worker, t);
+  for (auto& th : pool) th.join();
+  CHECK(err_count.load() == 0);
+  for (int t = 0; t < kThreads; ++t) {
+    CHECK(cbufs[t]->generation == static_cast<uint64_t>(kPerThread) + 1u);
+    fs_buffer_release(ctx, cbufs[t]);
+  }
+  CHECK(fs_context_get_telemetry(ctx, &tel) == FS_OK);
+  CHECK(tel.fallback_copies == 0u);
+  CHECK(tel.zero_copy_handoffs ==
+        static_cast<uint64_t>(kSeqHandoffs + 3 + kThreads * kPerThread));
+
+  /* Phase E: exclusive-access contention on one shared buffer. */
+  fs_dmabuf_t* sbuf = nullptr;
+  CHECK(fs_buffer_alloc_reconciled(ctx, 4096u, cycle_attrs, 3u, FS_DEV_GPU_VK, FS_BUF_ZERO_INIT,
+                                   &sbuf, nullptr) == FS_OK);
+  CHECK(fs_buffer_acquire_access(ctx, sbuf, FS_DEV_GPU_VK, sbuf->generation) == FS_OK);
+  std::atomic<int> locked{1};
+  std::atomic<int> contend_ok{0};
+  std::thread other([&]() {
+    while (!locked.load(std::memory_order_acquire)) { /* spin until holder is locked */ }
+    /* Exclusive lock held by GPU: TPU attempt must be trapped. */
+    if (fs_buffer_acquire_access(ctx, sbuf, FS_DEV_TPU, 0u) == FS_ERR_OWNERSHIP) {
+      contend_ok.fetch_add(1);
+    }
+    while (locked.load(std::memory_order_acquire) != 2) { /* spin until holder releases */ }
+    /* After release, same accessor with pinned generation succeeds. */
+    const uint64_t g2 = sbuf->generation;
+    if (fs_buffer_acquire_access(ctx, sbuf, FS_DEV_GPU_VK, g2) == FS_OK) {
+      fs_buffer_release_access(ctx, sbuf, FS_DEV_GPU_VK);
+      contend_ok.fetch_add(1);
+    }
+  });
+  CHECK(fs_buffer_release_access(ctx, sbuf, FS_DEV_GPU_VK) == FS_OK);
+  locked.store(2, std::memory_order_release);
+  other.join();
+  CHECK(contend_ok.load() == 2);
+  fs_buffer_release(ctx, sbuf);
+
+  fs_context_destroy(ctx);
+  return true;
+}
+
 int main() {
   struct {
     const char* name;
@@ -1148,6 +1347,7 @@ int main() {
       {"custom_vtable_and_ggml_seam", test_custom_vtable_and_ggml_seam},
       {"dmabuf_reconcile_and_router_pricing", test_dmabuf_reconcile_and_router_pricing},
       {"real_backend_adapters_and_dmabuf_sync", test_real_backend_adapters_and_dmabuf_sync},
+      {"dmabuf_fence_ordering_stress", test_dmabuf_fence_ordering_stress},
   };
 
   int passed = 0;
