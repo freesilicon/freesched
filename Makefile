@@ -42,6 +42,7 @@ SRCS := \
 
 CSRCS := \
 	$(THIS_DIR)/src/fs_vk_adreno_caps.c \
+	$(THIS_DIR)/src/fs_vk_adreno_spirv_embed.c \
 	$(THIS_DIR)/src/freehexagon_session.c \
 	$(THIS_DIR)/src/freehexagon_vlut.c \
 	$(THIS_DIR)/src/freehexagon_fastrpc.c
@@ -53,6 +54,7 @@ HDRS := \
 	$(THIS_DIR)/include/pocketcoder_runner.h \
 	$(THIS_DIR)/include/fs_moe_stream.h \
 	$(THIS_DIR)/include/fs_route_replay.h \
+	$(THIS_DIR)/include/fs_vk_adreno_spirv.h \
 	$(THIS_DIR)/include/freehexagon.h \
 	$(THIS_DIR)/include/freehexagon_vlut.h \
 	$(THIS_DIR)/include/freehexagon_fastrpc.h \
@@ -81,6 +83,8 @@ BENCH_BIN  := $(BUILD_DIR)/bench_heterogeneous
 MOE_BENCH  := $(BUILD_DIR)/freesched_moe_bench
 SMOKE_BIN  := $(BUILD_DIR)/freesched_dmabuf_smoke
 VKPR_BIN   := $(BUILD_DIR)/adreno663_vk_dmabuf_probe
+TEST_SPIRV := $(BUILD_DIR)/test_adreno663_spirv
+SPIRV_BENCH:= $(BUILD_DIR)/adreno663_spirv_bench
 PC_BIN     := $(BUILD_DIR)/pocketcoder-run
 RR_BIN     := $(BUILD_DIR)/fs_route_replay
 FSB_BIN    := $(BUILD_DIR)/fsbench
@@ -97,7 +101,7 @@ ANDROID_OBJS     := $(patsubst $(THIS_DIR)/src/%.cpp,$(ANDROID_BUILD)/obj/%.o,$(
 
 .PHONY: all lib test twin-test smoke bench verify-headers audit verify android-arm64 clean
 
-all: lib $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(PC_BIN) $(RR_BIN) $(FSB_BIN)
+all: lib $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN)
 
 lib: $(LIB)
 
@@ -188,6 +192,16 @@ $(VKPR_BIN): $(THIS_DIR)/tools/adreno663_vk_dmabuf_probe.c $(THIS_DIR)/src/fs_vk
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(CFLAGS) $(THIS_DIR)/tools/adreno663_vk_dmabuf_probe.c $(THIS_DIR)/src/fs_vk_adreno_caps.c -o $@ $(LDFLAGS)
 
+$(TEST_SPIRV): $(THIS_DIR)/tests/test_adreno663_spirv.c $(LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(CFLAGS) -c $< -o $(BUILD_DIR)/obj/test_adreno663_spirv.o
+	$(HOST_CXX) $(BUILD_DIR)/obj/test_adreno663_spirv.o $(LIB) -o $@ $(LDFLAGS)
+
+$(SPIRV_BENCH): $(THIS_DIR)/tools/adreno663_spirv_bench.c $(LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(CFLAGS) -c $< -o $(BUILD_DIR)/obj/adreno663_spirv_bench.o
+	$(HOST_CXX) $(BUILD_DIR)/obj/adreno663_spirv_bench.o $(LIB) -o $@ $(LDFLAGS)
+
 $(PC_BIN): $(THIS_DIR)/tools/pocketcoder_run.cpp $(LIB) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
@@ -221,8 +235,10 @@ verify-headers: $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/fs_vk_adreno
 	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_fastrpc.h
 	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_dsp_abi.h
 	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_dsp_abi.h
+	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_vk_adreno_spirv.h
+	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_vk_adreno_spirv.h
 
-test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(PC_BIN) $(RR_BIN) $(FSB_BIN) twin-test
+test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) twin-test
 	FREESCHED_MOCK=1 $(TEST_C11)
 	FREESCHED_MOCK=1 $(TEST_CXX)
 	FREESCHED_MOCK=1 $(TEST_IQ)
@@ -244,6 +260,8 @@ test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(T
 	$(SMOKE_BIN) --profile malibu --mock --json
 	$(SMOKE_BIN) --profile iq9075 --mock --json
 	$(VKPR_BIN) --mock --json
+	$(TEST_SPIRV)
+	$(SPIRV_BENCH) --mock --warmup 1 --iters 2 --batch-dispatches 4 --json
 
 smoke: $(SMOKE_BIN)
 	$(SMOKE_BIN) --profile laguna --json

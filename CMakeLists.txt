@@ -15,6 +15,7 @@ add_library(freesched STATIC
   src/fs_backend_openbuenos.cpp
   src/fs_backend_vulkan_dmabuf.cpp
   src/fs_vk_adreno_caps.c
+  src/fs_vk_adreno_spirv_embed.c
   src/ggml_freesilicon.cpp
   src/pc_gguf.cpp
   src/pc_kv_ring.cpp
@@ -33,7 +34,7 @@ add_library(freesched::freesched ALIAS freesched)
 
 target_compile_features(freesched PRIVATE cxx_std_17 c_std_11)
 set_source_files_properties(src/freehexagon_session.c src/freehexagon_vlut.c
-  src/freehexagon_fastrpc.c
+  src/freehexagon_fastrpc.c src/fs_vk_adreno_spirv_embed.c
   PROPERTIES COMPILE_OPTIONS "-pedantic")
 target_compile_options(freesched PRIVATE
   -Wall -Wextra -Werror
@@ -100,6 +101,15 @@ if (UNIX AND NOT APPLE)
 elseif (APPLE)
   target_link_libraries(adreno663_vk_dmabuf_probe PRIVATE m)
 endif()
+
+add_executable(adreno663_spirv_bench tools/adreno663_spirv_bench.c)
+target_link_libraries(adreno663_spirv_bench PRIVATE freesched)
+set_target_properties(adreno663_spirv_bench PROPERTIES
+  C_STANDARD 11
+  C_STANDARD_REQUIRED ON
+  C_EXTENSIONS OFF
+)
+target_compile_options(adreno663_spirv_bench PRIVATE -Wall -Wextra -Werror -pedantic)
 
 add_executable(pocketcoder-run tools/pocketcoder_run.cpp)
 target_link_libraries(pocketcoder-run PRIVATE freesched)
@@ -174,6 +184,18 @@ if (FREESCHED_BUILD_TESTS)
     target_link_libraries(test_adreno663_probe PRIVATE m)
   endif()
   add_test(NAME test_adreno663_probe COMMAND test_adreno663_probe)
+
+  add_executable(test_adreno663_spirv tests/test_adreno663_spirv.c)
+  target_link_libraries(test_adreno663_spirv PRIVATE freesched)
+  set_target_properties(test_adreno663_spirv PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(test_adreno663_spirv PRIVATE -Wall -Wextra -Werror -pedantic)
+  add_test(NAME test_adreno663_spirv COMMAND test_adreno663_spirv)
+  add_test(NAME adreno663_spirv_bench_mock
+    COMMAND adreno663_spirv_bench --mock --warmup 1 --iters 2 --batch-dispatches 4 --json)
 
   add_executable(test_adreno663_iq9075 tests/test_adreno663_iq9075.cpp)
   target_link_libraries(test_adreno663_iq9075 PRIVATE freesched)
