@@ -75,6 +75,56 @@ def _sb_escape(path_str: str) -> str:
     return path_str.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def _collect_sandbox_reads(
+    command: Sequence[str],
+    ro_paths: Sequence[str],
+    real_home: Path,
+) -> Tuple[List[Path], List[Path]]:
+    """Collect read-only (dirs, files) under real_home needed to execute command inside sandbox."""
+    dirs: List[Path] = []
+    files: List[Path] = []
+    home_res = real_home.resolve()
+
+    def _under_home(p: Path) -> bool:
+        try:
+            p.relative_to(home_res)
+            return p != home_res
+        except ValueError:
+            return False
+
+    def _add_runtime_prefix(exe_path: Path) -> None:
+        prefix = exe_path.parent.parent if exe_path.parent.name == "bin" else exe_path.parent
+        if _under_home(prefix):
+            dirs.append(prefix)
+        elif _under_home(exe_path):
+            files.append(exe_path)
+
+    for idx, item in enumerate(command):
+        located = Path(item) if Path(item).exists() else (Path(shutil.which(item)) if shutil.which(item) else None)
+        if located is None:
+            continue
+        abs_p = Path(os.path.abspath(str(located)))
+        res_p = located.resolve()
+        if idx == 0:
+            _add_runtime_prefix(abs_p)
+            if res_p != abs_p:
+                _add_runtime_prefix(res_p)
+        else:
+            for cand in (abs_p, res_p):
+                if _under_home(cand):
+                    (dirs if cand.is_dir() else files).append(cand)
+
+    for rp in ro_paths:
+        p = Path(rp)
+        if p.exists():
+            for cand in (Path(os.path.abspath(str(p))), p.resolve()):
+                if _under_home(cand):
+                    (dirs if cand.is_dir() else files).append(cand)
+
+    # Deduplicate preserving order
+    return list(dict.fromkeys(dirs)), list(dict.fromkeys(files))
+
+
 def _build_seatbelt_profile(
     work: Path,
     real_home: Path,
@@ -83,25 +133,12 @@ def _build_seatbelt_profile(
 ) -> str:
     wd = _sb_escape(str(work.resolve()))
     hm = _sb_escape(str(real_home.resolve()))
+    ro_dirs, ro_files = _collect_sandbox_reads(command, ro_paths, real_home)
     extra_reads: List[str] = [f'(subpath "{wd}")']
-    for idx, item in enumerate(command):
-        located = Path(item) if Path(item).exists() else (Path(shutil.which(item)) if shutil.which(item) else None)
-        if located is None or not located.exists():
-            continue
-        resolved_p = located.resolve()
-        if idx == 0:
-            rt_root = resolved_p.parent.parent if resolved_p.parent.name == "bin" else resolved_p.parent
-            if str(rt_root).startswith(str(real_home.resolve())) and rt_root != real_home.resolve():
-                extra_reads.append(f'(subpath "{_sb_escape(str(rt_root))}")')
-            else:
-                extra_reads.append(f'(literal "{_sb_escape(str(resolved_p))}")')
-        else:
-            extra_reads.append(f'(literal "{_sb_escape(str(resolved_p))}")')
-    for rp in ro_paths:
-        p = Path(rp)
-        if p.exists():
-            resolved = _sb_escape(str(p.resolve()))
-            extra_reads.append(f'(subpath "{resolved}")' if p.is_dir() else f'(literal "{resolved}")')
+    for d in ro_dirs:
+        extra_reads.append(f'(subpath "{_sb_escape(str(d))}")')
+    for f in ro_files:
+        extra_reads.append(f'(literal "{_sb_escape(str(f))}")')
     return (
         "(version 1)"
         "(allow default)"
@@ -124,16 +161,6 @@ def _linux_sandbox_backend() -> Optional[str]:
         )
         if probe.returncode == 0:
             return "bwrap"
-    unshare = shutil.which("unshare")
-    if unshare:
-        probe = subprocess.run(
-            [unshare, "-r", "-n", "true"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        if probe.returncode == 0:
-            return "unshare"
     return None
 
 
@@ -183,6 +210,7 @@ class SubprocessEvaluator:
         if sys.platform.startswith("linux"):
             backend = _linux_sandbox_backend()
             if backend == "bwrap":
+                ro_dirs, ro_files = _collect_sandbox_reads(base_cmd, self.ro_paths, real_home)
                 cmd = [
                     "bwrap",
                     "--unshare-all",
@@ -200,15 +228,9 @@ class SubprocessEvaluator:
                     "--proc",
                     "/proc",
                 ]
-                for rp in [*base_cmd, *self.ro_paths]:
-                    p = Path(rp)
-                    if p.exists():
-                        rp_abs = str(p.resolve())
-                        if rp_abs.startswith(str(real_home)):
-                            cmd.extend(["--ro-bind", rp_abs, rp_abs])
+                for p in [*ro_dirs, *ro_files]:
+                    cmd.extend(["--ro-bind", str(p), str(p)])
                 return [*cmd, *base_cmd], None
-            if backend == "unshare":
-                return ["unshare", "-r", "-n", *base_cmd], None
 
         if mode == "strict":
             return None, f"SANDBOX_UNAVAILABLE: no OS sandbox boundary available on {sys.platform}"
