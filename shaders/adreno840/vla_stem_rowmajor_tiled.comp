@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 FreeSilicon Contributors
+// SM8850 Adreno 840 Vectorized Vision Stem -> Row-Major A[M,1024] FP16
+// (Arm B cpu_staged and Arm C2 gpu_only): IDENTICAL 4-rows/workgroup,
+// vectorized f16vec4 RGBA loads, and 4x Stem weight reuse as vla_stem_crouton.comp
+// for 100% fair comparison; writes standard coalesced row-major A[M,1024] FP16.
+// Dispatch: (M/4, 1, 1), local_size_x = 64. Zero StorageBuffer8BitAccess.
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer FrameBuf { f16vec4 Frame4[]; };
+layout(std430, binding = 1) readonly buffer StemBuf  { float16_t Stem[]; };
+layout(std430, binding = 2) writeonly buffer ABuf    { float16_t Aout[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint M;
+    uint grid_w;
+    uint patch_px;
+    uint block_px;
+} pc;
+
+shared float sS[4][64];
+
+vec4 frame_at4(int y, int x) {
+    int cy = clamp(y, 0, 511);
+    int cx = clamp(x, 0, 511);
+    return vec4(Frame4[uint(cy) * 512u + uint(cx)]);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint m_base = gl_WorkGroupID.x * 4u;
+    if (m_base >= pc.M) return;
+
+    uint r_loc = t >> 4u;
+    uint sb = t & 15u;
+    uint m = m_base + r_loc;
+    uint py = m / pc.grid_w;
+    uint px = m % pc.grid_w;
+    uint by = sb >> 2u;
+    uint bx = sb & 3u;
+    int y0 = int(py * pc.patch_px + by * pc.block_px);
+    int x0 = int(px * pc.patch_px + bx * pc.block_px);
+
+    const vec4 gain = vec4(1.05, 0.95, 1.10, 0.90);
+    const vec4 bias = vec4(0.02, -0.02, 0.01, -0.01);
+    vec4 sum = vec4(0.0);
+
+    for (uint yy = 0u; yy < pc.block_px; yy++) {
+        int y = y0 + int(yy);
+        for (uint xx = 0u; xx < pc.block_px; xx++) {
+            int x = x0 + int(xx);
+            vec4 acc = frame_at4(y - 1, x - 1)
+                     + 2.0 * frame_at4(y - 1, x)
+                     + frame_at4(y - 1, x + 1)
+                     + 2.0 * frame_at4(y, x - 1)
+                     + 4.0 * frame_at4(y, x)
+                     + 2.0 * frame_at4(y, x + 1)
+                     + frame_at4(y + 1, x - 1)
+                     + 2.0 * frame_at4(y + 1, x)
+                     + frame_at4(y + 1, x + 1);
+            sum += (acc * (1.0 / 16.0)) * gain + bias;
+        }
+    }
+    vec4 avg = vec4(f16vec4(sum / float(pc.block_px * pc.block_px)));
+    sS[r_loc][sb * 4u + 0u] = avg.x;
+    sS[r_loc][sb * 4u + 1u] = avg.y;
+    sS[r_loc][sb * 4u + 2u] = avg.z;
+    sS[r_loc][sb * 4u + 3u] = avg.w;
+    barrier();
+
+    for (uint it = 0u; it < 16u; it++) {
+        uint oc = it * 64u + t;
+        uint g_off = (oc >> 8u) * 16u;
+        float b = float(Stem[16384u + oc]);
+        float a0 = b, a1 = b, a2 = b, a3 = b;
+        uint w_base = oc * 16u;
+        for (uint j = 0u; j < 16u; j++) {
+            float w = float(Stem[w_base + j]);
+            a0 += sS[0][g_off + j] * w;
+            a1 += sS[1][g_off + j] * w;
+            a2 += sS[2][g_off + j] * w;
+            a3 += sS[3][g_off + j] * w;
+        }
+        Aout[(m_base + 0u) * 1024u + oc] = float16_t((a0 > 0.0) ? a0 : 0.0);
+        Aout[(m_base + 1u) * 1024u + oc] = float16_t((a1 > 0.0) ? a1 : 0.0);
+        Aout[(m_base + 2u) * 1024u + oc] = float16_t((a2 > 0.0) ? a2 : 0.0);
+        Aout[(m_base + 3u) * 1024u + oc] = float16_t((a3 > 0.0) ? a3 : 0.0);
+    }
+}

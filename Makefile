@@ -6,7 +6,7 @@ THIS_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 BUILD_DIR := $(THIS_DIR)/build
 
 INCS := -I$(THIS_DIR)/include -I$(THIS_DIR)/src
-CFLAGS   := -std=c11 -O2 -Wall -Wextra -Werror -I$(THIS_DIR)/include
+CFLAGS   := -std=c11 -O2 -Wall -Wextra -Werror -pedantic -I$(THIS_DIR)/include
 CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti $(INCS)
 LDFLAGS  := -lm -lpthread
 ifeq ($(shell uname -s),Linux)
@@ -40,27 +40,68 @@ SRCS := \
 	$(THIS_DIR)/src/fs_kv_slack_ring.cpp \
 	$(THIS_DIR)/src/fs_route_replay.cpp
 
+CSRCS := \
+	$(THIS_DIR)/src/fs_vk_adreno_caps.c \
+	$(THIS_DIR)/src/fs_vk_adreno_spirv_embed.c \
+	$(THIS_DIR)/src/freehexagon_session.c \
+	$(THIS_DIR)/src/freehexagon_vlut.c \
+	$(THIS_DIR)/src/freehexagon_fastrpc.c
+
 HDRS := \
 	$(THIS_DIR)/include/freesched.h \
+	$(THIS_DIR)/include/fs_vk_adreno.h \
 	$(THIS_DIR)/include/ggml_freesilicon.h \
 	$(THIS_DIR)/include/pocketcoder_runner.h \
 	$(THIS_DIR)/include/fs_moe_stream.h \
 	$(THIS_DIR)/include/fs_route_replay.h \
+	$(THIS_DIR)/include/fs_vk_adreno_spirv.h \
+	$(THIS_DIR)/include/freehexagon.h \
+	$(THIS_DIR)/include/freehexagon_vlut.h \
+	$(THIS_DIR)/include/freehexagon_fastrpc.h \
+	$(THIS_DIR)/include/freehexagon_dsp_abi.h \
+	$(THIS_DIR)/include/freehexagon_fh4.h \
+	$(THIS_DIR)/include/freehexagon_llm_abi.h \
+	$(THIS_DIR)/include/freehexagon_hmx_abi.h \
+	$(THIS_DIR)/include/freehexagon_v81_hmx_abi.h \
+	$(THIS_DIR)/include/freehexagon_v81_tiled_abi.h \
+	$(THIS_DIR)/include/freehexagon_vla_abi.h \
 	$(THIS_DIR)/src/fs_internal.h
 
-OBJS := $(patsubst $(THIS_DIR)/src/%.cpp,$(BUILD_DIR)/obj/%.o,$(SRCS))
+OBJS := $(patsubst $(THIS_DIR)/src/%.cpp,$(BUILD_DIR)/obj/%.o,$(SRCS)) \
+	$(patsubst $(THIS_DIR)/src/%.c,$(BUILD_DIR)/obj/%.o,$(CSRCS))
 
 LIB        := $(BUILD_DIR)/libfreesched.a
 TEST_C11   := $(BUILD_DIR)/test_c11_abi
 TEST_CXX   := $(BUILD_DIR)/test_freesched
+TEST_IQ    := $(BUILD_DIR)/test_adreno663_iq9075
+TEST_VKPR  := $(BUILD_DIR)/test_adreno663_probe
 TEST_PC    := $(BUILD_DIR)/test_pocketcoder
 TEST_MOE   := $(BUILD_DIR)/test_moe_stream
 TEST_RR    := $(BUILD_DIR)/test_route_replay
 TEST_GGML  := $(BUILD_DIR)/test_ggml_zerocopy_hardening
 TEST_FSB   := $(BUILD_DIR)/test_fsbench
+TEST_FH    := $(BUILD_DIR)/test_freehexagon
+TEST_FHFR  := $(BUILD_DIR)/test_freehexagon_fastrpc
+TEST_DSP   := $(BUILD_DIR)/test_freehexagon_dsp_skel
+DSP_BENCH  := $(BUILD_DIR)/freehexagon_dsp_bench
+TEST_LLM   := $(BUILD_DIR)/test_freehexagon_llm
+LLM_RUNNER := $(BUILD_DIR)/freehexagon_llm_runner
+TEST_HMX   := $(BUILD_DIR)/test_freehexagon_hmx
+HMX_BENCH  := $(BUILD_DIR)/freehexagon_hmx_bench
+TEST_VLA   := $(BUILD_DIR)/test_freehexagon_vla_abc
+VLA_BENCH  := $(BUILD_DIR)/iq9075_vla_abc_killtest
+TEST_V81   := $(BUILD_DIR)/test_freehexagon_v81_hmx
+V81_VLA    := $(BUILD_DIR)/sm8850_v81_vla_ahb
+TEST_V81T  := $(BUILD_DIR)/test_freehexagon_v81_tiled
+V81T_VLA   := $(BUILD_DIR)/sm8850_v81_tiled_vla_abc
+FH_LIVE    := $(BUILD_DIR)/freehexagon_vlut_live
+FH_OBJS    := $(BUILD_DIR)/obj/freehexagon_session.o $(BUILD_DIR)/obj/freehexagon_vlut.o $(BUILD_DIR)/obj/freehexagon_fastrpc.o
 BENCH_BIN  := $(BUILD_DIR)/bench_heterogeneous
 MOE_BENCH  := $(BUILD_DIR)/freesched_moe_bench
 SMOKE_BIN  := $(BUILD_DIR)/freesched_dmabuf_smoke
+VKPR_BIN   := $(BUILD_DIR)/adreno663_vk_dmabuf_probe
+TEST_SPIRV := $(BUILD_DIR)/test_adreno663_spirv
+SPIRV_BENCH:= $(BUILD_DIR)/adreno663_spirv_bench
 PC_BIN     := $(BUILD_DIR)/pocketcoder-run
 RR_BIN     := $(BUILD_DIR)/fs_route_replay
 FSB_BIN    := $(BUILD_DIR)/fsbench
@@ -78,13 +119,17 @@ ANDROID_OBJS     := $(patsubst $(THIS_DIR)/src/%.cpp,$(ANDROID_BUILD)/obj/%.o,$(
 
 .PHONY: all lib test twin-test smoke bench verify-headers audit verify android-arm64 clean
 
-all: lib $(TEST_C11) $(TEST_CXX) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(TEST_GGML) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX)
+all: lib $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX)
 
 lib: $(LIB)
 
 $(BUILD_DIR)/obj/%.o: $(THIS_DIR)/src/%.cpp $(HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/obj/%.o: $(THIS_DIR)/src/%.c $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(CFLAGS) -c $< -o $@
 
 $(LIB): $(OBJS)
 	@mkdir -p $(dir $@)
@@ -95,9 +140,83 @@ $(TEST_C11): $(THIS_DIR)/tests/test_c11_abi.c $(LIB) $(THIS_DIR)/include/freesch
 	$(HOST_CC) $(CFLAGS) -c $< -o $(BUILD_DIR)/obj/test_c11_abi.o
 	$(HOST_CXX) $(BUILD_DIR)/obj/test_c11_abi.o $(LIB) -o $@ $(LDFLAGS)
 
+$(TEST_FH): $(THIS_DIR)/tests/test_freehexagon.c $(LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(CFLAGS) -c $< -o $(BUILD_DIR)/obj/test_freehexagon.o
+	$(HOST_CXX) $(BUILD_DIR)/obj/test_freehexagon.o $(LIB) -o $@ $(LDFLAGS)
+
+$(TEST_FHFR): $(THIS_DIR)/tests/test_freehexagon_fastrpc.c $(LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(CFLAGS) -c $< -o $(BUILD_DIR)/obj/test_freehexagon_fastrpc.o
+	$(HOST_CXX) $(BUILD_DIR)/obj/test_freehexagon_fastrpc.o $(LIB) -o $@ $(LDFLAGS)
+
+# Standalone DSP skeleton host test + dual-HTP bench: link the skeleton TU
+# directly (never via libfreesched.a) so the host library stays collision-free.
+$(TEST_DSP): $(THIS_DIR)/tests/test_freehexagon_dsp_skel.c $(THIS_DIR)/src/freehexagon_vlut_skel.c $(THIS_DIR)/include/freehexagon_dsp_abi.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(CFLAGS) $(THIS_DIR)/tests/test_freehexagon_dsp_skel.c $(THIS_DIR)/src/freehexagon_vlut_skel.c -o $@ -lm -lpthread
+
+$(DSP_BENCH): $(THIS_DIR)/tools/freehexagon_dsp_bench.c $(THIS_DIR)/src/freehexagon_vlut_skel.c $(THIS_DIR)/include/freehexagon_dsp_abi.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/tools/freehexagon_dsp_bench.c $(THIS_DIR)/src/freehexagon_vlut_skel.c -o $@ -lm -lpthread
+
+$(TEST_LLM): $(THIS_DIR)/tests/test_freehexagon_llm.c $(THIS_DIR)/src/freehexagon_llm_skel.c $(THIS_DIR)/include/freehexagon_fh4.h $(THIS_DIR)/include/freehexagon_llm_abi.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/tests/test_freehexagon_llm.c $(THIS_DIR)/src/freehexagon_llm_skel.c -o $@ -lm -lpthread
+
+$(LLM_RUNNER): $(THIS_DIR)/tools/freehexagon_llm_runner.c $(THIS_DIR)/src/freehexagon_llm_skel.c $(THIS_DIR)/include/freehexagon_fh4.h $(THIS_DIR)/include/freehexagon_llm_abi.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/tools/freehexagon_llm_runner.c $(THIS_DIR)/src/freehexagon_llm_skel.c -o $@ $(LDFLAGS)
+
+$(TEST_HMX): $(THIS_DIR)/tests/test_freehexagon_hmx.c $(THIS_DIR)/src/freehexagon_hmx_skel.c $(THIS_DIR)/include/freehexagon_hmx_abi.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/tests/test_freehexagon_hmx.c $(THIS_DIR)/src/freehexagon_hmx_skel.c -o $@ -lm -lpthread
+
+$(HMX_BENCH): $(THIS_DIR)/tools/freehexagon_hmx_bench.c $(THIS_DIR)/src/freehexagon_hmx_skel.c $(THIS_DIR)/include/freehexagon_hmx_abi.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/tools/freehexagon_hmx_bench.c $(THIS_DIR)/src/freehexagon_hmx_skel.c -o $@ $(LDFLAGS)
+
+$(TEST_VLA): $(THIS_DIR)/tests/test_freehexagon_vla_abc.c $(THIS_DIR)/src/freehexagon_vla_skel.c $(THIS_DIR)/include/freehexagon_vla_abi.h $(THIS_DIR)/src/vla_spirv_embed.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror $(INCS) $(THIS_DIR)/tests/test_freehexagon_vla_abc.c $(THIS_DIR)/src/freehexagon_vla_skel.c -o $@ -lm -lpthread
+
+$(VLA_BENCH): $(THIS_DIR)/tools/iq9075_vla_abc_killtest.c $(THIS_DIR)/src/freehexagon_vla_skel.c $(THIS_DIR)/include/freehexagon_vla_abi.h $(THIS_DIR)/src/vla_spirv_embed.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror $(INCS) $(THIS_DIR)/tools/iq9075_vla_abc_killtest.c $(THIS_DIR)/src/freehexagon_vla_skel.c -o $@ $(LDFLAGS)
+
+$(TEST_V81): $(THIS_DIR)/tests/test_freehexagon_v81_hmx.c $(THIS_DIR)/src/freehexagon_v81_hmx_skel.c $(THIS_DIR)/include/freehexagon_v81_hmx_abi.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/tests/test_freehexagon_v81_hmx.c $(THIS_DIR)/src/freehexagon_v81_hmx_skel.c -o $@ -lm
+
+$(V81_VLA): $(THIS_DIR)/tools/sm8850_v81_vla_ahb.c $(THIS_DIR)/src/freehexagon_v81_hmx_skel.c $(THIS_DIR)/include/freehexagon_v81_hmx_abi.h $(THIS_DIR)/src/vla_stage_c_spirv_embed.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror $(INCS) $(THIS_DIR)/tools/sm8850_v81_vla_ahb.c $(THIS_DIR)/src/freehexagon_v81_hmx_skel.c -o $@ $(LDFLAGS)
+
+$(TEST_V81T): $(THIS_DIR)/tests/test_freehexagon_v81_tiled.c $(THIS_DIR)/src/freehexagon_v81_tiled_skel.c $(THIS_DIR)/include/freehexagon_v81_tiled_abi.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/tests/test_freehexagon_v81_tiled.c $(THIS_DIR)/src/freehexagon_v81_tiled_skel.c -o $@ -lm
+
+$(V81T_VLA): $(THIS_DIR)/tools/sm8850_v81_tiled_vla_abc.c $(THIS_DIR)/src/freehexagon_v81_tiled_skel.c $(THIS_DIR)/include/freehexagon_v81_tiled_abi.h $(THIS_DIR)/src/vla_tiled_spirv_embed.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror $(INCS) $(THIS_DIR)/tools/sm8850_v81_tiled_vla_abc.c $(THIS_DIR)/src/freehexagon_v81_tiled_skel.c -o $@ $(LDFLAGS)
+
+# Standalone live-silicon tool: links only the FreeHexagon C11 objects.
+$(FH_LIVE): $(THIS_DIR)/tools/freehexagon_vlut_live.c $(FH_OBJS) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(CFLAGS) -c $< -o $(BUILD_DIR)/obj/freehexagon_vlut_live.o
+	$(HOST_CC) $(BUILD_DIR)/obj/freehexagon_vlut_live.o $(FH_OBJS) -o $@ -lm -lpthread
+
 $(TEST_CXX): $(THIS_DIR)/tests/test_freesched.cpp $(LIB) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
+
+$(TEST_IQ): $(THIS_DIR)/tests/test_adreno663_iq9075.cpp $(LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
+
+$(TEST_VKPR): $(THIS_DIR)/tests/test_adreno663_probe.c $(THIS_DIR)/src/fs_vk_adreno_caps.c $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/fs_vk_adreno.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(CFLAGS) $(THIS_DIR)/tests/test_adreno663_probe.c $(THIS_DIR)/src/fs_vk_adreno_caps.c -o $@ $(LDFLAGS)
 
 $(TEST_PC): $(THIS_DIR)/tests/test_pocketcoder.cpp $(LIB) $(HDRS)
 	@mkdir -p $(dir $@)
@@ -131,6 +250,20 @@ $(SMOKE_BIN): $(THIS_DIR)/tools/freesched_dmabuf_smoke.cpp $(LIB) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
 
+$(VKPR_BIN): $(THIS_DIR)/tools/adreno663_vk_dmabuf_probe.c $(THIS_DIR)/src/fs_vk_adreno_caps.c $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/fs_vk_adreno.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(CFLAGS) $(THIS_DIR)/tools/adreno663_vk_dmabuf_probe.c $(THIS_DIR)/src/fs_vk_adreno_caps.c -o $@ $(LDFLAGS)
+
+$(TEST_SPIRV): $(THIS_DIR)/tests/test_adreno663_spirv.c $(LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(CFLAGS) -c $< -o $(BUILD_DIR)/obj/test_adreno663_spirv.o
+	$(HOST_CXX) $(BUILD_DIR)/obj/test_adreno663_spirv.o $(LIB) -o $@ $(LDFLAGS)
+
+$(SPIRV_BENCH): $(THIS_DIR)/tools/adreno663_spirv_bench.c $(LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(CFLAGS) -c $< -o $(BUILD_DIR)/obj/adreno663_spirv_bench.o
+	$(HOST_CXX) $(BUILD_DIR)/obj/adreno663_spirv_bench.o $(LIB) -o $@ $(LDFLAGS)
+
 $(PC_BIN): $(THIS_DIR)/tools/pocketcoder_run.cpp $(LIB) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
@@ -147,9 +280,11 @@ $(GGML_EX): $(THIS_DIR)/tools/ggml_zerocopy_example.cpp $(LIB) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
 
-verify-headers: $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/ggml_freesilicon.h $(THIS_DIR)/include/pocketcoder_runner.h $(THIS_DIR)/include/fs_moe_stream.h $(THIS_DIR)/include/fs_route_replay.h
+verify-headers: $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/fs_vk_adreno.h $(THIS_DIR)/include/ggml_freesilicon.h $(THIS_DIR)/include/pocketcoder_runner.h $(THIS_DIR)/include/fs_moe_stream.h $(THIS_DIR)/include/fs_route_replay.h $(THIS_DIR)/include/freehexagon_dsp_abi.h
 	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freesched.h
 	$(HOST_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freesched.h
+	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_vk_adreno.h
+	$(HOST_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_vk_adreno.h
 	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/ggml_freesilicon.h
 	$(HOST_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/ggml_freesilicon.h
 	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/pocketcoder_runner.h
@@ -158,10 +293,52 @@ verify-headers: $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/ggml_freesil
 	$(HOST_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_moe_stream.h
 	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_route_replay.h
 	$(HOST_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_route_replay.h
+	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon.h
+	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon.h
+	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_vlut.h
+	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_vlut.h
+	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_fastrpc.h
+	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_fastrpc.h
+	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_dsp_abi.h
+	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_dsp_abi.h
+	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_fh4.h
+	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_fh4.h
+	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_llm_abi.h
+	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_llm_abi.h
+	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_hmx_abi.h
+	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_hmx_abi.h
+	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_v81_hmx_abi.h
+	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_v81_hmx_abi.h
+	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_v81_tiled_abi.h
+	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_v81_tiled_abi.h
+	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_vla_abi.h
+	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_vla_abi.h
+	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_vk_adreno_spirv.h
+	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_vk_adreno_spirv.h
 
-test: $(TEST_C11) $(TEST_CXX) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(TEST_GGML) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) twin-test
+test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) twin-test
 	FREESCHED_MOCK=1 $(TEST_C11)
 	FREESCHED_MOCK=1 $(TEST_CXX)
+	FREESCHED_MOCK=1 $(TEST_IQ)
+	$(TEST_VKPR)
+	$(TEST_FH)
+	$(TEST_FHFR)
+	$(TEST_DSP)
+	$(DSP_BENCH) --transport mock --probe-gdsp --iters 2 --json > /dev/null
+	$(TEST_LLM)
+	$(LLM_RUNNER) --self-test --json > /dev/null
+	$(TEST_HMX)
+	$(HMX_BENCH) --self-test > /dev/null
+	$(TEST_VLA)
+	$(VLA_BENCH) --mock --shapes 256 --warmup 0 --iters 1 --json > /dev/null
+	$(TEST_V81)
+	$(V81_VLA) --mock --shapes 256 --warmup 0 --iters 1 --json > /dev/null
+	$(TEST_V81T)
+	$(V81T_VLA) --mock --shapes 256 --warmup 0 --iters 1 --json > /dev/null
+	$(FH_LIVE) --mock dual --json
+	$(FH_LIVE) --mock single
+	$(FH_LIVE) --mock signed-pd
+	$(FH_LIVE) --mock enotty
 	FREESCHED_MOCK=1 $(TEST_PC)
 	FREESCHED_MOCK=1 $(TEST_MOE)
 	FREESCHED_MOCK=1 $(TEST_RR)
@@ -171,6 +348,10 @@ test: $(TEST_C11) $(TEST_CXX) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(TE
 	$(SMOKE_BIN) --profile laguna --json
 	$(SMOKE_BIN) --profile malibu --mock --json
 	$(GGML_EX) --self-test
+	$(SMOKE_BIN) --profile iq9075 --mock --json
+	$(VKPR_BIN) --mock --json
+	$(TEST_SPIRV)
+	$(SPIRV_BENCH) --mock --warmup 1 --iters 2 --batch-dispatches 4 --json
 
 smoke: $(SMOKE_BIN)
 	$(SMOKE_BIN) --profile laguna --json

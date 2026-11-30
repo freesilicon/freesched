@@ -10,6 +10,8 @@ import math
 from pathlib import Path
 from typing import Any, Dict, List
 
+from .profiles import OPP_POLICIES, _finite_number
+
 SCHEMA_VERSION = "freesilicon.twin.v1"
 
 REQUIRED_VERDICT_KEYS = (
@@ -33,6 +35,7 @@ VALID_TARGETS = {
     "malibu",
     "laguna",
     "host-mock",
+    "iq9075",
 }
 
 _DATA_DIR = Path(__file__).resolve().parent / "data"
@@ -43,6 +46,20 @@ SCHEMA_PATH = _DATA_DIR / "REWARD-SCHEMA.json"
 def load_reward_schema() -> Dict[str, Any]:
     """Load the bundled freesilicon.twin.v1 JSON schema."""
     return json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+
+
+def _validate_device_model(model: Dict[str, Any], path: str, errors: List[str]) -> None:
+    if "opp_policy" in model and model["opp_policy"] not in OPP_POLICIES:
+        errors.append(f"{path}.opp_policy must be peak, efficiency, or balanced")
+    if "precision_mode" in model and model["precision_mode"] not in ("fp16_dequant", "int8_dot"):
+        errors.append(f"{path}.precision_mode must be fp16_dequant or int8_dot")
+    if "sram_cliff_hit" in model and not isinstance(model["sram_cliff_hit"], bool):
+        errors.append(f"{path}.sram_cliff_hit must be boolean")
+    for key in ("selected_opp_mhz", "peak_gops", "effective_bw_gbps", "int8_gops"):
+        if key in model:
+            value = model[key]
+            if not _finite_number(value) or value < 0 or (key != "int8_gops" and value == 0):
+                errors.append(f"{path}.{key} has an invalid rate")
 
 
 def validate_verdict(verdict: Any) -> List[str]:
@@ -99,6 +116,7 @@ def validate_verdict(verdict: Any) -> List[str]:
         "nmse",
         "max_abs_err",
         "est_hw_us",
+        "est_watts",
         "sol_floor_us",
         "twin_pred_us",
         "measured_hw_us",
@@ -130,8 +148,27 @@ def validate_verdict(verdict: Any) -> List[str]:
             if not isinstance(v, int) or isinstance(v, bool) or v < 0:
                 errors.append(f"{int_key} must be non-negative integer or null")
 
-    if not isinstance(verdict.get("checks"), dict):
+    if "est_energy_mj" in verdict:
+        energy = verdict["est_energy_mj"]
+        if not _finite_number(energy) or energy < 0:
+            errors.append("est_energy_mj must be a non-negative finite number")
+
+    checks = verdict.get("checks")
+    if not isinstance(checks, dict):
         errors.append("checks must be an object")
+    else:
+        _validate_device_model(checks, "checks", errors)
+        if "stage_models" in checks:
+            stages = checks["stage_models"]
+            if not isinstance(stages, dict):
+                errors.append("checks.stage_models must be an object")
+            else:
+                for stage, model in stages.items():
+                    path = f"checks.stage_models.{stage}"
+                    if isinstance(model, dict):
+                        _validate_device_model(model, path, errors)
+                    else:
+                        errors.append(f"{path} must be an object")
 
     diags = verdict.get("diagnostics")
     if diags is not None:
