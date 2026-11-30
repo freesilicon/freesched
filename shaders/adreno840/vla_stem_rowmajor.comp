@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 FreeSilicon Contributors
+// SM8850 Adreno 840 Vision Stem -> Row-Major A[M,1024] FP16
+// (Arm B cpu_staged and Arm C gpu_only): IDENTICAL math to vla_stem_crouton.comp
+// (3x3 Gaussian + affine + sub-grid pool + grouped-4 expansion + ReLU),
+// emitting standard row-major A[M,1024] FP16 so Arm B pays the honest CPU
+// readback + F16Crouton_TCM swizzle and Arm C feeds its Vulkan GEMM.
+// Dispatch: (M, 1, 1) workgroups of 64 lanes. Zero StorageBuffer8BitAccess.
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer FrameBuf { float16_t Frame[]; };
+layout(std430, binding = 1) readonly buffer StemBuf { float16_t Stem[]; };
+layout(std430, binding = 2) writeonly buffer ABuf { float16_t Aout[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint M;
+    uint grid_w;
+    uint patch_px;
+    uint block_px;
+} pc;
+
+shared float sS[64];
+
+float frame_at(int y, int x, uint c) {
+    int cy = clamp(y, 0, 511);
+    int cx = clamp(x, 0, 511);
+    return float(Frame[(uint(cy) * 512u + uint(cx)) * 4u + c]);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.x;
+    if (m >= pc.M) return;
+
+    float gain[4];
+    gain[0] = 1.05; gain[1] = 0.95; gain[2] = 1.10; gain[3] = 0.90;
+    float bias[4];
+    bias[0] = 0.02; bias[1] = -0.02; bias[2] = 0.01; bias[3] = -0.01;
+    float wgt[9];
+    wgt[0] = 1.0; wgt[1] = 2.0; wgt[2] = 1.0;
+    wgt[3] = 2.0; wgt[4] = 4.0; wgt[5] = 2.0;
+    wgt[6] = 1.0; wgt[7] = 2.0; wgt[8] = 1.0;
+
+    uint py = m / pc.grid_w;
+    uint px = m % pc.grid_w;
+    uint sb = t >> 2u;
+    uint c = t & 3u;
+    uint by = sb >> 2u;
+    uint bx = sb & 3u;
+    int y0 = int(py * pc.patch_px + by * pc.block_px);
+    int x0 = int(px * pc.patch_px + bx * pc.block_px);
+
+    float sum = 0.0;
+    for (uint yy = 0u; yy < pc.block_px; yy++) {
+        for (uint xx = 0u; xx < pc.block_px; xx++) {
+            int y = y0 + int(yy);
+            int x = x0 + int(xx);
+            float acc = 0.0;
+            for (int dy = -1; dy <= 1; dy++) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    acc += wgt[(dy + 1) * 3 + (dx + 1)] * frame_at(y + dy, x + dx, c);
+                }
+            }
+            float norm = (acc * (1.0 / 16.0)) * gain[c] + bias[c];
+            sum += norm;
+        }
+    }
+    float npix = float(pc.block_px * pc.block_px);
+    sS[t] = float(float16_t(sum / npix));
+    barrier();
+
+    for (uint i = 0u; i < 16u; i++) {
+        uint oc = t + i * 64u;
+        uint g = oc >> 8u;
+        float acc = float(Stem[16384u + oc]);
+        for (uint j = 0u; j < 16u; j++) {
+            acc += sS[g * 16u + j] * float(Stem[oc * 16u + j]);
+        }
+        float v = (acc > 0.0) ? acc : 0.0;
+        Aout[m * 1024u + oc] = float16_t(v);
+    }
+}
