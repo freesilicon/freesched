@@ -126,6 +126,10 @@ See [`docs/FREEHEXAGON.md`](docs/FREEHEXAGON.md), [`docs/FREEHEXAGON_HMX.md`](do
 
 ---
 
+## Stock Android Playbook
+
+Running on a phone? [docs/ANDROID_PLAYBOOK.md](docs/ANDROID_PLAYBOOK.md) is the 60-second setup and operations guide: **Tier 1** unrooted, locked stock Android (16 KiB `arm64-v8a` Android AAR/JNI SDK, `.fspack` flash-streamed MoE, `AThermal_getThermalHeadroom()` thermal pacing, finite-dispatch Vulkan, and unprivileged `uid=2000` Android 16 `SM8850` proof) and **Tier 2** rooted direct EdgeTPU + zero-copy DMA-BUF, plus the prebuilt ARM64/AAR release checklist. Verify every documented host command offline with `./scripts/verify-android-playbook-smoke.sh`.
+
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE).
