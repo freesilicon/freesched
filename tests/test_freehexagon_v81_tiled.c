@@ -5,6 +5,7 @@
  * libfreehexagon_v81_hmx_tiled_skel.c (v2 shader-direct tiled VLA ABI).
  */
 
+#define _POSIX_C_SOURCE 200809L
 #include "freehexagon_v81_tiled_abi.h"
 
 #include <math.h>
