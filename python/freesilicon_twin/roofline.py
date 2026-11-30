@@ -25,6 +25,18 @@ from .schema import SCHEMA_VERSION, VALID_DOMAINS, validate_verdict
 
 _DATA_RECEIPTS_DIR = Path(__file__).resolve().parent / "data" / "receipts"
 DEFAULT_TENSOR_G5_RECEIPT = _DATA_RECEIPTS_DIR / "tensor-g5-swiglu-b1.json"
+DEFAULT_QCS9075_RECEIPT = _DATA_RECEIPTS_DIR / "qcs9075-iq9075-calibrated.json"
+
+_RECEIPT_TARGET_FILES = {
+    "tensor_g5": DEFAULT_TENSOR_G5_RECEIPT,
+    "tensor-g5": DEFAULT_TENSOR_G5_RECEIPT,
+    "laguna": DEFAULT_TENSOR_G5_RECEIPT,
+    "iq9075": DEFAULT_QCS9075_RECEIPT,
+    "iq-9075": DEFAULT_QCS9075_RECEIPT,
+    "qcs9075": DEFAULT_QCS9075_RECEIPT,
+    "qcom_iq9075": DEFAULT_QCS9075_RECEIPT,
+    "qcom-iq9075": DEFAULT_QCS9075_RECEIPT,
+}
 
 _FENCED_BLOCK_RE = re.compile(r"```(?:json)?\s*\n?(.*?)\n?\s*```", re.DOTALL | re.IGNORECASE)
 _TAG_BLOCK_RE = re.compile(r"<(?:kernel|spec|json)>\s*(.*?)\s*</(?:kernel|spec|json)>", re.DOTALL | re.IGNORECASE)
@@ -55,6 +67,16 @@ _KNOWN_SPEC_KEYS = frozenset(
         "max_abs_err",
         "measured_hw_us",
         "prefill_m_threshold",
+        "engine",
+        "htp_count",
+        "dsp_threads",
+        "use_vtcm",
+        "clock_mode",
+        "include_rpc",
+        "batch_dispatches",
+        "handoff_buffers",
+        "handoff_stage",
+        "require_storage_8bit",
         "fixture",
         "hex",
         "bin",
@@ -272,6 +294,412 @@ def _fail_verdict(
     }
 
 
+_QCS9075_ENGINES = frozenset({"htp", "adreno_vk", "dmabuf_3way"})
+_QCS9075_TRIGGER_KEYS = frozenset(
+    {
+        "htp_count",
+        "dsp_threads",
+        "use_vtcm",
+        "clock_mode",
+        "include_rpc",
+        "batch_dispatches",
+        "handoff_buffers",
+        "handoff_stage",
+        "require_storage_8bit",
+    }
+)
+_QCS9075_TRIGGER_OPS = frozenset({"VLUT4_GEMV", "DMABUF_3WAY_HANDOFF"})
+_DMABUF_STAGE_NAMES = (
+    "dma_heap_alloc",
+    "dma_buf_sync",
+    "vk_dmabuf_import",
+    "sync_fd_fence",
+    "fastrpc_mem_map",
+    "fastrpc_mem_unmap",
+    "cpu_readback_sync",
+)
+_CLOCK_MODE_ALIASES = {
+    "turbo_plus": "turbo_plus",
+    "turbo": "turbo_plus",
+    "default": "default",
+    "default_clk": "default",
+}
+
+
+def _is_qcs9075_calibrated(item: Dict[str, Any], prof: Dict[str, Any], op_upper: str) -> bool:
+    """Return True only for iq9075 specs that explicitly select a calibrated mode."""
+    if prof.get("schema_target") != "iq9075":
+        return False
+    if item.get("engine") is not None:
+        return True
+    if op_upper in _QCS9075_TRIGGER_OPS:
+        return True
+    return any(key in item for key in _QCS9075_TRIGGER_KEYS)
+
+
+def _finite_cap(value: float) -> float:
+    return float(value) if math.isfinite(float(value)) else 1e12
+
+
+def _float_or_inf(value: Any) -> float:
+    try:
+        return float(value)
+    except (OverflowError, ValueError):
+        return float("inf")
+
+
+def _eval_qcs9075_item(
+    item: Dict[str, Any],
+    *,
+    prof: Dict[str, Any],
+    sdk_target: str,
+    workload: str,
+    op_upper: str,
+    t0: float,
+) -> Dict[str, Any]:
+    """Physics-grounded calibrated QCS9075 model (HTP, Adreno Vulkan, DMA-BUF)."""
+
+    def fail(code: str, message: str, field: Optional[str], reward: float = -1.0) -> Dict[str, Any]:
+        return _fail_verdict(
+            domain="freesched",
+            target=sdk_target,
+            workload=workload,
+            code=code,
+            message=message,
+            field=field,
+            reward=reward,
+            t0=t0,
+        )
+
+    engine_raw = item.get("engine")
+    if engine_raw is not None:
+        if not isinstance(engine_raw, str) or engine_raw.strip().lower() not in _QCS9075_ENGINES:
+            return fail("INVALID_SPEC", f"Unsupported QCS9075 engine {engine_raw!r}", "engine")
+        engine = engine_raw.strip().lower()
+    elif op_upper == "DMABUF_3WAY_HANDOFF" or "handoff_stage" in item or "handoff_buffers" in item:
+        engine = "dmabuf_3way"
+    elif "require_storage_8bit" in item:
+        engine = "adreno_vk"
+    else:
+        engine = "htp"
+
+    m_val, err = _parse_int_field(item, "m", 1, min_value=1)
+    if err:
+        return fail("INVALID_SPEC", err, "m")
+    if "m" not in item and "m_decode" in item:
+        m_val, err = _parse_int_field(item, "m_decode", 1, min_value=1)
+        if err:
+            return fail("INVALID_SPEC", err, "m_decode")
+    k_dim, err = _parse_int_field(item, "k", 1024, min_value=1)
+    if err:
+        return fail("INVALID_SPEC", err, "k")
+    n_dim, err = _parse_int_field(item, "n", 1024, min_value=1)
+    if err:
+        return fail("INVALID_SPEC", err, "n")
+
+    htp_cal = prof.get("htp_calibration")
+    vk_cal = prof.get("adreno_vulkan")
+    dmabuf_cal = prof.get("dmabuf_handoff")
+    if not isinstance(htp_cal, dict) or not isinstance(vk_cal, dict) or not isinstance(dmabuf_cal, dict):
+        return fail(
+            "UNSUPPORTED_FEATURE",
+            "UNSUPPORTED_FEATURE: iq9075 profile lacks a QCS9075 calibration block",
+            "engine",
+            reward=-0.9,
+        )
+
+    n_htp, err = _parse_int_field(item, "htp_count", int(prof.get("htp_count", 2)), min_value=1)
+    if err:
+        return fail("INVALID_SPEC", err, "htp_count")
+    assert n_htp is not None
+    if n_htp > int(htp_cal["htp_count_max"]):
+        return fail("INVALID_SPEC", f"INVALID_SPEC: htp_count must be in 1..{htp_cal['htp_count_max']}, got {n_htp}", "htp_count")
+    dsp_threads, err = _parse_int_field(item, "dsp_threads", int(htp_cal["hvx_threads_per_htp_max"]), min_value=1)
+    if err:
+        return fail("INVALID_SPEC", err, "dsp_threads")
+    assert dsp_threads is not None
+    if dsp_threads > int(htp_cal["hvx_threads_per_htp_max"]):
+        return fail(
+            "INVALID_SPEC",
+            f"INVALID_SPEC: dsp_threads must be in 1..{htp_cal['hvx_threads_per_htp_max']}, got {dsp_threads}",
+            "dsp_threads",
+        )
+    use_vtcm, err = _parse_bool_field(item, "use_vtcm", True)
+    if err:
+        return fail("INVALID_SPEC", err, "use_vtcm")
+    include_rpc, err = _parse_bool_field(item, "include_rpc", False)
+    if err:
+        return fail("INVALID_SPEC", err, "include_rpc")
+    require_storage_8bit, err = _parse_bool_field(item, "require_storage_8bit", False)
+    if err:
+        return fail("INVALID_SPEC", err, "require_storage_8bit")
+    batch_dispatches, err = _parse_int_field(item, "batch_dispatches", 1, min_value=1)
+    if err:
+        return fail("INVALID_SPEC", err, "batch_dispatches")
+    handoff_buffers, err = _parse_int_field(item, "handoff_buffers", int(dmabuf_cal["reference_buffers"]), min_value=1)
+    if err:
+        return fail("INVALID_SPEC", err, "handoff_buffers")
+
+    clock_raw = item.get("clock_mode", "turbo_plus")
+    if not isinstance(clock_raw, str) or clock_raw.strip().lower() not in _CLOCK_MODE_ALIASES:
+        return fail("INVALID_SPEC", f"Unsupported QCS9075 clock_mode {clock_raw!r}", "clock_mode")
+    clock_mode = _CLOCK_MODE_ALIASES[clock_raw.strip().lower()]
+
+    stage_raw = item.get("handoff_stage", "full")
+    if not isinstance(stage_raw, str) or stage_raw.strip().lower() not in (*_DMABUF_STAGE_NAMES, "full"):
+        return fail("INVALID_SPEC", f"Unsupported QCS9075 handoff_stage {stage_raw!r}", "handoff_stage")
+    handoff_stage = stage_raw.strip().lower()
+
+    fallback_copies, err = _parse_int_field(item, "fallback_copies", 0, min_value=0)
+    if err:
+        return fail("INVALID_SPEC", err, "fallback_copies")
+    ownership_race, err = _parse_bool_field(item, "ownership_race", False)
+    if err:
+        return fail("INVALID_SPEC", err, "ownership_race")
+    require_zero_copy, err = _parse_bool_field(item, "require_zero_copy", True)
+    if err:
+        return fail("INVALID_SPEC", err, "require_zero_copy")
+    sram_override, err = _parse_int_field(item, "sram_bytes", 0, min_value=0)
+    if err:
+        return fail("INVALID_SPEC", err, "sram_bytes")
+    nmse, err = _parse_float_field(item, "nmse", 0.0, allow_nan=True, min_inclusive=0.0)
+    if err:
+        return fail("INVALID_SPEC", err, "nmse")
+    max_abs_err, err = _parse_float_field(item, "max_abs_err", 0.0, allow_nan=True, min_inclusive=0.0)
+    if err:
+        return fail("INVALID_SPEC", err, "max_abs_err")
+    measured_hw_us, err = _parse_float_field(item, "measured_hw_us", None, allow_nan=False, min_exclusive=0.0)
+    if err:
+        return fail("INVALID_SPEC", err, "measured_hw_us")
+    assert m_val is not None and k_dim is not None and n_dim is not None
+    assert batch_dispatches is not None and handoff_buffers is not None
+    assert fallback_copies is not None and sram_override is not None
+    assert nmse is not None and max_abs_err is not None
+
+    sram_limit = int(prof["sram_limit_bytes"])
+    bw_bps = float(prof["mem_bw_gbps"]) * 1e9
+    eff_bw_bps = bw_bps * float(prof["eff_bw_ratio"])
+    flops_int = int(2 * m_val * k_dim * n_dim)
+    checks_extra: Dict[str, Any] = {"engine": engine, "calibrated_qcs9075": True}
+
+    if engine == "htp":
+        assigned = "HTP"
+        weight_bytes = _float_or_inf(k_dim) * _float_or_inf(n_dim) * float(htp_cal["lut4_weight_bytes_per_elem"])
+        act_bytes = _float_or_inf(m_val) * _float_or_inf(k_dim + n_dim) * float(htp_cal["rpc_marshal_bytes_per_elem"])
+        try:
+            working_set = int(round(weight_bytes + act_bytes))
+        except (OverflowError, ValueError):
+            working_set = sram_limit + 1
+        if sram_override > working_set:
+            working_set = int(sram_override)
+        vtcm_limit = int(htp_cal["vtcm_bytes_per_htp"]) * n_htp
+        vtcm_resident = bool(use_vtcm) and working_set <= vtcm_limit
+        peak_gops = float(htp_cal["lut4_gops_per_thread_vtcm" if vtcm_resident else "lut4_gops_per_thread_ddr"])
+        prologue_ops = float(
+            htp_cal["lut_prologue_ops_per_weight_byte_vtcm" if vtcm_resident else "lut_prologue_ops_per_weight_byte_ddr"]
+        )
+        alpha = float(htp_cal["thread_contention_alpha"])
+        thread_speedup = float(dsp_threads) / (1.0 + alpha * float(dsp_threads - 1))
+        turbo_mhz = float(htp_cal["clock_turbo_plus_mhz"])
+        clock_mhz = turbo_mhz if clock_mode == "turbo_plus" else float(htp_cal["clock_default_mhz"])
+        clock_factor = clock_mhz / turbo_mhz
+        work_ops = _float_or_inf(flops_int) + prologue_ops * weight_bytes
+        compute_us = _finite_cap(work_ops / (peak_gops * 1000.0 * thread_speedup * float(n_htp) * clock_factor))
+        bytes_moved_int = int(round(weight_bytes + act_bytes)) if math.isfinite(weight_bytes + act_bytes) else working_set
+        mem_us = _finite_cap((float(bytes_moved_int) / eff_bw_bps) * 1e6)
+        dsp_us = max(compute_us, mem_us)
+        rpc_us = 0.0
+        if include_rpc:
+            marshal_us = act_bytes / (float(htp_cal["rpc_marshal_gbps"]) * 1000.0) / float(n_htp)
+            fixed_us = float(n_htp) * float(htp_cal["rpc_roundtrip_us_per_htp"]) + float(n_htp - 1) * float(
+                dmabuf_cal["sync_fd_fence_us"]
+            )
+            rpc_us = _finite_cap(fixed_us / float(batch_dispatches) + marshal_us)
+        twin_pred_us = _finite_cap(dsp_us + rpc_us)
+        sol_compute = _finite_cap(_float_or_inf(flops_int) / (peak_gops * 1000.0 * float(dsp_threads) * float(n_htp)))
+        sol_floor_us = max(sol_compute, _finite_cap((float(bytes_moved_int) / bw_bps) * 1e6))
+        sram_bytes = working_set
+        checks_extra.update(
+            {
+                "htp_count": n_htp,
+                "dsp_threads": dsp_threads,
+                "thread_speedup": round(thread_speedup, 6),
+                "use_vtcm": bool(use_vtcm),
+                "vtcm_resident": vtcm_resident,
+                "vtcm_limit_bytes": vtcm_limit,
+                "working_set_bytes": working_set,
+                "memory_path": "VTCM" if vtcm_resident else "DDR",
+                "clock_mode": clock_mode,
+                "clock_mhz": clock_mhz,
+                "include_rpc": bool(include_rpc),
+                "batch_dispatches": batch_dispatches,
+                "rpc_us": round(rpc_us, 3),
+            }
+        )
+    elif engine == "adreno_vk":
+        assigned = "GPU_VK"
+        if require_storage_8bit and not bool(vk_cal["has_storage_8bit"]):
+            return fail(
+                "UNSUPPORTED_FEATURE",
+                "UNSUPPORTED_FEATURE: Adreno 663 Vulkan profile has_storage_8bit=false; "
+                "use packed 32-bit int8 DP4A or 16-bit FP16 storage",
+                "require_storage_8bit",
+                reward=-0.9,
+            )
+        dtype_str = str(item.get("dtype", "INT8")).strip().upper()
+        if dtype_str in ("INT8", "I8", "Q8_0", "INT8_EXT2_Q8_0"):
+            dtype_mode = "dp4a"
+            peak_ops = float(vk_cal["dp4a_sustained_gops"])
+            elem_bytes = float(vk_cal["dp4a_weight_bytes_per_elem"])
+            out_bytes = float(vk_cal["dp4a_output_bytes_per_elem"])
+        elif dtype_str in ("FP16", "F16"):
+            dtype_mode = "fp16"
+            peak_ops = float(vk_cal["fp16_sustained_gflops"])
+            elem_bytes = float(vk_cal["fp16_weight_bytes_per_elem"])
+            out_bytes = float(vk_cal["fp16_output_bytes_per_elem"])
+        else:
+            return fail("INVALID_SPEC", f"Unsupported Adreno Vulkan dtype {item.get('dtype')!r}", "dtype")
+        weight_bytes_f = _float_or_inf(k_dim) * _float_or_inf(n_dim) * elem_bytes
+        act_bytes_f = _float_or_inf(m_val) * _float_or_inf(k_dim) * elem_bytes + _float_or_inf(m_val) * _float_or_inf(n_dim) * out_bytes
+        bytes_total = weight_bytes_f + act_bytes_f
+        bytes_moved_int = int(round(bytes_total)) if math.isfinite(bytes_total) else sram_limit + 1
+        compute_us = _finite_cap(_float_or_inf(flops_int) / (peak_ops * 1000.0))
+        mem_us = _finite_cap(bytes_total / (float(vk_cal["coalesced_bw_gbps"]) * 1000.0))
+        twin_pred_us = max(compute_us, mem_us)
+        sol_floor_us = max(compute_us, _finite_cap((float(bytes_moved_int) / bw_bps) * 1e6))
+        sram_bytes = int(round(act_bytes_f)) if math.isfinite(act_bytes_f) else sram_limit + 1
+        if sram_override > sram_bytes:
+            sram_bytes = int(sram_override)
+        checks_extra.update(
+            {
+                "dtype_mode": dtype_mode,
+                "subgroup_size": int(vk_cal["subgroup_size"]),
+                "has_storage_8bit": bool(vk_cal["has_storage_8bit"]),
+                "has_storage_16bit": bool(vk_cal["has_storage_16bit"]),
+                "has_int8_dot_product": bool(vk_cal["has_int8_dot_product"]),
+                "require_storage_8bit": bool(require_storage_8bit),
+                "compute_us": round(compute_us, 3),
+                "memory_us": round(mem_us, 3),
+                "bottleneck": "compute" if compute_us >= mem_us else "memory",
+            }
+        )
+    else:
+        assigned = "DMA_BUF"
+        flops_int = 0
+        bytes_moved_int = 0
+        sram_bytes = 0
+        per_buffer = set(dmabuf_cal.get("per_buffer_stages") or [])
+        ref = float(dmabuf_cal["reference_buffers"])
+
+        def stage_us(stage: str) -> float:
+            base = float(dmabuf_cal[f"{stage}_us"])
+            return base * (float(handoff_buffers) / ref) if stage in per_buffer else base
+
+        stage_breakdown = {stage: round(stage_us(stage), 3) for stage in _DMABUF_STAGE_NAMES}
+        if handoff_stage == "full":
+            twin_pred_us = _finite_cap(sum(stage_us(s) for s in _DMABUF_STAGE_NAMES))
+            sol_floor_us = _finite_cap(stage_us("dma_buf_sync") + stage_us("sync_fd_fence") + stage_us("cpu_readback_sync"))
+        else:
+            twin_pred_us = _finite_cap(stage_us(handoff_stage))
+            sol_floor_us = twin_pred_us
+        checks_extra.update(
+            {
+                "handoff_buffers": handoff_buffers,
+                "handoff_stage": handoff_stage,
+                "stage_us": stage_breakdown,
+                "host_copies": 0,
+            }
+        )
+
+    est_hw_us = twin_pred_us
+    effective_us = measured_hw_us if (measured_hw_us is not None and measured_hw_us > 0.0) else twin_pred_us
+    pct_sol = min(1.0, max(0.0, sol_floor_us / effective_us)) if effective_us > 0.0 else 0.0
+    twin_error_pct: Optional[float] = None
+    if measured_hw_us is not None and measured_hw_us > 0.0:
+        twin_error_pct = abs(twin_pred_us - measured_hw_us) / measured_hw_us
+
+    numerical_ok = (
+        (not math.isnan(nmse))
+        and (not math.isinf(nmse))
+        and (not math.isnan(max_abs_err))
+        and (not math.isinf(max_abs_err))
+        and nmse <= 1e-4
+    )
+    checks: Dict[str, Any] = {
+        "zero_copy_dmabuf": fallback_copies == 0,
+        "ownership_invariant": not ownership_race,
+        "sram_fit": sram_bytes <= sram_limit,
+        "numerical_parity": numerical_ok,
+        "prefill_dev": assigned,
+        "attn_dev": assigned,
+        "decode_dev": assigned,
+        "zero_copy_handoffs": 1 if (engine == "dmabuf_3way" and fallback_copies == 0) else 0,
+        "fallback_copies": fallback_copies,
+        "degraded": False,
+    }
+    checks.update(checks_extra)
+
+    diagnostics: List[Dict[str, Any]] = []
+    fault_reason: Optional[str] = None
+    reward = 0.0
+    if ownership_race:
+        fault_reason = "DMABUF_OWNERSHIP_RACE: double-owner or use-after-handoff detected"
+        reward = -0.95
+        diagnostics.append({"code": "DMABUF_OWNERSHIP_RACE", "severity": "error", "offset": None, "field": "owner_dev", "message": fault_reason})
+    elif require_zero_copy and fallback_copies > 0:
+        fault_reason = f"ZERO_COPY_VIOLATION: {fallback_copies} host fallback copies"
+        reward = -0.80
+        diagnostics.append({"code": "ZERO_COPY_VIOLATION", "severity": "error", "offset": None, "field": "fallback_copies", "message": fault_reason})
+    elif not numerical_ok:
+        fault_reason = f"PARITY_FAIL: nmse={nmse} max_abs_err={max_abs_err}"
+        reward = -0.85
+        diagnostics.append({"code": "PARITY_FAIL", "severity": "error", "offset": None, "field": "nmse", "message": fault_reason})
+
+    passed = fault_reason is None
+    if passed:
+        accuracy_score = max(0.0, min(1.0, 1.0 - nmse * 1e4))
+        sram_ratio = min(1.0, sram_bytes / float(sram_limit)) if sram_limit > 0 else 0.0
+        sram_eff = max(0.0, min(1.0, 1.0 - sram_ratio * 0.5))
+        latency_score = max(0.0, min(1.0, 1.0 / (1.0 + est_hw_us / 500.0)))
+        reward = round(min(1.0, max(0.05, 0.50 + 0.25 * accuracy_score + 0.15 * sram_eff + 0.10 * latency_score)), 6)
+        breakdown = {
+            "gate_pass": 1.0,
+            "accuracy_score": round(accuracy_score, 6),
+            "sram_efficiency": round(sram_eff, 6),
+            "latency_score": round(latency_score, 6),
+        }
+    else:
+        breakdown = {"gate_pass": 0.0, "accuracy_score": 0.0, "sram_efficiency": 0.0, "latency_score": 0.0}
+
+    eval_ms = round((time.perf_counter() - t0) * 1000.0, 4)
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "domain": "freesched",
+        "target": prof["schema_target"],
+        "sdk_target": sdk_target,
+        "workload": workload,
+        "pass": passed,
+        "reward": reward,
+        "nmse": 0.0 if (math.isnan(nmse) or math.isinf(nmse)) else nmse,
+        "max_abs_err": 0.0 if (math.isnan(max_abs_err) or math.isinf(max_abs_err)) else max_abs_err,
+        "sram_bytes": int(sram_bytes),
+        "sram_limit_bytes": sram_limit,
+        "est_hw_us": round(est_hw_us, 3),
+        "bytes_moved": int(bytes_moved_int),
+        "flops": int(flops_int),
+        "sol_floor_us": round(sol_floor_us, 3),
+        "twin_pred_us": round(twin_pred_us, 3),
+        "measured_hw_us": round(measured_hw_us, 3) if measured_hw_us is not None else None,
+        "pct_sol": round(pct_sol, 6),
+        "twin_error_pct": round(twin_error_pct, 6) if twin_error_pct is not None else None,
+        "eval_ms": eval_ms,
+        "fault_reason": fault_reason,
+        "diagnostics": diagnostics,
+        "checks": checks,
+        "reward_breakdown": breakdown,
+    }
+
+
 def eval_freesched_item(
     item: Dict[str, Any],
     *,
@@ -340,6 +768,9 @@ def eval_freesched_item(
             t0=t0,
         )
     op_upper = op_raw.strip().upper()
+
+    if _is_qcs9075_calibrated(item, prof, op_upper):
+        return _eval_qcs9075_item(item, prof=prof, sdk_target=sdk_target, workload=workload, op_upper=op_upper, t0=t0)
 
     is_swiglu = (
         workload.lower().startswith("swiglu")
@@ -842,10 +1273,7 @@ def score_completion(
     return [score_kernel(item, target=target).reward for item in items]
 
 
-def verify_sol_receipt(receipt_path: Optional[Path] = None) -> Dict[str, Any]:
-    """Re-evaluate a Speed-of-Light calibration receipt and verify SOL floor and silicon parity."""
-    resolved = Path(receipt_path) if receipt_path is not None else DEFAULT_TENSOR_G5_RECEIPT
-    doc = json.loads(resolved.read_text(encoding="utf-8"))
+def _verify_legacy_sol_receipt(doc: Dict[str, Any], resolved: Path) -> Dict[str, Any]:
     verdict_a = eval_freesched_item(doc["schedule_a_baseline"]["candidate"])
     verdict_b = eval_freesched_item(doc["schedule_b_chained"]["candidate"])
     errors: List[str] = []
@@ -927,3 +1355,108 @@ def verify_sol_receipt(receipt_path: Optional[Path] = None) -> Dict[str, Any]:
         },
         "cross_shape_validation": cross_results,
     }
+
+
+def _verify_calibrated_receipt(doc: Dict[str, Any], resolved: Path) -> Dict[str, Any]:
+    errors: List[str] = []
+    points_out: List[Dict[str, Any]] = []
+    all_errors: List[float] = []
+    per_domain: Dict[str, List[float]] = {}
+    raw_max = doc.get("max_mape_pct", 0.10)
+    if isinstance(raw_max, bool) or not isinstance(raw_max, (int, float)) or not math.isfinite(float(raw_max)):
+        errors.append(f"invalid max_mape_pct {raw_max!r}")
+        max_mape = 0.10
+    else:
+        max_mape = float(raw_max)
+    points = doc.get("calibration_points")
+    if not isinstance(points, list) or not points:
+        errors.append("calibration_points must be a non-empty array")
+        points = []
+    for point in points:
+        if not isinstance(point, dict):
+            errors.append(f"calibration point must be an object: {point!r}")
+            continue
+        name = str(point.get("name", "unnamed"))
+        group = str(point.get("group", "unknown"))
+        candidate = point.get("candidate")
+        measured = point.get("measured_hw_us")
+        if not isinstance(candidate, dict):
+            errors.append(f"{name}: candidate must be an object")
+            continue
+        if isinstance(measured, bool) or not isinstance(measured, (int, float)) or not math.isfinite(float(measured)) or float(measured) <= 0.0:
+            errors.append(f"{name}: measured_hw_us must be a finite number > 0")
+            continue
+        verdict = eval_freesched_item(candidate)
+        for schema_err in validate_verdict(verdict):
+            errors.append(f"{name}: {schema_err}")
+        if not verdict["pass"]:
+            errors.append(f"{name}: expected pass=True, got {verdict.get('fault_reason')!r}")
+        pred = verdict.get("twin_pred_us")
+        if pred is None:
+            errors.append(f"{name}: missing twin_pred_us")
+            continue
+        err_pct = abs(float(pred) - float(measured)) / float(measured)
+        all_errors.append(err_pct)
+        per_domain.setdefault(group, []).append(err_pct)
+        expected = point.get("expected") or {}
+        if isinstance(expected, dict) and "max_twin_error_pct" in expected:
+            limit = expected["max_twin_error_pct"]
+            if isinstance(limit, (int, float)) and not isinstance(limit, bool) and err_pct > float(limit):
+                errors.append(f"{name} twin_error_pct {round(err_pct, 6)} > {limit}")
+        points_out.append(
+            {
+                "name": name,
+                "group": group,
+                "measured_hw_us": float(measured),
+                "twin_pred_us": verdict["twin_pred_us"],
+                "twin_error_pct": round(err_pct, 6),
+                "pct_sol": verdict["pct_sol"],
+                "reward": verdict["reward"],
+            }
+        )
+    mape = (sum(all_errors) / len(all_errors)) if all_errors else 1.0
+    per_domain_mape = {g: round(sum(v) / len(v), 6) for g, v in sorted(per_domain.items()) if v}
+    if mape > max_mape:
+        errors.append(f"overall MAPE {round(mape, 6)} > max_mape_pct {max_mape}")
+    for group, group_mape in per_domain_mape.items():
+        if group_mape > max_mape:
+            errors.append(f"{group} MAPE {group_mape} > max_mape_pct {max_mape}")
+    return {
+        "receipt": resolved.name,
+        "valid": len(errors) == 0,
+        "errors": errors,
+        "target": str(doc.get("target", "iq9075")),
+        "num_points": len(points_out),
+        "mape_pct": round(mape, 6),
+        "mape_percent": round(mape * 100.0, 4),
+        "max_mape_pct": max_mape,
+        "per_domain_mape_pct": per_domain_mape,
+        "points": points_out,
+    }
+
+
+def verify_sol_receipt(
+    receipt_path: Optional[Any] = None,
+    target: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Re-evaluate a SOL calibration receipt and verify SOL floor and silicon parity.
+
+    With no arguments this verifies the bundled Tensor G5 receipt (unchanged).
+    Pass ``target="iq9075"`` for the bundled QCS9075 calibrated receipt, or an
+    explicit ``receipt_path`` for either receipt format.
+    """
+    if target is not None:
+        if receipt_path is not None:
+            raise ValueError("pass only one of receipt_path and target")
+        if not isinstance(target, str) or target.strip().lower() not in _RECEIPT_TARGET_FILES:
+            supported = ", ".join(("tensor_g5", "laguna", "iq9075", "qcs9075"))
+            raise ValueError(f"Unsupported receipt target {target!r}; supported targets: {supported}")
+        resolved = _RECEIPT_TARGET_FILES[target.strip().lower()]
+    elif isinstance(receipt_path, str) and receipt_path.strip().lower() in _RECEIPT_TARGET_FILES and not Path(receipt_path).exists():
+        resolved = _RECEIPT_TARGET_FILES[receipt_path.strip().lower()]
+    else:
+        resolved = Path(receipt_path) if receipt_path is not None else DEFAULT_TENSOR_G5_RECEIPT
+    doc = json.loads(resolved.read_text(encoding="utf-8"))
+    if isinstance(doc, dict) and "calibration_points" in doc:
+        return _verify_calibrated_receipt(doc, resolved)
+    return _verify_legacy_sol_receipt(doc, resolved)

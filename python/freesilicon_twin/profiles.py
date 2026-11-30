@@ -63,6 +63,130 @@ _FLOAT_FIELDS: Dict[str, tuple] = {
     "handoff_us": (False, False),
 }
 
+_DMABUF_STAGES = (
+    "dma_heap_alloc",
+    "dma_buf_sync",
+    "vk_dmabuf_import",
+    "sync_fd_fence",
+    "fastrpc_mem_map",
+    "fastrpc_mem_unmap",
+    "cpu_readback_sync",
+)
+
+
+def _finite_number(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and float(value) == float(value)
+        and float(value) not in (float("inf"), float("-inf"))
+    )
+
+
+def _require_positive_number(block: Dict[str, Any], key: str, ctx: str, target: str) -> None:
+    if key not in block:
+        raise ValueError(f"Invalid profile for {target!r}: {ctx} missing field {key!r}")
+    value = block[key]
+    if not _finite_number(value) or float(value) <= 0.0:
+        raise ValueError(f"Invalid profile for {target!r}: {ctx}.{key} must be a finite number > 0")
+
+
+def _require_nonnegative_number(block: Dict[str, Any], key: str, ctx: str, target: str) -> None:
+    if key not in block:
+        raise ValueError(f"Invalid profile for {target!r}: {ctx} missing field {key!r}")
+    value = block[key]
+    if not _finite_number(value) or float(value) < 0.0:
+        raise ValueError(f"Invalid profile for {target!r}: {ctx}.{key} must be a finite number >= 0")
+
+
+def _require_positive_int(block: Dict[str, Any], key: str, ctx: str, target: str) -> None:
+    if key not in block:
+        raise ValueError(f"Invalid profile for {target!r}: {ctx} missing field {key!r}")
+    value = block[key]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"Invalid profile for {target!r}: {ctx}.{key} must be an integer >= 1")
+
+
+def _require_bool(block: Dict[str, Any], key: str, ctx: str, target: str) -> None:
+    if key not in block:
+        raise ValueError(f"Invalid profile for {target!r}: {ctx} missing field {key!r}")
+    if not isinstance(block[key], bool):
+        raise ValueError(f"Invalid profile for {target!r}: {ctx}.{key} must be a boolean")
+
+
+def _validate_calibration_blocks(profile: Dict[str, Any], target: str) -> None:
+    """Fail closed on malformed optional QCS9075 calibration blocks."""
+    if "htp_calibration" in profile:
+        block = profile["htp_calibration"]
+        if not isinstance(block, dict):
+            raise ValueError(f"Invalid profile for {target!r}: htp_calibration must be an object")
+        for key in ("htp_count_max", "hvx_units_per_htp", "hvx_threads_per_htp_max", "hvx_vector_bytes", "vtcm_bytes_per_htp"):
+            _require_positive_int(block, key, "htp_calibration", target)
+        for key in (
+            "clock_turbo_plus_mhz",
+            "clock_default_mhz",
+            "lut4_weight_bytes_per_elem",
+            "lut4_gops_per_thread_vtcm",
+            "lut4_gops_per_thread_ddr",
+            "rpc_roundtrip_us_per_htp",
+            "rpc_marshal_gbps",
+            "rpc_marshal_bytes_per_elem",
+        ):
+            _require_positive_number(block, key, "htp_calibration", target)
+        for key in ("lut_prologue_ops_per_weight_byte_vtcm", "lut_prologue_ops_per_weight_byte_ddr"):
+            _require_nonnegative_number(block, key, "htp_calibration", target)
+        _require_nonnegative_number(block, "thread_contention_alpha", "htp_calibration", target)
+        if float(block["thread_contention_alpha"]) >= 1.0:
+            raise ValueError(f"Invalid profile for {target!r}: htp_calibration.thread_contention_alpha must be < 1")
+        if "arch" in block and (not isinstance(block["arch"], str) or not block["arch"].strip()):
+            raise ValueError(f"Invalid profile for {target!r}: htp_calibration.arch must be a non-empty string")
+    if "adreno_vulkan" in profile:
+        block = profile["adreno_vulkan"]
+        if not isinstance(block, dict):
+            raise ValueError(f"Invalid profile for {target!r}: adreno_vulkan must be an object")
+        _require_positive_int(block, "subgroup_size", "adreno_vulkan", target)
+        for key in ("has_storage_8bit", "has_storage_16bit", "has_int8_dot_product", "has_shader_float16", "has_coop_matrix"):
+            _require_bool(block, key, "adreno_vulkan", target)
+        for key in (
+            "coalesced_bw_gbps",
+            "dp4a_sustained_gops",
+            "fp16_sustained_gflops",
+            "dp4a_weight_bytes_per_elem",
+            "fp16_weight_bytes_per_elem",
+            "dp4a_output_bytes_per_elem",
+            "fp16_output_bytes_per_elem",
+        ):
+            _require_positive_number(block, key, "adreno_vulkan", target)
+    if "dmabuf_handoff" in profile:
+        block = profile["dmabuf_handoff"]
+        if not isinstance(block, dict):
+            raise ValueError(f"Invalid profile for {target!r}: dmabuf_handoff must be an object")
+        _require_positive_int(block, "reference_buffers", "dmabuf_handoff", target)
+        for stage in _DMABUF_STAGES:
+            _require_nonnegative_number(block, f"{stage}_us", "dmabuf_handoff", target)
+        if "per_buffer_stages" in block:
+            stages = block["per_buffer_stages"]
+            if not isinstance(stages, list) or any(not isinstance(s, str) or s not in _DMABUF_STAGES for s in stages):
+                raise ValueError(f"Invalid profile for {target!r}: dmabuf_handoff.per_buffer_stages must list known stages")
+    if "calibration" in profile:
+        block = profile["calibration"]
+        if not isinstance(block, dict):
+            raise ValueError(f"Invalid profile for {target!r}: calibration must be an object")
+        if "receipt" in block and (not isinstance(block["receipt"], str) or not block["receipt"].strip()):
+            raise ValueError(f"Invalid profile for {target!r}: calibration.receipt must be a non-empty string")
+        if "verified_error_pct" in block:
+            value = block["verified_error_pct"]
+            if not _finite_number(value) or not (0.0 <= float(value) <= 1.0):
+                raise ValueError(f"Invalid profile for {target!r}: calibration.verified_error_pct must be finite in [0, 1]")
+        if "max_mape_pct" in block:
+            value = block["max_mape_pct"]
+            if not _finite_number(value) or not (0.0 < float(value) <= 1.0):
+                raise ValueError(f"Invalid profile for {target!r}: calibration.max_mape_pct must be finite in (0, 1]")
+        if "points" in block:
+            value = block["points"]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"Invalid profile for {target!r}: calibration.points must be an integer >= 1")
+
 
 def _validate_profile(profile: Any, target: str) -> None:
     """Fail closed on malformed or tampered profile data (ValueError)."""
@@ -97,6 +221,7 @@ def _validate_profile(profile: Any, target: str) -> None:
         ram = profile["ram_bytes"]
         if isinstance(ram, bool) or not isinstance(ram, int) or ram <= 0:
             raise ValueError(f"Invalid profile for {target!r}: ram_bytes must be a positive integer")
+    _validate_calibration_blocks(profile, target)
 
 
 def list_targets() -> List[str]:
