@@ -190,46 +190,6 @@ Java_com_freesilicon_freesched_FreeSchedNative_nativeResume(JNIEnv* env,
 }
 
 JNIEXPORT jint JNICALL
-Java_com_freesilicon_freesched_FreeSchedNative_nativeLoadProfileOrDefault(
-    JNIEnv* env, jclass /*clazz*/, jbyteArray envelope, jbyteArray public_key,
-    jint key_id, jint dev_mask, jlongArray out_profile) {
-  const jsize env_len = envelope ? env->GetArrayLength(envelope) : 0;
-  const jsize key_len = public_key ? env->GetArrayLength(public_key) : 0;
-  uint8_t env_buf[FS_PROFILE_ENVELOPE_SIZE];
-  uint8_t key_buf[FS_ED25519_PUBLIC_KEY_SIZE];
-  const uint8_t* env_ptr = nullptr;
-  size_t env_n = 0;
-  if (envelope && env_len == static_cast<jsize>(FS_PROFILE_ENVELOPE_SIZE)) {
-    env->GetByteArrayRegion(envelope, 0, env_len,
-                            reinterpret_cast<jbyte*>(env_buf));
-    env_ptr = env_buf;
-    env_n = FS_PROFILE_ENVELOPE_SIZE;
-  }
-  const uint8_t* key_ptr = nullptr;
-  if (public_key && key_len == static_cast<jsize>(FS_ED25519_PUBLIC_KEY_SIZE)) {
-    env->GetByteArrayRegion(public_key, 0, key_len,
-                            reinterpret_cast<jbyte*>(key_buf));
-    key_ptr = key_buf;
-  }
-  fs_runtime_profile_t profile;
-  fs_profile_result_t result = FS_PROFILE_FALLBACK_MISSING;
-  /* Never fails library load: verified profile or CPU/default. */
-  (void)fs_profile_load_or_default(env_ptr, env_n, key_ptr,
-                                   static_cast<uint32_t>(key_id),
-                                   static_cast<uint32_t>(dev_mask), &profile, &result);
-  if (out_profile && env->GetArrayLength(out_profile) >= 6) {
-    jlong vals[6] = {static_cast<jlong>(profile.target_dev),
-                     static_cast<jlong>(profile.slot_count),
-                     static_cast<jlong>(profile.io_threads),
-                     static_cast<jlong>(profile.byte_budget),
-                     static_cast<jlong>(profile.miss_tile_max),
-                     static_cast<jlong>(profile.prefill_m_threshold)};
-    env->SetLongArrayRegion(out_profile, 0, 6, vals);
-  }
-  return static_cast<jint>(result);
-}
-
-JNIEXPORT jint JNICALL
 Java_com_freesilicon_freesched_FreeSchedNative_nativeAbiVersion(JNIEnv* /*env*/,
                                                                 jclass /*clazz*/) {
   return static_cast<jint>(fs_android_sdk_abi_version());

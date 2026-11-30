@@ -1,0 +1,601 @@
+{
+  "receipt_version": "freesilicon.sol-receipt.v1",
+  "schema_version": "freesilicon.twin.v1",
+  "title": "QCS8275 (Arduino VENTUNO Q) Released-Chip Calibrated Roofline Receipt",
+  "target": "iq8275-ventuno-q",
+  "accelerator": "Single Hexagon v73 HTP (HVX 1.50 GHz + 0.68 TFLOPS HMX) + Mesa Turnip Adreno 623 + 3-way DMA-BUF",
+  "max_mape_pct": 0.15,
+  "hardware_envelope": {
+    "soc": "QCS8275",
+    "board": "Arduino VENTUNO Q",
+    "isa": "hexagonv73",
+    "htp_count_max": 1,
+    "has_cdsp1": false,
+    "non_root_uid_verified": 1000,
+    "gpu_name": "Adreno623",
+    "gpu_driver": "turnip Mesa driver",
+    "adreno_subgroup_size": 128,
+    "adreno_has_storage_8bit": false,
+    "has_kgsl_node": false,
+    "has_dri_render_node": true,
+    "dmabuf_import_ok": true,
+    "sync_file_ok": true,
+    "dma_sync_latency_us": 3.0,
+    "fence_handoff_p50_us": 152.0,
+    "clock_turbo_plus_mhz": 1497.577,
+    "vtcm_bytes_per_htp": 8388608,
+    "hmx_fp16_flops_per_cycle_eff": 454.0,
+    "peak_tflops_fp16_single": 0.6799,
+    "hw_relu_verified": true
+  },
+  "calibration_points": [
+    {
+      "name": "iq8275_hmx_fp16_m32_n1024_k1024_h1_dsp",
+      "group": "htp_hmx_fp16",
+      "measured_hw_us": 98.75,
+      "tflops": 0.6796,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq8275-ventuno-q",
+        "workload": "iq8275_hmx_fp16_m32_n1024_k1024_h1_dsp",
+        "op": "HMX_FP16_GEMM",
+        "m": 32,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_hmx",
+        "htp_count": 1,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 98.75
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "iq8275_hmx_fp16_m32_n1024_k1024_h1_wall",
+      "group": "htp_hmx_fp16_wall",
+      "measured_hw_us": 277.391,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq8275-ventuno-q",
+        "workload": "iq8275_hmx_fp16_m32_n1024_k1024_h1_wall",
+        "op": "HMX_FP16_GEMM",
+        "m": 32,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_hmx",
+        "htp_count": 1,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": true,
+        "measured_hw_us": 277.391
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "iq8275_hmx_fp16_m64_n1024_k1024_h1_dsp",
+      "group": "htp_hmx_fp16",
+      "measured_hw_us": 197.448,
+      "tflops": 0.6798,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq8275-ventuno-q",
+        "workload": "iq8275_hmx_fp16_m64_n1024_k1024_h1_dsp",
+        "op": "HMX_FP16_GEMM",
+        "m": 64,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_hmx",
+        "htp_count": 1,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 197.448
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "iq8275_hmx_fp16_m64_n1024_k1024_h1_wall",
+      "group": "htp_hmx_fp16_wall",
+      "measured_hw_us": 413.262,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq8275-ventuno-q",
+        "workload": "iq8275_hmx_fp16_m64_n1024_k1024_h1_wall",
+        "op": "HMX_FP16_GEMM",
+        "m": 64,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_hmx",
+        "htp_count": 1,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": true,
+        "measured_hw_us": 413.262
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "iq8275_hmx_fp16_m256_n1024_k1024_h1_dsp",
+      "group": "htp_hmx_fp16",
+      "measured_hw_us": 789.635,
+      "tflops": 0.6799,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq8275-ventuno-q",
+        "workload": "iq8275_hmx_fp16_m256_n1024_k1024_h1_dsp",
+        "op": "HMX_FP16_GEMM",
+        "m": 256,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_hmx",
+        "htp_count": 1,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 789.635
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "iq8275_hmx_fp16_m256_n1024_k1024_h1_wall",
+      "group": "htp_hmx_fp16_wall",
+      "measured_hw_us": 1455.965,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq8275-ventuno-q",
+        "workload": "iq8275_hmx_fp16_m256_n1024_k1024_h1_wall",
+        "op": "HMX_FP16_GEMM",
+        "m": 256,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_hmx",
+        "htp_count": 1,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": true,
+        "measured_hw_us": 1455.965
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "iq8275_hmx_fp16_m1024_n1024_k1024_h1_dsp",
+      "group": "htp_hmx_fp16",
+      "measured_hw_us": 3158.385,
+      "tflops": 0.6799,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq8275-ventuno-q",
+        "workload": "iq8275_hmx_fp16_m1024_n1024_k1024_h1_dsp",
+        "op": "HMX_FP16_GEMM",
+        "m": 1024,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_hmx",
+        "htp_count": 1,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 3158.385
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "iq8275_hmx_fp16_m1024_n1024_k1024_h1_wall",
+      "group": "htp_hmx_fp16_wall",
+      "measured_hw_us": 6017.124,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq8275-ventuno-q",
+        "workload": "iq8275_hmx_fp16_m1024_n1024_k1024_h1_wall",
+        "op": "HMX_FP16_GEMM",
+        "m": 1024,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_hmx",
+        "htp_count": 1,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": true,
+        "measured_hw_us": 6017.124
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "iq8275_vlut4_m1_h1_t1_ddr_dsp",
+      "group": "htp_ddr",
+      "measured_hw_us": 117.812,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq8275-ventuno-q",
+        "workload": "iq8275_vlut4_m1_h1_t1_ddr_dsp",
+        "op": "VLUT4_GEMV",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 1,
+        "dsp_threads": 1,
+        "use_vtcm": false,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 117.812
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "iq8275_vlut4_m1_h1_t1_ddr_wall",
+      "group": "htp_ddr_wall",
+      "measured_hw_us": 139.519,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq8275-ventuno-q",
+        "workload": "iq8275_vlut4_m1_h1_t1_ddr_wall",
+        "op": "VLUT4_GEMV",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 1,
+        "dsp_threads": 1,
+        "use_vtcm": false,
+        "clock_mode": "turbo_plus",
+        "include_rpc": true,
+        "measured_hw_us": 139.519
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "iq8275_vlut4_m16_h1_t1_ddr_dsp",
+      "group": "htp_ddr",
+      "measured_hw_us": 1838.073,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq8275-ventuno-q",
+        "workload": "iq8275_vlut4_m16_h1_t1_ddr_dsp",
+        "op": "VLUT4_GEMV",
+        "m": 16,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 1,
+        "dsp_threads": 1,
+        "use_vtcm": false,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 1838.073
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "iq8275_vlut4_m16_h1_t1_ddr_wall",
+      "group": "htp_ddr_wall",
+      "measured_hw_us": 1879.848,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq8275-ventuno-q",
+        "workload": "iq8275_vlut4_m16_h1_t1_ddr_wall",
+        "op": "VLUT4_GEMV",
+        "m": 16,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 1,
+        "dsp_threads": 1,
+        "use_vtcm": false,
+        "clock_mode": "turbo_plus",
+        "include_rpc": true,
+        "measured_hw_us": 1879.848
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "iq8275_vlut4_m1_h1_t4_vtcm_dsp",
+      "group": "htp_vtcm",
+      "measured_hw_us": 36.146,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq8275-ventuno-q",
+        "workload": "iq8275_vlut4_m1_h1_t4_vtcm_dsp",
+        "op": "VLUT4_GEMV",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 1,
+        "dsp_threads": 4,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 36.146
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "iq8275_vlut4_m1_h1_t4_vtcm_wall",
+      "group": "htp_vtcm_wall",
+      "measured_hw_us": 57.583,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq8275-ventuno-q",
+        "workload": "iq8275_vlut4_m1_h1_t4_vtcm_wall",
+        "op": "VLUT4_GEMV",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 1,
+        "dsp_threads": 4,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": true,
+        "measured_hw_us": 57.583
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "iq8275_vlut4_m16_h1_t4_vtcm_dsp",
+      "group": "htp_vtcm",
+      "measured_hw_us": 495.0,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq8275-ventuno-q",
+        "workload": "iq8275_vlut4_m16_h1_t4_vtcm_dsp",
+        "op": "VLUT4_GEMV",
+        "m": 16,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 1,
+        "dsp_threads": 4,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 495.0
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "iq8275_vlut4_m16_h1_t4_vtcm_wall",
+      "group": "htp_vtcm_wall",
+      "measured_hw_us": 560.952,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq8275-ventuno-q",
+        "workload": "iq8275_vlut4_m16_h1_t4_vtcm_wall",
+        "op": "VLUT4_GEMV",
+        "m": 16,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 1,
+        "dsp_threads": 4,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": true,
+        "measured_hw_us": 560.952
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "iq8275_adreno623_dp4a_gemm_prefill_sustained_p50",
+      "group": "adreno_vulkan",
+      "measured_hw_us": 5533.277,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq8275-ventuno-q",
+        "workload": "iq8275_adreno623_dp4a_gemm_prefill_sustained_p50",
+        "op": "DP4A_GEMM_PREFILL",
+        "m": 16,
+        "k": 1024,
+        "n": 1024,
+        "engine": "adreno_vulkan",
+        "measured_hw_us": 5533.277
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "iq8275_adreno623_dp4a_gemv_subgroup64_sustained_p50",
+      "group": "adreno_vulkan",
+      "measured_hw_us": 439.507,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq8275-ventuno-q",
+        "workload": "iq8275_adreno623_dp4a_gemv_subgroup64_sustained_p50",
+        "op": "DP4A_GEMV_SUBGROUP64",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "adreno_vulkan",
+        "measured_hw_us": 439.507
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "iq8275_dmabuf_3way_dma_heap_alloc",
+      "group": "dmabuf_3way",
+      "measured_hw_us": 393.176,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq8275-ventuno-q",
+        "workload": "iq8275_dmabuf_3way_dma_heap_alloc",
+        "op": "DMABUF_3WAY_HANDOFF",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "dmabuf_3way",
+        "handoff_buffers": 3,
+        "handoff_stage": "dma_heap_alloc",
+        "measured_hw_us": 393.176
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.2
+      }
+    },
+    {
+      "name": "iq8275_dmabuf_3way_vk_dmabuf_import",
+      "group": "dmabuf_3way",
+      "measured_hw_us": 1924.628,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq8275-ventuno-q",
+        "workload": "iq8275_dmabuf_3way_vk_dmabuf_import",
+        "op": "DMABUF_3WAY_HANDOFF",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "dmabuf_3way",
+        "handoff_buffers": 3,
+        "handoff_stage": "vk_dmabuf_import",
+        "measured_hw_us": 1924.628
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.2
+      }
+    },
+    {
+      "name": "iq8275_dmabuf_3way_sync_fd_wait",
+      "group": "dmabuf_3way",
+      "measured_hw_us": 197.395,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq8275-ventuno-q",
+        "workload": "iq8275_dmabuf_3way_sync_fd_wait",
+        "op": "DMABUF_3WAY_HANDOFF",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "dmabuf_3way",
+        "handoff_buffers": 3,
+        "handoff_stage": "sync_fd_wait",
+        "measured_hw_us": 197.395
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.2
+      }
+    },
+    {
+      "name": "iq8275_dmabuf_3way_fastrpc_mem_map",
+      "group": "dmabuf_3way",
+      "measured_hw_us": 2972.437,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq8275-ventuno-q",
+        "workload": "iq8275_dmabuf_3way_fastrpc_mem_map",
+        "op": "DMABUF_3WAY_HANDOFF",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "dmabuf_3way",
+        "handoff_buffers": 3,
+        "handoff_stage": "fastrpc_mem_map",
+        "measured_hw_us": 2972.437
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.2
+      }
+    },
+    {
+      "name": "iq8275_dmabuf_3way_fastrpc_mem_unmap",
+      "group": "dmabuf_3way",
+      "measured_hw_us": 220.989,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq8275-ventuno-q",
+        "workload": "iq8275_dmabuf_3way_fastrpc_mem_unmap",
+        "op": "DMABUF_3WAY_HANDOFF",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "dmabuf_3way",
+        "handoff_buffers": 3,
+        "handoff_stage": "fastrpc_mem_unmap",
+        "measured_hw_us": 220.989
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.2
+      }
+    },
+    {
+      "name": "iq8275_dmabuf_3way_cpu_readback_sync",
+      "group": "dmabuf_3way",
+      "measured_hw_us": 47.969,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq8275-ventuno-q",
+        "workload": "iq8275_dmabuf_3way_cpu_readback_sync",
+        "op": "DMABUF_3WAY_HANDOFF",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "dmabuf_3way",
+        "handoff_buffers": 3,
+        "handoff_stage": "cpu_readback_sync",
+        "measured_hw_us": 47.969
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.2
+      }
+    }
+  ]
+}

@@ -28,7 +28,6 @@
 
 #include "freesched.h"
 #include "fs_moe_stream.h"
-#include "fs_profile_loader.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -108,9 +107,6 @@ typedef struct fs_android_session fs_android_session_t;
 
 uint32_t fs_android_sdk_abi_version(void); /* (major << 16) | minor */
 fs_android_config_t fs_android_config_default(void);
-
-/* Builds a config from a (possibly fallback) runtime profile. */
-fs_android_config_t fs_android_config_from_profile(const fs_runtime_profile_t* profile);
 
 /*
  * Opens a session over an owned descriptor slice containing one

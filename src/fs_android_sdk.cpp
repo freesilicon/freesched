@@ -175,16 +175,6 @@ fs_android_config_t fs_android_config_default(void) {
   return cfg;
 }
 
-fs_android_config_t fs_android_config_from_profile(const fs_runtime_profile_t* profile) {
-  fs_android_config_t cfg = fs_android_config_default();
-  if (!profile) return cfg;
-  if (profile->slot_count && profile->slot_count <= 64u) cfg.slot_count = profile->slot_count;
-  if (profile->io_threads && profile->io_threads <= 16u) cfg.io_threads = profile->io_threads;
-  if (profile->byte_budget && profile->byte_budget <= (2ull << 30))
-    cfg.byte_budget = profile->byte_budget;
-  return cfg;
-}
-
 fs_status_t fs_android_session_open(const fs_android_slice_t* slice,
                                     const fs_android_config_t* cfg_in,
                                     fs_android_session_t** out_session) {

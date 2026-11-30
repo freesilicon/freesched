@@ -14,6 +14,8 @@ add_library(freesched SHARED
   ${FS_ROOT}/src/fs_executor.cpp
   ${FS_ROOT}/src/fs_backend_openbuenos.cpp
   ${FS_ROOT}/src/fs_backend_vulkan_dmabuf.cpp
+  ${FS_ROOT}/src/fs_vk_adreno_caps.c
+  ${FS_ROOT}/src/fs_vk_adreno_spirv_embed.c
   ${FS_ROOT}/src/ggml_freesilicon.cpp
   ${FS_ROOT}/src/pc_gguf.cpp
   ${FS_ROOT}/src/pc_kv_ring.cpp
@@ -24,12 +26,17 @@ add_library(freesched SHARED
   ${FS_ROOT}/src/fs_kv_slack_ring.cpp
   ${FS_ROOT}/src/fs_route_replay.cpp
   ${FS_ROOT}/src/fs_android_sdk.cpp
-  ${FS_ROOT}/src/fs_profile_loader.cpp
+  ${FS_ROOT}/src/freehexagon_session.c
+  ${FS_ROOT}/src/freehexagon_vlut.c
+  ${FS_ROOT}/src/freehexagon_fastrpc.c
 )
 
 target_include_directories(freesched PRIVATE ${FS_ROOT}/include ${FS_ROOT}/src)
-target_compile_features(freesched PRIVATE cxx_std_17)
-target_compile_options(freesched PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti -fvisibility=hidden)
+target_compile_features(freesched PRIVATE cxx_std_17 c_std_11)
+target_compile_options(freesched PRIVATE
+  -Wall -Wextra -Werror -fvisibility=hidden
+  $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions;-fno-rtti>
+)
 
 # 16 KiB ELF LOAD-segment alignment for Android 15+ 16 KiB-page devices.
 target_link_options(freesched PRIVATE

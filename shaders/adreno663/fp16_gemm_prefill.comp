@@ -1,0 +1,134 @@
+// Copyright 2026 FreeSilicon Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Coalesced multi-row M=16 subgroup-64 register-tiled FP16 GEMM (and M=1
+// GEMV fast path) for Adreno 663.
+// Inputs are f16vec4 storage buffers (16-bit storage access), inner
+// products run on the FP16 ALU and accumulate into float.
+// Computes C[m, n] = sum_k A[m, k] * B[n, k] with A, B in float16.
+//
+// Dispatch: gl_WorkGroupID = (N, ceil(M / 16), 1), local_size_x = 64.
+// Every lane loads B_f16[n, k] with stride 1 across the 64-lane wave
+// (perfectly coalesced 512-byte bursts) and reuses that weight vector
+// across up to 16 M rows in registers, reducing via subgroupAdd
+// (OpGroupNonUniformFAdd) with zero shared memory on subgroup_size == 64.
+
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer ABuf { f16vec4 A_f16[]; };
+layout(std430, binding = 1) readonly buffer BBuf { f16vec4 B_f16[]; };
+layout(std430, binding = 2) writeonly buffer CBuf { float C_out[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint M;
+    uint N;
+    uint K_vec4;
+} pc;
+
+shared float sRed[64];
+
+void reduce_and_store(uint m, uint n, uint lane, float acc, bool valid_n) {
+    float partial = subgroupAdd(acc);
+    if (gl_NumSubgroups == 1u) {
+        if (lane == 0u && valid_n && m < pc.M) {
+            C_out[m * pc.N + n] = partial;
+        }
+        return;
+    }
+    if (gl_SubgroupInvocationID == 0u) {
+        sRed[gl_SubgroupID] = partial;
+    }
+    barrier();
+    if (gl_SubgroupID == 0u) {
+        float v = (gl_SubgroupInvocationID < gl_NumSubgroups) ? sRed[gl_SubgroupInvocationID] : 0.0;
+        float total = subgroupAdd(v);
+        if (gl_SubgroupInvocationID == 0u && valid_n && m < pc.M) {
+            C_out[m * pc.N + n] = total;
+        }
+    }
+    barrier();
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint n = gl_WorkGroupID.x;
+    uint m0 = gl_WorkGroupID.y * 16u;
+    bool valid_n = (n < pc.N);
+    uint m_rem = (m0 < pc.M) ? min(16u, pc.M - m0) : 0u;
+
+    if (m_rem == 1u) {
+        float acc0 = 0.0;
+        if (valid_n) {
+            uint a0 = m0 * pc.K_vec4;
+            uint b_base = n * pc.K_vec4;
+            for (uint k = lane; k < pc.K_vec4; k += 64u) {
+                acc0 += float(dot(A_f16[a0 + k], B_f16[b_base + k]));
+            }
+        }
+        reduce_and_store(m0, n, lane, acc0, valid_n);
+        return;
+    }
+
+    float acc[16];
+    for (uint r = 0u; r < 16u; r++) {
+        acc[r] = 0.0;
+    }
+
+    if (valid_n && m_rem == 16u) {
+        uint b_base = n * pc.K_vec4;
+        uint a0 = (m0 + 0u) * pc.K_vec4;
+        uint a1 = (m0 + 1u) * pc.K_vec4;
+        uint a2 = (m0 + 2u) * pc.K_vec4;
+        uint a3 = (m0 + 3u) * pc.K_vec4;
+        uint a4 = (m0 + 4u) * pc.K_vec4;
+        uint a5 = (m0 + 5u) * pc.K_vec4;
+        uint a6 = (m0 + 6u) * pc.K_vec4;
+        uint a7 = (m0 + 7u) * pc.K_vec4;
+        uint a8 = (m0 + 8u) * pc.K_vec4;
+        uint a9 = (m0 + 9u) * pc.K_vec4;
+        uint a10 = (m0 + 10u) * pc.K_vec4;
+        uint a11 = (m0 + 11u) * pc.K_vec4;
+        uint a12 = (m0 + 12u) * pc.K_vec4;
+        uint a13 = (m0 + 13u) * pc.K_vec4;
+        uint a14 = (m0 + 14u) * pc.K_vec4;
+        uint a15 = (m0 + 15u) * pc.K_vec4;
+
+        for (uint k = lane; k < pc.K_vec4; k += 64u) {
+            f16vec4 bv = B_f16[b_base + k];
+            acc[0]  += float(dot(A_f16[a0  + k], bv));
+            acc[1]  += float(dot(A_f16[a1  + k], bv));
+            acc[2]  += float(dot(A_f16[a2  + k], bv));
+            acc[3]  += float(dot(A_f16[a3  + k], bv));
+            acc[4]  += float(dot(A_f16[a4  + k], bv));
+            acc[5]  += float(dot(A_f16[a5  + k], bv));
+            acc[6]  += float(dot(A_f16[a6  + k], bv));
+            acc[7]  += float(dot(A_f16[a7  + k], bv));
+            acc[8]  += float(dot(A_f16[a8  + k], bv));
+            acc[9]  += float(dot(A_f16[a9  + k], bv));
+            acc[10] += float(dot(A_f16[a10 + k], bv));
+            acc[11] += float(dot(A_f16[a11 + k], bv));
+            acc[12] += float(dot(A_f16[a12 + k], bv));
+            acc[13] += float(dot(A_f16[a13 + k], bv));
+            acc[14] += float(dot(A_f16[a14 + k], bv));
+            acc[15] += float(dot(A_f16[a15 + k], bv));
+        }
+    } else if (valid_n && m_rem > 0u) {
+        uint b_base = n * pc.K_vec4;
+        for (uint k = lane; k < pc.K_vec4; k += 64u) {
+            f16vec4 bv = B_f16[b_base + k];
+            for (uint r = 0u; r < m_rem; r++) {
+                acc[r] += float(dot(A_f16[(m0 + r) * pc.K_vec4 + k], bv));
+            }
+        }
+    }
+
+    for (uint r = 0u; r < m_rem; r++) {
+        reduce_and_store(m0 + r, n, lane, acc[r], valid_n);
+    }
+}

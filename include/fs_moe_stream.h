@@ -301,6 +301,9 @@ fs_status_t fs_moe_streamer_reserve_expert(fs_moe_streamer_t*     streamer,
  * buffer (slot storage is untouched). Returns the I/O status to pass to
  * fs_moe_streamer_complete_io(); does not itself retire the token. Readers
  * may instead fill staging_ptr themselves (e.g. an external async engine).
+ * Returns FS_ERR_BUSY if another thread is already reading the same live
+ * token (the staging buffer is single-owner per token), FS_ERR_OWNERSHIP if
+ * the token is stale or its expert_id does not match the loading expert.
  */
 fs_status_t fs_moe_streamer_read_reserved(fs_moe_streamer_t* streamer,
                                           const fs_io_token_t* io_token);
@@ -308,12 +311,14 @@ fs_status_t fs_moe_streamer_read_reserved(fs_moe_streamer_t* streamer,
 /*
  * Retires the I/O token exactly once. With io_status == FS_OK, staging bytes
  * are published into the slot ONLY if the token is still the slot's live I/O
- * reference, its generation matches the slot's current reservation, and the
- * reservation was not cancelled/evicted; otherwise the bytes are discarded
- * (stale_io_discards++) and FS_ERR_OWNERSHIP is returned. A non-OK io_status
- * retires without publishing and is returned verbatim. Stale/duplicate
- * tokens (token_id not live) return FS_ERR_OWNERSHIP and publish nothing.
- * On return the token is always zeroed if it was live.
+ * reference, its generation and expert_id match the slot's current
+ * reservation, and the reservation was not cancelled/evicted; otherwise the
+ * bytes are discarded (stale_io_discards++) and FS_ERR_OWNERSHIP is returned.
+ * A non-OK io_status retires without publishing and is returned verbatim.
+ * Stale/duplicate tokens (token_id not live) return FS_ERR_OWNERSHIP and
+ * publish nothing. If read_reserved is still filling staging for this live
+ * token, FS_ERR_BUSY is returned and the token is NOT retired (retry after
+ * the read returns). On return the token is always zeroed if it was live.
  */
 fs_status_t fs_moe_streamer_complete_io(fs_moe_streamer_t* streamer,
                                         fs_io_token_t*     io_token,
@@ -321,7 +326,8 @@ fs_status_t fs_moe_streamer_complete_io(fs_moe_streamer_t* streamer,
 
 /*
  * Reader-side cancel/abandon: retires the I/O token exactly once without
- * publishing (FS_OK if it was live, FS_ERR_OWNERSHIP if stale/duplicate).
+ * publishing (FS_OK if it was live, FS_ERR_OWNERSHIP if stale/duplicate,
+ * FS_ERR_BUSY if read_reserved is still filling staging for this token).
  * Deferred slot recycling runs once consumer references also reach zero.
  */
 fs_status_t fs_moe_streamer_retire_io(fs_moe_streamer_t* streamer,

@@ -22,33 +22,6 @@ data class FreeSchedConfig(
     val fadviseDontneed: Boolean = false,
 )
 
-/** Why a signed runtime profile was accepted or fell back to CPU/default. */
-enum class ProfileResult(val nativeValue: Int) {
-    ACCEPTED(0),
-    FALLBACK_MISSING(1),
-    FALLBACK_BAD_SIGNATURE(2),
-    FALLBACK_CORRUPT(3),
-    FALLBACK_BAD_VERSION(4),
-    FALLBACK_NO_ACCELERATOR(5),
-    FALLBACK_WRONG_KEY(6),
-    UNKNOWN(-1);
-
-    companion object {
-        fun fromNative(value: Int): ProfileResult =
-            entries.firstOrNull { it.nativeValue == value } ?: UNKNOWN
-    }
-}
-
-/** Data-only tunables returned by the signed profile loader. */
-data class RuntimeProfile(
-    val targetDev: Int,
-    val slotCount: Int,
-    val ioThreads: Int,
-    val byteBudget: Long,
-    val missTileMax: Int,
-    val prefillMThreshold: Int,
-)
-
 /** Opaque checkpoint for process-death resume; persist [data] as needed. */
 class FreeSchedCheckpoint internal constructor(val data: LongArray)
 
@@ -205,29 +178,4 @@ class ExpertLease internal constructor(
         leaseHandle = 0L
         session.releaseExpert(h)
     }
-}
-
-/**
- * Loads an optional signed data-only runtime profile. Never throws for
- * a missing/invalid/rejected profile: the result names the fallback
- * reason and [RuntimeProfile] holds the tested CPU/default tunables.
- */
-fun loadProfileOrDefault(
-    envelope: ByteArray?,
-    publicKey: ByteArray?,
-    keyId: Int,
-    availableDevMask: Int,
-): Pair<ProfileResult, RuntimeProfile> {
-    val out = LongArray(6)
-    val rc = FreeSchedNative.nativeLoadProfileOrDefault(
-        envelope, publicKey, keyId, availableDevMask, out,
-    )
-    return ProfileResult.fromNative(rc) to RuntimeProfile(
-        targetDev = out[0].toInt(),
-        slotCount = out[1].toInt(),
-        ioThreads = out[2].toInt(),
-        byteBudget = out[3],
-        missTileMax = out[4].toInt(),
-        prefillMThreshold = out[5].toInt(),
-    )
 }

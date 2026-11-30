@@ -4,10 +4,6 @@ import java.nio.ByteBuffer
 
 /**
  * Raw JNI declarations for libfreesched.so. Prefer [FreeSchedSession].
- *
- * The native library always loads: a missing or invalid signed runtime
- * profile falls back to the CPU/default profile inside
- * [nativeLoadProfileOrDefault] and never fails library load.
  */
 object FreeSchedNative {
     init {
@@ -42,17 +38,4 @@ object FreeSchedNative {
     external fun nativeCheckpoint(handle: Long, tokensReplayed: Long): LongArray?
 
     external fun nativeResume(handle: Long, checkpoint: LongArray): Int
-
-    /**
-     * Returns an fs_profile_result_t; fills [outProfile] with
-     * [targetDev, slotCount, ioThreads, byteBudget, missTileMax, prefillM].
-     * Always succeeds with a usable (possibly CPU/default) profile.
-     */
-    external fun nativeLoadProfileOrDefault(
-        envelope: ByteArray?,
-        publicKey: ByteArray?,
-        keyId: Int,
-        availableDevMask: Int,
-        outProfile: LongArray,
-    ): Int
 }

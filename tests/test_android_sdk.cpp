@@ -1,10 +1,9 @@
 /*
- * Android SDK + signed profile loader host tests (#19).
+ * Android SDK host tests (#19).
  *
  * Covers owned (fd, offset, length) slices, explicit close/cancel and
- * checkpoint-resume over generation-safe retirement (#18), bounded
- * worker-pool byte budget + eviction advice, and signed data-only
- * profile accept/fallback behavior. Host-only: no device required.
+ * checkpoint-resume over generation-safe retirement (#18), and bounded
+ * worker-pool byte budget + eviction advice. Host-only: no device required.
  *
  * Copyright 2026 FreeSilicon Contributors
  * SPDX-License-Identifier: Apache-2.0
@@ -305,139 +304,6 @@ bool test_checkpoint_resume(const std::string& path, uint64_t pack_len) {
   return true;
 }
 
-bool test_profile_loader() {
-  uint8_t seed[32], other_seed[32];
-  for (int i = 0; i < 32; ++i) {
-    seed[i] = static_cast<uint8_t>(i + 1);
-    other_seed[i] = static_cast<uint8_t>(0xF0u + i);
-  }
-  uint8_t pub[32], other_pub[32];
-  CHECK(fs_ed25519_keypair_from_seed_for_test(seed, pub) == FS_OK);
-  CHECK(fs_ed25519_keypair_from_seed_for_test(other_seed, other_pub) == FS_OK);
-  const uint32_t all_devs = (1u << FS_DEV_CPU_NEON) | (1u << FS_DEV_TPU);
-
-  fs_runtime_profile_t want = fs_profile_default();
-  want.key_id = 7u;
-  want.target_dev = static_cast<uint32_t>(FS_DEV_TPU);
-  want.slot_count = 32u;
-  want.io_threads = 8u;
-  std::memset(want.name, 0, sizeof(want.name));
-  std::memcpy(want.name, "synthetic-tpu", sizeof("synthetic-tpu"));
-  uint8_t env[FS_PROFILE_ENVELOPE_SIZE];
-  CHECK(fs_profile_sign_for_test(&want, seed, env) == FS_OK);
-
-  fs_runtime_profile_t out;
-  fs_profile_result_t res = FS_PROFILE_FALLBACK_MISSING;
-  /* Valid signed profile accepted, tunables applied. */
-  CHECK(fs_profile_verify_envelope(env, sizeof(env), pub, 7u, all_devs, &out, &res) == FS_OK);
-  CHECK(res == FS_PROFILE_ACCEPTED);
-  CHECK(out.slot_count == 32u && out.io_threads == 8u);
-  CHECK(fs_profile_load_or_default(env, sizeof(env), pub, 7u, all_devs, &out, &res) == FS_OK);
-  CHECK(res == FS_PROFILE_ACCEPTED);
-
-  /* RFC 8032 empty-message vector anchors the clean-room verifier. */
-  auto hv = [](char ch) -> int {
-    return ch <= '9' ? ch - '0' : (ch <= 'f' ? ch - 'a' + 10 : ch - 'A' + 10);
-  };
-  auto unhex = [&](const char* hex, uint8_t* dst, size_t n) {
-    for (size_t i = 0; i < n; ++i) dst[i] = static_cast<uint8_t>((hv(hex[2 * i]) << 4) | hv(hex[2 * i + 1]));
-  };
-  uint8_t rfc_pk[32], rfc_sig[64];
-  unhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", rfc_pk, 32);
-  unhex("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
-        "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b", rfc_sig, 64);
-  CHECK(fs_ed25519_verify(rfc_sig, reinterpret_cast<const uint8_t*>(""), 0, rfc_pk) == 1);
-  rfc_sig[10] ^= 0xFFu;
-  CHECK(fs_ed25519_verify(rfc_sig, reinterpret_cast<const uint8_t*>(""), 0, rfc_pk) == 0);
-
-  auto expect_fallback = [&](const uint8_t* e, size_t n, const uint8_t* key,
-                             uint32_t key_id, uint32_t mask,
-                             fs_profile_result_t want_res) -> bool {
-    fs_runtime_profile_t o;
-    fs_profile_result_t r = FS_PROFILE_ACCEPTED;
-    /* Strict verify rejects; load-or-default NEVER fails. */
-    if (fs_profile_verify_envelope(e, n, key, key_id, mask, &o, &r) == FS_OK) return false;
-    if (r != want_res) return false;
-    if (fs_profile_load_or_default(e, n, key, key_id, mask, &o, &r) != FS_OK) return false;
-    if (r != want_res) return false;
-    const fs_runtime_profile_t dflt = fs_profile_default();
-    return o.target_dev == dflt.target_dev && o.slot_count == dflt.slot_count;
-  };
-
-  /* Missing profile. */
-  CHECK(expect_fallback(nullptr, 0, pub, 7u, all_devs, FS_PROFILE_FALLBACK_MISSING));
-  /* Tampered payload (signature no longer matches). */
-  {
-    uint8_t bad[FS_PROFILE_ENVELOPE_SIZE];
-    std::memcpy(bad, env, sizeof(bad));
-    bad[16] ^= 0x01u; /* slot_count low byte: still in range, breaks sig */
-    CHECK(expect_fallback(bad, sizeof(bad), pub, 7u, all_devs,
-                          FS_PROFILE_FALLBACK_BAD_SIGNATURE));
-  }
-  /* Bad signature bytes. */
-  {
-    uint8_t bad[FS_PROFILE_ENVELOPE_SIZE];
-    std::memcpy(bad, env, sizeof(bad));
-    bad[FS_PROFILE_CANONICAL_SIZE + 40] ^= 0xFFu;
-    fs_runtime_profile_t o;
-    fs_profile_result_t r;
-    /* May fail scalar range or equation; either way it must not accept
-     * and load-or-default must still succeed with CPU defaults. */
-    CHECK(fs_profile_verify_envelope(bad, sizeof(bad), pub, 7u, all_devs, &o, &r) != FS_OK);
-    CHECK(fs_profile_load_or_default(bad, sizeof(bad), pub, 7u, all_devs, &o, &r) == FS_OK);
-    CHECK(o.target_dev == static_cast<uint32_t>(FS_DEV_CPU_NEON));
-  }
-  /* Wrong key: valid envelope signed by an untrusted keypair. */
-  {
-    uint8_t bad[FS_PROFILE_ENVELOPE_SIZE];
-    CHECK(fs_profile_sign_for_test(&want, other_seed, bad) == FS_OK);
-    CHECK(expect_fallback(bad, sizeof(bad), pub, 7u, all_devs,
-                          FS_PROFILE_FALLBACK_BAD_SIGNATURE));
-  }
-  /* Wrong expected key id. */
-  CHECK(expect_fallback(env, sizeof(env), pub, 8u, all_devs, FS_PROFILE_FALLBACK_WRONG_KEY));
-  /* Unknown version (re-signed so only the version gate can reject). */
-  {
-    fs_runtime_profile_t future = want;
-    future.version = 99u;
-    /* serialize refuses out-of-range versions, so craft + corrupt after
-     * signing the closest valid profile: version gate fires first. */
-    uint8_t bad[FS_PROFILE_ENVELOPE_SIZE];
-    std::memcpy(bad, env, sizeof(bad));
-    bad[4] = 99u;
-    CHECK(expect_fallback(bad, sizeof(bad), pub, 7u, all_devs,
-                          FS_PROFILE_FALLBACK_BAD_VERSION));
-    (void)future;
-  }
-  /* Corrupted payload: bad magic and truncated envelope. */
-  {
-    uint8_t bad[FS_PROFILE_ENVELOPE_SIZE];
-    std::memcpy(bad, env, sizeof(bad));
-    bad[0] ^= 0xFFu;
-    CHECK(expect_fallback(bad, sizeof(bad), pub, 7u, all_devs, FS_PROFILE_FALLBACK_CORRUPT));
-    CHECK(expect_fallback(env, 32u, pub, 7u, all_devs, FS_PROFILE_FALLBACK_CORRUPT));
-  }
-  /* Missing accelerator: valid TPU profile, CPU-only device mask. */
-  CHECK(expect_fallback(env, sizeof(env), pub, 7u, (1u << FS_DEV_CPU_NEON),
-                        FS_PROFILE_FALLBACK_NO_ACCELERATOR));
-  /* Out-of-range data-only fields can never be serialized/signed. */
-  {
-    fs_runtime_profile_t evil = want;
-    evil.io_threads = 1000u;
-    uint8_t buf[FS_PROFILE_CANONICAL_SIZE];
-    CHECK(fs_profile_serialize(&evil, buf) == FS_ERR_INVALID_ARG);
-    evil = want;
-    evil.flags = 1u;
-    CHECK(fs_profile_serialize(&evil, buf) == FS_ERR_INVALID_ARG);
-  }
-  /* Config bridge from an accepted profile. */
-  const fs_android_config_t cfg = fs_android_config_from_profile(&want);
-  CHECK(cfg.slot_count == 32u && cfg.io_threads == 8u);
-  CHECK(fs_android_sdk_abi_version() == ((1u << 16) | 0u));
-  CHECK(std::strcmp(fs_profile_result_name(FS_PROFILE_ACCEPTED), "accepted") == 0);
-  return true;
-}
-
 bool test_null_args() {
   fs_android_slice_t slice;
   std::memset(&slice, 0, sizeof(slice));
@@ -447,13 +313,7 @@ bool test_null_args() {
   CHECK(fs_android_session_open(&slice, nullptr, &s) == FS_ERR_INVALID_ARG);
   CHECK(fs_android_session_read(nullptr, 0, nullptr, 0, nullptr) == FS_ERR_INVALID_ARG);
   CHECK(fs_android_session_cancel_pending(nullptr) == FS_ERR_INVALID_ARG);
-  fs_runtime_profile_t out;
-  CHECK(fs_profile_load_or_default(nullptr, 0, nullptr, 0, 0, nullptr, nullptr) ==
-        FS_ERR_INVALID_ARG);
-  /* Missing envelope + missing key still yields usable defaults. */
-  fs_profile_result_t res;
-  CHECK(fs_profile_load_or_default(nullptr, 0, nullptr, 0, 0, &out, &res) == FS_OK);
-  CHECK(res == FS_PROFILE_FALLBACK_MISSING);
+  CHECK(fs_android_sdk_abi_version() == ((1u << 16) | 0u));
   return true;
 }
 
@@ -489,12 +349,6 @@ int main() {
       std::printf("[PASS] %s\n", c.name);
     }
   }
-  if (!test_profile_loader()) {
-    std::fprintf(stderr, "FAIL case profile_loader\n");
-    ++failures;
-  } else {
-    std::printf("[PASS] profile_loader\n");
-  }
   if (!test_null_args()) {
     std::fprintf(stderr, "FAIL case null_args\n");
     ++failures;
@@ -503,6 +357,6 @@ int main() {
   }
   unlink(path.c_str());
   if (failures != 0) return 1;
-  std::printf("[PASS] test_android_sdk: slice, lifecycle, budget, profile fallback.\n");
+  std::printf("[PASS] test_android_sdk: slice, lifecycle, budget, checkpoint-resume.\n");
   return 0;
 }

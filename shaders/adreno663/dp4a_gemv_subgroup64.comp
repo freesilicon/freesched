@@ -1,0 +1,78 @@
+// Copyright 2026 FreeSilicon Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Packed int8 GEMV for Adreno 663, wave-cooperative over a 64-wide
+// workgroup (subgroup size 64 on this device).
+// Vulkan extension: VK_KHR_shader_integer_dot_product
+//   (GLSL extension name: GL_EXT_integer_dot_product).
+// No 8-bit storage buffer access: inputs are packed 32-bit words,
+// four int8 values per uint32_t, little-endian.
+// Computes C[m, n] = sum_k (int8)A[m, k] * (int8)B[n, k] exactly in int32.
+// Dispatch: gl_WorkGroupID = (N, M, 1); one output per workgroup.
+// Each lane accumulates a strided slice of K_words, then a subgroup
+// reduction (OpGroupNonUniformIAdd) sums the lanes. If the device
+// subgroup size is below 64 (gl_NumSubgroups > 1) a shared-memory
+// cross-subgroup reduction keeps the result bit-exact.
+
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_integer_dot_product : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer ABuf { uint A_packed[]; };
+layout(std430, binding = 1) readonly buffer BBuf { uint B_packed[]; };
+layout(std430, binding = 2) writeonly buffer CBuf { int C_out[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint M;
+    uint N;
+    uint K_words;
+} pc;
+
+shared int sRed[64];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    uint n = gl_WorkGroupID.x;
+    bool in_range = (m < pc.M) && (n < pc.N);
+
+    uint a_base = m * pc.K_words;
+    uint b_base = n * pc.K_words;
+
+    int acc = 0;
+    if (in_range) {
+        uint i = lane;
+        for (; i + 4u * 64u <= pc.K_words; i += 4u * 64u) {
+            acc += dotPacked4x8EXT(int(A_packed[a_base + i]), int(B_packed[b_base + i]));
+            acc += dotPacked4x8EXT(int(A_packed[a_base + i + 64u]), int(B_packed[b_base + i + 64u]));
+            acc += dotPacked4x8EXT(int(A_packed[a_base + i + 128u]), int(B_packed[b_base + i + 128u]));
+            acc += dotPacked4x8EXT(int(A_packed[a_base + i + 192u]), int(B_packed[b_base + i + 192u]));
+        }
+        for (; i < pc.K_words; i += 64u) {
+            acc += dotPacked4x8EXT(int(A_packed[a_base + i]), int(B_packed[b_base + i]));
+        }
+    }
+
+    int partial = subgroupAdd(acc);
+    if (gl_NumSubgroups == 1u) {
+        if (lane == 0u && in_range) {
+            C_out[m * pc.N + n] = partial;
+        }
+        return;
+    }
+
+    if (gl_SubgroupInvocationID == 0u) {
+        sRed[gl_SubgroupID] = partial;
+    }
+    barrier();
+    if (gl_SubgroupID == 0u) {
+        int v = (gl_SubgroupInvocationID < gl_NumSubgroups) ? sRed[gl_SubgroupInvocationID] : 0;
+        int total = subgroupAdd(v);
+        if (gl_SubgroupInvocationID == 0u && in_range) {
+            C_out[m * pc.N + n] = total;
+        }
+    }
+}

@@ -5,7 +5,7 @@
 # Copyright 2026 FreeSilicon Contributors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Scope: the #19 SDK/profile sources and the android/ AAR tree. The
+# Scope: the #19 Android SDK sources and the android/ AAR tree. The
 # forbidden tokens are assembled from fragments so this audit script
 # does not match itself.
 set -euo pipefail
@@ -17,9 +17,7 @@ PAT='io''_uring|__NR_''io''_uring|SYS_''io''_uring|io''_uring''_setup|lib''uring
 
 TARGETS=(
   include/fs_android_sdk.h
-  include/fs_profile_loader.h
   src/fs_android_sdk.cpp
-  src/fs_profile_loader.cpp
   android
 )
 
