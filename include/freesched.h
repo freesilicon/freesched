@@ -34,6 +34,8 @@ extern "C" {
 
 #define FS_QK8_0                    32u
 #define FS_MAX_NAME_LEN             64u
+#define FS_MAX_OPP_POINTS           16u
+#define FS_MAX_SERIAL_BUSES         8u
 #define FS_DEFAULT_PREFILL_M        32u
 #define FS_DEFAULT_IIF_KTHREAD_PENALTY_US 18.0f
 
@@ -122,6 +124,23 @@ typedef struct fs_thermal_power_model {
   float                   tj_ceiling_c; /* Optional thermal ceiling (degC); <= 0 = unclamped */
 } fs_thermal_power_model_t;
 
+typedef enum fs_opp_policy {
+  FS_OPP_POLICY_PEAK       = 0,
+  FS_OPP_POLICY_EFFICIENCY = 1,
+  FS_OPP_POLICY_BALANCED   = 2
+} fs_opp_policy_t;
+
+typedef struct fs_opp_point {
+  uint32_t freq_mhz;
+  float    fp16_gflops;   /* 0 = scale device peak by relative frequency */
+  float    int8_gops;     /* 0 = scale device peak by relative frequency */
+  float    mem_bw_gbps;   /* 0 = inherit device BW or use serial bus ceiling */
+  float    watts;         /* 0 = inherit device thermal/typical power */
+  float    fabric_watts;
+  uint32_t serial_bus_count;
+  float    serial_bus_bw_gbps[FS_MAX_SERIAL_BUSES];
+} fs_opp_point_t;
+
 typedef struct fs_dev_info {
   fs_dev_t                 dev;
   int                      available;           /* 1 = online and schedulable, 0 = offline/disabled */
@@ -137,14 +156,27 @@ typedef struct fs_dev_info {
   uint32_t                 max_inflight;        /* Matches OB_MAX_CREDITS (16) on EdgeTPU */
   fs_thermal_power_model_t thermal_model;       /* Zero-init (NONE) falls back to typical_watts */
   float                    junction_temp_c;     /* Default T_j (degC); 0 or NaN -> ref_temp_c */
+  uint32_t                 opp_count;           /* 0 = use device peaks */
+  fs_opp_point_t           opp_table[FS_MAX_OPP_POINTS];
+  fs_opp_policy_t          opp_policy;
+  float                    sram_spill_bw_gbps;  /* 0 = use regular memory BW */
+  int                      prefer_fp16_dequant;
 } fs_dev_info_t;
 
 typedef fs_dev_info_t fs_device_info_t;
+
+typedef enum fs_sync_bridge_mode {
+  FS_SYNC_BRIDGE_AUTO        = 0,
+  FS_SYNC_BRIDGE_SYNC_FILE   = 1,
+  FS_SYNC_BRIDGE_IIF_KTHREAD = 2,
+  FS_SYNC_BRIDGE_IIF_TIMER   = 3
+} fs_sync_bridge_mode_t;
 
 typedef struct fs_handoff_policy {
   float directional_us[FS_DEV_COUNT][FS_DEV_COUNT]; /* 0 = inherit dst.handoff_overhead_us */
   int   iif_kthread_quirk;                          /* 1 = penalize non-TPU -> TPU wait bridge */
   float iif_kthread_penalty_us;                     /* Extra us added when quirk=1; <= 0 -> default */
+  fs_sync_bridge_mode_t sync_bridge_mode;
 } fs_handoff_policy_t;
 
 typedef struct fs_topology {
@@ -291,6 +323,7 @@ typedef struct fs_fence {
   fs_dev_t         producer_dev;   /* Device that emits this fence */
   fs_fence_state_t state;
   uint64_t         signaled_at_us;
+  fs_sync_bridge_mode_t bridge_mode; /* Backend wait preference; sync_file_fd remains usable */
 } fs_fence_t;
 
 /*
@@ -553,6 +586,12 @@ fs_status_t fs_topology_probe(fs_hw_profile_t profile_hint, fs_topology_t* out_t
 fs_status_t fs_topology_set_device_enabled(fs_topology_t* topo, fs_dev_t dev, int enabled);
 int         fs_topology_has_device(const fs_topology_t* topo, fs_dev_t dev);
 float       fs_eval_device_watts(const fs_dev_info_t* dev, float junction_temp_c);
+/* Return zero for an empty list or any invalid (nonpositive/nonfinite) ceiling. */
+float       fs_eval_serial_bus_bw_gbps(const float* bus_bw_gbps, uint32_t bus_count);
+/* Returns an index and the resolved point, or -1 if no valid point can be selected. */
+int         fs_select_opp_point(const fs_dev_info_t* dev, fs_opp_policy_t policy,
+                               int is_memory_bound, fs_opp_point_t* out_opp);
+fs_sync_bridge_mode_t fs_select_sync_bridge(const fs_topology_t* topo, fs_dev_t src, fs_dev_t dst);
 float       fs_topology_handoff_us(const fs_topology_t* topo, fs_dev_t src, fs_dev_t dst);
 fs_status_t fs_topology_set_handoff_us(fs_topology_t* topo,
                                        fs_dev_t       src,
@@ -578,6 +617,9 @@ fs_config_t            fs_config_default(void);
 fs_status_t            fs_context_create(const fs_config_t* cfg, fs_context_t** out_ctx);
 void                   fs_context_destroy(fs_context_t* ctx);
 const fs_topology_t*   fs_context_topology(const fs_context_t* ctx);
+/* Copies only the OPP table, policy, SRAM spill BW, and precision preference. */
+fs_status_t            fs_context_set_device_opp_model(fs_context_t* ctx, fs_dev_t dev,
+                                                       const fs_dev_info_t* model);
 const char*            fs_context_last_error(const fs_context_t* ctx);
 int                    fs_context_is_mock(const fs_context_t* ctx);
 fs_status_t            fs_context_set_device_enabled(fs_context_t* ctx,

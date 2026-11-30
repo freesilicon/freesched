@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PY_ROOT = REPO_ROOT / "python"
@@ -23,6 +24,142 @@ SCHEMA = TWIN_DIR / "REWARD-SCHEMA.json"
 
 
 class TestFreeSiliconTwin(unittest.TestCase):
+    def test_serial_fabric_and_opp_policy(self) -> None:
+        self.assertEqual(fst.eval_serial_bus_bw_gbps(iter([54.0, 19.0, 21.0])), 19.0)
+        for buses in ([], [20.0, 0], [-1.0, 30.0], [True], [math.inf], [math.nan]):
+            with self.subTest(buses=buses):
+                self.assertEqual(fst.eval_serial_bus_bw_gbps(buses), 0.0)
+        ladder = [
+            {"freq_mhz": 125, "fp16_gflops": 70, "watts": 0.8, "mem_bw_gbps": 5},
+            {"freq_mhz": 250, "fp16_gflops": 200, "watts": 1.2, "fabric_watts": 0.2,
+             "mem_bw_gbps": 48, "serial_bus_bw_gbps": [27, 20, 23]},
+            {"freq_mhz": 375, "fp16_gflops": 300, "watts": 2.7, "mem_bw_gbps": 25},
+            {"freq_mhz": 500, "fp16_gflops": 400, "watts": 4, "fabric_watts": 2,
+             "mem_bw_gbps": 16},
+        ]
+        for policy, mhz in (("peak", 500), ("efficiency", 250), ("balanced", 375)):
+            self.assertEqual(fst.select_opp_point(ladder, policy)["freq_mhz"], mhz)
+        self.assertEqual(fst.select_opp_point(ladder, memory_bound=True)["freq_mhz"], 375)
+        self.assertEqual(fst.select_opp_point(ladder, "efficiency")["mem_bw_gbps"], 20)
+        self.assertIsNone(fst.select_opp_point([]))
+        self.assertIsNone(fst.select_opp_point([{"freq_mhz": 25, "fp16_gflops": 80}], "efficiency"))
+
+    def test_multi_overlay_composition_cli_and_environment(self) -> None:
+        base = fst.load_profile("host-mock")
+        first = {
+            "schema_target": "host_mock",
+            "gpu_gflops": 200,
+            "gpu_gops_int8_dot4x8": 100,
+            "mif_floor_characterization": {"serial_bus_bw_gbps": [40, 18, 26]},
+        }
+        second = {
+            "gpu_gflops": 400,
+            "gpu_opp_ladder": [
+                {"freq_mhz": 100, "fp16_gflops": 200, "watts": 1.0},
+                {"freq_mhz": 300, "fp16_gflops": 400, "watts": 4.0},
+            ],
+        }
+        composed = fst.apply_profile_overlays(base, (first, second))
+        self.assertEqual(composed, fst.apply_profile_overlay(fst.apply_profile_overlay(base, first), second))
+        self.assertEqual(composed["gpu_gflops"], 400)
+        self.assertEqual(composed["gpu_gops_int8_dot4x8"], 100)
+        composed["gpu_opp_ladder"][0]["freq_mhz"] = 1
+        self.assertEqual(second["gpu_opp_ladder"][0]["freq_mhz"], 100)
+        self.assertNotIn("gpu_opp_ladder", base)
+
+        bad_overlays = (
+            {"schema_target": "laguna"},
+            {"schema_target": 4},
+            {"opp_policy": "fastest"},
+            {"prefer_fp16_dequant": 1},
+            {"gpu_gops_int8_dot4x8": math.nan},
+            {"eff_bw_ratio_concurrent_gpu_cpu": 1.1},
+            {"tpu_weight_stream_peak_gbps": -5},
+            {"gpu_opp_ladder": [{"freq_mhz": 100, "serial_bus_bw_gbps": [10, 0]}]},
+            {"tpu_opp_ladder": [{"tpu_freq_hz": 1000000, "tops": "invalid"}]},
+            {"precision_summary": []},
+            {"mif_floor_characterization": {"mif_tier_knee_300mhz": [{"gemv_gbps": "invalid"}]}},
+            {"odpm": {"measurement": math.inf}},
+        )
+        for bad in bad_overlays:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                fst.apply_profile_overlays(base, [first, bad, second])
+        with self.assertRaises(ValueError):
+            fst.apply_profile_overlays(base, [{"gpu_gflops": -1}, second])
+
+        with tempfile.TemporaryDirectory() as td:
+            paths = [Path(td) / name for name in ("first.json", "second.json", "invalid.json")]
+            for path, overlay in zip(paths, (first, second, bad_overlays[2])):
+                path.write_text(json.dumps(overlay), encoding="utf-8")
+            expected = fst.apply_profile_overlays(base, (first, second))
+            for separator in (",", os.pathsep):
+                with patch.dict(os.environ, {"FREESILICON_TWIN_OVERLAY": separator.join(map(str, paths[:2]))}):
+                    self.assertEqual(fst.load_profile("host-mock"), expected)
+            command = [sys.executable, "-m", "freesilicon_twin.cli", "--profile-overlay", str(paths[0]),
+                       "sched", "--target", "host-mock", "--profile-overlay", str(paths[1]),
+                       "--opp-policy", "efficiency"]
+            env = {**os.environ, "PYTHONPATH": str(PY_ROOT)}
+            result = subprocess.run(command, capture_output=True, text=True, check=True, env=env)
+            verdict = json.loads(result.stdout)
+            self.assertEqual(verdict["checks"]["selected_opp_mhz"], 100)
+            self.assertEqual(verdict["checks"]["precision_mode"], "fp16_dequant")
+            self.assertEqual(fst.validate_verdict(verdict), [])
+            result = subprocess.run([*command, "--profile-overlay", str(paths[2])],
+                                    capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(json.loads(result.stdout)["diagnostics"][0]["code"], "INVALID_PROFILE_OVERLAY")
+
+    def test_quantized_gpu_opp_latency_energy_and_precision(self) -> None:
+        spec = {"op": "PREFILL_GEMM", "m": 256, "k": 256, "n": 256, "dtype": "Q4_0"}
+        overlay = {
+            "gpu_gflops": 400.0,
+            "gpu_gops_int8_dot4x8": 100.0,
+            "gpu_opp_ladder": [
+                {"gpu_freq_hz": 200000000, "kernels": {
+                    "fp16": {"metric_value": 200, "gpu_watts": 1.0, "gmc_watts": 0.25},
+                    "int8": {"metric_value": 50}, "gemv": {"metric_value": 20, "gpu_watts": 2},
+                }},
+                {"freq_mhz": 600, "fp16_gflops": 400, "int8_gops": 100, "watts": 4.0,
+                 "fabric_watts": 0.5, "serial_bus_bw_gbps": [40, 25, 30]},
+            ],
+        }
+        peak = fst.score_kernel(spec, target="host-mock", profile_overlay=overlay)
+        knee = fst.score_kernel({**spec, "opp_policy": "efficiency"}, target="host-mock", profile_overlay=overlay)
+        self.assertTrue(peak.valid and knee.valid)
+        self.assertEqual(peak.checks["selected_opp_mhz"], 600)
+        self.assertEqual(knee.checks["selected_opp_mhz"], 200)
+        for receipt, watts in ((peak, 4.5), (knee, 1.25)):
+            self.assertEqual(receipt.checks["precision_mode"], "fp16_dequant")
+            self.assertEqual(receipt.checks["est_watts"], watts)
+            self.assertAlmostEqual(receipt.checks["est_energy_mj"], receipt.latency_us * watts / 1000, places=5)
+        self.assertLess(peak.latency_us, knee.latency_us)
+        self.assertLess(knee.checks["est_energy_mj"], peak.checks["est_energy_mj"])
+
+        fast_dot = {"gpu_gflops": 400.0, "gpu_gops_int8_dot4x8": 800.0}
+        dot = fst.score_kernel(spec, target="host-mock", profile_overlay=fast_dot)
+        forced = fst.score_kernel(spec, target="host-mock",
+                                  profile_overlay={**fast_dot, "prefer_fp16_dequant": True})
+        self.assertEqual(dot.checks["precision_mode"], "int8_dot")
+        self.assertEqual(forced.checks["precision_mode"], "fp16_dequant")
+        self.assertLess(dot.latency_us, forced.latency_us)
+        bad_policy = fst.score_kernel({**spec, "opp_policy": "invalid"}, target="host-mock")
+        self.assertEqual(bad_policy.diagnostics[0]["field"], "opp_policy")
+
+    def test_tpu_sram_weight_streaming_threshold(self) -> None:
+        spec = {"op": "DECODE_GEMV", "k": 128, "n": 256, "dtype": "I8"}
+        overlay = {"sram_limit_bytes": 32768, "tpu_weight_stream_peak_gbps": 7.5}
+        resident = fst.score_kernel(spec, target="host-mock", profile_overlay=overlay)
+        spilled = fst.score_kernel({**spec, "n": 257}, target="host-mock", profile_overlay=overlay)
+        self.assertTrue(resident.valid and spilled.valid)
+        self.assertNotIn("sram_cliff_hit", resident.checks)
+        self.assertTrue(spilled.checks["sram_cliff_hit"])
+        self.assertEqual(spilled.checks["effective_bw_gbps"], 7.5)
+        self.assertGreater(spilled.latency_us, resident.latency_us)
+        overflow = fst.score_kernel({**spec, "n": 257, "sram_bytes": 32769},
+                                    target="host-mock", profile_overlay=overlay)
+        self.assertFalse(overflow.valid)
+        self.assertTrue(overflow.fault_reason.startswith("SRAM_OVERFLOW"))
+
     def test_schema_file_valid_json(self) -> None:
         doc = json.loads(SCHEMA.read_text(encoding="utf-8"))
         self.assertEqual(doc["properties"]["schema_version"]["const"], "freesilicon.twin.v1")

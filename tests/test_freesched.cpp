@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "freesched.h"
+#include "fs_vk_adreno.h"
 #include "ggml_freesilicon.h"
 
 #include <cmath>
@@ -1770,6 +1771,167 @@ static bool test_directional_handoff_and_iif_kthread_quirk() {
   return true;
 }
 
+static bool test_opp_precision_and_sram_routing() {
+  fs_config_t cfg = fs_config_default();
+  cfg.profile = FS_PROFILE_PIXEL10_LAGUNA;
+  cfg.mock_mode = 1;
+  fs_context_t* ctx = nullptr;
+  CHECK(fs_context_create(&cfg, &ctx) == FS_OK);
+
+  fs_vk_gpu_caps_t caps = {};
+  caps.has_int8_dot_ext = 1;
+  caps.has_int8_dot_4x8_signed = 1;
+  CHECK(fs_context_calibrate_vk_caps(ctx, &caps) == FS_OK);
+  CHECK((fs_context_topology(ctx)->devices[FS_DEV_GPU_VK].caps & FS_CAP_VK_INT8_DOT) != 0u);
+
+  fs_dev_info_t model = {};
+  model.opp_count = 2u;
+  model.opp_table[0].freq_mhz = 250u;
+  model.opp_table[0].fp16_gflops = 800.0f;
+  model.opp_table[0].int8_gops = 200.0f;
+  model.opp_table[0].watts = 1.0f;
+  model.opp_table[0].fabric_watts = 0.25f;
+  model.opp_table[1] = model.opp_table[0];
+  model.opp_table[1].freq_mhz = 500u;
+  model.opp_table[1].fp16_gflops = 1400.0f;
+  model.opp_table[1].watts = 4.0f;
+  CHECK(fs_context_set_device_opp_model(ctx, FS_DEV_GPU_VK, &model) == FS_OK);
+
+  fs_op_desc_t op = {};
+  op.type = FS_OP_PREFILL_GEMM;
+  op.m_dim = 256u;
+  op.k_dim = op.n_dim = 1024u;
+  op.act_dtype = FS_DTYPE_F16;
+  op.weight_dtype = FS_DTYPE_I8;
+  op.route_flags = FS_ROUTE_FORCE_DEVICE;
+  op.preferred_dev = FS_DEV_GPU_VK;
+  const auto estimate = [ctx, &op](fs_plan_step_t& step) {
+    fs_plan_t* plan = nullptr;
+    CHECK(fs_plan_create(ctx, &op, 1u, &plan) == FS_OK);
+    step = plan->steps[0];
+    fs_plan_destroy(plan);
+    return true;
+  };
+
+  fs_plan_step_t peak = {}, knee = {}, fp16 = {}, dot = {};
+  CHECK(estimate(peak));
+  CHECK(std::fabs(peak.est_energy_mj / (peak.est_compute_us * 0.001f) - 4.25f) < 1e-5f);
+  model.opp_policy = FS_OPP_POLICY_EFFICIENCY;
+  CHECK(fs_context_set_device_opp_model(ctx, FS_DEV_GPU_VK, &model) == FS_OK);
+  CHECK(estimate(knee));
+  CHECK(knee.est_compute_us > peak.est_compute_us);
+  CHECK(knee.est_energy_mj < peak.est_energy_mj);
+  CHECK(std::fabs(knee.est_energy_mj / (knee.est_compute_us * 0.001f) - 1.25f) < 1e-5f);
+
+  op.weight_dtype = FS_DTYPE_F16;
+  CHECK(estimate(fp16));
+  CHECK(std::fabs(fp16.est_compute_us - knee.est_compute_us) < 1e-5f);
+  op.weight_dtype = FS_DTYPE_I8;
+  model.opp_table[0].int8_gops = 1600.0f;
+  CHECK(fs_context_set_device_opp_model(ctx, FS_DEV_GPU_VK, &model) == FS_OK);
+  CHECK(estimate(dot));
+  const fs_dev_info_t& gpu = fs_context_topology(ctx)->devices[FS_DEV_GPU_VK];
+  const float dot_compute_us = 2.0f * 256.0f * 1024.0f * 1024.0f / (1600.0f * 1000.0f);
+  CHECK(std::fabs(dot.est_compute_us - (dot_compute_us + gpu.launch_overhead_us) * 0.5f * 0.85f) < 1e-4f);
+  model.prefer_fp16_dequant = 1;
+  CHECK(fs_context_set_device_opp_model(ctx, FS_DEV_GPU_VK, &model) == FS_OK);
+  CHECK(estimate(knee));
+  CHECK(std::fabs(fp16.est_compute_us - knee.est_compute_us) < 1e-5f);
+
+  model = {};
+  CHECK(fs_context_set_device_opp_model(ctx, FS_DEV_GPU_VK, &model) == FS_OK);
+  caps.has_coop_matrix = 1;
+  caps.coop_matrix_count = 1u;
+  CHECK(fs_context_calibrate_vk_caps(ctx, &caps) == FS_OK);
+  CHECK(gpu.peak_gflops_fp16 > gpu.peak_tops_int8 * 1000.0f);
+  op.weight_dtype = FS_DTYPE_F16;
+  CHECK(estimate(fp16));
+  for (fs_dtype_t dtype : {FS_DTYPE_I8, FS_DTYPE_Q8_0, FS_DTYPE_Q4_0}) {
+    op.weight_dtype = dtype;
+    CHECK(estimate(knee));
+    CHECK(std::fabs(fp16.est_compute_us - knee.est_compute_us) < 1e-5f);
+  }
+
+  const fs_dev_info_t& tpu = fs_context_topology(ctx)->devices[FS_DEV_TPU];
+  op.type = FS_OP_DECODE_GEMV;
+  op.preferred_dev = FS_DEV_TPU;
+  op.m_dim = 1u;
+  op.weight_dtype = FS_DTYPE_I8;
+  op.k_dim = 1024u;
+  op.n_dim = tpu.sram_kb;  /* I8 weights land exactly on capacity. */
+  fs_plan_step_t resident = {}, at_capacity = {}, unbounded = {}, spilled = {};
+  CHECK(estimate(at_capacity));
+  model = {};
+  model.sram_spill_bw_gbps = 11.0f;
+  CHECK(fs_context_set_device_opp_model(ctx, FS_DEV_TPU, &model) == FS_OK);
+  CHECK(estimate(resident));
+  CHECK(resident.est_compute_us == at_capacity.est_compute_us);
+  op.n_dim++;
+  CHECK(estimate(spilled));
+  const float traffic = static_cast<float>(op.k_dim * op.n_dim + 2u * (op.k_dim + op.n_dim));
+  CHECK(std::fabs(spilled.est_compute_us - (traffic / 11000.0f + tpu.launch_overhead_us)) < 1e-4f);
+  model.sram_spill_bw_gbps = 0.0f;
+  CHECK(fs_context_set_device_opp_model(ctx, FS_DEV_TPU, &model) == FS_OK);
+  CHECK(estimate(unbounded));
+  CHECK(spilled.est_compute_us > unbounded.est_compute_us);
+
+  fs_context_destroy(ctx);
+  return true;
+}
+
+static bool test_sync_bridge_dispatch_and_opp_telemetry() {
+  fs_config_t cfg = fs_config_default();
+  cfg.profile = FS_PROFILE_HOST_MOCK;
+  cfg.mock_mode = 1;
+  fs_context_t* ctx = nullptr;
+  CHECK(fs_context_create(&cfg, &ctx) == FS_OK);
+
+  fs_sync_bridge_mode_t observed = FS_SYNC_BRIDGE_AUTO;
+  fs_backend_ops_t backend = {};
+  backend.dev = FS_DEV_TPU;
+  backend.user_data = &observed;
+  backend.execute_op = [](void* user, const fs_op_desc_t*, const fs_fence_t* wait,
+                          fs_fence_t*, uint64_t* hw_us) {
+    if (!wait) return FS_ERR_FENCE;
+    *static_cast<fs_sync_bridge_mode_t*>(user) = wait->bridge_mode;
+    *hw_us = 25u;
+    return fs_fence_wait(wait, 100u);
+  };
+  CHECK(fs_context_register_backend(ctx, &backend) == FS_OK);
+
+  fs_dev_info_t model = {};
+  model.opp_count = 1u;
+  model.opp_table[0].freq_mhz = 500u;
+  model.opp_table[0].watts = 1.75f;
+  model.opp_table[0].fabric_watts = 0.5f;
+  CHECK(fs_context_set_device_opp_model(ctx, FS_DEV_TPU, &model) == FS_OK);
+
+  fs_op_desc_t op = {};
+  op.type = FS_OP_DECODE_GEMV;
+  op.m_dim = 1u;
+  op.k_dim = op.n_dim = 64u;
+  op.route_flags = FS_ROUTE_FORCE_DEVICE;
+  op.preferred_dev = FS_DEV_TPU;
+  fs_handoff_policy_t handoff = {};
+  const fs_sync_bridge_mode_t modes[] = {FS_SYNC_BRIDGE_IIF_TIMER, FS_SYNC_BRIDGE_SYNC_FILE,
+                                       FS_SYNC_BRIDGE_IIF_KTHREAD, FS_SYNC_BRIDGE_IIF_TIMER};
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    if (i == 1u) handoff.iif_kthread_quirk = 1;
+    if (i >= 2u) handoff.sync_bridge_mode = modes[i];
+    CHECK(fs_context_set_handoff_policy(ctx, &handoff) == FS_OK);
+    CHECK(fs_buffer_alloc(ctx, 256u, FS_DEV_CPU_NEON, FS_BUF_ZERO_INIT, &op.input_a) == FS_OK);
+    CHECK(fs_execute_op(ctx, &op, nullptr) == FS_OK);
+    CHECK(observed == modes[i]);
+  }
+  fs_telemetry_t telemetry = {};
+  CHECK(fs_context_get_telemetry(ctx, &telemetry) == FS_OK);
+  CHECK(telemetry.tpu_us == 100u);
+  CHECK(std::fabs(telemetry.est_watts - 2.25f) < 1e-5f);
+  CHECK(std::fabs(telemetry.total_energy_mj - 0.225f) < 1e-5f);
+  fs_context_destroy(ctx);
+  return true;
+}
+
 int main() {
   struct {
     const char* name;
@@ -1786,6 +1948,8 @@ int main() {
       {"iq9075_adversarial_hardening", test_iq9075_adversarial_hardening},
       {"thermal_power_model_and_telemetry", test_thermal_power_model_and_telemetry},
       {"directional_handoff_and_iif_kthread_quirk", test_directional_handoff_and_iif_kthread_quirk},
+      {"opp_precision_and_sram_routing", test_opp_precision_and_sram_routing},
+      {"sync_bridge_dispatch_and_opp_telemetry", test_sync_bridge_dispatch_and_opp_telemetry},
   };
 
   int passed = 0;

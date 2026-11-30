@@ -256,6 +256,47 @@ int main(void) {
   CHECK(fs_topology_set_handoff_us(&malibu_t, FS_DEV_TPU, FS_DEV_GPU_VK, 4.0f) == FS_OK);
   CHECK(fabsf(fs_topology_handoff_us(&malibu_t, FS_DEV_TPU, FS_DEV_GPU_VK) - 4.0f) < 1e-5f);
 
+  const float buses[] = {48.0f, 21.0f, 35.0f};
+  const float invalid_buses[] = {48.0f, NAN};
+  CHECK(fs_eval_serial_bus_bw_gbps(buses, 3u) == 21.0f);
+  CHECK(fs_eval_serial_bus_bw_gbps(buses, 0u) == 0.0f);
+  CHECK(fs_eval_serial_bus_bw_gbps(invalid_buses, 2u) == 0.0f);
+  CHECK(fs_eval_serial_bus_bw_gbps(NULL, 3u) == 0.0f);
+
+  fs_dev_info_t synthetic = {0};
+  fs_opp_point_t selected = {0};
+  CHECK(fs_select_opp_point(&synthetic, FS_OPP_POLICY_PEAK, 0, &selected) == -1);
+  synthetic.peak_gflops_fp16 = 400.0f;
+  synthetic.peak_tops_int8 = 0.8f;
+  synthetic.mem_bw_gbps = 40.0f;
+  synthetic.typical_watts = 5.5f;
+  synthetic.opp_count = 4u;
+  synthetic.opp_table[0] = (fs_opp_point_t){.freq_mhz = 100u, .fp16_gflops = 70.0f, .watts = 0.8f};
+  synthetic.opp_table[1] = (fs_opp_point_t){
+      .freq_mhz = 200u, .mem_bw_gbps = 50.0f, .watts = 1.2f, .fabric_watts = 0.2f,
+      .serial_bus_count = 3u, .serial_bus_bw_gbps = {48.0f, 21.0f, 35.0f}};
+  synthetic.opp_table[2] = (fs_opp_point_t){.freq_mhz = 300u, .watts = 2.7f};
+  synthetic.opp_table[3] = (fs_opp_point_t){.freq_mhz = 400u, .fabric_watts = 0.5f};
+  CHECK(fs_select_opp_point(&synthetic, FS_OPP_POLICY_PEAK, 0, &selected) == 3);
+  CHECK(selected.fp16_gflops == 400.0f && selected.watts == 5.5f);
+  CHECK(fs_select_opp_point(&synthetic, FS_OPP_POLICY_EFFICIENCY, 0, &selected) == 1);
+  CHECK(selected.freq_mhz == 200u && selected.mem_bw_gbps == 21.0f);
+  CHECK(selected.fp16_gflops == 200.0f && selected.int8_gops == 400.0f);
+  CHECK(fs_select_opp_point(&synthetic, FS_OPP_POLICY_BALANCED, 0, &selected) == 2);
+  CHECK(fs_select_opp_point(&synthetic, FS_OPP_POLICY_PEAK, 1, &selected) == 0);
+  synthetic.opp_table[1].serial_bus_bw_gbps[0] = 0.0f;
+  CHECK(fs_select_opp_point(&synthetic, FS_OPP_POLICY_PEAK, 0, &selected) == -1);
+
+  fs_topology_t bridge_topo = {0};
+  fs_handoff_policy_t bridge = {0};
+  CHECK(fs_select_sync_bridge(&bridge_topo, FS_DEV_GPU_VK, FS_DEV_TPU) == FS_SYNC_BRIDGE_IIF_TIMER);
+  bridge.iif_kthread_quirk = 1;
+  CHECK(fs_topology_set_handoff_policy(&bridge_topo, &bridge) == FS_OK);
+  CHECK(fs_select_sync_bridge(&bridge_topo, FS_DEV_GPU_VK, FS_DEV_TPU) == FS_SYNC_BRIDGE_SYNC_FILE);
+  bridge.sync_bridge_mode = FS_SYNC_BRIDGE_IIF_KTHREAD;
+  CHECK(fs_topology_set_handoff_policy(&bridge_topo, &bridge) == FS_OK);
+  CHECK(fs_select_sync_bridge(&bridge_topo, FS_DEV_GPU_VK, FS_DEV_TPU) == FS_SYNC_BRIDGE_IIF_KTHREAD);
+
   printf("[PASS] test_c11_abi: pure C11 header + runtime ABI verified.\n");
   return 0;
 }

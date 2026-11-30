@@ -78,6 +78,12 @@ fs_status_t fs_topology_probe_mode(fs_hw_profile_t profile_hint,
                                    int             force_mock,
                                    fs_topology_t*  out_topo);
 float fs_resolve_device_watts_internal(const fs_context_t* ctx, const fs_dev_info_t* dev);
+bool fs_opp_point_valid(const fs_opp_point_t& point);
+int fs_select_opp_point_internal(const fs_dev_info_t* dev, fs_opp_policy_t policy,
+                                 int is_memory_bound, float inherited_watts,
+                                 fs_opp_point_t* out_opp);
+float fs_estimate_op_internal(const fs_context_t* ctx, const fs_dev_info_t* dev,
+                              const fs_op_desc_t* op, uint32_t prefill_threshold, float* out_watts);
 int fs_backend_supports_op_internal(const fs_context_t* ctx,
                                     fs_dev_t            dev,
                                     const fs_op_desc_t* op);
