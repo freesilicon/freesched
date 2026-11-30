@@ -234,14 +234,28 @@ struct fs_uring_ring {
 };
 #endif /* FS_HAVE_LINUX_IO_URING */
 
+/*
+ * Generation-safe slot state (#18). Invariants (all fields guarded by mu):
+ *  - Readers write only `staging_ptr`; `ptr` bytes change solely on a
+ *    generation-checked publish while no consumer lease can exist yet.
+ *  - `live_io_token != 0` is the single in-flight I/O reference;
+ *    `live_accel_tokens` holds each live accelerator consumer reference.
+ *  - `pending_retire` hides the generation from new hits/leases, but the
+ *    slot is recycled (generation bumped, expert cleared) only once both
+ *    the I/O token and every consumer token have retired.
+ */
 struct fs_slot_entry {
   void*    ptr               = nullptr; /* 2 MiB-aligned preallocated slot memory */
-  int32_t  expert_id         = -1;      /* Resident expert_id or -1 if empty/evicted */
+  void*    staging_ptr       = nullptr; /* Reader staging buffer (never consumer-visible) */
+  int32_t  expert_id         = -1;      /* Published expert_id or -1 if empty/loading */
+  int32_t  pending_expert_id = -1;      /* Expert being loaded by the live I/O token */
   uint64_t last_use_clock    = 0u;
-  uint64_t generation        = 1u;      /* Monotonic lease generation */
-  uint32_t consumer_refcount = 0u;      /* Active GPU/TPU/CPU consumer leases */
-  int      io_in_flight      = 0;       /* 1 while pread / io_uring is writing this slot */
+  uint64_t generation        = 1u;      /* Monotonic reservation generation */
+  uint64_t live_io_token     = 0u;      /* Live I/O retirement token (0 = no I/O in flight) */
+  std::vector<uint64_t> live_accel_tokens; /* Live accelerator consumer retirement tokens */
+  int      pending_retire    = 0;       /* Cancelled/evicted; recycle deferred until refs drain */
   int      is_staging        = 0;       /* 1 for transient speculative staging slots */
+  int      read_in_progress  = 0;       /* 1 while read_reserved is filling staging (BUSY guard) */
 };
 
 } /* namespace */
@@ -265,6 +279,7 @@ struct fs_moe_streamer {
   std::vector<fs_slot_entry> slots;
   std::vector<uint64_t>      expert_freq;
   uint64_t                   use_clock      = 0u;
+  uint64_t                   next_token_id  = 1u; /* Shared I/O + accel token mint (never 0) */
 
   int                        in_speculative = 0;
   fs_moe_stream_stats_t      stats;
@@ -327,7 +342,63 @@ fs_status_t run_io_batch(fs_moe_streamer_t* s, fs_io_job* jobs, size_t count) {
   return static_cast<fs_status_t>(first_err.load());
 }
 
-/* Finds an unleased committed LFU victim slot (never evicts io_in_flight or leased slots). */
+bool slot_io_active(const fs_slot_entry& sl) { return sl.live_io_token != 0u; }
+bool slot_has_consumers(const fs_slot_entry& sl) { return !sl.live_accel_tokens.empty(); }
+/* Backing storage may be recycled/reused only with zero I/O + consumer refs. */
+bool slot_recyclable(const fs_slot_entry& sl) {
+  return !slot_io_active(sl) && !slot_has_consumers(sl) && !sl.pending_retire;
+}
+bool slot_resident(const fs_slot_entry& sl) {
+  return sl.expert_id >= 0 && !slot_io_active(sl) && !sl.pending_retire;
+}
+
+uint64_t next_generation(uint64_t g) { return (g == UINT64_MAX) ? 1u : g + 1u; }
+
+/* Runs the deferred recycle once I/O and every consumer reference retired. */
+void try_recycle_locked(fs_moe_streamer_t* s, fs_slot_entry& sl) {
+  if (!sl.pending_retire || slot_io_active(sl) || slot_has_consumers(sl)) {
+    return;
+  }
+  sl.expert_id         = -1;
+  sl.pending_expert_id = -1;
+  sl.pending_retire    = 0;
+  sl.generation        = next_generation(sl.generation);
+  s->stats.slot_recycles++;
+}
+
+/* Marks a generation for retirement; recycle defers until all refs drain. */
+void mark_pending_retire_locked(fs_moe_streamer_t* s, fs_slot_entry& sl) {
+  if (sl.pending_retire) return;
+  sl.pending_retire = 1;
+  if (slot_io_active(sl) || slot_has_consumers(sl)) {
+    s->stats.deferred_recycles++;
+  }
+  try_recycle_locked(s, sl);
+}
+
+uint64_t mint_token_locked(fs_moe_streamer_t* s) {
+  const uint64_t id = s->next_token_id;
+  s->next_token_id  = (id == UINT64_MAX) ? 1u : id + 1u;
+  return id;
+}
+
+/* Takes one accelerator consumer reference on a resident slot (mu held). */
+void accel_lease_locked(fs_moe_streamer_t* s, int slot_idx, fs_slot_lease_t* out_lease) {
+  fs_slot_entry& sl = s->slots[static_cast<size_t>(slot_idx)];
+  const uint64_t tok = mint_token_locked(s);
+  sl.live_accel_tokens.push_back(tok);
+  s->use_clock++;
+  sl.last_use_clock     = s->use_clock;
+  out_lease->slot_idx       = static_cast<uint32_t>(slot_idx);
+  out_lease->expert_id      = static_cast<uint32_t>(sl.expert_id);
+  out_lease->generation     = sl.generation;
+  out_lease->data_ptr       = sl.ptr;
+  out_lease->byte_size      = s->hdr.expert_stride;
+  out_lease->is_speculative = sl.is_staging;
+  out_lease->token_id       = tok;
+}
+
+/* Finds a fully-retired committed LFU victim slot (never I/O-active/leased/pending). */
 int select_committed_victim_locked(const fs_moe_streamer_t* s) {
   int      best_slot = -1;
   uint64_t best_freq = UINT64_MAX;
@@ -335,11 +406,11 @@ int select_committed_victim_locked(const fs_moe_streamer_t* s) {
 
   for (uint32_t i = 0; i < s->slot_count; ++i) {
     const fs_slot_entry& sl = s->slots[i];
-    if (sl.io_in_flight || sl.consumer_refcount > 0u) {
+    if (!slot_recyclable(sl)) {
       continue;
     }
     if (sl.expert_id < 0) {
-      return static_cast<int>(i); /* Empty unleased slot wins immediately */
+      return static_cast<int>(i); /* Empty fully-retired slot wins immediately */
     }
     const uint64_t freq = s->expert_freq[static_cast<size_t>(sl.expert_id)];
     if (best_slot < 0 || freq < best_freq ||
@@ -352,13 +423,13 @@ int select_committed_victim_locked(const fs_moe_streamer_t* s) {
   return best_slot;
 }
 
-/* Finds an unleased transient speculative staging slot (never touches committed LFU pool). */
+/* Finds a fully-retired transient speculative staging slot (never touches committed LFU pool). */
 int select_staging_victim_locked(const fs_moe_streamer_t* s) {
   int      best_slot = -1;
   uint64_t best_lru  = UINT64_MAX;
   for (uint32_t i = s->slot_count; i < s->total_slots; ++i) {
     const fs_slot_entry& sl = s->slots[i];
-    if (sl.io_in_flight || sl.consumer_refcount > 0u) {
+    if (!slot_recyclable(sl)) {
       continue;
     }
     if (sl.expert_id < 0) {
@@ -376,7 +447,7 @@ int find_resident_locked(const fs_moe_streamer_t* s, uint32_t expert_id, int inc
   const uint32_t limit = include_staging ? s->total_slots : s->slot_count;
   for (uint32_t i = 0; i < limit; ++i) {
     const fs_slot_entry& sl = s->slots[i];
-    if (!sl.io_in_flight && sl.expert_id == static_cast<int32_t>(expert_id)) {
+    if (slot_resident(sl) && sl.expert_id == static_cast<int32_t>(expert_id)) {
       return static_cast<int>(i);
     }
   }
@@ -386,9 +457,121 @@ int find_resident_locked(const fs_moe_streamer_t* s, uint32_t expert_id, int inc
 uint32_t count_resident_committed_locked(const fs_moe_streamer_t* s) {
   uint32_t n = 0u;
   for (uint32_t i = 0; i < s->slot_count; ++i) {
-    if (s->slots[i].expert_id >= 0) ++n;
+    if (slot_resident(s->slots[i])) ++n;
   }
   return n;
+}
+
+struct ReserveResult {
+  int      slot_idx   = -1;
+  uint64_t generation = 0u;
+  uint64_t io_token   = 0u; /* Non-zero only on a miss reservation */
+  bool     hit        = false;
+};
+
+/*
+ * Core reserve step (mu held). Hit: names the resident slot/generation.
+ * Miss: bumps the victim's generation, installs the single live I/O token,
+ * and records the loading expert; publishing is deferred to complete_io.
+ * `ref_count` scales request/hit/miss + LFU accounting for batched callers.
+ */
+ReserveResult reserve_locked(fs_moe_streamer_t* s, uint32_t expert_id, int use_spec,
+                             uint32_t ref_count) {
+  ReserveResult rr;
+  s->stats.total_requests += ref_count;
+
+  const int hit_slot = find_resident_locked(s, expert_id, use_spec);
+  if (hit_slot >= 0) {
+    if (!use_spec) s->expert_freq[expert_id] += ref_count;
+    s->stats.cache_hits += ref_count;
+    rr.slot_idx   = hit_slot;
+    rr.generation = s->slots[static_cast<size_t>(hit_slot)].generation;
+    rr.hit        = true;
+    return rr;
+  }
+
+  const int victim = use_spec ? select_staging_victim_locked(s)
+                              : select_committed_victim_locked(s);
+  if (victim < 0) {
+    s->stats.lease_contentions++;
+    return rr;
+  }
+  if (use_spec) {
+    s->stats.speculative_evictions_prevented++;
+  } else {
+    s->expert_freq[expert_id] += ref_count;
+  }
+  s->stats.cache_misses += ref_count;
+
+  fs_slot_entry& v      = s->slots[static_cast<size_t>(victim)];
+  v.expert_id           = -1;
+  v.pending_expert_id   = static_cast<int32_t>(expert_id);
+  v.generation          = next_generation(v.generation);
+  v.live_io_token       = mint_token_locked(s);
+  rr.slot_idx           = victim;
+  rr.generation         = v.generation;
+  rr.io_token           = v.live_io_token;
+  return rr;
+}
+
+/*
+ * Core I/O retirement (mu held); see fs_moe_streamer_complete_io() contract.
+ * `abandon` retires a live token without publishing as a clean cancel.
+ */
+fs_status_t complete_io_locked(fs_moe_streamer_t* s, uint32_t slot_idx, uint64_t generation,
+                               uint64_t token_id, uint32_t expert_id, fs_status_t io_status,
+                               bool abandon) {
+  if (slot_idx >= s->total_slots || token_id == 0u) {
+    return FS_ERR_OWNERSHIP;
+  }
+  fs_slot_entry& sl = s->slots[slot_idx];
+  if (sl.live_io_token != token_id) {
+    /* Stale, duplicate, or already-retired token: never publish. */
+    if (!abandon && io_status == FS_OK) s->stats.stale_io_discards++;
+    return FS_ERR_OWNERSHIP;
+  }
+  if (sl.read_in_progress) {
+    /* read_reserved is still filling staging for this live token; retiring
+     * now would memcpy partial staging (data race). Fail closed. */
+    return FS_ERR_BUSY;
+  }
+
+  /* This call retires the slot's single I/O reference exactly once. */
+  sl.live_io_token = 0u;
+  s->stats.io_retirements++;
+  s->stats.io_ops++;
+
+  const bool publish = !abandon && io_status == FS_OK &&
+                       generation == sl.generation && !sl.pending_retire &&
+                       sl.pending_expert_id >= 0 &&
+                       expert_id == static_cast<uint32_t>(sl.pending_expert_id);
+  if (publish) {
+    /* Generation-checked publish: staging -> consumer-visible slot storage.
+     * No consumer lease can exist for this generation yet (leases require a
+     * published, I/O-retired slot), so leased bytes are never mutated. */
+    std::memcpy(sl.ptr, sl.staging_ptr, static_cast<size_t>(s->hdr.expert_stride));
+    s->use_clock++;
+    sl.expert_id         = sl.pending_expert_id;
+    sl.pending_expert_id = -1;
+    sl.last_use_clock    = s->use_clock;
+    s->stats.bytes_read += s->hdr.expert_stride;
+    return FS_OK;
+  }
+
+  sl.pending_expert_id = -1;
+  if (abandon) {
+    try_recycle_locked(s, sl);
+    return FS_OK;
+  }
+  if (io_status != FS_OK) {
+    try_recycle_locked(s, sl);
+    return io_status;
+  }
+  /* Live token, successful read, but the reservation was cancelled/evicted
+   * (or superseded) while in flight: discard the staged bytes. */
+  s->stats.stale_io_discards++;
+  try_recycle_locked(s, sl);
+  return FS_ERR_OWNERSHIP;
 }
 
 } /* namespace */
@@ -465,10 +648,19 @@ fs_status_t fs_moe_streamer_create(const fs_fspack_file_t*       pack,
       fs_moe_streamer_destroy(s);
       return FS_ERR_NO_MEMORY;
     }
-    s->slots[i].ptr        = ptr;
-    s->slots[i].expert_id  = -1;
-    s->slots[i].generation = 1u;
-    s->slots[i].is_staging = (i >= s->slot_count) ? 1 : 0;
+    /* Per-slot reader staging: at most one live I/O token exists per slot,
+     * so one staging buffer per slot is race-free for the token holder. */
+    void* staging = std::malloc(s->slot_alloc_sz);
+    if (!staging) {
+      std::free(ptr);
+      fs_moe_streamer_destroy(s);
+      return FS_ERR_NO_MEMORY;
+    }
+    s->slots[i].ptr         = ptr;
+    s->slots[i].staging_ptr = staging;
+    s->slots[i].expert_id   = -1;
+    s->slots[i].generation  = 1u;
+    s->slots[i].is_staging  = (i >= s->slot_count) ? 1 : 0;
   }
 
 #if defined(FS_HAVE_LINUX_IO_URING) && !defined(__ANDROID__)
@@ -506,6 +698,10 @@ void fs_moe_streamer_destroy(fs_moe_streamer_t* s) {
       std::free(sl.ptr);
       sl.ptr = nullptr;
     }
+    if (sl.staging_ptr) {
+      std::free(sl.staging_ptr);
+      sl.staging_ptr = nullptr;
+    }
   }
   if (s->owns_fd && s->fd >= 0) {
     close(s->fd);
@@ -530,10 +726,159 @@ fs_status_t fs_moe_streamer_get_stats(const fs_moe_streamer_t* s, fs_moe_stream_
   out_stats->active_io_mode = s->active_io_mode;
   out_stats->resident_slots = count_resident_committed_locked(s);
   uint32_t active           = 0u;
+  uint32_t pending          = 0u;
   for (const auto& sl : s->slots) {
-    if (sl.consumer_refcount > 0u || sl.io_in_flight) ++active;
+    if (slot_has_consumers(sl) || slot_io_active(sl)) ++active;
+    if (sl.pending_retire) ++pending;
   }
-  out_stats->active_leases = active;
+  out_stats->active_leases       = active;
+  out_stats->pending_retire_slots = pending;
+  return FS_OK;
+}
+
+fs_status_t fs_moe_streamer_reserve_expert(fs_moe_streamer_t*     s,
+                                           uint32_t               expert_id,
+                                           int                    speculative,
+                                           fs_slot_reservation_t* out_reservation,
+                                           fs_io_token_t*         out_io_token) {
+  if (!s || !out_reservation || !out_io_token || expert_id >= s->hdr.num_experts) {
+    return FS_ERR_INVALID_ARG;
+  }
+  std::memset(out_reservation, 0, sizeof(*out_reservation));
+  std::memset(out_io_token, 0, sizeof(*out_io_token));
+
+  std::lock_guard<std::mutex> lk(s->mu);
+  const int use_spec = (speculative || s->in_speculative) ? 1 : 0;
+  const ReserveResult rr = reserve_locked(s, expert_id, use_spec, 1u);
+  if (rr.slot_idx < 0) {
+    return FS_ERR_BUSY;
+  }
+  const fs_slot_entry& sl = s->slots[static_cast<size_t>(rr.slot_idx)];
+  out_reservation->slot_idx       = static_cast<uint32_t>(rr.slot_idx);
+  out_reservation->expert_id      = expert_id;
+  out_reservation->generation     = rr.generation;
+  out_reservation->needs_io       = rr.hit ? 0 : 1;
+  out_reservation->is_speculative = sl.is_staging;
+  if (!rr.hit) {
+    out_io_token->slot_idx    = static_cast<uint32_t>(rr.slot_idx);
+    out_io_token->expert_id   = expert_id;
+    out_io_token->generation  = rr.generation;
+    out_io_token->token_id    = rr.io_token;
+    out_io_token->staging_ptr = sl.staging_ptr;
+    out_io_token->byte_size   = s->hdr.expert_stride;
+    out_io_token->file_offset = s->base_offset + s->hdr.data_offset +
+                                static_cast<uint64_t>(expert_id) * s->hdr.expert_stride;
+  }
+  return FS_OK;
+}
+
+fs_status_t fs_moe_streamer_read_reserved(fs_moe_streamer_t* s, const fs_io_token_t* io_token) {
+  if (!s || !io_token || io_token->token_id == 0u || !io_token->staging_ptr ||
+      io_token->slot_idx >= s->total_slots || io_token->byte_size != s->hdr.expert_stride) {
+    return FS_ERR_INVALID_ARG;
+  }
+  {
+    std::lock_guard<std::mutex> lk(s->mu);
+    fs_slot_entry& sl = s->slots[io_token->slot_idx];
+    if (sl.live_io_token != io_token->token_id || sl.staging_ptr != io_token->staging_ptr ||
+        sl.pending_expert_id < 0 ||
+        io_token->expert_id != static_cast<uint32_t>(sl.pending_expert_id)) {
+      return FS_ERR_OWNERSHIP;
+    }
+    if (sl.read_in_progress) {
+      return FS_ERR_BUSY;
+    }
+    sl.read_in_progress = 1;
+  }
+  /* Read into staging only; slot storage is published by complete_io. */
+  fs_io_job job{io_token->staging_ptr, io_token->file_offset, io_token->byte_size, FS_OK};
+  const fs_status_t io_rc = run_io_batch(s, &job, 1u);
+  {
+    std::lock_guard<std::mutex> lk(s->mu);
+    s->slots[io_token->slot_idx].read_in_progress = 0;
+  }
+  return io_rc;
+}
+
+fs_status_t fs_moe_streamer_complete_io(fs_moe_streamer_t* s, fs_io_token_t* io_token,
+                                        fs_status_t io_status) {
+  if (!s || !io_token) return FS_ERR_INVALID_ARG;
+  const fs_io_token_t tok = *io_token;
+  std::lock_guard<std::mutex> lk(s->mu);
+  const bool was_live = tok.token_id != 0u && tok.slot_idx < s->total_slots &&
+                        s->slots[tok.slot_idx].live_io_token == tok.token_id;
+  const fs_status_t rc =
+      complete_io_locked(s, tok.slot_idx, tok.generation, tok.token_id, tok.expert_id, io_status,
+                         false);
+  /* BUSY means the token was NOT retired (read still in flight): keep it. */
+  if (was_live && rc != FS_ERR_BUSY) {
+    std::memset(io_token, 0, sizeof(*io_token)); /* Live token retired exactly once */
+  }
+  return rc;
+}
+
+fs_status_t fs_moe_streamer_retire_io(fs_moe_streamer_t* s, fs_io_token_t* io_token) {
+  if (!s || !io_token) return FS_ERR_INVALID_ARG;
+  const fs_io_token_t tok = *io_token;
+  std::lock_guard<std::mutex> lk(s->mu);
+  const fs_status_t rc =
+      complete_io_locked(s, tok.slot_idx, tok.generation, tok.token_id, tok.expert_id, FS_OK,
+                         true);
+  if (rc == FS_OK) {
+    std::memset(io_token, 0, sizeof(*io_token));
+  }
+  return rc;
+}
+
+fs_status_t fs_moe_streamer_cancel_reservation(fs_moe_streamer_t*     s,
+                                               fs_slot_reservation_t* reservation) {
+  if (!s || !reservation) return FS_ERR_INVALID_ARG;
+  std::lock_guard<std::mutex> lk(s->mu);
+  if (reservation->slot_idx >= s->total_slots || reservation->generation == 0u) {
+    return FS_ERR_OWNERSHIP;
+  }
+  fs_slot_entry& sl = s->slots[reservation->slot_idx];
+  if (sl.generation != reservation->generation) {
+    return FS_ERR_OWNERSHIP;
+  }
+  /* Mark only: in-flight I/O keeps writing staging and live consumers keep
+   * reading slot storage until each retires its own token. */
+  mark_pending_retire_locked(s, sl);
+  std::memset(reservation, 0, sizeof(*reservation));
+  return FS_OK;
+}
+
+fs_status_t fs_moe_streamer_evict_expert(fs_moe_streamer_t* s, uint32_t expert_id) {
+  if (!s || expert_id >= s->hdr.num_experts) return FS_ERR_INVALID_ARG;
+  std::lock_guard<std::mutex> lk(s->mu);
+  /* Concurrent duplicate loads may place one expert in several slots; evict
+   * every incarnation so the expert is hidden from later hits/leases. */
+  int found = 0;
+  for (auto& sl : s->slots) {
+    if (sl.expert_id == static_cast<int32_t>(expert_id) ||
+        sl.pending_expert_id == static_cast<int32_t>(expert_id)) {
+      mark_pending_retire_locked(s, sl);
+      found = 1;
+    }
+  }
+  return found ? FS_OK : FS_ERR_NOT_FOUND;
+}
+
+fs_status_t fs_moe_streamer_acquire_accel_lease(fs_moe_streamer_t*           s,
+                                                const fs_slot_reservation_t* reservation,
+                                                fs_slot_lease_t*             out_lease) {
+  if (!s || !reservation || !out_lease) return FS_ERR_INVALID_ARG;
+  std::memset(out_lease, 0, sizeof(*out_lease));
+  std::lock_guard<std::mutex> lk(s->mu);
+  if (reservation->slot_idx >= s->total_slots || reservation->generation == 0u) {
+    return FS_ERR_OWNERSHIP;
+  }
+  const fs_slot_entry& sl = s->slots[reservation->slot_idx];
+  if (sl.generation != reservation->generation || !slot_resident(sl) ||
+      sl.expert_id != static_cast<int32_t>(reservation->expert_id)) {
+    return FS_ERR_OWNERSHIP;
+  }
+  accel_lease_locked(s, static_cast<int>(reservation->slot_idx), out_lease);
   return FS_OK;
 }
 
@@ -546,88 +891,28 @@ fs_status_t fs_moe_streamer_acquire_expert(fs_moe_streamer_t* s,
   }
   std::memset(out_lease, 0, sizeof(*out_lease));
 
-  int      victim_slot = -1;
-  void*    dst_ptr     = nullptr;
-  uint64_t file_offset = s->base_offset + s->hdr.data_offset +
-                         static_cast<uint64_t>(expert_id) * s->hdr.expert_stride;
-
-  {
-    std::lock_guard<std::mutex> lk(s->mu);
-    s->stats.total_requests++;
-    const int use_spec = (speculative || s->in_speculative) ? 1 : 0;
-
-    /* 1. Check resident hits (committed slots first; staging slots if speculative). */
-    const int hit_slot = find_resident_locked(s, expert_id, use_spec);
-    if (hit_slot >= 0) {
-      fs_slot_entry& sl = s->slots[static_cast<size_t>(hit_slot)];
-      s->use_clock++;
-      sl.last_use_clock = s->use_clock;
-      sl.consumer_refcount++;
-      if (!use_spec) {
-        s->expert_freq[expert_id]++;
-      }
-      s->stats.cache_hits++;
-
-      out_lease->slot_idx       = static_cast<uint32_t>(hit_slot);
-      out_lease->expert_id      = expert_id;
-      out_lease->generation     = sl.generation;
-      out_lease->data_ptr       = sl.ptr;
-      out_lease->byte_size      = s->hdr.expert_stride;
-      out_lease->is_speculative = sl.is_staging;
-      return FS_OK;
-    }
-
-    /* 2. Miss: select unleased victim slot (staging pool if speculative, committed LFU otherwise). */
-    victim_slot = use_spec ? select_staging_victim_locked(s)
-                           : select_committed_victim_locked(s);
-    if (victim_slot < 0) {
-      s->stats.lease_contentions++;
-      return FS_ERR_BUSY;
-    }
-    if (use_spec) {
-      s->stats.speculative_evictions_prevented++;
-    } else {
-      s->expert_freq[expert_id]++;
-    }
-
-    fs_slot_entry& v = s->slots[static_cast<size_t>(victim_slot)];
-    v.expert_id      = -1;
-    v.io_in_flight   = 1;
-    v.generation++;
-    dst_ptr = v.ptr;
-    s->stats.cache_misses++;
+  /* Synchronous composition of the generation-safe reservation protocol. */
+  fs_slot_reservation_t res;
+  fs_io_token_t         io_tok;
+  const fs_status_t     rrc = fs_moe_streamer_reserve_expert(s, expert_id, speculative,
+                                                             &res, &io_tok);
+  if (rrc != FS_OK) {
+    return rrc;
   }
-
-  /* 3. Perform bounded storage read outside cache mutex. */
-  const uint64_t t0 = fs_now_us();
-  fs_io_job job{dst_ptr, file_offset, s->hdr.expert_stride, FS_OK};
-  const fs_status_t io_rc = run_io_batch(s, &job, 1u);
-  const uint64_t t1 = fs_now_us();
-
-  std::lock_guard<std::mutex> lk(s->mu);
-  fs_slot_entry& v = s->slots[static_cast<size_t>(victim_slot)];
-  v.io_in_flight   = 0;
-  s->stats.io_ops++;
-  s->stats.io_wait_us += (t1 >= t0) ? (t1 - t0) : 0u;
-
-  if (io_rc != FS_OK) {
-    v.expert_id = -1;
-    return io_rc;
+  if (res.needs_io) {
+    const uint64_t    t0    = fs_now_us();
+    const fs_status_t io_rc = fs_moe_streamer_read_reserved(s, &io_tok);
+    const uint64_t    t1    = fs_now_us();
+    {
+      std::lock_guard<std::mutex> lk(s->mu);
+      s->stats.io_wait_us += (t1 >= t0) ? (t1 - t0) : 0u;
+    }
+    const fs_status_t crc = fs_moe_streamer_complete_io(s, &io_tok, io_rc);
+    if (crc != FS_OK) {
+      return crc;
+    }
   }
-
-  s->use_clock++;
-  v.expert_id      = static_cast<int32_t>(expert_id);
-  v.last_use_clock = s->use_clock;
-  v.consumer_refcount++;
-  s->stats.bytes_read += s->hdr.expert_stride;
-
-  out_lease->slot_idx       = static_cast<uint32_t>(victim_slot);
-  out_lease->expert_id      = expert_id;
-  out_lease->generation     = v.generation;
-  out_lease->data_ptr       = v.ptr;
-  out_lease->byte_size      = s->hdr.expert_stride;
-  out_lease->is_speculative = v.is_staging;
-  return FS_OK;
+  return fs_moe_streamer_acquire_accel_lease(s, &res, out_lease);
 }
 
 fs_status_t fs_moe_streamer_release_lease(fs_moe_streamer_t* s,
@@ -644,16 +929,26 @@ fs_status_t fs_moe_streamer_release_lease(fs_moe_streamer_t* s,
   }
 
   std::lock_guard<std::mutex> lk(s->mu);
-  if (lease->slot_idx >= s->total_slots || lease->generation == 0u) {
+  if (lease->slot_idx >= s->total_slots || lease->generation == 0u || lease->token_id == 0u) {
     return FS_ERR_OWNERSHIP;
   }
   fs_slot_entry& sl = s->slots[lease->slot_idx];
-  if (sl.generation != lease->generation || sl.consumer_refcount == 0u) {
+  if (sl.generation != lease->generation) {
     return FS_ERR_OWNERSHIP;
   }
-  sl.consumer_refcount--;
+  /* Exact-single retirement: this token_id must still be live; a stale copy
+   * of an already-retired lease can never retire another consumer's ref. */
+  auto it = std::find(sl.live_accel_tokens.begin(), sl.live_accel_tokens.end(), lease->token_id);
+  if (it == sl.live_accel_tokens.end()) {
+    return FS_ERR_OWNERSHIP;
+  }
+  sl.live_accel_tokens.erase(it);
+  s->stats.accel_retirements++;
   lease->generation = 0u;
+  lease->token_id   = 0u;
   lease->data_ptr   = nullptr;
+  /* Last consumer out: run any recycle deferred by cancel/eviction. */
+  try_recycle_locked(s, sl);
   return FS_OK;
 }
 
@@ -696,7 +991,7 @@ fs_status_t fs_moe_streamer_commit_speculative(fs_moe_streamer_t* s,
     /* If loaded in an unleased staging slot, zero-copy pointer-swap into committed LFU victim! */
     int stg_slot = -1;
     for (uint32_t j = s->slot_count; j < s->total_slots; ++j) {
-      if (!s->slots[j].io_in_flight && s->slots[j].consumer_refcount == 0u &&
+      if (slot_recyclable(s->slots[j]) &&
           s->slots[j].expert_id == static_cast<int32_t>(eid)) {
         stg_slot = static_cast<int>(j);
         break;
@@ -705,23 +1000,28 @@ fs_status_t fs_moe_streamer_commit_speculative(fs_moe_streamer_t* s,
     if (stg_slot >= 0) {
       const int victim = select_committed_victim_locked(s);
       if (victim >= 0) {
+        /* Both slots are fully retired (no I/O, no consumers, not pending),
+         * so the zero-copy pointer swap cannot disturb a live reader. */
         fs_slot_entry& csl = s->slots[static_cast<size_t>(victim)];
         fs_slot_entry& ssl = s->slots[static_cast<size_t>(stg_slot)];
         std::swap(csl.ptr, ssl.ptr);
+        std::swap(csl.staging_ptr, ssl.staging_ptr);
         s->use_clock++;
         csl.expert_id      = static_cast<int32_t>(eid);
         csl.last_use_clock = s->use_clock;
-        csl.generation++;
-        ssl.expert_id = -1;
-        ssl.generation++;
+        csl.generation     = next_generation(csl.generation);
+        ssl.expert_id      = -1;
+        ssl.generation     = next_generation(ssl.generation);
       }
     }
   }
 
-  /* Clear remaining unleased speculative staging slots. */
+  /* Clear remaining speculative staging slots, deferring any whose I/O or
+   * consumer references have not yet retired. */
   for (uint32_t j = s->slot_count; j < s->total_slots; ++j) {
-    if (s->slots[j].consumer_refcount == 0u && !s->slots[j].io_in_flight) {
-      s->slots[j].expert_id = -1;
+    fs_slot_entry& sl = s->slots[j];
+    if (sl.expert_id >= 0 || slot_io_active(sl)) {
+      mark_pending_retire_locked(s, sl);
     }
   }
   s->in_speculative = 0;
@@ -736,9 +1036,11 @@ fs_status_t fs_moe_streamer_rollback_speculative(fs_moe_streamer_t* s) {
     return FS_ERR_OWNERSHIP;
   }
   for (uint32_t j = s->slot_count; j < s->total_slots; ++j) {
-    if (s->slots[j].consumer_refcount == 0u && !s->slots[j].io_in_flight) {
-      s->slots[j].expert_id = -1;
-      s->slots[j].generation++;
+    fs_slot_entry& sl = s->slots[j];
+    if (sl.expert_id >= 0 || slot_io_active(sl)) {
+      /* Immediate recycle when fully retired; otherwise deferred until the
+       * I/O token and every consumer lease of this generation retire. */
+      mark_pending_retire_locked(s, sl);
     }
   }
   s->in_speculative = 0;
@@ -849,8 +1151,19 @@ fs_status_t fs_moe_execute_layer_overlap(fs_moe_streamer_t*            s,
     return FS_ERR_INVALID_ARG;
   }
 
-  const int      use_spec  = (speculative || s->in_speculative) ? 1 : 0;
-  const uint32_t tile_cap  = s->miss_tile_max;
+  /* Snapshot mutable/in-speculative state under mu: in_speculative is written
+   * by begin/commit/rollback; reading it unlocked is a TSan data race. */
+  int      use_spec;
+  uint32_t tile_cap;
+  uint32_t slot_cnt;
+  uint32_t staging_cnt;
+  {
+    std::lock_guard<std::mutex> lk(s->mu);
+    use_spec    = (speculative || s->in_speculative) ? 1 : 0;
+    tile_cap    = s->miss_tile_max;
+    slot_cnt    = s->slot_count;
+    staging_cnt = s->staging_count;
+  }
   const uint32_t n_hits    = plan->hit_count;
   const uint32_t n_misses  = plan->miss_count;
 
@@ -866,21 +1179,12 @@ fs_status_t fs_moe_execute_layer_overlap(fs_moe_streamer_t*            s,
       s->stats.total_requests += ent.ref_count;
       const int sl_idx = find_resident_locked(s, ent.expert_id, use_spec);
       if (sl_idx >= 0) {
-        fs_slot_entry& sl = s->slots[static_cast<size_t>(sl_idx)];
-        s->use_clock++;
-        sl.last_use_clock = s->use_clock;
-        sl.consumer_refcount++;
         if (!use_spec) {
           s->expert_freq[ent.expert_id] += ent.ref_count;
         }
         s->stats.cache_hits += ent.ref_count;
         fs_slot_lease_t lease;
-        lease.slot_idx       = static_cast<uint32_t>(sl_idx);
-        lease.expert_id      = ent.expert_id;
-        lease.generation     = sl.generation;
-        lease.data_ptr       = sl.ptr;
-        lease.byte_size      = s->hdr.expert_stride;
-        lease.is_speculative = sl.is_staging;
+        accel_lease_locked(s, sl_idx, &lease);
         hit_leases.push_back(lease);
       } else {
         /* Evicted between plan and execute: promote cleanly into miss list. */
@@ -899,8 +1203,9 @@ fs_status_t fs_moe_execute_layer_overlap(fs_moe_streamer_t*            s,
   /* Helper to reserve slots for a miss tile <= tile_cap and launch bounded parallel I/O. */
   struct TileFlight {
     std::vector<uint32_t>        entry_indices;
-    std::vector<int>             slot_indices;
     std::vector<fs_io_job>       jobs;
+    std::vector<fs_io_token_t>   io_tokens; /* Parallel to jobs (job j -> lease job_lease[j]) */
+    std::vector<size_t>          job_lease;
     std::vector<fs_slot_lease_t> leases;
     fs_status_t                  io_rc     = FS_OK;
     uint64_t                     io_us     = 0u;
@@ -910,8 +1215,9 @@ fs_status_t fs_moe_execute_layer_overlap(fs_moe_streamer_t*            s,
 
   auto launch_tile = [&](size_t start_pos, size_t end_pos, TileFlight* tf) -> fs_status_t {
     tf->entry_indices.clear();
-    tf->slot_indices.clear();
     tf->jobs.clear();
+    tf->io_tokens.clear();
+    tf->job_lease.clear();
     tf->leases.clear();
     tf->io_rc    = FS_OK;
     tf->io_us    = 0u;
@@ -924,64 +1230,66 @@ fs_status_t fs_moe_execute_layer_overlap(fs_moe_streamer_t*            s,
     for (size_t k = 0; k < cnt; ++k) {
       const uint32_t                 eidx = miss_indices[start_pos + k];
       const fs_dspark_union_entry_t& ent  = plan->entries[eidx];
-      s->stats.total_requests += ent.ref_count;
 
-      /* Re-check residency in case a prior tile or concurrent op brought it in. */
-      const int already = find_resident_locked(s, ent.expert_id, use_spec);
-      if (already >= 0) {
-        fs_slot_entry& sl = s->slots[static_cast<size_t>(already)];
-        s->use_clock++;
-        sl.last_use_clock = s->use_clock;
-        sl.consumer_refcount++;
-        if (!use_spec) s->expert_freq[ent.expert_id] += ent.ref_count;
-        s->stats.cache_hits += ent.ref_count;
+      const ReserveResult rr = reserve_locked(s, ent.expert_id, use_spec, ent.ref_count);
+      if (rr.slot_idx < 0) {
+        /* Unwind this tile: abandon reserved I/O tokens (staging-only, so
+         * nothing was published) and retire already-taken consumer leases. */
+        for (size_t j = 0; j < tf->io_tokens.size(); ++j) {
+          const fs_io_token_t& tok = tf->io_tokens[j];
+          (void)complete_io_locked(s, tok.slot_idx, tok.generation, tok.token_id, tok.expert_id,
+                                   FS_OK, true);
+          tf->leases[tf->job_lease[j]].generation = 0u;
+          tf->leases[tf->job_lease[j]].data_ptr   = nullptr;
+        }
+        for (auto& l : tf->leases) {
+          if (l.token_id != 0u && l.slot_idx < s->total_slots) {
+            auto& toks = s->slots[l.slot_idx].live_accel_tokens;
+            auto  it   = std::find(toks.begin(), toks.end(), l.token_id);
+            if (it != toks.end()) {
+              toks.erase(it);
+              s->stats.accel_retirements++;
+            }
+            l.token_id   = 0u;
+            l.generation = 0u;
+            l.data_ptr   = nullptr;
+          }
+        }
+        return FS_ERR_BUSY;
+      }
 
-        fs_slot_lease_t l{static_cast<uint32_t>(already), ent.expert_id, sl.generation,
-                          sl.ptr, s->hdr.expert_stride, sl.is_staging};
-        tf->entry_indices.push_back(eidx);
-        tf->slot_indices.push_back(-1); /* Already loaded; no I/O job needed */
+      fs_slot_entry& sl = s->slots[static_cast<size_t>(rr.slot_idx)];
+      tf->entry_indices.push_back(eidx);
+      if (rr.hit) {
+        /* A prior tile or concurrent op brought it in: no I/O job needed. */
+        fs_slot_lease_t l;
+        accel_lease_locked(s, rr.slot_idx, &l);
         tf->leases.push_back(l);
         continue;
       }
 
-      const int victim = use_spec ? select_staging_victim_locked(s)
-                                  : select_committed_victim_locked(s);
-      if (victim < 0) {
-        /* Unwind already-reserved slots in this tile before returning FS_ERR_BUSY. */
-        for (int sv : tf->slot_indices) {
-          if (sv >= 0) {
-            s->slots[static_cast<size_t>(sv)].io_in_flight = 0;
-            s->slots[static_cast<size_t>(sv)].expert_id    = -1;
-          }
-        }
-        for (const auto& l : tf->leases) {
-          if (l.generation != 0u && l.slot_idx < s->total_slots &&
-              s->slots[l.slot_idx].consumer_refcount > 0u) {
-            s->slots[l.slot_idx].consumer_refcount--;
-          }
-        }
-        s->stats.lease_contentions++;
-        return FS_ERR_BUSY;
-      }
-
-      fs_slot_entry& v = s->slots[static_cast<size_t>(victim)];
-      v.expert_id      = -1;
-      v.io_in_flight   = 1;
-      v.generation++;
-      if (use_spec) {
-        s->stats.speculative_evictions_prevented++;
-      } else {
-        s->expert_freq[ent.expert_id] += ent.ref_count;
-      }
-      s->stats.cache_misses += ent.ref_count;
-
       const uint64_t foff = s->base_offset + s->hdr.data_offset +
                             static_cast<uint64_t>(ent.expert_id) * s->hdr.expert_stride;
-      tf->entry_indices.push_back(eidx);
-      tf->slot_indices.push_back(victim);
-      tf->jobs.push_back(fs_io_job{v.ptr, foff, s->hdr.expert_stride, FS_OK});
-      tf->leases.push_back(fs_slot_lease_t{static_cast<uint32_t>(victim), ent.expert_id,
-                                           v.generation, v.ptr, s->hdr.expert_stride, v.is_staging});
+      tf->job_lease.push_back(tf->leases.size());
+      /* Tile readers fill staging only; join_tile publishes under the
+       * generation check, so a cancel/evict during flight never publishes
+       * into storage another consumer may still be reading. */
+      tf->jobs.push_back(fs_io_job{sl.staging_ptr, foff, s->hdr.expert_stride, FS_OK});
+      fs_io_token_t tok;
+      std::memset(&tok, 0, sizeof(tok));
+      tok.slot_idx    = static_cast<uint32_t>(rr.slot_idx);
+      tok.expert_id   = ent.expert_id;
+      tok.generation  = rr.generation;
+      tok.token_id    = rr.io_token;
+      tok.staging_ptr = sl.staging_ptr;
+      tok.byte_size   = s->hdr.expert_stride;
+      tok.file_offset = foff;
+      tf->io_tokens.push_back(tok);
+      /* Placeholder lease (token_id 0): the real consumer token is minted
+       * by accel_lease_locked at join, after a generation-checked publish. */
+      tf->leases.push_back(fs_slot_lease_t{static_cast<uint32_t>(rr.slot_idx), ent.expert_id,
+                                           rr.generation, sl.ptr, s->hdr.expert_stride,
+                                           sl.is_staging, 0u});
     }
 
     if (!tf->jobs.empty()) {
@@ -1003,27 +1311,25 @@ fs_status_t fs_moe_execute_layer_overlap(fs_moe_streamer_t*            s,
     }
     std::lock_guard<std::mutex> lk(s->mu);
     if (!tf->jobs.empty()) {
-      s->stats.io_ops += tf->jobs.size();
       s->stats.io_wait_us += tf->io_us;
       s->stats.miss_tiles_executed++;
     }
-    for (size_t i = 0; i < tf->slot_indices.size(); ++i) {
-      const int sv = tf->slot_indices[i];
-      if (sv < 0) continue;
-      fs_slot_entry& v = s->slots[static_cast<size_t>(sv)];
-      v.io_in_flight   = 0;
-      if (tf->io_rc == FS_OK) {
-        s->use_clock++;
-        v.expert_id      = static_cast<int32_t>(tf->leases[i].expert_id);
-        v.last_use_clock = s->use_clock;
-        v.consumer_refcount++;
-        s->stats.bytes_read += s->hdr.expert_stride;
+    fs_status_t rc = tf->io_rc;
+    for (size_t j = 0; j < tf->io_tokens.size(); ++j) {
+      const fs_io_token_t& tok = tf->io_tokens[j];
+      fs_slot_lease_t&     l   = tf->leases[tf->job_lease[j]];
+      const fs_status_t crc = complete_io_locked(
+          s, tok.slot_idx, tok.generation, tok.token_id, tok.expert_id,
+          static_cast<fs_status_t>(tf->jobs[j].status), false);
+      if (crc == FS_OK) {
+        accel_lease_locked(s, static_cast<int>(tok.slot_idx), &l);
       } else {
-        v.expert_id = -1;
-        tf->leases[i].generation = 0u;
+        l.generation = 0u;
+        l.data_ptr   = nullptr;
+        if (rc == FS_OK) rc = crc;
       }
     }
-    return tf->io_rc;
+    return rc;
   };
 
   auto release_leases = [&](std::vector<fs_slot_lease_t>& leases) {
@@ -1038,9 +1344,9 @@ fs_status_t fs_moe_execute_layer_overlap(fs_moe_streamer_t*            s,
    * Size miss_tile[0] to never exceed unleased capacity while hit_leases are active
    * (committed mode: slot_count - hit_leases.size(); speculative mode: staging_count). */
   const size_t avail_during_hits =
-      use_spec ? static_cast<size_t>(s->staging_count)
-               : ((s->slot_count > hit_leases.size())
-                      ? (static_cast<size_t>(s->slot_count) - hit_leases.size())
+      use_spec ? static_cast<size_t>(staging_cnt)
+               : ((slot_cnt > hit_leases.size())
+                      ? (static_cast<size_t>(slot_cnt) - hit_leases.size())
                       : 0u);
   const size_t first_cap = std::min<size_t>(tile_cap, avail_during_hits);
   const size_t first_end = std::min<size_t>(miss_indices.size(), first_cap);

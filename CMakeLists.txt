@@ -439,6 +439,12 @@ if (FREESCHED_BUILD_TESTS)
   target_compile_options(test_moe_stream PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
   add_test(NAME test_moe_stream COMMAND test_moe_stream)
 
+  add_executable(test_slot_retirement tests/test_slot_retirement.cpp)
+  target_link_libraries(test_slot_retirement PRIVATE freesched)
+  target_compile_features(test_slot_retirement PRIVATE cxx_std_17)
+  target_compile_options(test_slot_retirement PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+  add_test(NAME test_slot_retirement COMMAND test_slot_retirement)
+
   add_executable(test_route_replay tests/test_route_replay.cpp)
   target_link_libraries(test_route_replay PRIVATE freesched)
   target_compile_features(test_route_replay PRIVATE cxx_std_17)
@@ -458,7 +464,7 @@ if (FREESCHED_BUILD_TESTS)
   add_test(NAME test_fsbench COMMAND test_fsbench)
   set_tests_properties(test_fsbench PROPERTIES ENVIRONMENT "FSBENCH_BIN=$<TARGET_FILE:fsbench>")
 
-  set_tests_properties(test_c11_abi test_freesched test_adreno663_iq9075 test_pocketcoder test_moe_stream test_route_replay
+  set_tests_properties(test_c11_abi test_freesched test_adreno663_iq9075 test_pocketcoder test_moe_stream test_slot_retirement test_route_replay
     test_ggml_zerocopy_hardening
     PROPERTIES ENVIRONMENT "FREESCHED_MOCK=1")
 

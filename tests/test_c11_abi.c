@@ -214,6 +214,23 @@ int main(void) {
   CHECK(m01.top1_exact_match == 1);
   CHECK(m01.delta_nll == 0.0);
 
+  /* Verify generation-safe slot retirement C11 ABI (#18): token structs are
+   * plain C11 and NULL-streamer calls fail cleanly without publishing. */
+  fs_slot_reservation_t retire_res;
+  fs_io_token_t         retire_tok;
+  fs_slot_lease_t       retire_lease;
+  memset(&retire_res, 0, sizeof(retire_res));
+  memset(&retire_tok, 0, sizeof(retire_tok));
+  memset(&retire_lease, 0, sizeof(retire_lease));
+  CHECK(fs_moe_streamer_reserve_expert(NULL, 0u, 0, &retire_res, &retire_tok) ==
+        FS_ERR_INVALID_ARG);
+  CHECK(fs_moe_streamer_complete_io(NULL, &retire_tok, FS_OK) == FS_ERR_INVALID_ARG);
+  CHECK(fs_moe_streamer_retire_io(NULL, &retire_tok) == FS_ERR_INVALID_ARG);
+  CHECK(fs_moe_streamer_cancel_reservation(NULL, &retire_res) == FS_ERR_INVALID_ARG);
+  CHECK(fs_moe_streamer_evict_expert(NULL, 0u) == FS_ERR_INVALID_ARG);
+  CHECK(fs_moe_streamer_acquire_accel_lease(NULL, &retire_res, &retire_lease) ==
+        FS_ERR_INVALID_ARG);
+
   /* Verify fs_route_replay C11 ABI defaults, enums & built-in SHA-256 */
   fs_route_replay_config_t rr_cfg = fs_route_replay_config_default();
   CHECK(rr_cfg.slot_count == FS_MOE_DEFAULT_SLOTS);
