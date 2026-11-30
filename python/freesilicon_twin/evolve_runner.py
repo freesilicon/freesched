@@ -75,28 +75,54 @@ def _sb_escape(path_str: str) -> str:
     return path_str.replace("\\", "\\\\").replace('"', '\\"')
 
 
+_LINUX_SYSTEM_RO_PATHS = (
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/lib32",
+    "/opt",
+    "/etc/alternatives",
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+)
+
+
 def _collect_sandbox_reads(
     command: Sequence[str],
     ro_paths: Sequence[str],
     real_home: Path,
+    *,
+    include_tmp: bool = False,
 ) -> Tuple[List[Path], List[Path]]:
-    """Collect read-only (dirs, files) under real_home needed to execute command inside sandbox."""
+    """Collect read-only (dirs, files) in masked roots needed to execute command inside sandbox."""
     dirs: List[Path] = []
     files: List[Path] = []
-    home_res = real_home.resolve()
+    masked_roots = [real_home.resolve()]
+    if include_tmp:
+        for tmp_root in ("/tmp", "/var/tmp"):
+            tp = Path(tmp_root)
+            if tp.exists():
+                masked_roots.extend([tp, tp.resolve()])
+    masked_roots = list(dict.fromkeys(masked_roots))
 
-    def _under_home(p: Path) -> bool:
-        try:
-            p.relative_to(home_res)
-            return p != home_res
-        except ValueError:
-            return False
+    def _under_masked(p: Path) -> bool:
+        for root in masked_roots:
+            try:
+                p.relative_to(root)
+                if p != root:
+                    return True
+            except ValueError:
+                continue
+        return False
 
     def _add_runtime_prefix(exe_path: Path) -> None:
         prefix = exe_path.parent.parent if exe_path.parent.name == "bin" else exe_path.parent
-        if _under_home(prefix):
+        if _under_masked(prefix):
             dirs.append(prefix)
-        elif _under_home(exe_path):
+        elif _under_masked(exe_path):
             files.append(exe_path)
 
     for idx, item in enumerate(command):
@@ -111,17 +137,16 @@ def _collect_sandbox_reads(
                 _add_runtime_prefix(res_p)
         else:
             for cand in (abs_p, res_p):
-                if _under_home(cand):
+                if _under_masked(cand):
                     (dirs if cand.is_dir() else files).append(cand)
 
     for rp in ro_paths:
         p = Path(rp)
         if p.exists():
             for cand in (Path(os.path.abspath(str(p))), p.resolve()):
-                if _under_home(cand):
+                if _under_masked(cand):
                     (dirs if cand.is_dir() else files).append(cand)
 
-    # Deduplicate preserving order
     return list(dict.fromkeys(dirs)), list(dict.fromkeys(files))
 
 
@@ -133,7 +158,7 @@ def _build_seatbelt_profile(
 ) -> str:
     wd = _sb_escape(str(work.resolve()))
     hm = _sb_escape(str(real_home.resolve()))
-    ro_dirs, ro_files = _collect_sandbox_reads(command, ro_paths, real_home)
+    ro_dirs, ro_files = _collect_sandbox_reads(command, ro_paths, real_home, include_tmp=False)
     extra_reads: List[str] = [f'(subpath "{wd}")']
     for d in ro_dirs:
         extra_reads.append(f'(subpath "{_sb_escape(str(d))}")')
@@ -146,6 +171,7 @@ def _build_seatbelt_profile(
         "(deny file-write*)"
         f'(allow file-write* (subpath "{wd}") (literal "/dev/null"))'
         f'(deny file-read* (subpath "{hm}"))'
+        "(allow file-read-metadata)"
         f'(allow file-read* {" ".join(extra_reads)})'
     )
 
@@ -153,12 +179,15 @@ def _build_seatbelt_profile(
 def _linux_sandbox_backend() -> Optional[str]:
     bwrap = shutil.which("bwrap")
     if bwrap:
-        probe = subprocess.run(
-            [bwrap, "--unshare-all", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "true"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
+        probe_cmd = [bwrap, "--unshare-all"]
+        for sys_p in ("/usr", "/bin", "/lib", "/lib64"):
+            sp = Path(sys_p)
+            if sp.is_symlink():
+                probe_cmd.extend(["--symlink", os.readlink(sys_p), sys_p])
+            elif sp.exists():
+                probe_cmd.extend(["--ro-bind", sys_p, sys_p])
+        probe_cmd.extend(["--tmpfs", "/run", "--dev", "/dev", "--proc", "/proc", "true"])
+        probe = subprocess.run(probe_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
         if probe.returncode == 0:
             return "bwrap"
     return None
@@ -210,26 +239,31 @@ class SubprocessEvaluator:
         if sys.platform.startswith("linux"):
             backend = _linux_sandbox_backend()
             if backend == "bwrap":
-                ro_dirs, ro_files = _collect_sandbox_reads(base_cmd, self.ro_paths, real_home)
-                cmd = [
-                    "bwrap",
-                    "--unshare-all",
-                    "--die-with-parent",
-                    "--ro-bind",
-                    "/",
-                    "/",
-                    "--tmpfs",
-                    str(real_home),
-                    "--bind",
-                    str(work),
-                    str(work),
-                    "--dev",
-                    "/dev",
-                    "--proc",
-                    "/proc",
-                ]
+                ro_dirs, ro_files = _collect_sandbox_reads(base_cmd, self.ro_paths, real_home, include_tmp=True)
+                cmd = ["bwrap", "--unshare-all", "--die-with-parent"]
+                for sys_p in _LINUX_SYSTEM_RO_PATHS:
+                    sp = Path(sys_p)
+                    if sp.is_symlink():
+                        cmd.extend(["--symlink", os.readlink(sys_p), sys_p])
+                    elif sp.exists():
+                        cmd.extend(["--ro-bind", sys_p, sys_p])
+                cmd.extend(
+                    [
+                        "--tmpfs",
+                        "/run",
+                        "--tmpfs",
+                        "/tmp",
+                        "--tmpfs",
+                        str(real_home),
+                        "--dev",
+                        "/dev",
+                        "--proc",
+                        "/proc",
+                    ]
+                )
                 for p in [*ro_dirs, *ro_files]:
                     cmd.extend(["--ro-bind", str(p), str(p)])
+                cmd.extend(["--bind", str(work), str(work)])
                 return [*cmd, *base_cmd], None
 
         if mode == "strict":
