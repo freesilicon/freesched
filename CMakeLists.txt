@@ -235,6 +235,39 @@ if (FREESCHED_BUILD_TESTS)
   add_test(NAME freehexagon_vlut_live_mock_dual
     COMMAND freehexagon_vlut_live --mock dual --json)
 
+  # Standalone DSP skeleton host test + dual-HTP bench: link the skeleton TU
+  # directly (never via libfreesched) so the host library stays collision-free.
+  add_executable(test_freehexagon_dsp_skel tests/test_freehexagon_dsp_skel.c src/freehexagon_vlut_skel.c)
+  target_include_directories(test_freehexagon_dsp_skel PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  set_target_properties(test_freehexagon_dsp_skel PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(test_freehexagon_dsp_skel PRIVATE -Wall -Wextra -Werror -pedantic)
+  if (UNIX AND NOT APPLE)
+    target_link_libraries(test_freehexagon_dsp_skel PRIVATE m pthread)
+  elseif (APPLE)
+    target_link_libraries(test_freehexagon_dsp_skel PRIVATE m)
+  endif()
+  add_test(NAME test_freehexagon_dsp_skel COMMAND test_freehexagon_dsp_skel)
+
+  add_executable(freehexagon_dsp_bench tools/freehexagon_dsp_bench.c src/freehexagon_vlut_skel.c)
+  target_include_directories(freehexagon_dsp_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  set_target_properties(freehexagon_dsp_bench PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(freehexagon_dsp_bench PRIVATE -Wall -Wextra -Werror)
+  if (UNIX AND NOT APPLE)
+    target_link_libraries(freehexagon_dsp_bench PRIVATE m pthread ${CMAKE_DL_LIBS})
+  elseif (APPLE)
+    target_link_libraries(freehexagon_dsp_bench PRIVATE m)
+  endif()
+  add_test(NAME freehexagon_dsp_bench_mock
+    COMMAND freehexagon_dsp_bench --transport mock --probe-gdsp --iters 2 --json)
+
   add_executable(test_freesched tests/test_freesched.cpp)
   target_link_libraries(test_freesched PRIVATE freesched)
   target_compile_features(test_freesched PRIVATE cxx_std_17)
