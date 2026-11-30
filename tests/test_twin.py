@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import json
+import math
+import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+PY_ROOT = REPO_ROOT / "python"
+if str(PY_ROOT) not in sys.path:
+    sys.path.insert(0, str(PY_ROOT))
+
+import freesilicon_twin as fst  # noqa: E402
 TWIN_DIR = REPO_ROOT / "twin"
 CLI = TWIN_DIR / "freesilicon-twin"
 SCHEMA = TWIN_DIR / "REWARD-SCHEMA.json"
@@ -261,6 +269,192 @@ class TestFreeSiliconTwin(unittest.TestCase):
         res = json.loads(proc.stdout.decode("utf-8"))
         self.assertTrue(res["all_gates_pass"])
         self.assertGreaterEqual(res["engines"]["freesched-twin"]["evals_per_min"], 1000.0)
+
+    def test_synthetic_thermal_rail_and_overlay_loader(self) -> None:
+        # Generic synthetic linear & exponential models (no SoC-specific coefficients)
+        lin_rail = {
+            "sensor": "GPU_SYNTH",
+            "model": "linear",
+            "parameters": {"t0_c": 40.0, "p0_w": 2.0, "k_t_w_per_c": 0.01},
+        }
+        exp_rail = {
+            "sensor": "TPU_SYNTH",
+            "model": "exp",
+            "parameters": {"t0_c": 50.0, "p_dyn_w": 0.5, "p_leak0_w": 0.25, "alpha_per_c": 0.04},
+        }
+        self.assertAlmostEqual(fst.eval_thermal_rail_watts(lin_rail, temp_c=60.0), 2.2, places=6)
+        self.assertAlmostEqual(
+            fst.eval_thermal_rail_watts(exp_rail, temp_c=70.0),
+            0.5 + 0.25 * math.exp(0.04 * 20.0),
+            places=6,
+        )
+
+        # Additive sub-rails without VSYS_ALL vs non-double-counted VSYS_ALL rail
+        synth_overlay = {
+            "schema_target": "laguna",
+            "eff_bw_ratio": 0.75,
+            "thermal_power_model": {
+                "schema": "freesilicon.thermal_leakage.v1",
+                "rails": {
+                    "VDD_GPU": lin_rail,
+                    "VDD_TPU": exp_rail,
+                    "VSYS_ALL": {
+                        "sensor": "SOC_SYNTH",
+                        "model": "linearized",
+                        "parameters": {"t_ref_c": 30.0, "p_dyn_w": 8.0, "p_leak0_w": 1.0, "slope_w_per_c": 0.05},
+                    },
+                },
+            },
+        }
+        base_before = fst.load_profile("laguna")
+        with tempfile.TemporaryDirectory() as td:
+            ov_path = Path(td) / "synth_overlay.json"
+            ov_path.write_text(json.dumps(synth_overlay), encoding="utf-8")
+
+            overlaid = fst.load_profile("laguna", profile_overlay=ov_path)
+            self.assertEqual(overlaid["eff_bw_ratio"], 0.75)
+            # Bundled defaults remain completely untouched
+            self.assertEqual(fst.load_profile("laguna")["eff_bw_ratio"], base_before["eff_bw_ratio"])
+            self.assertNotIn("thermal_power_model", base_before)
+
+            # CLI --profile-overlay + --temps-json
+            temps_arg = json.dumps({"GPU_SYNTH": 60.0, "TPU_SYNTH": 70.0, "SOC_SYNTH": 50.0})
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(CLI),
+                    "--profile-overlay",
+                    str(ov_path),
+                    "sched",
+                    "--target",
+                    "laguna",
+                    "--temps-json",
+                    temps_arg,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=True,
+            )
+            verdict = json.loads(proc.stdout.decode("utf-8"))
+            self.assertTrue(verdict["pass"])
+            self.assertEqual(fst.validate_verdict(verdict), [])
+            # VSYS_ALL at 50C: (8+1) + 0.05*(50-30) = 10.0 W (not double-counted with VDD_GPU/TPU)
+            self.assertAlmostEqual(verdict["est_watts"], 10.0, places=5)
+            self.assertAlmostEqual(verdict["checks"]["rail_watts"]["VDD_GPU"], 2.2, places=5)
+            self.assertAlmostEqual(
+                verdict["checks"]["rail_watts"]["VDD_TPU"],
+                0.5 + 0.25 * math.exp(0.8),
+                places=5,
+            )
+
+            # Env var FREESILICON_TWIN_OVERLAY + --temp-c on eval --jsonl
+            env = dict(os.environ)
+            env["FREESILICON_TWIN_OVERLAY"] = str(ov_path)
+            cand = json.dumps({"domain": "freesched", "target": "laguna", "workload": "env-overlay"}) + "\n"
+            proc_env = subprocess.run(
+                [sys.executable, str(CLI), "eval", "--jsonl", "--temp-c", "50.0"],
+                input=cand.encode("utf-8"),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=True,
+            )
+            env_verdict = json.loads(proc_env.stdout.decode("utf-8").splitlines()[0])
+            self.assertTrue(env_verdict["pass"])
+            self.assertAlmostEqual(env_verdict["checks"]["rail_watts"]["VDD_GPU"], 2.1, places=5)
+            self.assertAlmostEqual(env_verdict["est_watts"], 10.0, places=5)
+
+    def test_overlay_and_thermal_fail_closed_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bad_target_ov = Path(td) / "wrong_target.json"
+            bad_target_ov.write_text(json.dumps({"schema_target": "malibu", "eff_bw_ratio": 0.5}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                fst.load_profile("laguna", profile_overlay=bad_target_ov)
+
+            missing_ov = Path(td) / "does_not_exist.json"
+            proc_bad = subprocess.run(
+                [
+                    sys.executable,
+                    str(CLI),
+                    "--profile-overlay",
+                    str(missing_ov),
+                    "sched",
+                    "--target",
+                    "laguna",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.assertNotEqual(proc_bad.returncode, 0)
+            bad_v = json.loads(proc_bad.stdout.decode("utf-8"))
+            self.assertFalse(bad_v["pass"])
+            self.assertLess(bad_v["reward"], 0.0)
+            self.assertEqual(bad_v["diagnostics"][0]["code"], "INVALID_PROFILE_OVERLAY")
+
+        # Invalid temperature & unsupported rail model fail closed
+        with self.assertRaises(ValueError):
+            fst.eval_thermal_rail_watts({"model": "cubic", "parameters": {"p0_w": 1.0}}, temp_c=50.0)
+        bad_temp_v = fst.score_kernel({"op": "GEMM", "m": 64, "k": 64, "n": 64, "temp_c": float("nan")}, target="laguna")
+        self.assertFalse(bad_temp_v.valid)
+        self.assertLess(bad_temp_v.reward, 0.0)
+
+    def test_directional_riif_handoff_asymmetry_and_kthread_quirk(self) -> None:
+        dir_overlay = {
+            "schema_target": "malibu",
+            "handoff_us": 10.0,
+            "directional_handoff_us": {
+                "tpu->gpu": 6.0,
+                "gpu->tpu": 14.0,
+                "gpu->cpu": 9.0,
+                "cpu->tpu": 11.0,
+            },
+            "iif_kthread_quirk": True,
+            "iif_kthread_penalty_us": 18.0,
+        }
+        overlaid = fst.load_profile("malibu", profile_overlay=dir_overlay)
+
+        tpu_to_gpu = fst.eval_directional_handoff_us(overlaid, "TPU", "GPU_VK")
+        gpu_to_tpu = fst.eval_directional_handoff_us(overlaid, "GPU_VK", "TPU")
+        gpu_to_tpu_fixed = fst.eval_directional_handoff_us(overlaid, "GPU_VK", "TPU", iif_kthread_quirk=False)
+
+        self.assertEqual(tpu_to_gpu["base_us"], 6.0)
+        self.assertEqual(tpu_to_gpu["kthread_penalty_us"], 0.0)
+        self.assertEqual(tpu_to_gpu["total_us"], 6.0)
+
+        self.assertEqual(gpu_to_tpu["base_us"], 14.0)
+        self.assertEqual(gpu_to_tpu["kthread_penalty_us"], 18.0)
+        self.assertEqual(gpu_to_tpu["total_us"], 32.0)
+        self.assertEqual(gpu_to_tpu_fixed["total_us"], 14.0)
+
+        # Evaluate via score_kernel with explicit handoff_edges + iif_kthread_quirk toggle
+        res_quirk = fst.score_kernel(
+            {
+                "op": "GEMM",
+                "m": 64,
+                "k": 64,
+                "n": 64,
+                "handoff_edges": ["gpu->tpu", "tpu->gpu"],
+                "iif_kthread_quirk": True,
+            },
+            target="malibu",
+            profile_overlay=dir_overlay,
+        )
+        res_clean = fst.score_kernel(
+            {
+                "op": "GEMM",
+                "m": 64,
+                "k": 64,
+                "n": 64,
+                "handoff_edges": ["gpu->tpu", "tpu->gpu"],
+                "iif_kthread_quirk": False,
+            },
+            target="malibu",
+            profile_overlay=dir_overlay,
+        )
+        self.assertTrue(res_quirk.valid and res_clean.valid)
+        self.assertAlmostEqual(res_quirk.checks["handoff_total_us"], 38.0, places=5)
+        self.assertAlmostEqual(res_clean.checks["handoff_total_us"], 20.0, places=5)
+        self.assertAlmostEqual(res_quirk.latency_us - res_clean.latency_us, 18.0, places=2)
 
 
 if __name__ == "__main__":

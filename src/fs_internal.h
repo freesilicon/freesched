@@ -77,6 +77,7 @@ fs_status_t fs_ref_execute_any_internal(const fs_op_desc_t* op);
 fs_status_t fs_topology_probe_mode(fs_hw_profile_t profile_hint,
                                    int             force_mock,
                                    fs_topology_t*  out_topo);
+float fs_resolve_device_watts_internal(const fs_context_t* ctx, const fs_dev_info_t* dev);
 int fs_backend_supports_op_internal(const fs_context_t* ctx,
                                     fs_dev_t            dev,
                                     const fs_op_desc_t* op);

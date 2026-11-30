@@ -643,7 +643,7 @@ static fs_status_t fs_execute_single_step(fs_context_t*       ctx,
   {
     std::lock_guard<std::mutex> lock(ctx->mu);
     ctx->telemetry.total_wall_us += wall_us;
-    const float watts = ctx->topo.devices[target_dev].typical_watts;
+    const float watts = fs_resolve_device_watts_internal(ctx, &ctx->topo.devices[target_dev]);
     ctx->telemetry.total_energy_mj += (static_cast<float>(dev_us) * 1e-6f) * watts * 1000.0f;
 
     if (target_dev == FS_DEV_TPU) {
@@ -672,21 +672,35 @@ static fs_status_t fs_execute_single_step(fs_context_t*       ctx,
   return FS_OK;
 }
 
+float fs_resolve_device_watts_internal(const fs_context_t* ctx, const fs_dev_info_t* dev) {
+  if (!dev) {
+    return 0.0f;
+  }
+  float tj = dev->junction_temp_c;
+  if ((tj == 0.0f || std::isnan(tj)) && ctx) {
+    tj = ctx->config.junction_temp_c;
+  }
+  return fs_eval_device_watts(dev, tj);
+}
+
 extern "C" {
 
 fs_config_t fs_config_default(void) {
   fs_config_t cfg;
   std::memset(&cfg, 0, sizeof(cfg));
-  cfg.struct_size           = static_cast<uint32_t>(sizeof(fs_config_t));
-  cfg.mock_mode             = 0;
-  cfg.profile               = FS_PROFILE_AUTO;
-  cfg.dma_heap_path         = nullptr;
-  cfg.prefill_m_threshold   = 0u;
-  cfg.continuity_bonus_us   = 45.0f;
-  cfg.buffer_pool_max_bytes = 128u * 1024u * 1024u;
-  cfg.enable_tpu            = -1;
-  cfg.enable_gpu            = -1;
-  cfg.enable_sme2           = -1;
+  cfg.struct_size            = static_cast<uint32_t>(sizeof(fs_config_t));
+  cfg.mock_mode              = 0;
+  cfg.profile                = FS_PROFILE_AUTO;
+  cfg.dma_heap_path          = nullptr;
+  cfg.prefill_m_threshold    = 0u;
+  cfg.continuity_bonus_us    = 45.0f;
+  cfg.buffer_pool_max_bytes  = 128u * 1024u * 1024u;
+  cfg.enable_tpu             = -1;
+  cfg.enable_gpu             = -1;
+  cfg.enable_sme2            = -1;
+  cfg.junction_temp_c        = 0.0f;
+  cfg.iif_kthread_quirk      = 0;
+  cfg.iif_kthread_penalty_us = 0.0f;
   return cfg;
 }
 
@@ -749,6 +763,8 @@ fs_status_t fs_context_create(const fs_config_t* cfg, fs_context_t** out_ctx) {
   if (eff.enable_sme2 >= 0) {
     ctx->topo.devices[FS_DEV_CPU_SME2].available = eff.enable_sme2 ? 1 : 0;
   }
+  ctx->topo.handoff_policy.iif_kthread_quirk      = eff.iif_kthread_quirk ? 1 : 0;
+  ctx->topo.handoff_policy.iif_kthread_penalty_us = eff.iif_kthread_penalty_us;
 
   st = fs_install_builtin_backends(ctx);
   if (st != FS_OK) {
@@ -787,6 +803,38 @@ fs_status_t fs_context_set_device_enabled(fs_context_t* ctx, fs_dev_t dev, int e
   }
   std::lock_guard<std::mutex> lock(ctx->mu);
   ctx->topo.devices[dev].available = enabled ? 1 : 0;
+  return FS_OK;
+}
+
+fs_status_t fs_context_set_device_thermal_model(fs_context_t*                   ctx,
+                                                fs_dev_t                        dev,
+                                                const fs_thermal_power_model_t* model) {
+  if (!ctx || !fs_dev_is_valid(dev) || !model) {
+    return FS_ERR_INVALID_ARG;
+  }
+  if (model->kind < FS_THERMAL_NONE || model->kind > FS_THERMAL_EXP) {
+    return FS_ERR_INVALID_ARG;
+  }
+  std::lock_guard<std::mutex> lock(ctx->mu);
+  ctx->topo.devices[dev].thermal_model = *model;
+  return FS_OK;
+}
+
+fs_status_t fs_context_set_device_temp(fs_context_t* ctx, fs_dev_t dev, float junction_temp_c) {
+  if (!ctx || !fs_dev_is_valid(dev)) {
+    return FS_ERR_INVALID_ARG;
+  }
+  std::lock_guard<std::mutex> lock(ctx->mu);
+  ctx->topo.devices[dev].junction_temp_c = junction_temp_c;
+  return FS_OK;
+}
+
+fs_status_t fs_context_set_handoff_policy(fs_context_t* ctx, const fs_handoff_policy_t* policy) {
+  if (!ctx || !policy) {
+    return FS_ERR_INVALID_ARG;
+  }
+  std::lock_guard<std::mutex> lock(ctx->mu);
+  ctx->topo.handoff_policy = *policy;
   return FS_OK;
 }
 

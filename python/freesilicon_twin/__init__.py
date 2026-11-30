@@ -14,7 +14,7 @@ from .evolve_runner import (
     apply_diff_blocks,
 )
 from .map_elites import FeatureAxis, MapElitesArchive, StagnationSignal, default_axes
-from .profiles import list_targets, load_profile
+from .profiles import apply_profile_overlay, list_targets, load_profile, load_profile_overlay
 from .receipt import (
     RECEIPT_VERSION,
     SolarReceipt,
@@ -22,7 +22,14 @@ from .receipt import (
     load_bundled_receipt,
     validate_calibration_receipt,
 )
-from .roofline import score_completion, score_kernel, verify_sol_receipt
+from .roofline import (
+    eval_directional_handoff_us,
+    eval_profile_thermal_watts,
+    eval_thermal_rail_watts,
+    score_completion,
+    score_kernel,
+    verify_sol_receipt,
+)
 from .schema import SCHEMA_VERSION, validate_verdict
 
 __version__ = "0.1.0"
@@ -47,8 +54,13 @@ __all__ = [
     "apply_diff_blocks",
     "score_kernel",
     "score_completion",
+    "eval_thermal_rail_watts",
+    "eval_profile_thermal_watts",
+    "eval_directional_handoff_us",
     "list_targets",
     "load_profile",
+    "load_profile_overlay",
+    "apply_profile_overlay",
     "validate_verdict",
     "verify_sol_receipt",
     "discover_adapters",
