@@ -1,0 +1,290 @@
+{
+  "receipt_version": "freesilicon.sol-receipt.v1",
+  "schema_version": "freesilicon.twin.v1",
+  "title": "QCS9075 (IQ-9075) Heterogeneous 3-Arm A/B/C Vision-to-Projection Receipt",
+  "target": "iq9075",
+  "accelerator": "Adreno 663 Vulkan FP16 + Dual Hexagon v73 HMX + Shared DMA-BUF SYNC_FD",
+  "max_mape_pct": 0.15,
+  "hardware_envelope": {
+    "htp_count_max": 2,
+    "gpu_name": "Adreno (TM) 663",
+    "adreno_subgroup_size": 64,
+    "cdsp0_eff_mhz": 1459.218,
+    "cdsp1_eff_mhz": 1459.218,
+    "vtcm_bytes_per_htp": 8388608,
+    "hmx_used": true,
+    "sync_fd_used": true,
+    "pd_iova_cap_bytes": 3221225472,
+    "ratios_and_verdicts": {
+      "m256": {
+        "a_over_b_p95": 0.771574,
+        "a_over_c1_p95": 0.121525,
+        "a_over_c2_p95": 0.372942,
+        "a_over_min_c_p95": 0.372942,
+        "a_over_b_p50": 0.901489,
+        "a_over_min_c_p50": 0.314248,
+        "win_verdict": "KILL"
+      },
+      "m1024": {
+        "a_over_b_p95": 0.999666,
+        "a_over_c1_p95": 0.112994,
+        "a_over_c2_p95": 0.255627,
+        "a_over_min_c_p95": 0.255627,
+        "a_over_b_p50": 0.914734,
+        "a_over_min_c_p50": 0.198134,
+        "win_verdict": "KILL"
+      }
+    },
+    "source_artifact": "target1_iq9075_abc_v2.stdout"
+  },
+  "calibration_points": [
+    {
+      "name": "iq9075_vla_zero_copy_m256_p50",
+      "group": "vla_abc_m256",
+      "measured_hw_us": 6122.668,
+      "p95_us": 7522.61,
+      "p99_us": 8064.784,
+      "min_us": 4451.406,
+      "fps": 162.996,
+      "host_copy_bytes": 0,
+      "pd_iova_bytes": 4194304,
+      "max_abs_err": 6.10351562e-05,
+      "nmse": 1.62765804e-08,
+      "mismatches": 0,
+      "parity_ok": true,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "vla_vision_proj_zero_copy_m256",
+        "op": "VLA_VISION_TO_PROJ",
+        "m": 256,
+        "k": 1024,
+        "n": 1024,
+        "engine": "zero_copy",
+        "zero_copy_dmabuf": true,
+        "measured_hw_us": 6122.668
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "iq9075_vla_cpu_staged_m256_p50",
+      "group": "vla_abc_m256",
+      "measured_hw_us": 6791.726,
+      "p95_us": 9749.694,
+      "p99_us": 10269.157,
+      "min_us": 5605.028,
+      "fps": 136.977,
+      "host_copy_bytes": 524288,
+      "pd_iova_bytes": 4194304,
+      "max_abs_err": 6.10351562e-05,
+      "nmse": 1.62765804e-08,
+      "mismatches": 0,
+      "parity_ok": true,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "vla_vision_proj_cpu_staged_m256",
+        "op": "VLA_VISION_TO_PROJ",
+        "m": 256,
+        "k": 1024,
+        "n": 1024,
+        "engine": "cpu_staged",
+        "zero_copy_dmabuf": false,
+        "measured_hw_us": 6791.726
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "iq9075_vla_htp_only_m256_p50",
+      "group": "vla_abc_m256",
+      "measured_hw_us": 61368.258,
+      "p95_us": 61901.734,
+      "p99_us": 62609.44,
+      "min_us": 59975.089,
+      "fps": 16.319,
+      "host_copy_bytes": 0,
+      "pd_iova_bytes": 4231168,
+      "max_abs_err": 6.10351562e-05,
+      "nmse": 6.34061531e-10,
+      "mismatches": 0,
+      "parity_ok": true,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "vla_vision_proj_htp_only_m256",
+        "op": "VLA_VISION_TO_PROJ",
+        "m": 256,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_only",
+        "zero_copy_dmabuf": true,
+        "measured_hw_us": 61368.258
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "iq9075_vla_gpu_only_m256_p50",
+      "group": "vla_abc_m256",
+      "measured_hw_us": 19483.553,
+      "p95_us": 20170.997,
+      "p99_us": 20186.728,
+      "min_us": 16647.313,
+      "fps": 52.245,
+      "host_copy_bytes": 0,
+      "pd_iova_bytes": 0,
+      "max_abs_err": 0.00112915039,
+      "nmse": 4.75261746e-05,
+      "mismatches": 0,
+      "parity_ok": false,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "vla_vision_proj_gpu_only_m256",
+        "op": "VLA_VISION_TO_PROJ",
+        "m": 256,
+        "k": 1024,
+        "n": 1024,
+        "engine": "gpu_only",
+        "zero_copy_dmabuf": true,
+        "measured_hw_us": 19483.553
+      },
+      "expected": {
+        "pass": false,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "iq9075_vla_zero_copy_m1024_p50",
+      "group": "vla_abc_m1024",
+      "measured_hw_us": 13330.413,
+      "p95_us": 17598.16,
+      "p99_us": 19751.332,
+      "min_us": 10453.024,
+      "fps": 71.489,
+      "host_copy_bytes": 0,
+      "pd_iova_bytes": 4194304,
+      "max_abs_err": 0.000122070312,
+      "nmse": 1.13481342e-08,
+      "mismatches": 0,
+      "parity_ok": true,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "vla_vision_proj_zero_copy_m1024",
+        "op": "VLA_VISION_TO_PROJ",
+        "m": 1024,
+        "k": 1024,
+        "n": 1024,
+        "engine": "zero_copy",
+        "zero_copy_dmabuf": true,
+        "measured_hw_us": 13330.413
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "iq9075_vla_cpu_staged_m1024_p50",
+      "group": "vla_abc_m1024",
+      "measured_hw_us": 14573.001,
+      "p95_us": 17604.046,
+      "p99_us": 18115.176,
+      "min_us": 11998.705,
+      "fps": 66.994,
+      "host_copy_bytes": 2097152,
+      "pd_iova_bytes": 4194304,
+      "max_abs_err": 0.000122070312,
+      "nmse": 1.13481342e-08,
+      "mismatches": 0,
+      "parity_ok": true,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "vla_vision_proj_cpu_staged_m1024",
+        "op": "VLA_VISION_TO_PROJ",
+        "m": 1024,
+        "k": 1024,
+        "n": 1024,
+        "engine": "cpu_staged",
+        "zero_copy_dmabuf": false,
+        "measured_hw_us": 14573.001
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "iq9075_vla_htp_only_m1024_p50",
+      "group": "vla_abc_m1024",
+      "measured_hw_us": 154722.301,
+      "p95_us": 155744.56,
+      "p99_us": 155781.229,
+      "min_us": 153111.667,
+      "fps": 6.463,
+      "host_copy_bytes": 0,
+      "pd_iova_bytes": 4231168,
+      "max_abs_err": 6.10351562e-05,
+      "nmse": 3.96085444e-10,
+      "mismatches": 0,
+      "parity_ok": true,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "vla_vision_proj_htp_only_m1024",
+        "op": "VLA_VISION_TO_PROJ",
+        "m": 1024,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_only",
+        "zero_copy_dmabuf": true,
+        "measured_hw_us": 154722.301
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "iq9075_vla_gpu_only_m1024_p50",
+      "group": "vla_abc_m1024",
+      "measured_hw_us": 67279.923,
+      "p95_us": 68843.158,
+      "p99_us": 68880.244,
+      "min_us": 33455.625,
+      "fps": 16.837,
+      "host_copy_bytes": 0,
+      "pd_iova_bytes": 0,
+      "max_abs_err": 0.00109863281,
+      "nmse": 3.20816196e-05,
+      "mismatches": 0,
+      "parity_ok": false,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "vla_vision_proj_gpu_only_m1024",
+        "op": "VLA_VISION_TO_PROJ",
+        "m": 1024,
+        "k": 1024,
+        "n": 1024,
+        "engine": "gpu_only",
+        "zero_copy_dmabuf": true,
+        "measured_hw_us": 67279.923
+      },
+      "expected": {
+        "pass": false,
+        "max_twin_error_pct": 0.15
+      }
+    }
+  ]
+}

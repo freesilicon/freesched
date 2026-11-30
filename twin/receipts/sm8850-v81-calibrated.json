@@ -1,0 +1,136 @@
+{
+  "receipt_version": "freesilicon.sol-receipt.v1",
+  "schema_version": "freesilicon.twin.v1",
+  "title": "SM8850 (Snapdragon 8 Elite Gen 5) Hexagon v81 HVX + Adreno 840 AHardwareBuffer Zero-Copy Receipt",
+  "target": "sm8850-v81",
+  "accelerator": "Hexagon v81 HTP (8x128B HVX @ 1.71 GHz, 8 MiB VTCM) + Adreno 840 Vulkan + 16 MiB AHardwareBuffer",
+  "max_mape_pct": 0.15,
+  "hardware_envelope": {
+    "soc": "SM8850",
+    "android_release": "16",
+    "ro_build_type": "userdebug",
+    "uid_tested": 2000,
+    "selinux_enforce": "1",
+    "hvx_128b_units": 8,
+    "vtcm_bytes_per_htp": 8388608,
+    "clock_turbo_plus_mhz": 1708.728,
+    "gpu_name": "Adreno (TM) 840",
+    "adreno_subgroup_size": 64,
+    "adreno_has_coop_matrix": true,
+    "adreno_has_storage_8bit": true,
+    "g1_direct_dev_eacces": true,
+    "g1_cdsprpc_unsigned_pd_ok": true,
+    "g2_3phdr_no_swiv_v73_v81_ok": true,
+    "g2_hvx_lock_arg_note": "Probe passed qurt_hvx_lock(2) instead of QURT_HVX_MODE_128B=1 (returned sentinel 0xDEAD0001); ELF load, 8x128B HVX query, 8 MiB VTCM, and 1708.7 MHz TURBO_PLUS all succeeded.",
+    "g3_v73_hmx_forward_compat_on_v81": false,
+    "g4_ahb_vulkan_cdsp_zerocopy_ok": true,
+    "g4_vk_sync_fd_p50_us": 6.094,
+    "g4_dmabuf_sync_p50_us": 2.448,
+    "source_artifact": "stage1_g124.json"
+  },
+  "calibration_points": [
+    {
+      "name": "sm8850_hvx_turbo_ping_v73_dsp",
+      "group": "htp_v81_hvx",
+      "measured_hw_us": 460.417,
+      "eff_mhz": 1708.78,
+      "candidate": {
+        "domain": "freesched",
+        "target": "sm8850-v81",
+        "workload": "sm8850_hvx_turbo_ping_v73_dsp",
+        "op": "HVX_PING_TURBO",
+        "compiled_arch": 73,
+        "engine": "htp_v81_hvx",
+        "htp_count": 1,
+        "hvx_units_128b": 8,
+        "vtcm_bytes": 8388608,
+        "clock_mode": "turbo_plus",
+        "measured_hw_us": 460.417
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "sm8850_hvx_turbo_ping_v81_dsp",
+      "group": "htp_v81_hvx",
+      "measured_hw_us": 460.417,
+      "eff_mhz": 1708.728,
+      "candidate": {
+        "domain": "freesched",
+        "target": "sm8850-v81",
+        "workload": "sm8850_hvx_turbo_ping_v81_dsp",
+        "op": "HVX_PING_TURBO",
+        "compiled_arch": 81,
+        "engine": "htp_v81_hvx",
+        "htp_count": 1,
+        "hvx_units_128b": 8,
+        "vtcm_bytes": 8388608,
+        "clock_mode": "turbo_plus",
+        "measured_hw_us": 460.417
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "sm8850_ahb_16mib_dmabuf_ioctl_sync_p50",
+      "group": "ahb_dmabuf_sync",
+      "measured_hw_us": 2.448,
+      "candidate": {
+        "domain": "freesched",
+        "target": "sm8850-v81",
+        "workload": "sm8850_ahb_16mib_dmabuf_ioctl_sync_p50",
+        "op": "AHB_VULKAN_CDSP_SYNC",
+        "bytes": 16777216,
+        "engine": "ahb_dmabuf",
+        "zero_copy_dmabuf": true,
+        "measured_hw_us": 2.448
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.2
+      }
+    },
+    {
+      "name": "sm8850_ahb_16mib_vk_sync_fd_p50",
+      "group": "ahb_dmabuf_sync",
+      "measured_hw_us": 6.094,
+      "candidate": {
+        "domain": "freesched",
+        "target": "sm8850-v81",
+        "workload": "sm8850_ahb_16mib_vk_sync_fd_p50",
+        "op": "AHB_VULKAN_CDSP_SYNC",
+        "bytes": 16777216,
+        "engine": "ahb_dmabuf",
+        "zero_copy_dmabuf": true,
+        "measured_hw_us": 6.094
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.2
+      }
+    },
+    {
+      "name": "sm8850_ahb_16mib_export_sync_file_p50",
+      "group": "ahb_dmabuf_sync",
+      "measured_hw_us": 8.802,
+      "candidate": {
+        "domain": "freesched",
+        "target": "sm8850-v81",
+        "workload": "sm8850_ahb_16mib_export_sync_file_p50",
+        "op": "AHB_VULKAN_CDSP_SYNC",
+        "bytes": 16777216,
+        "engine": "ahb_dmabuf",
+        "zero_copy_dmabuf": true,
+        "measured_hw_us": 8.802
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.2
+      }
+    }
+  ]
+}
