@@ -299,6 +299,37 @@ if (FREESCHED_BUILD_TESTS)
   add_test(NAME freehexagon_llm_runner_selftest
     COMMAND freehexagon_llm_runner --self-test --json)
 
+  add_executable(test_freehexagon_hmx tests/test_freehexagon_hmx.c src/freehexagon_hmx_skel.c)
+  target_include_directories(test_freehexagon_hmx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  set_target_properties(test_freehexagon_hmx PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(test_freehexagon_hmx PRIVATE -Wall -Wextra -Werror)
+  if (UNIX AND NOT APPLE)
+    target_link_libraries(test_freehexagon_hmx PRIVATE m pthread)
+  elseif (APPLE)
+    target_link_libraries(test_freehexagon_hmx PRIVATE m)
+  endif()
+  add_test(NAME test_freehexagon_hmx COMMAND test_freehexagon_hmx)
+
+  add_executable(freehexagon_hmx_bench tools/freehexagon_hmx_bench.c src/freehexagon_hmx_skel.c)
+  target_include_directories(freehexagon_hmx_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  set_target_properties(freehexagon_hmx_bench PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(freehexagon_hmx_bench PRIVATE -Wall -Wextra -Werror)
+  if (UNIX AND NOT APPLE)
+    target_link_libraries(freehexagon_hmx_bench PRIVATE m pthread ${CMAKE_DL_LIBS})
+  elseif (APPLE)
+    target_link_libraries(freehexagon_hmx_bench PRIVATE m pthread)
+  endif()
+  add_test(NAME freehexagon_hmx_bench_selftest
+    COMMAND freehexagon_hmx_bench --self-test)
+
   add_executable(test_freesched tests/test_freesched.cpp)
   target_link_libraries(test_freesched PRIVATE freesched)
   target_compile_features(test_freesched PRIVATE cxx_std_17)
