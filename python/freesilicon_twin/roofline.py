@@ -82,6 +82,15 @@ _KNOWN_SPEC_KEYS = frozenset(
         "bin",
         "payload",
         "input",
+        "temp_c",
+        "junction_temps_c",
+        "iif_kthread_quirk",
+        "iif_kthread_penalty_us",
+        "prefill_dev",
+        "attn_dev",
+        "decode_dev",
+        "handoff_edges",
+        "profile_overlay",
     }
 )
 
@@ -235,6 +244,224 @@ def _parse_float_field(
     if min_inclusive is not None and fval < min_inclusive:
         return None, f"INVALID_SPEC: field '{key}' must be >= {min_inclusive}, got {val!r}"
     return fval, None
+
+
+def _parse_junction_temps_field(
+    item: Dict[str, Any],
+    key: str = "junction_temps_c",
+) -> Tuple[Optional[Dict[str, float]], Optional[str]]:
+    if key not in item or item[key] is None:
+        return None, None
+    raw = item[key]
+    if not isinstance(raw, dict):
+        return None, f"INVALID_SPEC: field '{key}' must be an object mapping sensor/rail -> temp_c"
+    parsed: Dict[str, float] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not k.strip():
+            return None, f"INVALID_SPEC: field '{key}' keys must be non-empty strings"
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None, f"INVALID_SPEC: {key}[{k!r}] must be numeric"
+        fv = float(v)
+        if math.isnan(fv) or math.isinf(fv):
+            return None, f"INVALID_SPEC: {key}[{k!r}] must be finite"
+        parsed[k] = fv
+    return parsed, None
+
+
+def eval_thermal_rail_watts(
+    rail_spec: Dict[str, Any],
+    temp_c: Optional[float] = None,
+) -> float:
+    """Evaluate a generic temperature-compensated power rail model (linear or exp)."""
+    if not isinstance(rail_spec, dict):
+        raise ValueError("rail_spec must be a dict")
+    params = rail_spec["parameters"] if isinstance(rail_spec.get("parameters"), dict) else rail_spec
+    model = str(rail_spec.get("model") or params.get("model") or "linear").strip().lower()
+
+    t_ref = 25.0
+    for ref_key in ("t_ref_c", "ref_temp_c", "t0_c"):
+        if ref_key in params and params[ref_key] is not None:
+            rv = params[ref_key]
+            if isinstance(rv, bool) or not isinstance(rv, (int, float)) or not math.isfinite(float(rv)):
+                raise ValueError(f"Invalid {ref_key} in thermal rail spec")
+            t_ref = float(rv)
+            break
+
+    if temp_c is None:
+        t_eval = t_ref
+    else:
+        if isinstance(temp_c, bool) or not isinstance(temp_c, (int, float)) or not math.isfinite(float(temp_c)):
+            raise ValueError(f"temp_c must be a finite number, got {temp_c!r}")
+        t_eval = float(temp_c)
+
+    delta_t = t_eval - t_ref
+
+    if model in ("linear", "linearized"):
+        if "p0_w" in params and params["p0_w"] is not None:
+            base = float(params["p0_w"])
+        else:
+            base = float(params.get("p_dyn_w", 0.0)) + float(params.get("p_leak0_w", 0.0))
+        slope = 0.0
+        for s_key in ("slope_w_per_c", "k_w_per_c", "k_t_w_per_c", "coeff"):
+            if s_key in params and params[s_key] is not None:
+                slope = float(params[s_key])
+                break
+        else:
+            if "k_t_mw_per_c" in params and params["k_t_mw_per_c"] is not None:
+                slope = float(params["k_t_mw_per_c"]) / 1000.0
+        if not (math.isfinite(base) and math.isfinite(slope)):
+            raise ValueError("Non-finite linear thermal power parameters")
+        return max(0.0, base + slope * delta_t)
+
+    if model in ("exp", "exponential"):
+        p_dyn = float(params.get("p_dyn_w", 0.0))
+        p_leak0 = float(params.get("p_leak0_w", params.get("p0_w", 0.0)))
+        alpha = float(params.get("alpha_per_c", params.get("coeff", 0.0)))
+        if not (math.isfinite(p_dyn) and math.isfinite(p_leak0) and math.isfinite(alpha)):
+            raise ValueError("Non-finite exponential thermal power parameters")
+        arg = alpha * delta_t
+        if arg > 50.0:
+            raise ValueError(f"Thermal exponent alpha*delta_t={arg} exceeds safe bound (50.0)")
+        return max(0.0, p_dyn + p_leak0 * math.exp(arg))
+
+    raise ValueError(f"Unsupported thermal rail model {model!r}")
+
+
+def eval_profile_thermal_watts(
+    prof: Dict[str, Any],
+    *,
+    temp_c: Optional[float] = None,
+    junction_temps_c: Optional[Dict[str, float]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Evaluate all configured rails in ``prof['thermal_power_model']``."""
+    tpm = prof.get("thermal_power_model")
+    if not isinstance(tpm, dict):
+        return None
+    rails = tpm.get("rails")
+    if not isinstance(rails, dict) or not rails:
+        return None
+
+    jmap_lower: Dict[str, float] = {}
+    if junction_temps_c:
+        for k, v in junction_temps_c.items():
+            jmap_lower[k.strip().lower()] = float(v)
+
+    rail_watts: Dict[str, float] = {}
+    temps_used: Dict[str, float] = {}
+    vsys_key: Optional[str] = None
+
+    for rail_name, rail_spec in rails.items():
+        r_temp = temp_c
+        if junction_temps_c:
+            if rail_name in junction_temps_c:
+                r_temp = float(junction_temps_c[rail_name])
+            elif rail_name.strip().lower() in jmap_lower:
+                r_temp = jmap_lower[rail_name.strip().lower()]
+            else:
+                sensor = rail_spec.get("sensor") if isinstance(rail_spec, dict) else None
+                if isinstance(sensor, str):
+                    if sensor in junction_temps_c:
+                        r_temp = float(junction_temps_c[sensor])
+                    elif sensor.strip().lower() in jmap_lower:
+                        r_temp = jmap_lower[sensor.strip().lower()]
+        watts = eval_thermal_rail_watts(rail_spec, temp_c=r_temp)
+        rail_watts[rail_name] = watts
+        if r_temp is not None:
+            temps_used[rail_name] = float(r_temp)
+        if rail_name.strip().upper() == "VSYS_ALL":
+            vsys_key = rail_name
+
+    est_watts = rail_watts[vsys_key] if vsys_key is not None else sum(rail_watts.values())
+    return {
+        "est_watts": est_watts,
+        "rail_watts": rail_watts,
+        "temps_c_used": temps_used,
+    }
+
+
+def _canonical_dev_role(dev: str) -> str:
+    d = dev.strip().lower()
+    if d.startswith("gpu"):
+        return "gpu"
+    if d in ("tpu", "htp") or d.startswith("tpu") or d.startswith("htp"):
+        return "tpu"
+    if d.startswith("cpu"):
+        return "cpu"
+    if d in ("dsp", "gxp") or d.startswith("dsp") or d.startswith("gxp"):
+        return "dsp"
+    return d
+
+
+def _normalize_edge_key(edge_str: str) -> Optional[Tuple[str, str]]:
+    s = edge_str.strip().lower()
+    if "->" in s:
+        parts = s.split("->", 1)
+    elif "_to_" in s:
+        parts = s.split("_to_", 1)
+    else:
+        return None
+    src = _canonical_dev_role(parts[0])
+    dst = _canonical_dev_role(parts[1])
+    if not src or not dst:
+        return None
+    return src, dst
+
+
+def eval_directional_handoff_us(
+    prof: Dict[str, Any],
+    src_dev: str,
+    dst_dev: str,
+    *,
+    iif_kthread_quirk: Optional[bool] = None,
+    iif_kthread_penalty_us: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Compute directional cross-IP handoff cost in microseconds, with optional R-IIF kthread quirk."""
+    src_role = _canonical_dev_role(src_dev)
+    dst_role = _canonical_dev_role(dst_dev)
+    edge_label = f"{src_role}->{dst_role}"
+    if src_role == dst_role:
+        return {
+            "edge": edge_label,
+            "base_us": 0.0,
+            "kthread_penalty_us": 0.0,
+            "total_us": 0.0,
+        }
+
+    base_us = float(prof.get("handoff_us", 0.0))
+    dir_map = prof.get("directional_handoff_us")
+    if isinstance(dir_map, dict):
+        for raw_k, raw_v in dir_map.items():
+            if not isinstance(raw_k, str):
+                continue
+            parsed_edge = _normalize_edge_key(raw_k)
+            if parsed_edge == (src_role, dst_role):
+                base_us = float(raw_v)
+                break
+
+    quirk_active = bool(prof.get("iif_kthread_quirk", False)) if iif_kthread_quirk is None else bool(iif_kthread_quirk)
+    penalty = 0.0
+    if quirk_active:
+        raw_edges = prof.get("iif_kthread_quirk_edges")
+        if isinstance(raw_edges, list) and raw_edges:
+            quirk_edges = {
+                pe for pe in (_normalize_edge_key(e) for e in raw_edges if isinstance(e, str)) if pe is not None
+            }
+        else:
+            quirk_edges = {("gpu", "tpu")}
+        if (src_role, dst_role) in quirk_edges:
+            raw_pen = (
+                iif_kthread_penalty_us
+                if iif_kthread_penalty_us is not None
+                else prof.get("iif_kthread_penalty_us", 0.0)
+            )
+            penalty = max(0.0, float(raw_pen))
+
+    return {
+        "edge": edge_label,
+        "base_us": base_us,
+        "kthread_penalty_us": penalty,
+        "total_us": base_us + penalty,
+    }
 
 
 def _fail_verdict(
@@ -704,6 +931,7 @@ def eval_freesched_item(
     item: Dict[str, Any],
     *,
     default_target: str = "tensor_g5",
+    profile_overlay: Any = None,
 ) -> Dict[str, Any]:
     """Evaluate a Layer 2 freesched kernel or schedule candidate deterministically."""
     t0 = time.perf_counter()
@@ -722,7 +950,21 @@ def eval_freesched_item(
             checks={"target_valid": False},
         )
 
-    prof = resolve_profile_or_none(raw_target)
+    effective_overlay = profile_overlay if profile_overlay is not None else item.get("profile_overlay")
+    try:
+        prof = resolve_profile_or_none(raw_target, profile_overlay=effective_overlay)
+    except ValueError as exc:
+        return _fail_verdict(
+            domain="freesched",
+            target=default_target,
+            workload=str(item.get("workload") or item.get("op") or "invalid-overlay"),
+            code="INVALID_PROFILE_OVERLAY",
+            message=str(exc),
+            field="profile_overlay",
+            reward=-1.0,
+            t0=t0,
+            checks={"overlay_valid": False},
+        )
     if prof is None:
         return _fail_verdict(
             domain="freesched",
@@ -839,6 +1081,20 @@ def eval_freesched_item(
     measured_hw_us, err = _parse_float_field(item, "measured_hw_us", None, allow_nan=False, min_exclusive=0.0)
     if err:
         return _fail_verdict(domain="freesched", target=sdk_target, workload=workload, code="INVALID_SPEC", message=err, field="measured_hw_us", reward=-1.0, t0=t0)
+    temp_c, err = _parse_float_field(item, "temp_c", None, allow_nan=False)
+    if err:
+        return _fail_verdict(domain="freesched", target=sdk_target, workload=workload, code="INVALID_SPEC", message=err, field="temp_c", reward=-1.0, t0=t0)
+    junction_temps_c, err = _parse_junction_temps_field(item, "junction_temps_c")
+    if err:
+        return _fail_verdict(domain="freesched", target=sdk_target, workload=workload, code="INVALID_SPEC", message=err, field="junction_temps_c", reward=-1.0, t0=t0)
+    iif_quirk_override: Optional[bool] = None
+    if "iif_kthread_quirk" in item and item["iif_kthread_quirk"] is not None:
+        iif_quirk_override, err = _parse_bool_field(item, "iif_kthread_quirk", False)
+        if err:
+            return _fail_verdict(domain="freesched", target=sdk_target, workload=workload, code="INVALID_SPEC", message=err, field="iif_kthread_quirk", reward=-1.0, t0=t0)
+    iif_penalty_override, err = _parse_float_field(item, "iif_kthread_penalty_us", None, allow_nan=False, min_inclusive=0.0)
+    if err:
+        return _fail_verdict(domain="freesched", target=sdk_target, workload=workload, code="INVALID_SPEC", message=err, field="iif_kthread_penalty_us", reward=-1.0, t0=t0)
 
     assert (
         m_prefill is not None
@@ -979,6 +1235,26 @@ def eval_freesched_item(
         else:
             decode_dev = "CPU_SME2" if prof["sme2"] else "CPU_NEON"
 
+        for stage_key, stage_default in (("prefill_dev", prefill_dev), ("attn_dev", attn_dev), ("decode_dev", decode_dev)):
+            if stage_key in item and item[stage_key] is not None:
+                if not isinstance(item[stage_key], str) or not item[stage_key].strip():
+                    return _fail_verdict(
+                        domain="freesched",
+                        target=sdk_target,
+                        workload=workload,
+                        code="INVALID_SPEC",
+                        message=f"INVALID_SPEC: field '{stage_key}' must be a non-empty string",
+                        field=stage_key,
+                        reward=-1.0,
+                        t0=t0,
+                    )
+        if item.get("prefill_dev"):
+            prefill_dev = str(item["prefill_dev"]).strip()
+        if item.get("attn_dev"):
+            attn_dev = str(item["attn_dev"]).strip()
+        if item.get("decode_dev"):
+            decode_dev = str(item["decode_dev"]).strip()
+
         prefill_flops = 2.0 * max(m_prefill, 1) * k_dim * n_dim
         attn_flops = 6.0 * max(m_prefill, 1) * n_dim
         decode_flops = 2.0 * max(m_decode, 1) * (k_dim * n_dim + 2.0 * k_dim * h_dim + h_dim * n_dim)
@@ -994,17 +1270,38 @@ def eval_freesched_item(
         cpu_peak = float(prof["cpu_gflops"]) * 1e9
 
         def _stage_us(dev: str, stage_flops: float, stage_bytes: float) -> float:
-            if dev == "GPU_VK":
+            role = _canonical_dev_role(dev)
+            if role == "gpu":
                 return max((stage_flops / gpu_peak) * 1e6, (stage_bytes / eff_bw_bps) * 1e6) + float(prof["gpu_launch_us"])
-            if dev == "TPU" or dev == "HTP":
+            if role == "tpu":
                 return max((stage_flops / tpu_peak) * 1e6, (stage_bytes / eff_bw_bps) * 1e6) + float(prof["tpu_launch_us"])
             return max((stage_flops / cpu_peak) * 1e6, (stage_bytes / eff_bw_bps) * 1e6) + float(prof["cpu_launch_us"])
 
         def _stage_sol_us(dev: str, stage_flops: float, stage_bytes: float) -> float:
-            peak = gpu_peak if dev == "GPU_VK" else (tpu_peak if dev in ("TPU", "HTP") else cpu_peak)
+            role = _canonical_dev_role(dev)
+            peak = gpu_peak if role == "gpu" else (tpu_peak if role == "tpu" else cpu_peak)
             return max((stage_flops / peak) * 1e6, (stage_bytes / bw_bps) * 1e6)
 
-        handoffs = (1 if prefill_dev != attn_dev else 0) + (1 if attn_dev != decode_dev else 0)
+        stage_pairs: List[Tuple[str, str]] = []
+        if _canonical_dev_role(prefill_dev) != _canonical_dev_role(attn_dev):
+            stage_pairs.append((prefill_dev, attn_dev))
+        if _canonical_dev_role(attn_dev) != _canonical_dev_role(decode_dev):
+            stage_pairs.append((attn_dev, decode_dev))
+        handoffs = len(stage_pairs)
+
+        dir_details: List[Dict[str, Any]] = []
+        handoff_total_us = 0.0
+        for s_dev, d_dev in stage_pairs:
+            hd = eval_directional_handoff_us(
+                prof,
+                s_dev,
+                d_dev,
+                iif_kthread_quirk=iif_quirk_override,
+                iif_kthread_penalty_us=iif_penalty_override,
+            )
+            dir_details.append(hd)
+            handoff_total_us += hd["total_us"]
+
         sol_floor_us = (
             _stage_sol_us(prefill_dev, prefill_flops, prefill_bytes)
             + _stage_sol_us(attn_dev, attn_flops, attn_bytes)
@@ -1014,9 +1311,67 @@ def eval_freesched_item(
             _stage_us(prefill_dev, prefill_flops, prefill_bytes)
             + _stage_us(attn_dev, attn_flops, attn_bytes)
             + _stage_us(decode_dev, decode_flops, decode_bytes)
-            + handoffs * float(prof["handoff_us"])
+            + handoff_total_us
         )
         est_hw_us = twin_pred_us
+
+    explicit_edges = item.get("handoff_edges")
+    explicit_handoff_details: Optional[List[Dict[str, Any]]] = None
+    explicit_handoff_total_us: Optional[float] = None
+    if explicit_edges is not None:
+        if not isinstance(explicit_edges, list):
+            return _fail_verdict(
+                domain="freesched",
+                target=sdk_target,
+                workload=workload,
+                code="INVALID_SPEC",
+                message="INVALID_SPEC: handoff_edges must be a list",
+                field="handoff_edges",
+                reward=-1.0,
+                t0=t0,
+            )
+        explicit_handoff_details = []
+        explicit_handoff_total_us = 0.0
+        for edge in explicit_edges:
+            if isinstance(edge, str):
+                parsed_edge = _normalize_edge_key(edge)
+                if parsed_edge is None:
+                    return _fail_verdict(
+                        domain="freesched",
+                        target=sdk_target,
+                        workload=workload,
+                        code="INVALID_SPEC",
+                        message=f"INVALID_SPEC: invalid handoff edge {edge!r}",
+                        field="handoff_edges",
+                        reward=-1.0,
+                        t0=t0,
+                    )
+                s_d, d_d = parsed_edge
+            elif isinstance(edge, (list, tuple)) and len(edge) == 2 and all(isinstance(x, str) and x.strip() for x in edge):
+                s_d, d_d = edge[0], edge[1]
+            else:
+                return _fail_verdict(
+                    domain="freesched",
+                    target=sdk_target,
+                    workload=workload,
+                    code="INVALID_SPEC",
+                    message=f"INVALID_SPEC: invalid handoff edge entry {edge!r}",
+                    field="handoff_edges",
+                    reward=-1.0,
+                    t0=t0,
+                )
+            hd = eval_directional_handoff_us(
+                prof,
+                s_d,
+                d_d,
+                iif_kthread_quirk=iif_quirk_override,
+                iif_kthread_penalty_us=iif_penalty_override,
+            )
+            explicit_handoff_details.append(hd)
+            explicit_handoff_total_us += hd["total_us"]
+        twin_pred_us += explicit_handoff_total_us
+        est_hw_us = twin_pred_us
+        handoffs += len(explicit_handoff_details)
 
     effective_us = measured_hw_us if (measured_hw_us is not None and measured_hw_us > 0.0) else twin_pred_us
     pct_sol = min(1.0, max(0.0, sol_floor_us / effective_us)) if effective_us > 0.0 else 0.0
@@ -1048,6 +1403,46 @@ def eval_freesched_item(
         "fallback_copies": fallback_copies,
         "degraded": (not gpu_online) or (not tpu_online),
     }
+
+    if explicit_handoff_details is not None:
+        checks["handoff_edges"] = explicit_handoff_details
+        checks["handoff_total_us"] = round(explicit_handoff_total_us or 0.0, 6)
+    elif not is_swiglu and not is_single_op and (
+        isinstance(prof.get("directional_handoff_us"), dict)
+        or iif_quirk_override is not None
+        or prof.get("iif_kthread_quirk")
+    ):
+        checks["handoff_edges"] = dir_details
+        checks["handoff_total_us"] = round(sum(d["total_us"] for d in dir_details), 6)
+
+    thermal_eval: Optional[Dict[str, Any]] = None
+    if "thermal_power_model" in prof:
+        try:
+            thermal_eval = eval_profile_thermal_watts(
+                prof,
+                temp_c=temp_c,
+                junction_temps_c=junction_temps_c,
+            )
+        except ValueError as exc:
+            return _fail_verdict(
+                domain="freesched",
+                target=sdk_target,
+                workload=workload,
+                code="INVALID_SPEC",
+                message=str(exc),
+                field="temp_c",
+                reward=-1.0,
+                t0=t0,
+            )
+    if thermal_eval is not None:
+        checks["est_watts"] = round(thermal_eval["est_watts"], 6)
+        checks["rail_watts"] = {k: round(v, 6) for k, v in thermal_eval["rail_watts"].items()}
+        if thermal_eval["temps_c_used"]:
+            checks["temps_c_used"] = thermal_eval["temps_c_used"]
+    elif temp_c is not None:
+        checks["temp_c"] = temp_c
+    if junction_temps_c is not None:
+        checks["junction_temps_c"] = junction_temps_c
 
     if ownership_race:
         fault_reason = "DMABUF_OWNERSHIP_RACE: double-owner or use-after-handoff detected"
@@ -1119,7 +1514,7 @@ def eval_freesched_item(
         }
 
     eval_ms = round((time.perf_counter() - t0) * 1000.0, 4)
-    return {
+    verdict_out: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "domain": "freesched",
         "target": schema_target,
@@ -1145,6 +1540,10 @@ def eval_freesched_item(
         "checks": checks,
         "reward_breakdown": breakdown,
     }
+    if thermal_eval is not None:
+        verdict_out["est_watts"] = round(thermal_eval["est_watts"], 6)
+        verdict_out["rail_watts"] = {k: round(v, 6) for k, v in thermal_eval["rail_watts"].items()}
+    return verdict_out
 
 
 def _verdict_to_receipt(verdict: Dict[str, Any], requested_target: str) -> SolarReceipt:
@@ -1185,7 +1584,12 @@ def _verdict_to_receipt(verdict: Dict[str, Any], requested_target: str) -> Solar
     )
 
 
-def score_kernel(spec: Any, target: str = "tensor_g5") -> SolarReceipt:
+def score_kernel(
+    spec: Any,
+    target: str = "tensor_g5",
+    *,
+    profile_overlay: Any = None,
+) -> SolarReceipt:
     """Score a kernel or schedule specification against a calibrated SOLAR target profile.
 
     Never raises on malformed or invalid specs; fails closed with ``valid=False`` and a
@@ -1225,7 +1629,7 @@ def score_kernel(spec: Any, target: str = "tensor_g5") -> SolarReceipt:
     req_target_str = effective_target if isinstance(effective_target, str) else str(target)
 
     if domain == "freesched":
-        verdict = eval_freesched_item(parsed, default_target=target)
+        verdict = eval_freesched_item(parsed, default_target=target, profile_overlay=profile_overlay)
         return _verdict_to_receipt(verdict, req_target_str)
 
     if domain in ("freecs", "freeusc"):

@@ -32,9 +32,10 @@ extern "C" {
 #define FS_API_VERSION_MINOR 1u
 #define FS_API_VERSION_PATCH 0u
 
-#define FS_QK8_0             32u
-#define FS_MAX_NAME_LEN      64u
-#define FS_DEFAULT_PREFILL_M 32u
+#define FS_QK8_0                    32u
+#define FS_MAX_NAME_LEN             64u
+#define FS_DEFAULT_PREFILL_M        32u
+#define FS_DEFAULT_IIF_KTHREAD_PENALTY_US 18.0f
 
 /* Public IQ-9075 addressable memory: 36 GB LPDDR5 with inline ECC. */
 #define FS_QCOM_IQ9075_RAM_BYTES (36ULL * 1000ULL * 1000ULL * 1000ULL)
@@ -106,29 +107,55 @@ typedef enum fs_hw_profile {
   FS_PROFILE_QCOM_IQ9075    = 4  /* IQ-9075: Adreno 663 + dual Hexagon HTP, 36 GB ECC */
 } fs_hw_profile_t;
 
+typedef enum fs_thermal_model_kind {
+  FS_THERMAL_NONE   = 0, /* Fallback to fs_dev_info_t::typical_watts */
+  FS_THERMAL_LINEAR = 1, /* P(T) = p_dyn_w + p_leak0_w + coeff * (T - ref_temp_c) */
+  FS_THERMAL_EXP    = 2  /* P(T) = p_dyn_w + p_leak0_w * exp(coeff * (T - ref_temp_c)) */
+} fs_thermal_model_kind_t;
+
+typedef struct fs_thermal_power_model {
+  fs_thermal_model_kind_t kind;
+  float                   p_dyn_w;      /* Baseline dynamic power (W) */
+  float                   p_leak0_w;    /* Baseline static/leakage power at ref_temp_c (W) */
+  float                   coeff;        /* Linear slope (W/degC) or exponential alpha (1/degC) */
+  float                   ref_temp_c;   /* Reference temperature T_ref (degC) */
+  float                   tj_ceiling_c; /* Optional thermal ceiling (degC); <= 0 = unclamped */
+} fs_thermal_power_model_t;
+
 typedef struct fs_dev_info {
-  fs_dev_t dev;
-  int      available;           /* 1 = online and schedulable, 0 = offline/disabled */
-  uint32_t caps;                /* Bitmask of enum fs_cap_flags */
-  char     name[FS_MAX_NAME_LEN];
-  float    peak_gflops_fp16;
-  float    peak_tops_int8;
-  float    mem_bw_gbps;
-  float    launch_overhead_us;
-  float    handoff_overhead_us; /* Expected sync_file / cache-sync handoff latency */
-  float    typical_watts;
-  uint32_t sram_kb;
-  uint32_t max_inflight;        /* Matches OB_MAX_CREDITS (16) on EdgeTPU */
+  fs_dev_t                 dev;
+  int                      available;           /* 1 = online and schedulable, 0 = offline/disabled */
+  uint32_t                 caps;                /* Bitmask of enum fs_cap_flags */
+  char                     name[FS_MAX_NAME_LEN];
+  float                    peak_gflops_fp16;
+  float                    peak_tops_int8;
+  float                    mem_bw_gbps;
+  float                    launch_overhead_us;
+  float                    handoff_overhead_us; /* Baseline sync_file / cache-sync handoff latency */
+  float                    typical_watts;
+  uint32_t                 sram_kb;
+  uint32_t                 max_inflight;        /* Matches OB_MAX_CREDITS (16) on EdgeTPU */
+  fs_thermal_power_model_t thermal_model;       /* Zero-init (NONE) falls back to typical_watts */
+  float                    junction_temp_c;     /* Default T_j (degC); 0 or NaN -> ref_temp_c */
 } fs_dev_info_t;
 
+typedef fs_dev_info_t fs_device_info_t;
+
+typedef struct fs_handoff_policy {
+  float directional_us[FS_DEV_COUNT][FS_DEV_COUNT]; /* 0 = inherit dst.handoff_overhead_us */
+  int   iif_kthread_quirk;                          /* 1 = penalize non-TPU -> TPU wait bridge */
+  float iif_kthread_penalty_us;                     /* Extra us added when quirk=1; <= 0 -> default */
+} fs_handoff_policy_t;
+
 typedef struct fs_topology {
-  uint32_t        struct_size;
-  fs_hw_profile_t profile;
-  char            soc_name[FS_MAX_NAME_LEN];
-  uint64_t        unified_ram_bytes;
-  uint32_t        global_caps;         /* Bitmask of enum fs_cap_flags */
-  uint32_t        prefill_m_threshold; /* M >= threshold routes PREFILL_GEMM to GPU */
-  fs_dev_info_t   devices[FS_DEV_COUNT];
+  uint32_t            struct_size;
+  fs_hw_profile_t     profile;
+  char                soc_name[FS_MAX_NAME_LEN];
+  uint64_t            unified_ram_bytes;
+  uint32_t            global_caps;         /* Bitmask of enum fs_cap_flags */
+  uint32_t            prefill_m_threshold; /* M >= threshold routes PREFILL_GEMM to GPU */
+  fs_dev_info_t       devices[FS_DEV_COUNT];
+  fs_handoff_policy_t handoff_policy;
 } fs_topology_t;
 
 /* =========================================================================
@@ -421,9 +448,12 @@ typedef struct fs_config {
   uint32_t        prefill_m_threshold;   /* 0 -> profile default (32) */
   float           continuity_bonus_us;   /* <= 0 -> default 45.0 us */
   uint32_t        buffer_pool_max_bytes; /* 0 -> default 128 MiB */
-  int             enable_tpu;            /* -1 = profile default, 0 = disable, 1 = enable */
-  int             enable_gpu;            /* -1 = profile default, 0 = disable, 1 = enable */
-  int             enable_sme2;           /* -1 = profile default, 0 = disable, 1 = enable */
+  int             enable_tpu;             /* -1 = profile default, 0 = disable, 1 = enable */
+  int             enable_gpu;             /* -1 = profile default, 0 = disable, 1 = enable */
+  int             enable_sme2;            /* -1 = profile default, 0 = disable, 1 = enable */
+  float           junction_temp_c;        /* Context T_j override (degC); 0/NaN -> device/ref */
+  int             iif_kthread_quirk;      /* 1 = enable non-TPU -> TPU sync_fd bridge penalty */
+  float           iif_kthread_penalty_us; /* <= 0 -> FS_DEFAULT_IIF_KTHREAD_PENALTY_US when quirk=1 */
 } fs_config_t;
 
 /*
@@ -522,6 +552,18 @@ typedef struct fs_vulkan_dmabuf_profile {
 fs_status_t fs_topology_probe(fs_hw_profile_t profile_hint, fs_topology_t* out_topo);
 fs_status_t fs_topology_set_device_enabled(fs_topology_t* topo, fs_dev_t dev, int enabled);
 int         fs_topology_has_device(const fs_topology_t* topo, fs_dev_t dev);
+float       fs_eval_device_watts(const fs_dev_info_t* dev, float junction_temp_c);
+float       fs_topology_handoff_us(const fs_topology_t* topo, fs_dev_t src, fs_dev_t dst);
+fs_status_t fs_topology_set_handoff_us(fs_topology_t* topo,
+                                       fs_dev_t       src,
+                                       fs_dev_t       dst,
+                                       float          handoff_us);
+fs_status_t fs_topology_set_handoff_policy(fs_topology_t*             topo,
+                                           const fs_handoff_policy_t* policy);
+fs_status_t fs_topology_set_device_thermal_model(fs_topology_t*                  topo,
+                                                 fs_dev_t                        dev,
+                                                 const fs_thermal_power_model_t* model,
+                                                 float                           junction_temp_c);
 
 const char* fs_status_string(fs_status_t status);
 const char* fs_dev_name(fs_dev_t dev);
@@ -541,6 +583,14 @@ int                    fs_context_is_mock(const fs_context_t* ctx);
 fs_status_t            fs_context_set_device_enabled(fs_context_t* ctx,
                                                      fs_dev_t      dev,
                                                      int           enabled);
+fs_status_t            fs_context_set_device_thermal_model(fs_context_t*                   ctx,
+                                                           fs_dev_t                        dev,
+                                                           const fs_thermal_power_model_t* model);
+fs_status_t            fs_context_set_device_temp(fs_context_t* ctx,
+                                                  fs_dev_t      dev,
+                                                  float         junction_temp_c);
+fs_status_t            fs_context_set_handoff_policy(fs_context_t*              ctx,
+                                                     const fs_handoff_policy_t* policy);
 fs_status_t            fs_context_register_backend(fs_context_t*           ctx,
                                                    const fs_backend_ops_t* ops);
 

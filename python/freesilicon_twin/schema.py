@@ -100,6 +100,7 @@ def validate_verdict(verdict: Any) -> List[str]:
         "nmse",
         "max_abs_err",
         "est_hw_us",
+        "est_watts",
         "sol_floor_us",
         "twin_pred_us",
         "measured_hw_us",

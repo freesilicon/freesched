@@ -1587,6 +1587,189 @@ static bool test_iq9075_adversarial_hardening() {
   return true;
 }
 
+static bool test_thermal_power_model_and_telemetry() {
+  /* Generic synthetic thermal curves (linear + exp), zero-init compatibility & ceiling clamp */
+  fs_topology_t topo;
+  CHECK(fs_topology_probe(FS_PROFILE_HOST_MOCK, &topo) == FS_OK);
+
+  /* Zero-init fallback preserves typical_watts */
+  const fs_device_info_t& zero_tpu = topo.devices[FS_DEV_TPU];
+  CHECK(zero_tpu.thermal_model.kind == FS_THERMAL_NONE);
+  CHECK(std::fabs(fs_eval_device_watts(&zero_tpu, 80.0f) - zero_tpu.typical_watts) < 1e-6f);
+  CHECK(std::fabs(fs_eval_device_watts(nullptr, 50.0f)) < 1e-6f);
+
+  /* Linear synthetic model with Tj ceiling clamp & 0/NaN ref fallback */
+  fs_thermal_power_model_t lin = {};
+  lin.kind                     = FS_THERMAL_LINEAR;
+  lin.p_dyn_w                  = 2.0f;
+  lin.p_leak0_w                = 0.5f;
+  lin.coeff                    = 0.05f;
+  lin.ref_temp_c               = 40.0f;
+  lin.tj_ceiling_c             = 90.0f;
+  CHECK(fs_topology_set_device_thermal_model(&topo, FS_DEV_GPU_VK, &lin, 70.0f) == FS_OK);
+  const fs_dev_info_t* gpu = &topo.devices[FS_DEV_GPU_VK];
+  CHECK(std::fabs(fs_eval_device_watts(gpu, 0.0f) - 2.5f) < 1e-5f);
+  CHECK(std::fabs(fs_eval_device_watts(gpu, std::nanf("")) - 2.5f) < 1e-5f);
+  CHECK(std::fabs(fs_eval_device_watts(gpu, 70.0f) - 4.0f) < 1e-5f);
+  CHECK(std::fabs(fs_eval_device_watts(gpu, 110.0f) - 5.0f) < 1e-5f); /* clamped at 90C */
+
+  /* Exponential synthetic leakage curve */
+  fs_thermal_power_model_t expm = {};
+  expm.kind                     = FS_THERMAL_EXP;
+  expm.p_dyn_w                  = 1.0f;
+  expm.p_leak0_w                = 0.25f;
+  expm.coeff                    = 0.04f;
+  expm.ref_temp_c               = 35.0f;
+  expm.tj_ceiling_c             = 0.0f;
+  CHECK(fs_topology_set_device_thermal_model(&topo, FS_DEV_TPU, &expm, 60.0f) == FS_OK);
+  const float expected_exp_60 = 1.0f + 0.25f * std::exp(0.04f * 25.0f);
+  CHECK(std::fabs(fs_eval_device_watts(&topo.devices[FS_DEV_TPU], 35.0f) - 1.25f) < 1e-5f);
+  CHECK(std::fabs(fs_eval_device_watts(&topo.devices[FS_DEV_TPU], 60.0f) - expected_exp_60) < 1e-5f);
+
+  /* Invalid model kind rejected */
+  fs_thermal_power_model_t bad_m = lin;
+  bad_m.kind                     = static_cast<fs_thermal_model_kind_t>(99);
+  CHECK(fs_topology_set_device_thermal_model(&topo, FS_DEV_TPU, &bad_m, 50.0f) ==
+        FS_ERR_INVALID_ARG);
+
+  /* Context wiring: router energy estimate and executor est_watts / total_energy_mj reflect P(Tj) */
+  fs_config_t cfg     = fs_config_default();
+  cfg.mock_mode       = 1;
+  cfg.profile         = FS_PROFILE_HOST_MOCK;
+  cfg.junction_temp_c = 35.0f;
+
+  fs_context_t* ctx = nullptr;
+  CHECK(fs_context_create(&cfg, &ctx) == FS_OK);
+  CHECK(fs_context_set_device_thermal_model(ctx, FS_DEV_TPU, &expm) == FS_OK);
+
+  fs_dmabuf_t *in = nullptr, *w = nullptr, *o = nullptr;
+  CHECK(fs_buffer_alloc(ctx, 64u * sizeof(float), FS_DEV_TPU, FS_BUF_ZERO_INIT, &in) == FS_OK);
+  CHECK(fs_buffer_alloc(ctx, 64u * 64u * sizeof(float), FS_DEV_TPU, FS_BUF_IMMUTABLE_WEIGHT, &w) ==
+        FS_OK);
+  CHECK(fs_buffer_alloc(ctx, 64u * sizeof(float), FS_DEV_TPU, FS_BUF_ZERO_INIT, &o) == FS_OK);
+
+  fs_op_desc_t op;
+  fs_fill_decode_op(&op, in, w, o);
+  op.m_dim         = 1u;
+  op.k_dim         = 64u;
+  op.n_dim         = 64u;
+  op.route_flags   = FS_ROUTE_FORCE_DEVICE;
+  op.preferred_dev = FS_DEV_TPU;
+
+  fs_plan_t* p_cool = nullptr;
+  CHECK(fs_plan_create(ctx, &op, 1u, &p_cool) == FS_OK);
+  CHECK(fs_context_set_device_temp(ctx, FS_DEV_TPU, 85.0f) == FS_OK);
+  fs_plan_t* p_hot = nullptr;
+  CHECK(fs_plan_create(ctx, &op, 1u, &p_hot) == FS_OK);
+
+  const float w_cool = fs_eval_device_watts(&fs_context_topology(ctx)->devices[FS_DEV_TPU], 35.0f);
+  const float w_hot  = fs_eval_device_watts(&fs_context_topology(ctx)->devices[FS_DEV_TPU], 85.0f);
+  CHECK(w_hot > w_cool * 1.5f);
+  CHECK(std::fabs((p_hot->total_est_energy_mj / p_cool->total_est_energy_mj) - (w_hot / w_cool)) <
+        1e-4f);
+
+  fs_plan_step_t exec_step;
+  CHECK(fs_execute_op(ctx, &op, &exec_step) == FS_OK);
+  fs_telemetry_t tel;
+  CHECK(fs_context_get_telemetry(ctx, &tel) == FS_OK);
+  CHECK(std::fabs(tel.est_watts - w_hot) < 1e-3f);
+  CHECK(tel.total_energy_mj > 0.0f);
+
+  fs_plan_destroy(p_cool);
+  fs_plan_destroy(p_hot);
+  fs_context_destroy(ctx);
+  return true;
+}
+
+static bool test_directional_handoff_and_iif_kthread_quirk() {
+  /* Backward-compatible default directional lookup == dst.handoff_overhead_us */
+  fs_topology_t topo;
+  CHECK(fs_topology_probe(FS_PROFILE_PIXEL11_MALIBU, &topo) == FS_OK);
+  CHECK(std::fabs(fs_topology_handoff_us(&topo, FS_DEV_GPU_VK, FS_DEV_TPU) -
+                  topo.devices[FS_DEV_TPU].handoff_overhead_us) < 1e-6f);
+  CHECK(std::fabs(fs_topology_handoff_us(&topo, FS_DEV_TPU, FS_DEV_GPU_VK) -
+                  topo.devices[FS_DEV_GPU_VK].handoff_overhead_us) < 1e-6f);
+  CHECK(std::fabs(fs_topology_handoff_us(&topo, FS_DEV_TPU, FS_DEV_TPU)) < 1e-6f);
+
+  /* Asymmetric directional table + error guards */
+  CHECK(fs_topology_set_handoff_us(&topo, FS_DEV_GPU_VK, FS_DEV_TPU, 14.0f) == FS_OK);
+  CHECK(fs_topology_set_handoff_us(&topo, FS_DEV_TPU, FS_DEV_GPU_VK, 3.5f) == FS_OK);
+  CHECK(fs_topology_set_handoff_us(&topo, FS_DEV_TPU, FS_DEV_GPU_VK, -1.0f) == FS_ERR_INVALID_ARG);
+  CHECK(fs_topology_set_handoff_us(&topo, FS_DEV_NONE, FS_DEV_GPU_VK, 2.0f) == FS_ERR_INVALID_ARG);
+  CHECK(std::fabs(fs_topology_handoff_us(&topo, FS_DEV_GPU_VK, FS_DEV_TPU) - 14.0f) < 1e-5f);
+  CHECK(std::fabs(fs_topology_handoff_us(&topo, FS_DEV_TPU, FS_DEV_GPU_VK) - 3.5f) < 1e-5f);
+
+  /* Context config quirk: penalizes non-TPU -> TPU only, leaving TPU -> GPU fast */
+  fs_config_t cfg            = fs_config_default();
+  cfg.mock_mode              = 1;
+  cfg.profile                = FS_PROFILE_PIXEL11_MALIBU;
+  cfg.iif_kthread_quirk      = 1;
+  cfg.iif_kthread_penalty_us = 25.0f;
+
+  fs_context_t* ctx = nullptr;
+  CHECK(fs_context_create(&cfg, &ctx) == FS_OK);
+
+  fs_handoff_policy_t pol                       = fs_context_topology(ctx)->handoff_policy;
+  pol.directional_us[FS_DEV_GPU_VK][FS_DEV_TPU] = 14.0f;
+  pol.directional_us[FS_DEV_TPU][FS_DEV_GPU_VK] = 3.5f;
+  CHECK(fs_context_set_handoff_policy(ctx, &pol) == FS_OK);
+
+  const fs_topology_t* lt = fs_context_topology(ctx);
+  CHECK(std::fabs(fs_topology_handoff_us(lt, FS_DEV_GPU_VK, FS_DEV_TPU) - 39.0f) < 1e-5f);
+  CHECK(std::fabs(fs_topology_handoff_us(lt, FS_DEV_TPU, FS_DEV_GPU_VK) - 3.5f) < 1e-5f);
+
+  /* Forced plans expose exact asymmetric est_handoff_us */
+  fs_dmabuf_t *buf_gpu = nullptr, *buf_tpu = nullptr, *w = nullptr, *o = nullptr;
+  CHECK(fs_buffer_alloc(ctx, 16u * sizeof(float), FS_DEV_GPU_VK, FS_BUF_ZERO_INIT, &buf_gpu) ==
+        FS_OK);
+  CHECK(fs_buffer_alloc(ctx, 16u * sizeof(float), FS_DEV_TPU, FS_BUF_ZERO_INIT, &buf_tpu) == FS_OK);
+  CHECK(fs_buffer_alloc(ctx, 16u * 16u * sizeof(float), FS_DEV_TPU, FS_BUF_IMMUTABLE_WEIGHT, &w) ==
+        FS_OK);
+  CHECK(fs_buffer_alloc(ctx, 16u * sizeof(float), FS_DEV_TPU, FS_BUF_ZERO_INIT, &o) == FS_OK);
+
+  fs_op_desc_t g2t;
+  fs_fill_decode_op(&g2t, buf_gpu, w, o);
+  g2t.m_dim         = 1u;
+  g2t.k_dim         = 16u;
+  g2t.n_dim         = 16u;
+  g2t.route_flags   = FS_ROUTE_FORCE_DEVICE;
+  g2t.preferred_dev = FS_DEV_TPU;
+  fs_plan_t* pg2t   = nullptr;
+  CHECK(fs_plan_create(ctx, &g2t, 1u, &pg2t) == FS_OK);
+  CHECK(std::fabs(pg2t->steps[0].est_handoff_us - 39.0f) < 1e-4f);
+
+  fs_op_desc_t t2g  = g2t;
+  t2g.input_a       = buf_tpu;
+  t2g.preferred_dev = FS_DEV_GPU_VK;
+  fs_plan_t* pt2g   = nullptr;
+  CHECK(fs_plan_create(ctx, &t2g, 1u, &pt2g) == FS_OK);
+  CHECK(std::fabs(pt2g->steps[0].est_handoff_us - 3.5f) < 1e-4f);
+
+  /* High kthread quirk penalty causes cost-model router to avoid GPU -> TPU hop */
+  pol.iif_kthread_penalty_us = 150.0f;
+  CHECK(fs_context_set_handoff_policy(ctx, &pol) == FS_OK);
+  fs_op_desc_t auto_op  = g2t;
+  auto_op.route_flags   = 0u;
+  auto_op.preferred_dev = FS_DEV_NONE;
+  fs_plan_t* p_avoid    = nullptr;
+  CHECK(fs_plan_create(ctx, &auto_op, 1u, &p_avoid) == FS_OK);
+  CHECK(p_avoid->steps[0].assigned_dev == FS_DEV_GPU_VK);
+
+  /* Clearing quirk restores GPU -> TPU offload for small decode op */
+  pol.iif_kthread_quirk = 0;
+  CHECK(fs_context_set_handoff_policy(ctx, &pol) == FS_OK);
+  fs_plan_t* p_clean = nullptr;
+  CHECK(fs_plan_create(ctx, &auto_op, 1u, &p_clean) == FS_OK);
+  CHECK(p_clean->steps[0].assigned_dev == FS_DEV_TPU);
+
+  fs_plan_destroy(pg2t);
+  fs_plan_destroy(pt2g);
+  fs_plan_destroy(p_avoid);
+  fs_plan_destroy(p_clean);
+  fs_context_destroy(ctx);
+  return true;
+}
+
 int main() {
   struct {
     const char* name;
@@ -1601,6 +1784,8 @@ int main() {
       {"real_backend_adapters_and_dmabuf_sync", test_real_backend_adapters_and_dmabuf_sync},
       {"iq9075_topology_routing_and_vendor_boundary", test_iq9075_topology_routing_and_vendor_boundary},
       {"iq9075_adversarial_hardening", test_iq9075_adversarial_hardening},
+      {"thermal_power_model_and_telemetry", test_thermal_power_model_and_telemetry},
+      {"directional_handoff_and_iif_kthread_quirk", test_directional_handoff_and_iif_kthread_quirk},
   };
 
   int passed = 0;

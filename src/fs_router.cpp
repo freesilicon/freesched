@@ -366,11 +366,13 @@ fs_status_t fs_plan_create(fs_context_t*       ctx,
       float                extra_us = 0.0f;
       best_zc   = fs_check_handoff_reconcile(&ctx->topo, &op, prev_owner, chosen, &extra_us);
       best_comp = fs_estimate_compute_us(&di, &op, ctx->topo.prefill_m_threshold, flops, bytes);
-      best_ho   = (prev_owner != FS_DEV_NONE && prev_owner != chosen)
-                      ? (di.handoff_overhead_us + extra_us)
-                      : 0.0f;
-      best_mj   = (best_comp * 1e-6f) * di.typical_watts * 1000.0f;
-      reason    = best_zc ? "forced_override" : "layout_convert_copy";
+      const float base_ho_us = fs_topology_handoff_us(&ctx->topo, prev_owner, chosen);
+      best_ho                = (prev_owner != FS_DEV_NONE && prev_owner != chosen)
+                                   ? (base_ho_us + extra_us)
+                                   : 0.0f;
+      const float watts = fs_resolve_device_watts_internal(ctx, &di);
+      best_mj           = (best_comp * 1e-6f) * watts * 1000.0f;
+      reason            = best_zc ? "forced_override" : "layout_convert_copy";
     } else {
       /* 2. Evaluate all online backends supporting this op */
       for (int d = FS_DEV_TPU; d < FS_DEV_COUNT; ++d) {
@@ -391,11 +393,13 @@ fs_status_t fs_plan_create(fs_context_t*       ctx,
         const int   zc_ok =
             needs_ho ? fs_check_handoff_reconcile(&ctx->topo, &op, prev_owner, dev, &extra_copy_us)
                      : 1;
-        const float ho_us     = needs_ho ? (di.handoff_overhead_us + extra_copy_us) : 0.0f;
-        const float energy_mj = (comp_us * 1e-6f) * di.typical_watts * 1000.0f;
+        const float dir_ho_us = needs_ho ? fs_topology_handoff_us(&ctx->topo, prev_owner, dev) : 0.0f;
+        const float ho_us     = needs_ho ? (dir_ho_us + extra_copy_us) : 0.0f;
+        const float watts     = fs_resolve_device_watts_internal(ctx, &di);
+        const float energy_mj = (comp_us * 1e-6f) * watts * 1000.0f;
 
-        /* Score combines compute + base handoff + energy, phase bias, then undiscounted copy cost */
-        float score = comp_us + (needs_ho ? di.handoff_overhead_us : 0.0f);
+        /* Score combines compute + directional handoff + energy, phase bias, then copy cost */
+        float score = comp_us + dir_ho_us;
         if ((op.route_flags & FS_ROUTE_PREFER_LOW_POWER) != 0u) {
           score += energy_mj * 120.0f;
         } else {
