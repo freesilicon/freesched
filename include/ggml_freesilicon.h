@@ -37,6 +37,26 @@ typedef enum ggml_fs_op {
   GGML_FS_OP_IM2COL   = 8  /* Vision encoder conv/patch lowering */
 } ggml_fs_op_t;
 
+/*
+ * Tensor-view contract (fail-closed, enforced by ggml_fs_graph_plan /
+ * ggml_fs_graph_compute / ggml_fs_supports_node before any execution):
+ *
+ *   - Ownership: a view borrows its backing fs_dmabuf_t. The caller must
+ *     keep every referenced buffer live, owned, and referenced (refcount
+ *     > 0) until graph_compute returns. Aliased views sharing one buffer
+ *     are supported for zero-copy handoffs; use fs_buffer_retain when a
+ *     view outlives the allocating scope.
+ *   - Dimensions: each ne[i] must lie in [1, UINT32_MAX]; zero, negative,
+ *     and overflowing values are rejected.
+ *   - Strides: tensors must be exactly contiguous (nb[0] == element size
+ *     and nb[i+1] == nb[i] * ne[i]); transposed/non-contiguous tensors
+ *     are rejected rather than reinterpreted.
+ *   - Quantization: Q8_0/Q4_0 inners must satisfy ne[0] % FS_QK8_0 == 0
+ *     with block-stride pitch. I32 and out-of-range dtypes are rejected.
+ *   - Span/alignment: ne[] * element size is overflow-checked and must
+ *     fit within [buf->offset, buf->size); the base address must be
+ *     aligned to the element and to buf->min_align when set.
+ */
 /* Thin GGML-compatible tensor descriptor backed by a freesched DMA-BUF */
 typedef struct ggml_fs_tensor_desc {
   const char*  name;
