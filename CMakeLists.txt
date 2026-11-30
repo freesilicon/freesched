@@ -268,6 +268,37 @@ if (FREESCHED_BUILD_TESTS)
   add_test(NAME freehexagon_dsp_bench_mock
     COMMAND freehexagon_dsp_bench --transport mock --probe-gdsp --iters 2 --json)
 
+  add_executable(test_freehexagon_llm tests/test_freehexagon_llm.c src/freehexagon_llm_skel.c)
+  target_include_directories(test_freehexagon_llm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  set_target_properties(test_freehexagon_llm PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(test_freehexagon_llm PRIVATE -Wall -Wextra -Werror)
+  if (UNIX AND NOT APPLE)
+    target_link_libraries(test_freehexagon_llm PRIVATE m pthread)
+  elseif (APPLE)
+    target_link_libraries(test_freehexagon_llm PRIVATE m)
+  endif()
+  add_test(NAME test_freehexagon_llm COMMAND test_freehexagon_llm)
+
+  add_executable(freehexagon_llm_runner tools/freehexagon_llm_runner.c src/freehexagon_llm_skel.c)
+  target_include_directories(freehexagon_llm_runner PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  set_target_properties(freehexagon_llm_runner PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(freehexagon_llm_runner PRIVATE -Wall -Wextra -Werror)
+  if (UNIX AND NOT APPLE)
+    target_link_libraries(freehexagon_llm_runner PRIVATE m pthread ${CMAKE_DL_LIBS})
+  elseif (APPLE)
+    target_link_libraries(freehexagon_llm_runner PRIVATE m pthread)
+  endif()
+  add_test(NAME freehexagon_llm_runner_selftest
+    COMMAND freehexagon_llm_runner --self-test --json)
+
   add_executable(test_freesched tests/test_freesched.cpp)
   target_link_libraries(test_freesched PRIVATE freesched)
   target_compile_features(test_freesched PRIVATE cxx_std_17)

@@ -59,6 +59,8 @@ HDRS := \
 	$(THIS_DIR)/include/freehexagon_vlut.h \
 	$(THIS_DIR)/include/freehexagon_fastrpc.h \
 	$(THIS_DIR)/include/freehexagon_dsp_abi.h \
+	$(THIS_DIR)/include/freehexagon_fh4.h \
+	$(THIS_DIR)/include/freehexagon_llm_abi.h \
 	$(THIS_DIR)/src/fs_internal.h
 
 OBJS := $(patsubst $(THIS_DIR)/src/%.cpp,$(BUILD_DIR)/obj/%.o,$(SRCS)) \
@@ -77,6 +79,8 @@ TEST_FH    := $(BUILD_DIR)/test_freehexagon
 TEST_FHFR  := $(BUILD_DIR)/test_freehexagon_fastrpc
 TEST_DSP   := $(BUILD_DIR)/test_freehexagon_dsp_skel
 DSP_BENCH  := $(BUILD_DIR)/freehexagon_dsp_bench
+TEST_LLM   := $(BUILD_DIR)/test_freehexagon_llm
+LLM_RUNNER := $(BUILD_DIR)/freehexagon_llm_runner
 FH_LIVE    := $(BUILD_DIR)/freehexagon_vlut_live
 FH_OBJS    := $(BUILD_DIR)/obj/freehexagon_session.o $(BUILD_DIR)/obj/freehexagon_vlut.o $(BUILD_DIR)/obj/freehexagon_fastrpc.o
 BENCH_BIN  := $(BUILD_DIR)/bench_heterogeneous
@@ -101,7 +105,7 @@ ANDROID_OBJS     := $(patsubst $(THIS_DIR)/src/%.cpp,$(ANDROID_BUILD)/obj/%.o,$(
 
 .PHONY: all lib test twin-test smoke bench verify-headers audit verify android-arm64 clean
 
-all: lib $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN)
+all: lib $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN)
 
 lib: $(LIB)
 
@@ -141,6 +145,14 @@ $(TEST_DSP): $(THIS_DIR)/tests/test_freehexagon_dsp_skel.c $(THIS_DIR)/src/freeh
 $(DSP_BENCH): $(THIS_DIR)/tools/freehexagon_dsp_bench.c $(THIS_DIR)/src/freehexagon_vlut_skel.c $(THIS_DIR)/include/freehexagon_dsp_abi.h
 	@mkdir -p $(dir $@)
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/tools/freehexagon_dsp_bench.c $(THIS_DIR)/src/freehexagon_vlut_skel.c -o $@ -lm -lpthread
+
+$(TEST_LLM): $(THIS_DIR)/tests/test_freehexagon_llm.c $(THIS_DIR)/src/freehexagon_llm_skel.c $(THIS_DIR)/include/freehexagon_fh4.h $(THIS_DIR)/include/freehexagon_llm_abi.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/tests/test_freehexagon_llm.c $(THIS_DIR)/src/freehexagon_llm_skel.c -o $@ -lm -lpthread
+
+$(LLM_RUNNER): $(THIS_DIR)/tools/freehexagon_llm_runner.c $(THIS_DIR)/src/freehexagon_llm_skel.c $(THIS_DIR)/include/freehexagon_fh4.h $(THIS_DIR)/include/freehexagon_llm_abi.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/tools/freehexagon_llm_runner.c $(THIS_DIR)/src/freehexagon_llm_skel.c -o $@ $(LDFLAGS)
 
 # Standalone live-silicon tool: links only the FreeHexagon C11 objects.
 $(FH_LIVE): $(THIS_DIR)/tools/freehexagon_vlut_live.c $(FH_OBJS) $(HDRS)
@@ -235,10 +247,14 @@ verify-headers: $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/fs_vk_adreno
 	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_fastrpc.h
 	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_dsp_abi.h
 	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_dsp_abi.h
+	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_fh4.h
+	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_fh4.h
+	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_llm_abi.h
+	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_llm_abi.h
 	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_vk_adreno_spirv.h
 	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_vk_adreno_spirv.h
 
-test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) twin-test
+test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) twin-test
 	FREESCHED_MOCK=1 $(TEST_C11)
 	FREESCHED_MOCK=1 $(TEST_CXX)
 	FREESCHED_MOCK=1 $(TEST_IQ)
@@ -247,6 +263,8 @@ test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(T
 	$(TEST_FHFR)
 	$(TEST_DSP)
 	$(DSP_BENCH) --transport mock --probe-gdsp --iters 2 --json > /dev/null
+	$(TEST_LLM)
+	$(LLM_RUNNER) --self-test --json > /dev/null
 	$(FH_LIVE) --mock dual --json
 	$(FH_LIVE) --mock single
 	$(FH_LIVE) --mock signed-pd

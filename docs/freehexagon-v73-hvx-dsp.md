@@ -139,3 +139,6 @@ total VTCM (`8 MiB` per HTP acquired through `compute_resource` CRM), and
 
 The clean `compute_resource` VTCM and HMX power/lock/unlock/release lifecycle
 also verified cleanly (`rc=0`, zero resets) on live QCS9075 silicon.
+
+For the full end-to-end 4-bit transformer streaming runtime built on this
+Hexagon v73 HVX architecture, see [FREEHEXAGON_LLM.md](FREEHEXAGON_LLM.md).
