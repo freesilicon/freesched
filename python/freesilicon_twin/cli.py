@@ -22,6 +22,7 @@ from .adapters import (
     find_freetile_bin,
     get_registered_adapter,
 )
+from .map_elites import MapElitesArchive
 from .profiles import list_targets
 from .roofline import DEFAULT_TENSOR_G5_RECEIPT, eval_freesched_item, score_kernel, verify_sol_receipt
 from .schema import SCHEMA_VERSION, load_reward_schema, validate_verdict
@@ -428,6 +429,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             "  validate-verdict <FILE | ->                          Validate JSON/JSONL verdict(s) against REWARD-SCHEMA.json\n"
             "  verify-receipt [[FILE] | --receipt FILE | --target tensor_g5|iq9075]\n"
             "                                                       Verify Speed-of-Light silicon calibration receipt\n"
+            "  evolve [--target iq9075|tensor_g5|...] [--db PATH] [--budget N]\n"
+            "                                                       Run SQLite MAP-Elites + multi-island archive search\n"
             "  self-test                                            Run offline verification across all available engines\n"
             "  bench [--freesched N] [--freecs N] [--freeusc N] [--freetile N]\n"
             "                                                       Run combined throughput benchmark (>= 1,000 evals/min)\n"
@@ -579,6 +582,41 @@ def main(argv: Optional[List[str]] = None) -> int:
             res = verify_sol_receipt(rpath)
         print(json.dumps(res, indent=2))
         return 0 if res["valid"] else 1
+
+    if cmd == "evolve":
+        p = argparse.ArgumentParser(prog="freesilicon-twin evolve")
+        p.add_argument("--target", default="iq9075")
+        p.add_argument("--db", default=":memory:", help="SQLite WAL archive path (resumes if exists)")
+        p.add_argument("--seed-spec", help="Seed JSON string or file path")
+        p.add_argument("--budget", type=int, default=40)
+        p.add_argument("--islands", type=int, default=4)
+        p.add_argument("--migration-interval", type=int, default=16)
+        p.add_argument("--stagnation-threshold", type=int, default=12)
+        p.add_argument("--seed", type=int, default=42)
+        p.add_argument("--export", help="Optional Pareto-front JSON output path")
+        p.add_argument("--pretty", action="store_true")
+        ns = p.parse_args(rest)
+        if ns.seed_spec:
+            sp = Path(ns.seed_spec)
+            raw_seed = json.loads(sp.read_text(encoding="utf-8")) if sp.is_file() else json.loads(ns.seed_spec)
+            seeds = raw_seed if isinstance(raw_seed, list) else [raw_seed]
+        elif ns.target.lower() in ("iq9075", "iq-9075", "qcs9075", "qcom_iq9075", "qcom-iq9075"):
+            seeds = [{"op": "VLUT4_GEMV", "m": 1, "k": 1024, "n": 1024, "engine": "htp", "htp_count": 1, "dsp_threads": 2, "use_vtcm": True, "clock_mode": "default", "include_rpc": True, "batch_dispatches": 1}]
+        else:
+            seeds = [{"op": "SWIGLU", "m": 1, "k": 576, "h": 1536, "n": 576, "chained_in_sram": False, "num_chunks": 4}]
+        with MapElitesArchive(
+            ns.db,
+            target=ns.target,
+            num_islands=ns.islands,
+            migration_interval=ns.migration_interval,
+            stagnation_threshold=ns.stagnation_threshold,
+            seed=ns.seed,
+        ) as archive:
+            summary = archive.run(seeds, budget=ns.budget)
+            if ns.export:
+                archive.export_json(ns.export, stagnation_signals=summary["stagnation_signals"], migrations=summary["migrations"])
+        print(json.dumps(summary, indent=2 if ns.pretty else None))
+        return 0
 
     if cmd == "self-test":
         return cmd_self_test(freepvr_dir=freepvr_dir, freetile_bin=freetile_bin, bench_bin=bench_bin)

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from .adapters import discover_adapters, register_adapter
+from .map_elites import FeatureAxis, MapElitesArchive, StagnationSignal, default_axes
 from .profiles import list_targets, load_profile
 from .receipt import SolarReceipt
 from .roofline import score_completion, score_kernel, verify_sol_receipt
@@ -16,6 +17,10 @@ __all__ = [
     "__version__",
     "SCHEMA_VERSION",
     "SolarReceipt",
+    "FeatureAxis",
+    "MapElitesArchive",
+    "StagnationSignal",
+    "default_axes",
     "score_kernel",
     "score_completion",
     "list_targets",
