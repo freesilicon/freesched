@@ -801,11 +801,37 @@ static bool test_custom_vtable_and_ggml_seam() {
   for (uint32_t i = 0; i < N * K; ++i) pw[i] = 0.125f * std::cos(static_cast<float>(i));
   for (uint32_t i = 0; i < M_PRE * K; ++i) px[i] = 0.25f * std::sin(static_cast<float>(i));
 
-  ggml_fs_tensor_desc_t tw   = {"W_q", FS_DTYPE_F32, {K, N, 1, 1}, {0, 0, 0, 0}, g_w};
-  ggml_fs_tensor_desc_t tx   = {"X_pre", FS_DTYPE_F32, {K, M_PRE, 1, 1}, {0, 0, 0, 0}, g_x};
-  ggml_fs_tensor_desc_t tpre = {"Q_pre", FS_DTYPE_F32, {N, M_PRE, 1, 1}, {0, 0, 0, 0}, g_pre};
-  ggml_fs_tensor_desc_t trms = {"Q_rms", FS_DTYPE_F32, {N, M_PRE, 1, 1}, {0, 0, 0, 0}, g_rms};
-  ggml_fs_tensor_desc_t tsm  = {"Attn", FS_DTYPE_F32, {N, M_PRE, 1, 1}, {0, 0, 0, 0}, g_sm};
+  /* Contiguous descriptors: nb[0] = elem, nb[i+1] = nb[i] * ne[i] (adapter contract). */
+  const size_t e4 = 4u;
+  ggml_fs_tensor_desc_t tw = {"W_q", FS_DTYPE_F32,
+                              {K, N, 1, 1},
+                              {e4, static_cast<size_t>(K) * e4,
+                               static_cast<size_t>(K) * e4 * N, static_cast<size_t>(K) * e4 * N},
+                              g_w};
+  ggml_fs_tensor_desc_t tx = {"X_pre", FS_DTYPE_F32,
+                              {K, M_PRE, 1, 1},
+                              {e4, static_cast<size_t>(K) * e4,
+                               static_cast<size_t>(K) * e4 * M_PRE,
+                               static_cast<size_t>(K) * e4 * M_PRE},
+                              g_x};
+  ggml_fs_tensor_desc_t tpre = {"Q_pre", FS_DTYPE_F32,
+                                {N, M_PRE, 1, 1},
+                                {e4, static_cast<size_t>(N) * e4,
+                                 static_cast<size_t>(N) * e4 * M_PRE,
+                                 static_cast<size_t>(N) * e4 * M_PRE},
+                                g_pre};
+  ggml_fs_tensor_desc_t trms = {"Q_rms", FS_DTYPE_F32,
+                                {N, M_PRE, 1, 1},
+                                {e4, static_cast<size_t>(N) * e4,
+                                 static_cast<size_t>(N) * e4 * M_PRE,
+                                 static_cast<size_t>(N) * e4 * M_PRE},
+                                g_rms};
+  ggml_fs_tensor_desc_t tsm  = {"Attn", FS_DTYPE_F32,
+                                {N, M_PRE, 1, 1},
+                                {e4, static_cast<size_t>(N) * e4,
+                                 static_cast<size_t>(N) * e4 * M_PRE,
+                                 static_cast<size_t>(N) * e4 * M_PRE},
+                                g_sm};
 
   ggml_fs_node_t nodes[3];
   std::memset(nodes, 0, sizeof(nodes));

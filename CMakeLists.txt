@@ -137,6 +137,11 @@ if (ANDROID)
   target_link_options(fsbench PRIVATE -Wl,-z,max-page-size=16384)
 endif()
 
+add_executable(ggml_zerocopy_example tools/ggml_zerocopy_example.cpp)
+target_link_libraries(ggml_zerocopy_example PRIVATE freesched)
+target_compile_features(ggml_zerocopy_example PRIVATE cxx_std_17)
+target_compile_options(ggml_zerocopy_example PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+
 # Standalone live-silicon test tool: links only the FreeHexagon C11
 # translation units so it also cross-compiles on its own for aarch64.
 add_executable(freehexagon_vlut_live
@@ -169,6 +174,7 @@ if (FREESCHED_BUILD_TESTS)
   add_test(NAME adreno663_vk_dmabuf_probe_mock COMMAND adreno663_vk_dmabuf_probe --mock --json)
   add_test(NAME pocketcoder_run_bench_synthetic COMMAND pocketcoder-run --bench-synthetic --iters 20)
   add_test(NAME freesched_moe_bench_smoke COMMAND freesched_moe_bench --experts 80 --expert-kib 256 --steps 60)
+  add_test(NAME ggml_zerocopy_example COMMAND ggml_zerocopy_example --self-test)
 
   add_executable(test_adreno663_probe tests/test_adreno663_probe.c src/fs_vk_adreno_caps.c)
   target_include_directories(test_adreno663_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -445,6 +451,12 @@ if (FREESCHED_BUILD_TESTS)
   target_compile_options(test_route_replay PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
   add_test(NAME test_route_replay COMMAND test_route_replay)
 
+  add_executable(test_ggml_zerocopy_hardening tests/test_ggml_zerocopy_hardening.cpp)
+  target_link_libraries(test_ggml_zerocopy_hardening PRIVATE freesched)
+  target_compile_features(test_ggml_zerocopy_hardening PRIVATE cxx_std_17)
+  target_compile_options(test_ggml_zerocopy_hardening PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+  add_test(NAME test_ggml_zerocopy_hardening COMMAND test_ggml_zerocopy_hardening)
+
   add_executable(test_fsbench tests/test_fsbench.cpp)
   target_compile_features(test_fsbench PRIVATE cxx_std_17)
   target_compile_options(test_fsbench PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
@@ -453,6 +465,7 @@ if (FREESCHED_BUILD_TESTS)
   set_tests_properties(test_fsbench PROPERTIES ENVIRONMENT "FSBENCH_BIN=$<TARGET_FILE:fsbench>")
 
   set_tests_properties(test_c11_abi test_freesched test_adreno663_iq9075 test_pocketcoder test_moe_stream test_slot_retirement test_route_replay
+    test_ggml_zerocopy_hardening
     PROPERTIES ENVIRONMENT "FREESCHED_MOCK=1")
 
   add_executable(bench_heterogeneous tests/bench_heterogeneous.cpp)
