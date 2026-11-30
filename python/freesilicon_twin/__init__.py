@@ -15,7 +15,13 @@ from .evolve_runner import (
 )
 from .map_elites import FeatureAxis, MapElitesArchive, StagnationSignal, default_axes
 from .profiles import list_targets, load_profile
-from .receipt import SolarReceipt
+from .receipt import (
+    RECEIPT_VERSION,
+    SolarReceipt,
+    list_bundled_receipts,
+    load_bundled_receipt,
+    validate_calibration_receipt,
+)
 from .roofline import score_completion, score_kernel, verify_sol_receipt
 from .schema import SCHEMA_VERSION, validate_verdict
 
@@ -24,7 +30,11 @@ __version__ = "0.1.0"
 __all__ = [
     "__version__",
     "SCHEMA_VERSION",
+    "RECEIPT_VERSION",
     "SolarReceipt",
+    "list_bundled_receipts",
+    "load_bundled_receipt",
+    "validate_calibration_receipt",
     "FeatureAxis",
     "MapElitesArchive",
     "StagnationSignal",
