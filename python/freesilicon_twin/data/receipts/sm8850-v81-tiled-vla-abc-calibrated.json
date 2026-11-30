@@ -1,0 +1,297 @@
+{
+  "receipt_version": "freesilicon.sol-receipt.v1",
+  "schema_version": "freesilicon.twin.v1",
+  "title": "SM8850 (Snapdragon 8 Elite Gen 5) Adreno 840 Shader-Direct Tiled AHardwareBuffer <-> Hexagon v81 HMX VLA Receipt",
+  "target": "sm8850-v81",
+  "accelerator": "Adreno 840 Vulkan FP16 Shader-Direct Crouton + Hexagon v81 HMX (HVX 128B VTCM streaming + HAP_mmap2 persistent arena) + 16 MiB AHardwareBuffer SYNC_FD",
+  "max_mape_pct": 0.15,
+  "hardware_envelope": {
+    "soc": "SM8850",
+    "android_release": "16",
+    "uid_tested": 2000,
+    "selinux_enforce": "1",
+    "gpu_name": "Adreno (TM) 840",
+    "adreno_subgroup_size": 64,
+    "hmx_used": true,
+    "sync_fd_used": true,
+    "transport_name": "hap_mmap_arena_va",
+    "hvx_128b_vtcm_streaming": true,
+    "l2fetch_prefetch": true,
+    "ratios": {
+      "m256": {
+        "a_vs_b_speedup": 2.5238,
+        "a_vs_c_speedup": 2.759,
+        "a_vs_stage_c_baseline_speedup": 6.3485
+      },
+      "m1024": {
+        "a_vs_b_speedup": 3.4107,
+        "a_vs_c_speedup": 3.8833,
+        "a_vs_stage_c_baseline_speedup": 11.9419
+      }
+    }
+  },
+  "measurement_notes": {
+    "pipeline": "Interleaved 3-arm A/B/C2 comparison (>=150 frames/arm): Arm A (Adreno 840 shader-direct F16Crouton_TCM -> zero-copy AHardwareBuffer SYNC_FD -> HVX 128B DDR<->VTCM -> v81 HMX), Arm B (CPU-staged pack -> v81 HMX), Arm C2 (Adreno 840 FP32-accum GPU-only).",
+    "subtimers": "Per-phase DSP 19.2 MHz UTIMER breakdown recorded for cache invalidate, HVX A load, HMX GEMM, HVX C store, cache flush, and total DSP time."
+  },
+  "calibration_points": [
+    {
+      "name": "sm8850_tiled_vla_zero_copy_shader_tiled_hmx_m256_p50",
+      "group": "sm8850_tiled_vla_m256",
+      "measured_hw_us": 738.541,
+      "p95_us": 1043.437,
+      "p99_us": 1226.719,
+      "min_us": 707.5,
+      "fps": 1170.04,
+      "host_copy_bytes": 0,
+      "nmse": 3.552079e-07,
+      "max_abs_err": 0.00012207031,
+      "mismatches": 0,
+      "parity_ok": true,
+      "candidate": {
+        "domain": "freesched",
+        "target": "sm8850-v81",
+        "workload": "sm8850_tiled_ahb_vla_zero_copy_shader_tiled_hmx_m256",
+        "op": "AHB_SHADER_TILED_VLA_PROJ",
+        "m": 256,
+        "k": 1024,
+        "n": 1024,
+        "engine": "zero_copy_shader_tiled_hmx",
+        "zero_copy_dmabuf": true,
+        "shader_direct_crouton": true,
+        "measured_hw_us": 738.541
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      },
+      "stem_p50_us": 146.458,
+      "handoff_p50_us": 303.438,
+      "proj_p50_us": 284.688,
+      "dsp_subtimers": {
+        "t_inv_us": 9.688,
+        "t_a_load_us": 12.188,
+        "t_hmx_gemm_us": 112.5,
+        "t_hmx_pure_us": 107.396,
+        "t_c_store_us": 7.708,
+        "t_flush_us": 10.156,
+        "t_dsp_total_us": 152.656
+      }
+    },
+    {
+      "name": "sm8850_tiled_vla_cpu_staged_hmx_m256_p50",
+      "group": "sm8850_tiled_vla_m256",
+      "measured_hw_us": 1863.958,
+      "p95_us": 1960.469,
+      "p99_us": 2153.072,
+      "min_us": 1648.177,
+      "fps": 546.24,
+      "host_copy_bytes": 1048576,
+      "nmse": 5.8618093e-10,
+      "max_abs_err": 6.1035156e-05,
+      "mismatches": 0,
+      "parity_ok": true,
+      "candidate": {
+        "domain": "freesched",
+        "target": "sm8850-v81",
+        "workload": "sm8850_tiled_ahb_vla_cpu_staged_hmx_m256",
+        "op": "AHB_SHADER_TILED_VLA_PROJ",
+        "m": 256,
+        "k": 1024,
+        "n": 1024,
+        "engine": "cpu_staged_hmx",
+        "zero_copy_dmabuf": false,
+        "shader_direct_crouton": false,
+        "measured_hw_us": 1863.958
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      },
+      "stem_p50_us": 624.635,
+      "handoff_p50_us": 927.709,
+      "proj_p50_us": 305.625,
+      "dsp_subtimers": {
+        "t_inv_us": 9.688,
+        "t_a_load_us": 21.927,
+        "t_hmx_gemm_us": 114.062,
+        "t_hmx_pure_us": 107.917,
+        "t_c_store_us": 7.812,
+        "t_flush_us": 10.208,
+        "t_dsp_total_us": 163.698
+      }
+    },
+    {
+      "name": "sm8850_tiled_vla_gpu_only_adreno840_m256_p50",
+      "group": "sm8850_tiled_vla_m256",
+      "measured_hw_us": 2037.604,
+      "p95_us": 2173.854,
+      "p99_us": 2262.083,
+      "min_us": 1980.052,
+      "fps": 487.44,
+      "host_copy_bytes": 0,
+      "nmse": 6.2744876e-10,
+      "max_abs_err": 6.1035156e-05,
+      "mismatches": 0,
+      "parity_ok": true,
+      "candidate": {
+        "domain": "freesched",
+        "target": "sm8850-v81",
+        "workload": "sm8850_tiled_ahb_vla_gpu_only_adreno840_m256",
+        "op": "AHB_SHADER_TILED_VLA_PROJ",
+        "m": 256,
+        "k": 1024,
+        "n": 1024,
+        "engine": "gpu_only_adreno840",
+        "zero_copy_dmabuf": true,
+        "shader_direct_crouton": false,
+        "measured_hw_us": 2037.604
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      },
+      "stem_p50_us": 0.0,
+      "handoff_p50_us": 0.0,
+      "proj_p50_us": 0.0,
+      "dsp_subtimers": {
+        "t_inv_us": 0.0,
+        "t_a_load_us": 0.0,
+        "t_hmx_gemm_us": 0.0,
+        "t_hmx_pure_us": 0.0,
+        "t_c_store_us": 0.0,
+        "t_flush_us": 0.0,
+        "t_dsp_total_us": 0.0
+      }
+    },
+    {
+      "name": "sm8850_tiled_vla_zero_copy_shader_tiled_hmx_m1024_p50",
+      "group": "sm8850_tiled_vla_m1024",
+      "measured_hw_us": 1595.781,
+      "p95_us": 1710.677,
+      "p99_us": 1782.343,
+      "min_us": 1291.354,
+      "fps": 624.94,
+      "host_copy_bytes": 0,
+      "nmse": 3.5872186e-07,
+      "max_abs_err": 0.00012207031,
+      "mismatches": 0,
+      "parity_ok": true,
+      "candidate": {
+        "domain": "freesched",
+        "target": "sm8850-v81",
+        "workload": "sm8850_tiled_ahb_vla_zero_copy_shader_tiled_hmx_m1024",
+        "op": "AHB_SHADER_TILED_VLA_PROJ",
+        "m": 1024,
+        "k": 1024,
+        "n": 1024,
+        "engine": "zero_copy_shader_tiled_hmx",
+        "zero_copy_dmabuf": true,
+        "shader_direct_crouton": true,
+        "measured_hw_us": 1595.781
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      },
+      "stem_p50_us": 223.854,
+      "handoff_p50_us": 475.625,
+      "proj_p50_us": 894.584,
+      "dsp_subtimers": {
+        "t_inv_us": 39.01,
+        "t_a_load_us": 45.521,
+        "t_hmx_gemm_us": 451.51,
+        "t_hmx_pure_us": 430.99,
+        "t_c_store_us": 35.312,
+        "t_flush_us": 39.688,
+        "t_dsp_total_us": 613.385
+      }
+    },
+    {
+      "name": "sm8850_tiled_vla_cpu_staged_hmx_m1024_p50",
+      "group": "sm8850_tiled_vla_m1024",
+      "measured_hw_us": 5442.761,
+      "p95_us": 5533.646,
+      "p99_us": 5547.448,
+      "min_us": 5126.406,
+      "fps": 183.56,
+      "host_copy_bytes": 4194304,
+      "nmse": 5.5309929e-10,
+      "max_abs_err": 0.00012207031,
+      "mismatches": 0,
+      "parity_ok": true,
+      "candidate": {
+        "domain": "freesched",
+        "target": "sm8850-v81",
+        "workload": "sm8850_tiled_ahb_vla_cpu_staged_hmx_m1024",
+        "op": "AHB_SHADER_TILED_VLA_PROJ",
+        "m": 1024,
+        "k": 1024,
+        "n": 1024,
+        "engine": "cpu_staged_hmx",
+        "zero_copy_dmabuf": false,
+        "shader_direct_crouton": false,
+        "measured_hw_us": 5442.761
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      },
+      "stem_p50_us": 673.541,
+      "handoff_p50_us": 3777.968,
+      "proj_p50_us": 981.145,
+      "dsp_subtimers": {
+        "t_inv_us": 39.271,
+        "t_a_load_us": 85.938,
+        "t_hmx_gemm_us": 459.844,
+        "t_hmx_pure_us": 431.51,
+        "t_c_store_us": 38.698,
+        "t_flush_us": 41.094,
+        "t_dsp_total_us": 665.417
+      }
+    },
+    {
+      "name": "sm8850_tiled_vla_gpu_only_adreno840_m1024_p50",
+      "group": "sm8850_tiled_vla_m1024",
+      "measured_hw_us": 6196.927,
+      "p95_us": 6238.646,
+      "p99_us": 6287.708,
+      "min_us": 6055.0,
+      "fps": 161.27,
+      "host_copy_bytes": 0,
+      "nmse": 5.534392e-10,
+      "max_abs_err": 0.00012207031,
+      "mismatches": 0,
+      "parity_ok": true,
+      "candidate": {
+        "domain": "freesched",
+        "target": "sm8850-v81",
+        "workload": "sm8850_tiled_ahb_vla_gpu_only_adreno840_m1024",
+        "op": "AHB_SHADER_TILED_VLA_PROJ",
+        "m": 1024,
+        "k": 1024,
+        "n": 1024,
+        "engine": "gpu_only_adreno840",
+        "zero_copy_dmabuf": true,
+        "shader_direct_crouton": false,
+        "measured_hw_us": 6196.927
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      },
+      "stem_p50_us": 0.0,
+      "handoff_p50_us": 0.0,
+      "proj_p50_us": 0.0,
+      "dsp_subtimers": {
+        "t_inv_us": 0.0,
+        "t_a_load_us": 0.0,
+        "t_hmx_gemm_us": 0.0,
+        "t_hmx_pure_us": 0.0,
+        "t_c_store_us": 0.0,
+        "t_flush_us": 0.0,
+        "t_dsp_total_us": 0.0
+      }
+    }
+  ]
+}

@@ -5,9 +5,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+import json
+import math
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Union
 
 from .schema import SCHEMA_VERSION
+
+_RECEIPTS_DIR = Path(__file__).resolve().parent / "data" / "receipts"
+RECEIPT_VERSION = "freesilicon.sol-receipt.v1"
 
 
 @dataclass(frozen=True)
@@ -100,3 +106,96 @@ class SolarReceipt:
         data["sol_pct"] = self.sol_pct
         data["valid"] = self.valid
         return data
+
+
+def list_bundled_receipts() -> List[str]:
+    """Return sorted filenames of all bundled calibration receipts."""
+    if not _RECEIPTS_DIR.is_dir():
+        return []
+    return sorted(p.name for p in _RECEIPTS_DIR.glob("*.json"))
+
+
+def load_bundled_receipt(name: str) -> Dict[str, Any]:
+    """Load a bundled calibration receipt JSON by filename or stem."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("receipt name must be a non-empty string")
+    clean = name.strip()
+    if "/" in clean or "\\" in clean or ".." in clean:
+        raise ValueError(f"invalid receipt name {name!r}")
+    fname = clean if clean.endswith(".json") else f"{clean}.json"
+    path = _RECEIPTS_DIR / fname
+    if not path.is_file():
+        avail = ", ".join(list_bundled_receipts())
+        raise FileNotFoundError(f"unknown bundled receipt {name!r}; available: {avail}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def validate_calibration_receipt(doc: Union[Dict[str, Any], Path, str]) -> List[str]:
+    """Validate a clean-room multi-SoC calibration receipt document.
+
+    Returns a list of error strings (empty list means valid).
+    """
+    if isinstance(doc, (str, Path)):
+        try:
+            doc = json.loads(Path(doc).read_text(encoding="utf-8"))
+        except Exception as exc:
+            return [f"failed to load receipt JSON: {exc}"]
+    if not isinstance(doc, dict):
+        return ["receipt root must be a JSON object"]
+    errors: List[str] = []
+    if doc.get("receipt_version") != RECEIPT_VERSION:
+        errors.append(f"receipt_version must be {RECEIPT_VERSION!r}, got {doc.get('receipt_version')!r}")
+    if doc.get("schema_version") != SCHEMA_VERSION:
+        errors.append(f"schema_version must be {SCHEMA_VERSION!r}, got {doc.get('schema_version')!r}")
+    for field_name in ("title", "target", "accelerator"):
+        val = doc.get(field_name)
+        if not isinstance(val, str) or not val.strip():
+            errors.append(f"{field_name} must be a non-empty string")
+    max_mape = doc.get("max_mape_pct")
+    if (
+        isinstance(max_mape, bool)
+        or not isinstance(max_mape, (int, float))
+        or not math.isfinite(float(max_mape))
+        or float(max_mape) <= 0.0
+        or float(max_mape) > 1.0
+    ):
+        errors.append(f"max_mape_pct must be in (0, 1], got {max_mape!r}")
+    env = doc.get("hardware_envelope")
+    if not isinstance(env, dict) or not env:
+        errors.append("hardware_envelope must be a non-empty object")
+    points = doc.get("calibration_points")
+    if not isinstance(points, list) or not points:
+        errors.append("calibration_points must be a non-empty list")
+        return errors
+    seen_names = set()
+    for idx, pt in enumerate(points):
+        if not isinstance(pt, dict):
+            errors.append(f"calibration_points[{idx}] must be an object")
+            continue
+        name = pt.get("name")
+        if not isinstance(name, str) or not name.strip():
+            errors.append(f"calibration_points[{idx}].name must be a non-empty string")
+        elif name in seen_names:
+            errors.append(f"duplicate calibration point name {name!r}")
+        else:
+            seen_names.add(name)
+        group = pt.get("group")
+        if not isinstance(group, str) or not group.strip():
+            errors.append(f"{name or idx}: group must be a non-empty string")
+        meas = pt.get("measured_hw_us")
+        if (
+            isinstance(meas, bool)
+            or not isinstance(meas, (int, float))
+            or not math.isfinite(float(meas))
+            or float(meas) <= 0.0
+        ):
+            errors.append(f"{name or idx}: measured_hw_us must be finite > 0, got {meas!r}")
+        cand = pt.get("candidate")
+        if not isinstance(cand, dict) or not cand.get("op") or not cand.get("target"):
+            errors.append(f"{name or idx}: candidate must be an object with 'op' and 'target'")
+        elif cand.get("domain") != "freesched":
+            errors.append(f"{name or idx}: candidate.domain must be 'freesched'")
+        exp = pt.get("expected")
+        if not isinstance(exp, dict) or not isinstance(exp.get("pass"), bool):
+            errors.append(f"{name or idx}: expected must be an object with boolean 'pass'")
+    return errors

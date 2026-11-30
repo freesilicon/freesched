@@ -5,10 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Partitions transformer & vision workloads across GPU (prefill/vision),
- * EdgeTPU (low-watt decode & chained SwiGLU), and ARMv9 NEON/SME2 CPU
- * (attention softmax, RoPE, RMSNorm, small control) with a zero-copy
- * continuity bonus to prevent cross-accelerator ping-ponging and automatic
- * graceful degradation when any accelerator is offline.
+ * EdgeTPU or dual Hexagon HTP (low-watt decode & chained SwiGLU), and
+ * ARMv9 NEON/SME2 CPU (attention softmax, RoPE, RMSNorm, small control)
+ * with a zero-copy continuity bonus to prevent cross-accelerator
+ * ping-ponging and automatic graceful degradation when any accelerator
+ * is offline.
  */
 #include "fs_internal.h"
 
@@ -30,39 +31,61 @@ static double fs_dtype_bytes_per_elem(fs_dtype_t dtype) {
   }
 }
 
+static int fs_dev_is_htp(fs_dev_t dev) {
+  return dev == FS_DEV_HTP0 || dev == FS_DEV_HTP1;
+}
+
+static fs_dev_t fs_decode_device(const fs_topology_t* topo) {
+  if (topo->devices[FS_DEV_HTP0].available) {
+    return FS_DEV_HTP0;
+  }
+  if (topo->devices[FS_DEV_HTP1].available) {
+    return FS_DEV_HTP1;
+  }
+  return FS_DEV_TPU;
+}
+
 static fs_dev_t fs_primary_ideal_device(const fs_topology_t* topo, const fs_op_desc_t* op) {
   const uint32_t threshold =
       topo->prefill_m_threshold > 0u ? topo->prefill_m_threshold : FS_DEFAULT_PREFILL_M;
+  const fs_dev_t decode_dev = fs_decode_device(topo);
 
   switch (op->type) {
     case FS_OP_PREFILL_GEMM:
-      return (op->m_dim >= threshold) ? FS_DEV_GPU_VK : FS_DEV_TPU;
+      return (op->m_dim >= threshold) ? FS_DEV_GPU_VK : decode_dev;
 
     case FS_OP_VISION_CONV:
       return FS_DEV_GPU_VK;
 
     case FS_OP_DECODE_GEMV:
-      return FS_DEV_TPU;
+      return decode_dev;
 
     case FS_OP_SWIGLU:
       if (op->phase == FS_PHASE_PREFILL || op->m_dim >= threshold) {
         return FS_DEV_GPU_VK;
       }
-      return FS_DEV_TPU;
+      return decode_dev;
 
     case FS_OP_GEMM:
       if (op->phase == FS_PHASE_VISION) {
         return FS_DEV_GPU_VK;
       }
       if (op->phase == FS_PHASE_PREFILL) {
-        return (op->m_dim >= threshold) ? FS_DEV_GPU_VK : FS_DEV_TPU;
+        return (op->m_dim >= threshold) ? FS_DEV_GPU_VK : decode_dev;
       }
       if (op->phase == FS_PHASE_DECODE) {
-        return FS_DEV_TPU;
+        return decode_dev;
       }
-      return (op->m_dim >= threshold) ? FS_DEV_GPU_VK : FS_DEV_TPU;
+      return (op->m_dim >= threshold) ? FS_DEV_GPU_VK : decode_dev;
 
-    case FS_OP_ATTN_SOFTMAX:
+    case FS_OP_ATTN_SOFTMAX: {
+      if (op->phase == FS_PHASE_PREFILL && op->m_dim >= threshold &&
+          topo->devices[FS_DEV_GPU_VK].available &&
+          (topo->devices[FS_DEV_GPU_VK].caps & FS_CAP_VK_SUBGROUP_OPS) != 0u) {
+        return FS_DEV_GPU_VK;
+      }
+      return topo->devices[FS_DEV_CPU_SME2].available ? FS_DEV_CPU_SME2 : FS_DEV_CPU_NEON;
+    }
     case FS_OP_ROPE:
     case FS_OP_RMS_NORM:
       return topo->devices[FS_DEV_CPU_SME2].available ? FS_DEV_CPU_SME2 : FS_DEV_CPU_NEON;
@@ -79,7 +102,8 @@ static fs_dev_t fs_primary_ideal_device(const fs_topology_t* topo, const fs_op_d
   }
 }
 
-static void fs_estimate_op_work(const fs_op_desc_t* op, double* out_flops, double* out_bytes) {
+static void fs_estimate_op_work(const fs_op_desc_t* op, double* out_flops,
+                                double* out_bytes, double* out_weight_bytes) {
   const double m  = static_cast<double>(op->m_dim > 0u ? op->m_dim : 1u);
   const double k  = static_cast<double>(op->k_dim > 0u ? op->k_dim : 1u);
   const double n  = static_cast<double>(op->n_dim > 0u ? op->n_dim : 1u);
@@ -93,11 +117,13 @@ static void fs_estimate_op_work(const fs_op_desc_t* op, double* out_flops, doubl
     case FS_OP_DECODE_GEMV:
     case FS_OP_VISION_CONV:
       *out_flops = 2.0 * m * k * n;
-      *out_bytes = (m * k + m * n) * ab + (n * k) * wb;
+      *out_weight_bytes = n * k * wb;
+      *out_bytes = (m * k + m * n) * ab + *out_weight_bytes;
       break;
     case FS_OP_SWIGLU:
       *out_flops = 2.0 * m * (2.0 * k * h + h * n) + 4.0 * m * h;
-      *out_bytes = (m * k + m * n) * ab + (2.0 * h * k + n * h) * wb;
+      *out_weight_bytes = (2.0 * h * k + n * h) * wb;
+      *out_bytes = (m * k + m * n) * ab + *out_weight_bytes;
       break;
     case FS_OP_ATTN_SOFTMAX:
     case FS_OP_ROPE:
@@ -105,27 +131,47 @@ static void fs_estimate_op_work(const fs_op_desc_t* op, double* out_flops, doubl
     case FS_OP_ELEMENTWISE:
     default:
       *out_flops = 6.0 * m * n;
+      *out_weight_bytes = 0.0;
       *out_bytes = 2.0 * m * n * ab;
       break;
   }
 }
 
-static float fs_estimate_compute_us(const fs_dev_info_t* dev,
-                                    const fs_op_desc_t*  op,
-                                    double               flops,
-                                    double               bytes) {
-  const double is_quant = (op->weight_dtype == FS_DTYPE_I8 || op->weight_dtype == FS_DTYPE_Q8_0 ||
-                           op->weight_dtype == FS_DTYPE_Q4_0)
-                              ? 1.0
-                              : 0.0;
-  double peak_gops = static_cast<double>(dev->peak_gflops_fp16);
-  if (is_quant > 0.5 && dev->peak_tops_int8 > 0.0f) {
-    peak_gops = static_cast<double>(dev->peak_tops_int8) * 1000.0;
+float fs_estimate_op_internal(const fs_context_t* ctx, const fs_dev_info_t* dev,
+                              const fs_op_desc_t* op, uint32_t prefill_threshold, float* out_watts) {
+  double flops, bytes, weight_bytes;
+  fs_estimate_op_work(op, &flops, &bytes, &weight_bytes);
+  const uint32_t threshold = prefill_threshold > 0u ? prefill_threshold : FS_DEFAULT_PREFILL_M;
+  const bool is_quant = op->weight_dtype == FS_DTYPE_I8 || op->weight_dtype == FS_DTYPE_Q8_0 ||
+                        op->weight_dtype == FS_DTYPE_Q4_0;
+  const double device_int8 = static_cast<double>(dev->peak_tops_int8) * 1000.0;
+  const bool quant_gpu = is_quant && dev->dev == FS_DEV_GPU_VK;
+  bool fp16_dequant = quant_gpu && (dev->prefer_fp16_dequant ||
+                                    (device_int8 > 0.0 && device_int8 < dev->peak_gflops_fp16));
+  const auto compute_rate = [is_quant, &fp16_dequant](double fp16, double int8) {
+    const double rate = is_quant && !fp16_dequant && int8 > 0.0 ? int8 : fp16;
+    return rate < 1.0 ? 100.0 : rate;
+  };
+  double peak_gops = compute_rate(dev->peak_gflops_fp16, device_int8);
+  double bw_gbps = dev->mem_bw_gbps > 1.0f ? dev->mem_bw_gbps : 20.0;
+  const bool spilling = dev->sram_kb > 0u && dev->sram_spill_bw_gbps > 0.0f &&
+                        weight_bytes > static_cast<double>(dev->sram_kb) * 1024.0;
+  const auto cap_spill = [dev, spilling](double bw) {
+    return spilling && dev->sram_spill_bw_gbps < bw ? dev->sram_spill_bw_gbps : bw;
+  };
+  *out_watts = fs_resolve_device_watts_internal(ctx, dev);
+  if (dev->opp_count != 0u) {
+    const bool memory_bound = bytes / cap_spill(bw_gbps) > flops / peak_gops;
+    fs_opp_point_t opp;
+    if (fs_select_opp_point_internal(dev, dev->opp_policy, memory_bound, *out_watts, &opp) >= 0) {
+      fp16_dequant = fp16_dequant || (quant_gpu && opp.int8_gops > 0.0f &&
+                                     opp.int8_gops < opp.fp16_gflops);
+      peak_gops = compute_rate(opp.fp16_gflops, opp.int8_gops);
+      if (opp.mem_bw_gbps > 0.0f) bw_gbps = opp.mem_bw_gbps;
+      *out_watts = opp.watts + opp.fabric_watts;
+    }
   }
-  if (peak_gops < 1.0) {
-    peak_gops = 100.0;
-  }
-  double bw_gbps = static_cast<double>(dev->mem_bw_gbps > 1.0f ? dev->mem_bw_gbps : 20.0f);
+  bw_gbps = cap_spill(bw_gbps);
 
   /* Roofline: max(compute_time, memory_time) + launch_overhead */
   const double compute_us = (flops / (peak_gops * 1e9)) * 1e6;
@@ -134,29 +180,56 @@ static float fs_estimate_compute_us(const fs_dev_info_t* dev,
 
   /* Hardware affinity weights reflecting real architectural strengths */
   if (op->type == FS_OP_ATTN_SOFTMAX || op->type == FS_OP_ROPE || op->type == FS_OP_RMS_NORM) {
-    if (!fs_dev_is_cpu(dev->dev)) {
+    if (op->type == FS_OP_ATTN_SOFTMAX && op->phase == FS_PHASE_PREFILL &&
+        op->m_dim >= threshold) {
+      if (dev->dev == FS_DEV_GPU_VK && (dev->caps & FS_CAP_VK_SUBGROUP_OPS) != 0u) {
+        /* High-M prefill attention executes in-place on GPU with subgroup reductions */
+        total_us = (compute_us > mem_us ? compute_us : mem_us) * 0.55 + 2.0;
+      } else if (fs_dev_is_cpu(dev->dev)) {
+        /* Offload high-M prefill attention to GPU when subgroup-capable GPU is online */
+        total_us += 25.0;
+      } else {
+        total_us *= 8.0;
+      }
+    } else if (!fs_dev_is_cpu(dev->dev)) {
       total_us *= 8.0;
     }
   } else if (op->type == FS_OP_DECODE_GEMV ||
-             (op->type == FS_OP_SWIGLU && op->m_dim < FS_DEFAULT_PREFILL_M)) {
-    if (dev->dev == FS_DEV_TPU) {
-      total_us *= 0.55; /* In-SRAM tiled decode & chained SwiGLU advantage */
+             (op->type == FS_OP_SWIGLU && op->m_dim < threshold)) {
+    if (dev->dev == FS_DEV_TPU || fs_dev_is_htp(dev->dev)) {
+      if (!spilling) total_us *= 0.55; /* In-SRAM tiled decode & chained SwiGLU advantage */
+      if (fs_dev_is_htp(dev->dev) &&
+          (op->type == FS_OP_DECODE_GEMV || op->type == FS_OP_SWIGLU) &&
+          op->weight_dtype == FS_DTYPE_Q4_0 && (dev->caps & FS_CAP_HTP_VLUT4) != 0u) {
+        total_us *= 0.80; /* 128-byte HVX 4-bit vlut codebook efficiency */
+      }
     } else if (dev->dev == FS_DEV_GPU_VK) {
       total_us *= 1.60; /* Vulkan command submission & underfilled warp penalty at low M */
     } else if (fs_dev_is_cpu(dev->dev)) {
       total_us += 200.0; /* Keep CPU free for attention/control when TPU/GPU are online */
     }
   } else if (op->type == FS_OP_PREFILL_GEMM || op->type == FS_OP_VISION_CONV ||
-             (op->type == FS_OP_SWIGLU && op->m_dim >= FS_DEFAULT_PREFILL_M)) {
-    if (dev->dev == FS_DEV_GPU_VK && (op->m_dim >= FS_DEFAULT_PREFILL_M || op->type == FS_OP_VISION_CONV)) {
+             (op->type == FS_OP_SWIGLU && op->m_dim >= threshold)) {
+    if (dev->dev == FS_DEV_GPU_VK && (op->m_dim >= threshold || op->type == FS_OP_VISION_CONV)) {
       total_us *= 0.50; /* High-M GPU shader tile occupancy advantage */
-    } else if (dev->dev == FS_DEV_TPU && op->m_dim >= FS_DEFAULT_PREFILL_M) {
-      total_us *= 1.45; /* Multi-tile M-chunking overhead on EdgeTPU */
+      if ((dev->caps & FS_CAP_VK_COOP_MATRIX) != 0u) {
+        total_us *= 0.80;
+      }
+      if (is_quant && !fp16_dequant && (dev->caps & FS_CAP_VK_INT8_DOT) != 0u) {
+        total_us *= 0.85;
+      }
+    } else if ((dev->dev == FS_DEV_TPU || fs_dev_is_htp(dev->dev)) && op->m_dim >= threshold) {
+      total_us *= 1.45; /* Multi-tile M-chunking overhead on the decode accelerator */
     } else if (fs_dev_is_cpu(dev->dev)) {
       total_us += 250.0; /* Offload bulk prefill/vision GEMMs off CPU when accelerators are online */
     }
   } else if (op->type == FS_OP_GEMM) {
-    if (fs_dev_is_cpu(dev->dev)) {
+    if (op->m_dim >= threshold && dev->dev == FS_DEV_GPU_VK) {
+      total_us *= 0.50;
+    } else if (op->m_dim < threshold && !spilling &&
+               (dev->dev == FS_DEV_TPU || fs_dev_is_htp(dev->dev))) {
+      total_us *= 0.55;
+    } else if (fs_dev_is_cpu(dev->dev)) {
       total_us += 160.0; /* Prefer TPU/GPU for generic GEMM unless CPU is only option */
     }
   } else if (op->type == FS_OP_ELEMENTWISE && (op->route_flags & FS_ROUTE_ALLOW_SPLINE) != 0u &&
@@ -182,6 +255,19 @@ static int fs_check_handoff_reconcile(const fs_topology_t* topo,
   }
   if (!op || !op->input_a || prev_owner == FS_DEV_NONE || prev_owner == target_dev) {
     return 1;
+  }
+  if ((topo->devices[FS_DEV_GPU_VK].caps & FS_CAP_DMABUF) == 0u &&
+      (prev_owner == FS_DEV_GPU_VK || target_dev == FS_DEV_GPU_VK)) {
+    const double bw_gbps =
+        topo->devices[target_dev].mem_bw_gbps > 1.0f
+            ? static_cast<double>(topo->devices[target_dev].mem_bw_gbps)
+            : 20.0;
+    const double sz =
+        static_cast<double>(op->input_a->size > 0u ? op->input_a->size : 4096u);
+    if (out_extra_copy_us) {
+      *out_extra_copy_us = static_cast<float>((2.0 * sz / (bw_gbps * 1e9)) * 1e6 + 45.0);
+    }
+    return 0;
   }
   if ((op->input_a->flags & FS_BUF_FORCE_HOST_COPY) != 0u ||
       (topo->global_caps & FS_CAP_DMABUF) == 0u) {
@@ -251,11 +337,17 @@ fs_status_t fs_plan_create(fs_context_t*       ctx,
   }
   plan->num_steps = num_ops;
 
+  fs_topology_t topo;
+  {
+    std::lock_guard<std::mutex> lock(ctx->mu);
+    topo = ctx->topo;
+  }
   const float continuity_bonus =
       ctx->config.continuity_bonus_us > 0.0f ? ctx->config.continuity_bonus_us : 45.0f;
 
   /* Track simulated buffer ownership across multi-op pipelines */
   std::unordered_map<uint64_t, fs_dev_t> sim_owner;
+  uint32_t htp_load[2] = {0u, 0u};
 
   for (uint32_t i = 0; i < num_ops; ++i) {
     const fs_op_desc_t& op   = ops[i];
@@ -273,11 +365,7 @@ fs_status_t fs_plan_create(fs_context_t*       ctx,
     }
     step.prev_input_owner = prev_owner;
 
-    double flops = 0.0;
-    double bytes = 0.0;
-    fs_estimate_op_work(&op, &flops, &bytes);
-
-    const fs_dev_t ideal_dev = fs_primary_ideal_device(&ctx->topo, &op);
+    const fs_dev_t ideal_dev = fs_primary_ideal_device(&topo, &op);
     fs_dev_t       chosen    = FS_DEV_NONE;
     float          best_cost = 1e30f;
     float          best_comp = 0.0f;
@@ -288,7 +376,7 @@ fs_status_t fs_plan_create(fs_context_t*       ctx,
 
     /* 1. Explicit device override */
     if ((op.route_flags & FS_ROUTE_FORCE_DEVICE) != 0u) {
-      if (!fs_dev_is_valid(op.preferred_dev) || !ctx->topo.devices[op.preferred_dev].available ||
+      if (!fs_dev_is_valid(op.preferred_dev) || !topo.devices[op.preferred_dev].available ||
           !fs_backend_supports_op_internal(ctx, op.preferred_dev, &op)) {
         fs_set_error(ctx, "forced device %s unavailable or unsupported for op %u (%s)",
                      fs_dev_name(op.preferred_dev), i, fs_op_type_name(op.type));
@@ -296,20 +384,22 @@ fs_status_t fs_plan_create(fs_context_t*       ctx,
         return FS_ERR_NO_BACKEND;
       }
       chosen = op.preferred_dev;
-      const fs_dev_info_t& di       = ctx->topo.devices[chosen];
+      const fs_dev_info_t& di       = topo.devices[chosen];
       float                extra_us = 0.0f;
-      best_zc   = fs_check_handoff_reconcile(&ctx->topo, &op, prev_owner, chosen, &extra_us);
-      best_comp = fs_estimate_compute_us(&di, &op, flops, bytes);
-      best_ho   = (prev_owner != FS_DEV_NONE && prev_owner != chosen)
-                      ? (di.handoff_overhead_us + extra_us)
-                      : 0.0f;
-      best_mj   = (best_comp * 1e-6f) * di.typical_watts * 1000.0f;
-      reason    = best_zc ? "forced_override" : "layout_convert_copy";
+      best_zc   = fs_check_handoff_reconcile(&topo, &op, prev_owner, chosen, &extra_us);
+      float watts;
+      best_comp = fs_estimate_op_internal(ctx, &di, &op, topo.prefill_m_threshold, &watts);
+      const float base_ho_us = fs_topology_handoff_us(&topo, prev_owner, chosen);
+      best_ho                = (prev_owner != FS_DEV_NONE && prev_owner != chosen)
+                                   ? (base_ho_us + extra_us)
+                                   : 0.0f;
+      best_mj           = (best_comp * 1e-6f) * watts * 1000.0f;
+      reason            = best_zc ? "forced_override" : "layout_convert_copy";
     } else {
       /* 2. Evaluate all online backends supporting this op */
       for (int d = FS_DEV_TPU; d < FS_DEV_COUNT; ++d) {
         const fs_dev_t       dev = static_cast<fs_dev_t>(d);
-        const fs_dev_info_t& di  = ctx->topo.devices[d];
+        const fs_dev_info_t& di  = topo.devices[d];
         if (!di.available) {
           continue;
         }
@@ -317,27 +407,39 @@ fs_status_t fs_plan_create(fs_context_t*       ctx,
           continue;
         }
 
-        const float comp_us = fs_estimate_compute_us(&di, &op, flops, bytes);
+        float watts;
+        const float comp_us = fs_estimate_op_internal(ctx, &di, &op, topo.prefill_m_threshold, &watts);
         const int   needs_ho =
             (prev_owner != FS_DEV_NONE && prev_owner != dev) ? 1 : 0;
         float       extra_copy_us = 0.0f;
         const int   zc_ok =
-            needs_ho ? fs_check_handoff_reconcile(&ctx->topo, &op, prev_owner, dev, &extra_copy_us)
+            needs_ho ? fs_check_handoff_reconcile(&topo, &op, prev_owner, dev, &extra_copy_us)
                      : 1;
-        const float ho_us     = needs_ho ? (di.handoff_overhead_us + extra_copy_us) : 0.0f;
-        const float energy_mj = (comp_us * 1e-6f) * di.typical_watts * 1000.0f;
+        const float dir_ho_us = needs_ho ? fs_topology_handoff_us(&topo, prev_owner, dev) : 0.0f;
+        const float ho_us     = needs_ho ? (dir_ho_us + extra_copy_us) : 0.0f;
+        const float energy_mj = (comp_us * 1e-6f) * watts * 1000.0f;
 
-        /* Score combines compute + base handoff + energy, phase bias, then undiscounted copy cost */
-        float score = comp_us + (needs_ho ? di.handoff_overhead_us : 0.0f);
+        /* Score combines compute + directional handoff + energy, phase bias, then copy cost */
+        float score = comp_us + dir_ho_us;
         if ((op.route_flags & FS_ROUTE_PREFER_LOW_POWER) != 0u) {
           score += energy_mj * 120.0f;
         } else {
           score += energy_mj * 15.0f;
         }
 
-        /* Strong architectural phase bias when ideal device is online */
-        if (dev == ideal_dev) {
+        /* Strong architectural phase bias when the ideal device family is online.
+         * Both Hexagon HTPs share decode affinity; a 1 us bias keeps them
+         * balanced without ever outweighing the GPU/CPU gap. */
+        const int ideal_family = (dev == ideal_dev) || (fs_dev_is_htp(ideal_dev) && fs_dev_is_htp(dev));
+        if (ideal_family) {
           score *= 0.72f;
+        }
+        if (fs_dev_is_htp(dev)) {
+          const uint32_t mine  = (dev == FS_DEV_HTP0) ? htp_load[0] : htp_load[1];
+          const uint32_t other = (dev == FS_DEV_HTP0) ? htp_load[1] : htp_load[0];
+          if (mine > other) {
+            score += 1.0f;
+          }
         }
 
         /* Layout-convert / host bounce copy penalty is never discounted by phase affinity */
@@ -376,19 +478,24 @@ fs_status_t fs_plan_create(fs_context_t*       ctx,
 
       if (!best_zc) {
         reason = "layout_convert_copy";
-      } else if (chosen != ideal_dev && !ctx->topo.devices[ideal_dev].available) {
+      } else if (chosen != ideal_dev && !topo.devices[ideal_dev].available) {
         step.degraded = 1;
         plan->degraded_ops++;
         reason = "degraded_fallback";
       } else if (prev_owner == chosen && (op.route_flags & FS_ROUTE_NO_CONTINUITY_BONUS) == 0u &&
                  chosen != ideal_dev) {
         reason = "continuity_keep";
+      } else if (op.type == FS_OP_ATTN_SOFTMAX && op.phase == FS_PHASE_PREFILL &&
+                 op.m_dim >= topo.prefill_m_threshold && chosen == FS_DEV_GPU_VK) {
+        reason = "prefill_attn_gpu";
+      } else if (op.type == FS_OP_ATTN_SOFTMAX) {
+        reason = "cpu_control_attn";
       } else if (op.type == FS_OP_PREFILL_GEMM ||
-                 (op.type == FS_OP_GEMM && op.m_dim >= ctx->topo.prefill_m_threshold)) {
+                 (op.type == FS_OP_GEMM && op.m_dim >= topo.prefill_m_threshold)) {
         reason = "prefill_gpu";
       } else if (op.type == FS_OP_DECODE_GEMV || op.type == FS_OP_SWIGLU ||
-                 (op.type == FS_OP_GEMM && op.m_dim < ctx->topo.prefill_m_threshold)) {
-        reason = "decode_tpu";
+                 (op.type == FS_OP_GEMM && op.m_dim < topo.prefill_m_threshold)) {
+        reason = fs_dev_is_htp(chosen) ? "decode_htp" : "decode_tpu";
       } else if (op.type == FS_OP_VISION_CONV) {
         reason = "vision_gpu";
       } else if (op.type == FS_OP_ELEMENTWISE && chosen == FS_DEV_TPU) {
@@ -409,6 +516,11 @@ fs_status_t fs_plan_create(fs_context_t*       ctx,
     step.est_total_us     = best_comp + best_ho;
     step.est_energy_mj    = best_mj;
     std::snprintf(step.reason, sizeof(step.reason), "%s", reason);
+    if (chosen == FS_DEV_HTP0) {
+      htp_load[0]++;
+    } else if (chosen == FS_DEV_HTP1) {
+      htp_load[1]++;
+    }
 
     plan->total_est_us        += step.est_total_us;
     plan->total_est_energy_mj += step.est_energy_mj;

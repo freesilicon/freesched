@@ -1,0 +1,124 @@
+// Copyright 2026 FreeSilicon Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Coalesced multi-row M=16 subgroup-64 register-tiled packed int8 GEMM
+// (prefill) for Adreno 663.
+// Vulkan extension: VK_KHR_shader_integer_dot_product
+//   (GLSL extension name: GL_EXT_integer_dot_product).
+// No 8-bit storage buffer access: activations and weights travel as
+// packed 32-bit uint words (4x signed int8 per word, little-endian).
+// Computes C[m, n] = sum_k (int8)A[m, k] * (int8)B[n, k] exactly in int32.
+//
+// Dispatch: gl_WorkGroupID = (N, ceil(M / 16), 1), local_size_x = 64.
+// Each 64-lane subgroup computes up to 16 rows of output column n:
+// every lane loads B[n, k] with stride 1 across the 64-lane wave
+// (perfectly coalesced 256-byte bursts) and reuses that weight word
+// across all 16 M rows in registers, then reduces each row with
+// subgroupAdd (OpGroupNonUniformIAdd) with zero shared memory on
+// subgroup_size == 64 devices (safe shared fallback if gl_NumSubgroups > 1).
+
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_integer_dot_product : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer ABuf { uint A_packed[]; };
+layout(std430, binding = 1) readonly buffer BBuf { uint B_packed[]; };
+layout(std430, binding = 2) writeonly buffer CBuf { int C_out[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint M;
+    uint N;
+    uint K_words;
+} pc;
+
+shared int sRed[64];
+
+void reduce_and_store(uint m, uint n, uint lane, int acc, bool valid_n) {
+    int partial = subgroupAdd(acc);
+    if (gl_NumSubgroups == 1u) {
+        if (lane == 0u && valid_n && m < pc.M) {
+            C_out[m * pc.N + n] = partial;
+        }
+        return;
+    }
+    if (gl_SubgroupInvocationID == 0u) {
+        sRed[gl_SubgroupID] = partial;
+    }
+    barrier();
+    if (gl_SubgroupID == 0u) {
+        int v = (gl_SubgroupInvocationID < gl_NumSubgroups) ? sRed[gl_SubgroupInvocationID] : 0;
+        int total = subgroupAdd(v);
+        if (gl_SubgroupInvocationID == 0u && valid_n && m < pc.M) {
+            C_out[m * pc.N + n] = total;
+        }
+    }
+    barrier();
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint n = gl_WorkGroupID.x;
+    uint m0 = gl_WorkGroupID.y * 16u;
+    bool valid_n = (n < pc.N);
+    uint m_rem = (m0 < pc.M) ? min(16u, pc.M - m0) : 0u;
+
+    int acc[16];
+    for (uint r = 0u; r < 16u; r++) {
+        acc[r] = 0;
+    }
+
+    if (valid_n && m_rem == 16u) {
+        uint b_base = n * pc.K_words;
+        uint a0 = (m0 + 0u) * pc.K_words;
+        uint a1 = (m0 + 1u) * pc.K_words;
+        uint a2 = (m0 + 2u) * pc.K_words;
+        uint a3 = (m0 + 3u) * pc.K_words;
+        uint a4 = (m0 + 4u) * pc.K_words;
+        uint a5 = (m0 + 5u) * pc.K_words;
+        uint a6 = (m0 + 6u) * pc.K_words;
+        uint a7 = (m0 + 7u) * pc.K_words;
+        uint a8 = (m0 + 8u) * pc.K_words;
+        uint a9 = (m0 + 9u) * pc.K_words;
+        uint a10 = (m0 + 10u) * pc.K_words;
+        uint a11 = (m0 + 11u) * pc.K_words;
+        uint a12 = (m0 + 12u) * pc.K_words;
+        uint a13 = (m0 + 13u) * pc.K_words;
+        uint a14 = (m0 + 14u) * pc.K_words;
+        uint a15 = (m0 + 15u) * pc.K_words;
+
+        for (uint k = lane; k < pc.K_words; k += 64u) {
+            int bw = int(B_packed[b_base + k]);
+            acc[0]  += dotPacked4x8EXT(int(A_packed[a0  + k]), bw);
+            acc[1]  += dotPacked4x8EXT(int(A_packed[a1  + k]), bw);
+            acc[2]  += dotPacked4x8EXT(int(A_packed[a2  + k]), bw);
+            acc[3]  += dotPacked4x8EXT(int(A_packed[a3  + k]), bw);
+            acc[4]  += dotPacked4x8EXT(int(A_packed[a4  + k]), bw);
+            acc[5]  += dotPacked4x8EXT(int(A_packed[a5  + k]), bw);
+            acc[6]  += dotPacked4x8EXT(int(A_packed[a6  + k]), bw);
+            acc[7]  += dotPacked4x8EXT(int(A_packed[a7  + k]), bw);
+            acc[8]  += dotPacked4x8EXT(int(A_packed[a8  + k]), bw);
+            acc[9]  += dotPacked4x8EXT(int(A_packed[a9  + k]), bw);
+            acc[10] += dotPacked4x8EXT(int(A_packed[a10 + k]), bw);
+            acc[11] += dotPacked4x8EXT(int(A_packed[a11 + k]), bw);
+            acc[12] += dotPacked4x8EXT(int(A_packed[a12 + k]), bw);
+            acc[13] += dotPacked4x8EXT(int(A_packed[a13 + k]), bw);
+            acc[14] += dotPacked4x8EXT(int(A_packed[a14 + k]), bw);
+            acc[15] += dotPacked4x8EXT(int(A_packed[a15 + k]), bw);
+        }
+    } else if (valid_n && m_rem > 0u) {
+        uint b_base = n * pc.K_words;
+        for (uint k = lane; k < pc.K_words; k += 64u) {
+            int bw = int(B_packed[b_base + k]);
+            for (uint r = 0u; r < m_rem; r++) {
+                acc[r] += dotPacked4x8EXT(int(A_packed[(m0 + r) * pc.K_words + k]), bw);
+            }
+        }
+    }
+
+    for (uint r = 0u; r < m_rem; r++) {
+        reduce_and_store(m0 + r, n, lane, acc[r], valid_n);
+    }
+}

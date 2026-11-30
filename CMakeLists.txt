@@ -14,6 +14,8 @@ add_library(freesched STATIC
   src/fs_executor.cpp
   src/fs_backend_openbuenos.cpp
   src/fs_backend_vulkan_dmabuf.cpp
+  src/fs_vk_adreno_caps.c
+  src/fs_vk_adreno_spirv_embed.c
   src/ggml_freesilicon.cpp
   src/pc_gguf.cpp
   src/pc_kv_ring.cpp
@@ -23,13 +25,20 @@ add_library(freesched STATIC
   src/fs_moe_stream.cpp
   src/fs_kv_slack_ring.cpp
   src/fs_route_replay.cpp
+  src/freehexagon_session.c
+  src/freehexagon_vlut.c
+  src/freehexagon_fastrpc.c
 )
 
 add_library(freesched::freesched ALIAS freesched)
 
-target_compile_features(freesched PRIVATE cxx_std_17)
+target_compile_features(freesched PRIVATE cxx_std_17 c_std_11)
+set_source_files_properties(src/freehexagon_session.c src/freehexagon_vlut.c
+  src/freehexagon_fastrpc.c src/fs_vk_adreno_spirv_embed.c
+  PROPERTIES COMPILE_OPTIONS "-pedantic")
 target_compile_options(freesched PRIVATE
-  -Wall -Wextra -Werror -fno-exceptions -fno-rtti
+  -Wall -Wextra -Werror
+  $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions;-fno-rtti>
 )
 
 target_include_directories(freesched
@@ -76,6 +85,32 @@ target_link_libraries(freesched_dmabuf_smoke PRIVATE freesched)
 target_compile_features(freesched_dmabuf_smoke PRIVATE cxx_std_17)
 target_compile_options(freesched_dmabuf_smoke PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
 
+add_executable(adreno663_vk_dmabuf_probe
+  tools/adreno663_vk_dmabuf_probe.c
+  src/fs_vk_adreno_caps.c
+)
+target_include_directories(adreno663_vk_dmabuf_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+set_target_properties(adreno663_vk_dmabuf_probe PROPERTIES
+  C_STANDARD 11
+  C_STANDARD_REQUIRED ON
+  C_EXTENSIONS OFF
+)
+target_compile_options(adreno663_vk_dmabuf_probe PRIVATE -Wall -Wextra -Werror)
+if (UNIX AND NOT APPLE)
+  target_link_libraries(adreno663_vk_dmabuf_probe PRIVATE m ${CMAKE_DL_LIBS})
+elseif (APPLE)
+  target_link_libraries(adreno663_vk_dmabuf_probe PRIVATE m)
+endif()
+
+add_executable(adreno663_spirv_bench tools/adreno663_spirv_bench.c)
+target_link_libraries(adreno663_spirv_bench PRIVATE freesched)
+set_target_properties(adreno663_spirv_bench PROPERTIES
+  C_STANDARD 11
+  C_STANDARD_REQUIRED ON
+  C_EXTENSIONS OFF
+)
+target_compile_options(adreno663_spirv_bench PRIVATE -Wall -Wextra -Werror -pedantic)
+
 add_executable(pocketcoder-run tools/pocketcoder_run.cpp)
 target_link_libraries(pocketcoder-run PRIVATE freesched)
 target_compile_features(pocketcoder-run PRIVATE cxx_std_17)
@@ -102,11 +137,71 @@ if (ANDROID)
   target_link_options(fsbench PRIVATE -Wl,-z,max-page-size=16384)
 endif()
 
+# Standalone live-silicon test tool: links only the FreeHexagon C11
+# translation units so it also cross-compiles on its own for aarch64.
+add_executable(freehexagon_vlut_live
+  tools/freehexagon_vlut_live.c
+  src/freehexagon_session.c
+  src/freehexagon_vlut.c
+  src/freehexagon_fastrpc.c
+)
+target_include_directories(freehexagon_vlut_live PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+set_target_properties(freehexagon_vlut_live PROPERTIES
+  C_STANDARD 11
+  C_STANDARD_REQUIRED ON
+  C_EXTENSIONS OFF
+)
+target_compile_options(freehexagon_vlut_live PRIVATE -Wall -Wextra -Werror -pedantic)
+if (UNIX AND NOT APPLE)
+  if (ANDROID)
+    target_link_libraries(freehexagon_vlut_live PRIVATE m)
+  else()
+    target_link_libraries(freehexagon_vlut_live PRIVATE m pthread)
+  endif()
+elseif (APPLE)
+  target_link_libraries(freehexagon_vlut_live PRIVATE m)
+endif()
+
 if (FREESCHED_BUILD_TESTS)
   enable_testing()
   add_test(NAME freesched_dmabuf_smoke COMMAND freesched_dmabuf_smoke --profile laguna --mock --json)
+  add_test(NAME freesched_dmabuf_smoke_iq9075 COMMAND freesched_dmabuf_smoke --profile iq9075 --mock --json)
+  add_test(NAME adreno663_vk_dmabuf_probe_mock COMMAND adreno663_vk_dmabuf_probe --mock --json)
   add_test(NAME pocketcoder_run_bench_synthetic COMMAND pocketcoder-run --bench-synthetic --iters 20)
   add_test(NAME freesched_moe_bench_smoke COMMAND freesched_moe_bench --experts 80 --expert-kib 256 --steps 60)
+
+  add_executable(test_adreno663_probe tests/test_adreno663_probe.c src/fs_vk_adreno_caps.c)
+  target_include_directories(test_adreno663_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  set_target_properties(test_adreno663_probe PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(test_adreno663_probe PRIVATE -Wall -Wextra -Werror)
+  if (UNIX AND NOT APPLE)
+    target_link_libraries(test_adreno663_probe PRIVATE m ${CMAKE_DL_LIBS})
+  elseif (APPLE)
+    target_link_libraries(test_adreno663_probe PRIVATE m)
+  endif()
+  add_test(NAME test_adreno663_probe COMMAND test_adreno663_probe)
+
+  add_executable(test_adreno663_spirv tests/test_adreno663_spirv.c)
+  target_link_libraries(test_adreno663_spirv PRIVATE freesched)
+  set_target_properties(test_adreno663_spirv PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(test_adreno663_spirv PRIVATE -Wall -Wextra -Werror -pedantic)
+  add_test(NAME test_adreno663_spirv COMMAND test_adreno663_spirv)
+  add_test(NAME adreno663_spirv_bench_mock
+    COMMAND adreno663_spirv_bench --mock --warmup 1 --iters 2 --batch-dispatches 4 --json)
+
+  add_executable(test_adreno663_iq9075 tests/test_adreno663_iq9075.cpp)
+  target_link_libraries(test_adreno663_iq9075 PRIVATE freesched)
+  target_compile_features(test_adreno663_iq9075 PRIVATE cxx_std_17)
+  target_compile_options(test_adreno663_iq9075 PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+  add_test(NAME test_adreno663_iq9075 COMMAND test_adreno663_iq9075)
 
   add_executable(test_c11_abi tests/test_c11_abi.c)
   target_link_libraries(test_c11_abi PRIVATE freesched)
@@ -117,6 +212,208 @@ if (FREESCHED_BUILD_TESTS)
   )
   target_compile_options(test_c11_abi PRIVATE -Wall -Wextra -Werror)
   add_test(NAME test_c11_abi COMMAND test_c11_abi)
+
+  add_executable(test_freehexagon tests/test_freehexagon.c)
+  target_link_libraries(test_freehexagon PRIVATE freesched)
+  set_target_properties(test_freehexagon PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(test_freehexagon PRIVATE -Wall -Wextra -Werror -pedantic)
+  add_test(NAME test_freehexagon COMMAND test_freehexagon)
+
+  add_executable(test_freehexagon_fastrpc tests/test_freehexagon_fastrpc.c)
+  target_link_libraries(test_freehexagon_fastrpc PRIVATE freesched)
+  set_target_properties(test_freehexagon_fastrpc PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(test_freehexagon_fastrpc PRIVATE -Wall -Wextra -Werror -pedantic)
+  add_test(NAME test_freehexagon_fastrpc COMMAND test_freehexagon_fastrpc)
+  add_test(NAME freehexagon_vlut_live_mock_dual
+    COMMAND freehexagon_vlut_live --mock dual --json)
+
+  # Standalone DSP skeleton host test + dual-HTP bench: link the skeleton TU
+  # directly (never via libfreesched) so the host library stays collision-free.
+  add_executable(test_freehexagon_dsp_skel tests/test_freehexagon_dsp_skel.c src/freehexagon_vlut_skel.c)
+  target_include_directories(test_freehexagon_dsp_skel PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  set_target_properties(test_freehexagon_dsp_skel PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(test_freehexagon_dsp_skel PRIVATE -Wall -Wextra -Werror -pedantic)
+  if (UNIX AND NOT APPLE)
+    target_link_libraries(test_freehexagon_dsp_skel PRIVATE m pthread)
+  elseif (APPLE)
+    target_link_libraries(test_freehexagon_dsp_skel PRIVATE m)
+  endif()
+  add_test(NAME test_freehexagon_dsp_skel COMMAND test_freehexagon_dsp_skel)
+
+  add_executable(freehexagon_dsp_bench tools/freehexagon_dsp_bench.c src/freehexagon_vlut_skel.c)
+  target_include_directories(freehexagon_dsp_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  set_target_properties(freehexagon_dsp_bench PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(freehexagon_dsp_bench PRIVATE -Wall -Wextra -Werror)
+  if (UNIX AND NOT APPLE)
+    target_link_libraries(freehexagon_dsp_bench PRIVATE m pthread ${CMAKE_DL_LIBS})
+  elseif (APPLE)
+    target_link_libraries(freehexagon_dsp_bench PRIVATE m)
+  endif()
+  add_test(NAME freehexagon_dsp_bench_mock
+    COMMAND freehexagon_dsp_bench --transport mock --probe-gdsp --iters 2 --json)
+
+  add_executable(test_freehexagon_llm tests/test_freehexagon_llm.c src/freehexagon_llm_skel.c)
+  target_include_directories(test_freehexagon_llm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  set_target_properties(test_freehexagon_llm PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(test_freehexagon_llm PRIVATE -Wall -Wextra -Werror)
+  if (UNIX AND NOT APPLE)
+    target_link_libraries(test_freehexagon_llm PRIVATE m pthread)
+  elseif (APPLE)
+    target_link_libraries(test_freehexagon_llm PRIVATE m)
+  endif()
+  add_test(NAME test_freehexagon_llm COMMAND test_freehexagon_llm)
+
+  add_executable(freehexagon_llm_runner tools/freehexagon_llm_runner.c src/freehexagon_llm_skel.c)
+  target_include_directories(freehexagon_llm_runner PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  set_target_properties(freehexagon_llm_runner PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(freehexagon_llm_runner PRIVATE -Wall -Wextra -Werror)
+  if (UNIX AND NOT APPLE)
+    target_link_libraries(freehexagon_llm_runner PRIVATE m pthread ${CMAKE_DL_LIBS})
+  elseif (APPLE)
+    target_link_libraries(freehexagon_llm_runner PRIVATE m pthread)
+  endif()
+  add_test(NAME freehexagon_llm_runner_selftest
+    COMMAND freehexagon_llm_runner --self-test --json)
+
+  add_executable(test_freehexagon_hmx tests/test_freehexagon_hmx.c src/freehexagon_hmx_skel.c)
+  target_include_directories(test_freehexagon_hmx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  set_target_properties(test_freehexagon_hmx PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(test_freehexagon_hmx PRIVATE -Wall -Wextra -Werror)
+  if (UNIX AND NOT APPLE)
+    target_link_libraries(test_freehexagon_hmx PRIVATE m pthread)
+  elseif (APPLE)
+    target_link_libraries(test_freehexagon_hmx PRIVATE m)
+  endif()
+  add_test(NAME test_freehexagon_hmx COMMAND test_freehexagon_hmx)
+
+  add_executable(freehexagon_hmx_bench tools/freehexagon_hmx_bench.c src/freehexagon_hmx_skel.c)
+  target_include_directories(freehexagon_hmx_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  set_target_properties(freehexagon_hmx_bench PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(freehexagon_hmx_bench PRIVATE -Wall -Wextra -Werror)
+  if (UNIX AND NOT APPLE)
+    target_link_libraries(freehexagon_hmx_bench PRIVATE m pthread ${CMAKE_DL_LIBS})
+  elseif (APPLE)
+    target_link_libraries(freehexagon_hmx_bench PRIVATE m pthread)
+  endif()
+  add_test(NAME freehexagon_hmx_bench_selftest
+    COMMAND freehexagon_hmx_bench --self-test)
+
+  add_executable(test_freehexagon_vla_abc tests/test_freehexagon_vla_abc.c src/freehexagon_vla_skel.c)
+  target_include_directories(test_freehexagon_vla_abc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  set_target_properties(test_freehexagon_vla_abc PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(test_freehexagon_vla_abc PRIVATE -Wall -Wextra -Werror)
+  if (UNIX AND NOT APPLE)
+    target_link_libraries(test_freehexagon_vla_abc PRIVATE m pthread)
+  elseif (APPLE)
+    target_link_libraries(test_freehexagon_vla_abc PRIVATE m)
+  endif()
+  add_test(NAME test_freehexagon_vla_abc COMMAND test_freehexagon_vla_abc)
+
+  add_executable(iq9075_vla_abc_killtest tools/iq9075_vla_abc_killtest.c src/freehexagon_vla_skel.c)
+  target_include_directories(iq9075_vla_abc_killtest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  set_target_properties(iq9075_vla_abc_killtest PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(iq9075_vla_abc_killtest PRIVATE -Wall -Wextra -Werror)
+  if (UNIX AND NOT APPLE)
+    target_link_libraries(iq9075_vla_abc_killtest PRIVATE m pthread ${CMAKE_DL_LIBS})
+  elseif (APPLE)
+    target_link_libraries(iq9075_vla_abc_killtest PRIVATE m pthread)
+  endif()
+  add_test(NAME iq9075_vla_abc_killtest_mock
+    COMMAND iq9075_vla_abc_killtest --mock --shapes 256 --warmup 0 --iters 1 --json)
+
+  add_executable(test_freehexagon_v81_hmx tests/test_freehexagon_v81_hmx.c src/freehexagon_v81_hmx_skel.c)
+  target_include_directories(test_freehexagon_v81_hmx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  set_target_properties(test_freehexagon_v81_hmx PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(test_freehexagon_v81_hmx PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(test_freehexagon_v81_hmx PRIVATE m)
+  add_test(NAME test_freehexagon_v81_hmx COMMAND test_freehexagon_v81_hmx)
+
+  add_executable(sm8850_v81_vla_ahb tools/sm8850_v81_vla_ahb.c src/freehexagon_v81_hmx_skel.c)
+  target_include_directories(sm8850_v81_vla_ahb PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  set_target_properties(sm8850_v81_vla_ahb PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(sm8850_v81_vla_ahb PRIVATE -Wall -Wextra -Werror)
+  if (UNIX AND NOT APPLE)
+    target_link_libraries(sm8850_v81_vla_ahb PRIVATE m ${CMAKE_DL_LIBS})
+  elseif (APPLE)
+    target_link_libraries(sm8850_v81_vla_ahb PRIVATE m)
+  endif()
+  add_test(NAME sm8850_v81_vla_ahb_mock
+    COMMAND sm8850_v81_vla_ahb --mock --shapes 256 --warmup 0 --iters 1 --json)
+
+  add_executable(test_freehexagon_v81_tiled tests/test_freehexagon_v81_tiled.c src/freehexagon_v81_tiled_skel.c)
+  target_include_directories(test_freehexagon_v81_tiled PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  set_target_properties(test_freehexagon_v81_tiled PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(test_freehexagon_v81_tiled PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(test_freehexagon_v81_tiled PRIVATE m)
+  add_test(NAME test_freehexagon_v81_tiled COMMAND test_freehexagon_v81_tiled)
+
+  add_executable(sm8850_v81_tiled_vla_abc tools/sm8850_v81_tiled_vla_abc.c src/freehexagon_v81_tiled_skel.c)
+  target_include_directories(sm8850_v81_tiled_vla_abc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  set_target_properties(sm8850_v81_tiled_vla_abc PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(sm8850_v81_tiled_vla_abc PRIVATE -Wall -Wextra -Werror)
+  if (UNIX AND NOT APPLE)
+    target_link_libraries(sm8850_v81_tiled_vla_abc PRIVATE m ${CMAKE_DL_LIBS})
+  elseif (APPLE)
+    target_link_libraries(sm8850_v81_tiled_vla_abc PRIVATE m)
+  endif()
+  add_test(NAME sm8850_v81_tiled_vla_abc_mock
+    COMMAND sm8850_v81_tiled_vla_abc --mock --shapes 256 --warmup 0 --iters 1 --json)
 
   add_executable(test_freesched tests/test_freesched.cpp)
   target_link_libraries(test_freesched PRIVATE freesched)
@@ -155,7 +452,7 @@ if (FREESCHED_BUILD_TESTS)
   add_test(NAME test_fsbench COMMAND test_fsbench)
   set_tests_properties(test_fsbench PROPERTIES ENVIRONMENT "FSBENCH_BIN=$<TARGET_FILE:fsbench>")
 
-  set_tests_properties(test_c11_abi test_freesched test_pocketcoder test_moe_stream test_slot_retirement test_route_replay
+  set_tests_properties(test_c11_abi test_freesched test_adreno663_iq9075 test_pocketcoder test_moe_stream test_slot_retirement test_route_replay
     PROPERTIES ENVIRONMENT "FREESCHED_MOCK=1")
 
   add_executable(bench_heterogeneous tests/bench_heterogeneous.cpp)
