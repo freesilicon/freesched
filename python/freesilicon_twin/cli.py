@@ -628,8 +628,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         p.add_argument("--target", default="iq9075")
         p.add_argument("--db", default=":memory:")
         p.add_argument("--seed-spec", help="Seed JSON string or file path")
-        p.add_argument("--eval-cmd", help="Optional sandboxed subprocess evaluator command")
+        p.add_argument("--eval-cmd", help="Optional subprocess verifier command (isolated via --sandbox)")
         p.add_argument("--eval-timeout", type=float, default=15.0)
+        p.add_argument(
+            "--sandbox",
+            default="strict",
+            choices=["strict", "auto", "none"],
+            help="Subprocess isolation mode (default: strict OS sandbox + stripped env)",
+        )
         p.add_argument("--budget", type=int, default=32)
         p.add_argument("--islands", type=int, default=4)
         p.add_argument("--migration-interval", type=int, default=12)
@@ -647,7 +653,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             seeds = [{"op": "VLUT4_GEMV", "m": 1, "k": 1024, "n": 1024, "engine": "htp", "htp_count": 1, "dsp_threads": 1, "use_vtcm": False, "clock_mode": "default", "include_rpc": True, "batch_dispatches": 1}]
         else:
             seeds = [{"op": "SWIGLU", "m": 1, "k": 576, "h": 1536, "n": 576, "chained_in_sram": False, "num_chunks": 4}]
-        evaluator = SubprocessEvaluator(shlex.split(ns.eval_cmd), timeout_s=ns.eval_timeout) if ns.eval_cmd else None
+        evaluator = (
+            SubprocessEvaluator(shlex.split(ns.eval_cmd), timeout_s=ns.eval_timeout, sandbox_mode=ns.sandbox)
+            if ns.eval_cmd
+            else None
+        )
         dpo_exp = DpoTraceExporter(ns.dpo_out) if ns.dpo_out else None
         with AlphaEvolveRunner(
             ns.db,

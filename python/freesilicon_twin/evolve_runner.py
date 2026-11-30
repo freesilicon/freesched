@@ -6,10 +6,15 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import random
 import re
+import resource
+import shutil
+import signal
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
@@ -66,20 +71,160 @@ def _default_spec_crossover(
     return default_mutate_spec(child, rng, island_id=1)
 
 
+def _sb_escape(path_str: str) -> str:
+    return path_str.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _build_seatbelt_profile(
+    work: Path,
+    real_home: Path,
+    command: Sequence[str],
+    ro_paths: Sequence[str],
+) -> str:
+    wd = _sb_escape(str(work.resolve()))
+    hm = _sb_escape(str(real_home.resolve()))
+    extra_reads: List[str] = [f'(subpath "{wd}")']
+    for idx, item in enumerate(command):
+        located = Path(item) if Path(item).exists() else (Path(shutil.which(item)) if shutil.which(item) else None)
+        if located is None or not located.exists():
+            continue
+        resolved_p = located.resolve()
+        if idx == 0:
+            rt_root = resolved_p.parent.parent if resolved_p.parent.name == "bin" else resolved_p.parent
+            if str(rt_root).startswith(str(real_home.resolve())) and rt_root != real_home.resolve():
+                extra_reads.append(f'(subpath "{_sb_escape(str(rt_root))}")')
+            else:
+                extra_reads.append(f'(literal "{_sb_escape(str(resolved_p))}")')
+        else:
+            extra_reads.append(f'(literal "{_sb_escape(str(resolved_p))}")')
+    for rp in ro_paths:
+        p = Path(rp)
+        if p.exists():
+            resolved = _sb_escape(str(p.resolve()))
+            extra_reads.append(f'(subpath "{resolved}")' if p.is_dir() else f'(literal "{resolved}")')
+    return (
+        "(version 1)"
+        "(allow default)"
+        "(deny network*)"
+        "(deny file-write*)"
+        f'(allow file-write* (subpath "{wd}") (literal "/dev/null"))'
+        f'(deny file-read* (subpath "{hm}"))'
+        f'(allow file-read* {" ".join(extra_reads)})'
+    )
+
+
+def _linux_sandbox_backend() -> Optional[str]:
+    bwrap = shutil.which("bwrap")
+    if bwrap:
+        probe = subprocess.run(
+            [bwrap, "--unshare-all", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "true"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if probe.returncode == 0:
+            return "bwrap"
+    unshare = shutil.which("unshare")
+    if unshare:
+        probe = subprocess.run(
+            [unshare, "-r", "-n", "true"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if probe.returncode == 0:
+            return "unshare"
+    return None
+
+
 @dataclass
 class SubprocessEvaluator:
-    """Sandboxed subprocess benchmark/verifier evaluator returning SolarReceipt outcomes."""
+    """Isolated subprocess benchmark/verifier runner returning SolarReceipt outcomes."""
 
     command: Sequence[str]
     timeout_s: float = 15.0
     code_filename: str = "candidate.ts"
     spec_key: str = "code"
+    sandbox_mode: str = "strict"
+    ro_paths: Sequence[str] = ()
+    env_allowlist: Sequence[str] = ("PATH",)
     env_extra: Dict[str, str] = field(default_factory=dict)
+
+    def _build_env(self, work: Path, cand_file: Path, target: str) -> Dict[str, str]:
+        env: Dict[str, str] = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(work),
+            "TMPDIR": str(work),
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+        }
+        for key in self.env_allowlist:
+            if key in os.environ and key not in ("HOME", "TMPDIR"):
+                env[key] = os.environ[key]
+        env.update(self.env_extra)
+        env["FREESILICON_CANDIDATE_FILE"] = str(cand_file)
+        env["FREESILICON_SPEC_FILE"] = str(work / "spec.json")
+        env["FREESILICON_TARGET"] = target
+        return env
+
+    def _wrap_command(self, work: Path) -> Tuple[Optional[List[str]], Optional[str]]:
+        mode = self.sandbox_mode.strip().lower()
+        if mode not in ("strict", "auto", "none"):
+            return None, f"INVALID_SANDBOX_MODE: {self.sandbox_mode!r}"
+        base_cmd = list(self.command)
+        if mode == "none":
+            return base_cmd, None
+
+        real_home = Path.home().resolve()
+        if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
+            profile = _build_seatbelt_profile(work, real_home, base_cmd, self.ro_paths)
+            return ["/usr/bin/sandbox-exec", "-p", profile, *base_cmd], None
+
+        if sys.platform.startswith("linux"):
+            backend = _linux_sandbox_backend()
+            if backend == "bwrap":
+                cmd = [
+                    "bwrap",
+                    "--unshare-all",
+                    "--die-with-parent",
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--tmpfs",
+                    str(real_home),
+                    "--bind",
+                    str(work),
+                    str(work),
+                    "--dev",
+                    "/dev",
+                    "--proc",
+                    "/proc",
+                ]
+                for rp in [*base_cmd, *self.ro_paths]:
+                    p = Path(rp)
+                    if p.exists():
+                        rp_abs = str(p.resolve())
+                        if rp_abs.startswith(str(real_home)):
+                            cmd.extend(["--ro-bind", rp_abs, rp_abs])
+                return [*cmd, *base_cmd], None
+            if backend == "unshare":
+                return ["unshare", "-r", "-n", *base_cmd], None
+
+        if mode == "strict":
+            return None, f"SANDBOX_UNAVAILABLE: no OS sandbox boundary available on {sys.platform}"
+        return base_cmd, None
+
+    def _apply_rlimits(self) -> None:
+        cpu_limit = max(1, int(math.ceil(self.timeout_s)) + 1)
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu_limit, cpu_limit))
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        fsize_limit = 64 * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_FSIZE, (fsize_limit, fsize_limit))
 
     def __call__(self, spec: Dict[str, Any], target: str) -> SolarReceipt:
         t0 = time.perf_counter()
         with tempfile.TemporaryDirectory(prefix="fs_eval_") as tmp_dir:
-            work = Path(tmp_dir)
+            work = Path(tmp_dir).resolve()
             cand_file = work / self.code_filename
             if isinstance(spec.get(self.spec_key), str):
                 cand_file.write_text(spec[self.spec_key], encoding="utf-8")
@@ -87,22 +232,39 @@ class SubprocessEvaluator:
                 cand_file.write_text(json.dumps(spec, sort_keys=True, indent=2), encoding="utf-8")
             (work / "spec.json").write_text(json.dumps(spec, sort_keys=True), encoding="utf-8")
 
-            env = dict(os.environ)
-            env.update(self.env_extra)
-            env["FREESILICON_CANDIDATE_FILE"] = str(cand_file)
-            env["FREESILICON_SPEC_FILE"] = str(work / "spec.json")
-            env["FREESILICON_TARGET"] = target
-            try:
-                proc = subprocess.run(
-                    list(self.command),
-                    cwd=str(work),
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    timeout=self.timeout_s,
-                    check=False,
+            wrapped_cmd, sb_err = self._wrap_command(work)
+            if wrapped_cmd is None:
+                return SolarReceipt(
+                    latency_us=1e9,
+                    sol_pct=0.0,
+                    valid=False,
+                    reward=-1.0,
+                    target=target,
+                    domain="freesched",
+                    workload=str(spec.get("workload", "subprocess")),
+                    fault_reason=sb_err or "SANDBOX_UNAVAILABLE",
+                    eval_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+                    checks={"pass": False, "sandbox_isolated": False},
                 )
+
+            env = self._build_env(work, cand_file, target)
+            proc = subprocess.Popen(
+                wrapped_cmd,
+                cwd=str(work),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+                preexec_fn=self._apply_rlimits if os.name == "posix" else None,
+            )
+            try:
+                stdout_bytes, stderr_bytes = proc.communicate(timeout=self.timeout_s)
             except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.communicate()
                 return SolarReceipt(
                     latency_us=1e9,
                     sol_pct=0.0,
@@ -116,7 +278,7 @@ class SubprocessEvaluator:
                     checks={"pass": False, "timeout": True},
                 )
 
-            raw_lines = [ln.strip() for ln in proc.stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+            raw_lines = [ln.strip() for ln in stdout_bytes.decode("utf-8", errors="replace").splitlines() if ln.strip()]
             payload: Optional[Dict[str, Any]] = None
             for ln in reversed(raw_lines):
                 if ln.startswith("{") and ln.endswith("}"):
@@ -126,7 +288,7 @@ class SubprocessEvaluator:
                     except json.JSONDecodeError:
                         continue
             if payload is None:
-                err_tail = proc.stderr.decode("utf-8", errors="replace")[-240:]
+                err_tail = stderr_bytes.decode("utf-8", errors="replace")[-240:]
                 return SolarReceipt(
                     latency_us=1e9,
                     sol_pct=0.0,

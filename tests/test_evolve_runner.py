@@ -5,12 +5,14 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PY_ROOT = REPO_ROOT / "python"
@@ -50,24 +52,51 @@ class TestEvolveRunner(unittest.TestCase):
                 "code = Path(os.environ['FREESILICON_CANDIDATE_FILE']).read_text()\n"
                 "if '--sleep' in sys.argv:\n"
                 "    import time; time.sleep(1.5)\n"
+                "if os.environ.get('FREESILICON_DUMMY_SECRET'):\n"
+                "    print(json.dumps({'pass': False, 'fault_reason': 'ENV_LEAKED'})); sys.exit(0)\n"
                 "ok = 'fast' in code\n"
                 "fit = 0.9 if ok else -0.5\n"
                 "print(json.dumps({'pass': ok, 'fitness': fit, 'latency_us': 12.0 if ok else 50.0, 'sram_bytes': 128, 'pct_sol': 0.8 if ok else 0.2, 'features': {'loc': len(code)}}))\n",
                 encoding="utf-8",
             )
-            ev = SubprocessEvaluator([sys.executable, str(verifier)], timeout_s=2.0)
-            ok_rec = ev({"code": "// fast\nreturn 1;"}, "host-mock")
-            self.assertTrue(ok_rec.valid)
-            self.assertAlmostEqual(ok_rec.reward, 0.9)
-            self.assertEqual(ok_rec.checks["loc"], 17)
+            with mock.patch.dict(os.environ, {"FREESILICON_DUMMY_SECRET": "do-not-leak"}):
+                ev = SubprocessEvaluator([sys.executable, str(verifier)], timeout_s=2.0, sandbox_mode="auto")
+                ok_rec = ev({"code": "// fast\nreturn 1;"}, "host-mock")
+                self.assertTrue(ok_rec.valid, ok_rec.fault_reason)
+                self.assertAlmostEqual(ok_rec.reward, 0.9)
+                self.assertEqual(ok_rec.checks["loc"], 17)
 
-            bad_rec = ev({"code": "// slow\nreturn 0;"}, "host-mock")
-            self.assertFalse(bad_rec.valid)
+                bad_rec = ev({"code": "// slow\nreturn 0;"}, "host-mock")
+                self.assertFalse(bad_rec.valid)
 
-            slow_ev = SubprocessEvaluator([sys.executable, str(verifier), "--sleep"], timeout_s=0.15)
-            to_rec = slow_ev({"code": "// fast"}, "host-mock")
-            self.assertFalse(to_rec.valid)
-            self.assertIn("EVAL_TIMEOUT", to_rec.fault_reason or "")
+                slow_ev = SubprocessEvaluator([sys.executable, str(verifier), "--sleep"], timeout_s=0.15, sandbox_mode="auto")
+                to_rec = slow_ev({"code": "// fast"}, "host-mock")
+                self.assertFalse(to_rec.valid)
+                self.assertIn("EVAL_TIMEOUT", to_rec.fault_reason or "")
+
+            # strict mode must fail closed when no OS sandbox backend is available
+            with mock.patch("freesilicon_twin.evolve_runner.sys.platform", "linux"), mock.patch(
+                "freesilicon_twin.evolve_runner._linux_sandbox_backend", return_value=None
+            ):
+                strict_ev = SubprocessEvaluator([sys.executable, str(verifier)], sandbox_mode="strict")
+                fail_rec = strict_ev({"code": "// fast"}, "host-mock")
+                self.assertFalse(fail_rec.valid)
+                self.assertIn("SANDBOX_UNAVAILABLE", fail_rec.fault_reason or "")
+
+            # On macOS (sandbox-exec), strict mode blocks outside writes and network
+            if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
+                host_probe = Path(tmp) / "host_forbidden.txt"
+                escape_script = Path(tmp) / "escape.py"
+                escape_script.write_text(
+                    "import json, pathlib\n"
+                    f"try:\n    pathlib.Path({str(host_probe)!r}).write_text('pwn')\n    wrote = True\nexcept Exception:\n    wrote = False\n"
+                    "print(json.dumps({'pass': not wrote, 'fitness': 0.5 if not wrote else -1.0, 'latency_us': 1.0, 'sram_bytes': 0, 'pct_sol': 0.1}))\n",
+                    encoding="utf-8",
+                )
+                strict_mac = SubprocessEvaluator([sys.executable, str(escape_script)], sandbox_mode="strict")
+                res_mac = strict_mac({"code": "x"}, "host-mock")
+                self.assertTrue(res_mac.valid, res_mac.fault_reason)
+                self.assertFalse(host_probe.exists())
 
     def test_stagnation_triggers_frontier_crossover_and_dpo_export(self) -> None:
         """Frontier crossover is invoked ONLY on stagnant islands and DPO exports ONLY verified strict gains."""
