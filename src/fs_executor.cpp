@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "fs_internal.h"
+#include "fs_vk_adreno.h"
 
 #include <cmath>
 #include <cstdio>
@@ -342,7 +343,232 @@ static fs_status_t fs_ref_execute_elementwise(const fs_op_desc_t* op) {
   return FS_OK;
 }
 
+static int fs_mul_size(size_t a, size_t b, size_t* out) {
+  if (a != 0u && b > (SIZE_MAX / a)) {
+    return 0;
+  }
+  *out = a * b;
+  return 1;
+}
+
+static size_t fs_act_elem_size(fs_dtype_t dtype) {
+  return dtype == FS_DTYPE_F16 ? 2u : 4u;
+}
+
+static fs_status_t fs_need_bytes(const fs_dmabuf_t* buf, size_t bytes) {
+  if (!buf || !buf->host_ptr) {
+    return FS_OK;
+  }
+  if (bytes > buf->size) {
+    return FS_ERR_OVERFLOW;
+  }
+  return FS_OK;
+}
+
+static fs_status_t fs_need_act_matrix(const fs_dmabuf_t* buf,
+                                      uint32_t           rows,
+                                      uint32_t           cols,
+                                      fs_dtype_t         dtype) {
+  size_t n     = 0u;
+  size_t bytes = 0u;
+  if (!fs_mul_size(rows, cols, &n) || !fs_mul_size(n, fs_act_elem_size(dtype), &bytes)) {
+    return FS_ERR_OVERFLOW;
+  }
+  return fs_need_bytes(buf, bytes);
+}
+
+/* unread=1 when this dtype is not indexed (or quant K is misaligned). */
+static int fs_weight_bytes(uint32_t rows, uint32_t k, fs_dtype_t dtype, size_t* out, int* unread) {
+  *unread = 0;
+  size_t row_bytes = 0u;
+  if (dtype == FS_DTYPE_Q8_0 || dtype == FS_DTYPE_Q4_0) {
+    if ((k % FS_QK8_0) != 0u) {
+      *unread = 1;
+      return 1;
+    }
+    const size_t blk = (dtype == FS_DTYPE_Q8_0) ? sizeof(fs_block_q8_0_t) : sizeof(fs_block_q4_0_t);
+    if (!fs_mul_size(static_cast<size_t>(k / FS_QK8_0), blk, &row_bytes)) {
+      return 0;
+    }
+  } else if (dtype == FS_DTYPE_F16) {
+    if (!fs_mul_size(k, 2u, &row_bytes)) {
+      return 0;
+    }
+  } else if (dtype == FS_DTYPE_I8) {
+    row_bytes = k;
+  } else if (dtype == FS_DTYPE_F32) {
+    if (!fs_mul_size(k, 4u, &row_bytes)) {
+      return 0;
+    }
+  } else {
+    *unread = 1;
+    return 1;
+  }
+  return fs_mul_size(row_bytes, rows, out);
+}
+
+static fs_status_t fs_need_weight_matrix(const fs_dmabuf_t* buf,
+                                         uint32_t           rows,
+                                         uint32_t           k,
+                                         fs_dtype_t         dtype) {
+  int    unread = 0;
+  size_t bytes  = 0u;
+  if (!fs_weight_bytes(rows, k, dtype, &bytes, &unread)) {
+    return FS_ERR_OVERFLOW;
+  }
+  if (unread) {
+    return FS_OK;
+  }
+  return fs_need_bytes(buf, bytes);
+}
+
+static fs_status_t fs_check_gemm_bounds(const fs_op_desc_t* op) {
+  if (!op->input_a || !op->input_b || !op->output || !op->input_a->host_ptr ||
+      !op->input_b->host_ptr || !op->output->host_ptr) {
+    return FS_OK;
+  }
+  if ((op->weight_dtype == FS_DTYPE_Q8_0 || op->weight_dtype == FS_DTYPE_Q4_0) &&
+      (op->k_dim % FS_QK8_0) != 0u) {
+    return FS_OK;
+  }
+  if (op->m_dim == 0u || op->n_dim == 0u) {
+    return FS_OK;
+  }
+  fs_status_t st = fs_need_act_matrix(op->output, op->m_dim, op->n_dim, op->act_dtype);
+  if (st != FS_OK) {
+    return st;
+  }
+  if (op->k_dim == 0u) {
+    return FS_OK;
+  }
+  st = fs_need_act_matrix(op->input_a, op->m_dim, op->k_dim, op->act_dtype);
+  if (st != FS_OK) {
+    return st;
+  }
+  return fs_need_weight_matrix(op->input_b, op->n_dim, op->k_dim, op->weight_dtype);
+}
+
+static fs_status_t fs_check_row_bounds(const fs_op_desc_t* op, int optional_weight) {
+  if (!op->input_a || !op->output || !op->input_a->host_ptr || !op->output->host_ptr ||
+      op->n_dim == 0u) {
+    return FS_OK;
+  }
+  const uint32_t rows = op->m_dim > 0u ? op->m_dim : 1u;
+  fs_status_t    st   = fs_need_act_matrix(op->input_a, rows, op->n_dim, op->act_dtype);
+  if (st != FS_OK) {
+    return st;
+  }
+  st = fs_need_act_matrix(op->output, rows, op->n_dim, op->act_dtype);
+  if (st != FS_OK) {
+    return st;
+  }
+  if (optional_weight && op->input_b && op->input_b->host_ptr) {
+    const size_t elem = op->weight_dtype == FS_DTYPE_F16 ? 2u : 4u;
+    size_t       bytes = 0u;
+    if (!fs_mul_size(op->n_dim, elem, &bytes)) {
+      return FS_ERR_OVERFLOW;
+    }
+    st = fs_need_bytes(op->input_b, bytes);
+  }
+  return st;
+}
+
+static fs_status_t fs_check_elementwise_bounds(const fs_op_desc_t* op) {
+  if (!op->input_a || !op->output || !op->input_a->host_ptr || !op->output->host_ptr) {
+    return FS_OK;
+  }
+  const uint32_t rows = op->m_dim > 0u ? op->m_dim : 1u;
+  const uint32_t cols = op->n_dim > 0u ? op->n_dim : 1u;
+  fs_status_t    st   = fs_need_act_matrix(op->input_a, rows, cols, op->act_dtype);
+  if (st != FS_OK) {
+    return st;
+  }
+  st = fs_need_act_matrix(op->output, rows, cols, op->act_dtype);
+  if (st != FS_OK) {
+    return st;
+  }
+  if (op->input_b && op->input_b->host_ptr) {
+    st = fs_need_act_matrix(op->input_b, rows, cols, op->act_dtype);
+  }
+  return st;
+}
+
+static fs_status_t fs_check_swiglu_bounds(const fs_op_desc_t* op) {
+  if (!op->input_a || !op->input_b || !op->input_c || !op->input_d || !op->output ||
+      !op->input_a->host_ptr || !op->input_b->host_ptr || !op->input_c->host_ptr ||
+      !op->input_d->host_ptr || !op->output->host_ptr) {
+    return FS_OK;
+  }
+  if (op->h_dim == 0u) {
+    return FS_OK;
+  }
+  if ((op->weight_dtype == FS_DTYPE_Q8_0 || op->weight_dtype == FS_DTYPE_Q4_0) &&
+      ((op->k_dim % FS_QK8_0) != 0u || (op->h_dim % FS_QK8_0) != 0u)) {
+    return FS_OK;
+  }
+  if (op->m_dim == 0u) {
+    return FS_OK;
+  }
+  if (op->k_dim > 0u) {
+    fs_status_t st = fs_need_act_matrix(op->input_a, op->m_dim, op->k_dim, op->act_dtype);
+    if (st != FS_OK) {
+      return st;
+    }
+    st = fs_need_weight_matrix(op->input_b, op->h_dim, op->k_dim, op->weight_dtype);
+    if (st != FS_OK) {
+      return st;
+    }
+    st = fs_need_weight_matrix(op->input_c, op->h_dim, op->k_dim, op->weight_dtype);
+    if (st != FS_OK) {
+      return st;
+    }
+  }
+  if (op->n_dim > 0u) {
+    fs_status_t st = fs_need_weight_matrix(op->input_d, op->n_dim, op->h_dim, op->weight_dtype);
+    if (st != FS_OK) {
+      return st;
+    }
+    st = fs_need_act_matrix(op->output, op->m_dim, op->n_dim, op->act_dtype);
+    if (st != FS_OK) {
+      return st;
+    }
+  }
+  return FS_OK;
+}
+
+fs_status_t fs_ref_check_op_bounds(const fs_op_desc_t* op) {
+  if (!op) {
+    return FS_OK;
+  }
+  switch (op->type) {
+    case FS_OP_GEMM:
+    case FS_OP_PREFILL_GEMM:
+    case FS_OP_DECODE_GEMV:
+    case FS_OP_VISION_CONV:
+      return fs_check_gemm_bounds(op);
+    case FS_OP_SWIGLU:
+      return fs_check_swiglu_bounds(op);
+    case FS_OP_ATTN_SOFTMAX:
+      return fs_check_row_bounds(op, 0);
+    case FS_OP_RMS_NORM:
+      return fs_check_row_bounds(op, 1);
+    case FS_OP_ROPE:
+      if (op->n_dim == 0u || (op->n_dim % 2u) != 0u) {
+        return FS_OK;
+      }
+      return fs_check_row_bounds(op, 0);
+    case FS_OP_ELEMENTWISE:
+      return fs_check_elementwise_bounds(op);
+    default:
+      return FS_OK;
+  }
+}
+
 static fs_status_t fs_ref_execute_any(const fs_op_desc_t* op) {
+  fs_status_t bounds = fs_ref_check_op_bounds(op);
+  if (bounds != FS_OK) {
+    return bounds;
+  }
   switch (op->type) {
     case FS_OP_GEMM:
     case FS_OP_PREFILL_GEMM:
@@ -412,6 +638,8 @@ static int fs_builtin_gpu_supports(void* user_data, const fs_op_desc_t* op) {
     case FS_OP_SWIGLU:
     case FS_OP_VISION_CONV:
       return 1;
+    case FS_OP_ATTN_SOFTMAX:
+      return op->phase == FS_PHASE_PREFILL ? 1 : 0;
     default:
       return 0;
   }
@@ -430,6 +658,23 @@ static fs_status_t fs_builtin_gpu_import(void* user_data, fs_dmabuf_t* buf) {
 static int fs_builtin_cpu_supports(void* user_data, const fs_op_desc_t* op) {
   (void)user_data;
   return op != nullptr ? 1 : 0;
+}
+
+/* Hexagon HTP is a decode accelerator. Prefill and vision stay on the GPU. */
+static int fs_builtin_htp_supports(void* user_data, const fs_op_desc_t* op) {
+  (void)user_data;
+  if (!op || op->phase == FS_PHASE_PREFILL || op->phase == FS_PHASE_VISION) {
+    return 0;
+  }
+  switch (op->type) {
+    case FS_OP_DECODE_GEMV:
+      return 1;
+    case FS_OP_GEMM:
+    case FS_OP_SWIGLU:
+      return (op->phase == FS_PHASE_DECODE || op->m_dim < 64u) ? 1 : 0;
+    default:
+      return 0;
+  }
 }
 
 static fs_status_t fs_builtin_execute(void*               user_data,
@@ -475,6 +720,8 @@ fs_status_t fs_install_builtin_backends(fs_context_t* ctx) {
       {FS_DEV_GPU_VK, "builtin_mock_gpu_vk", fs_builtin_gpu_supports, fs_builtin_gpu_import},
       {FS_DEV_CPU_NEON, "builtin_cpu_neon_ref", fs_builtin_cpu_supports, nullptr},
       {FS_DEV_CPU_SME2, "builtin_cpu_sme2_ref", fs_builtin_cpu_supports, nullptr},
+      {FS_DEV_HTP0, "builtin_mock_htp0", fs_builtin_htp_supports, nullptr},
+      {FS_DEV_HTP1, "builtin_mock_htp1", fs_builtin_htp_supports, nullptr},
   };
 
   for (const auto& s : specs) {
@@ -566,6 +813,10 @@ static fs_status_t fs_execute_single_step(fs_context_t*       ctx,
       if (st != FS_OK) {
         return st;
       }
+      {
+        std::lock_guard<std::mutex> lock(ctx->mu);
+        ho_fence.bridge_mode = fs_select_sync_bridge(&ctx->topo, ho_fence.producer_dev, target_dev);
+      }
       wait_fence     = ho_fence;
       has_wait_fence = 1;
     } else {
@@ -607,6 +858,8 @@ static fs_status_t fs_execute_single_step(fs_context_t*       ctx,
   if (op->output) {
     fs_buffer_release_access(ctx, op->output, target_dev);
   }
+  /* Backend-exported sync fds live only in this fence. Close both paths. */
+  fs_fence_close(&sig_fence);
 
   if (exec_st != FS_OK) {
     fs_set_error(ctx, "backend %s execute_op failed (%s)", fs_dev_name(target_dev),
@@ -621,7 +874,13 @@ static fs_status_t fs_execute_single_step(fs_context_t*       ctx,
   {
     std::lock_guard<std::mutex> lock(ctx->mu);
     ctx->telemetry.total_wall_us += wall_us;
-    const float watts = ctx->topo.devices[target_dev].typical_watts;
+    const fs_dev_info_t* dev = &ctx->topo.devices[target_dev];
+    float watts;
+    if (dev->opp_count != 0u) {
+      fs_estimate_op_internal(ctx, dev, op, ctx->topo.prefill_m_threshold, &watts);
+    } else {
+      watts = fs_resolve_device_watts_internal(ctx, dev);
+    }
     ctx->telemetry.total_energy_mj += (static_cast<float>(dev_us) * 1e-6f) * watts * 1000.0f;
 
     if (target_dev == FS_DEV_TPU) {
@@ -630,13 +889,16 @@ static fs_status_t fs_execute_single_step(fs_context_t*       ctx,
     } else if (target_dev == FS_DEV_GPU_VK) {
       ctx->telemetry.gpu_us += dev_us;
       ctx->telemetry.gpu_ops++;
+    } else if (target_dev == FS_DEV_HTP0 || target_dev == FS_DEV_HTP1) {
+      ctx->telemetry.htp_us += dev_us;
+      ctx->telemetry.htp_ops++;
     } else {
       ctx->telemetry.cpu_us += dev_us;
       ctx->telemetry.cpu_ops++;
     }
 
-    const uint64_t active_us =
-        ctx->telemetry.tpu_us + ctx->telemetry.gpu_us + ctx->telemetry.cpu_us;
+    const uint64_t active_us = ctx->telemetry.tpu_us + ctx->telemetry.gpu_us +
+                               ctx->telemetry.cpu_us + ctx->telemetry.htp_us;
     if (active_us > 0u) {
       /* Average power (W) = total_energy_mj / active_ms = total_energy_mj / (active_us * 1e-3) */
       ctx->telemetry.est_watts =
@@ -647,21 +909,35 @@ static fs_status_t fs_execute_single_step(fs_context_t*       ctx,
   return FS_OK;
 }
 
+float fs_resolve_device_watts_internal(const fs_context_t* ctx, const fs_dev_info_t* dev) {
+  if (!dev) {
+    return 0.0f;
+  }
+  float tj = dev->junction_temp_c;
+  if ((tj == 0.0f || std::isnan(tj)) && ctx) {
+    tj = ctx->config.junction_temp_c;
+  }
+  return fs_eval_device_watts(dev, tj);
+}
+
 extern "C" {
 
 fs_config_t fs_config_default(void) {
   fs_config_t cfg;
   std::memset(&cfg, 0, sizeof(cfg));
-  cfg.struct_size           = static_cast<uint32_t>(sizeof(fs_config_t));
-  cfg.mock_mode             = 0;
-  cfg.profile               = FS_PROFILE_AUTO;
-  cfg.dma_heap_path         = nullptr;
-  cfg.prefill_m_threshold   = 0u;
-  cfg.continuity_bonus_us   = 45.0f;
-  cfg.buffer_pool_max_bytes = 128u * 1024u * 1024u;
-  cfg.enable_tpu            = -1;
-  cfg.enable_gpu            = -1;
-  cfg.enable_sme2           = -1;
+  cfg.struct_size            = static_cast<uint32_t>(sizeof(fs_config_t));
+  cfg.mock_mode              = 0;
+  cfg.profile                = FS_PROFILE_AUTO;
+  cfg.dma_heap_path          = nullptr;
+  cfg.prefill_m_threshold    = 0u;
+  cfg.continuity_bonus_us    = 45.0f;
+  cfg.buffer_pool_max_bytes  = 128u * 1024u * 1024u;
+  cfg.enable_tpu             = -1;
+  cfg.enable_gpu             = -1;
+  cfg.enable_sme2            = -1;
+  cfg.junction_temp_c        = 0.0f;
+  cfg.iif_kthread_quirk      = 0;
+  cfg.iif_kthread_penalty_us = 0.0f;
   return cfg;
 }
 
@@ -724,6 +1000,8 @@ fs_status_t fs_context_create(const fs_config_t* cfg, fs_context_t** out_ctx) {
   if (eff.enable_sme2 >= 0) {
     ctx->topo.devices[FS_DEV_CPU_SME2].available = eff.enable_sme2 ? 1 : 0;
   }
+  ctx->topo.handoff_policy.iif_kthread_quirk      = eff.iif_kthread_quirk ? 1 : 0;
+  ctx->topo.handoff_policy.iif_kthread_penalty_us = eff.iif_kthread_penalty_us;
 
   st = fs_install_builtin_backends(ctx);
   if (st != FS_OK) {
@@ -762,6 +1040,62 @@ fs_status_t fs_context_set_device_enabled(fs_context_t* ctx, fs_dev_t dev, int e
   }
   std::lock_guard<std::mutex> lock(ctx->mu);
   ctx->topo.devices[dev].available = enabled ? 1 : 0;
+  return FS_OK;
+}
+
+fs_status_t fs_context_set_device_thermal_model(fs_context_t*                   ctx,
+                                                fs_dev_t                        dev,
+                                                const fs_thermal_power_model_t* model) {
+  if (!ctx || !fs_dev_is_valid(dev) || !model) {
+    return FS_ERR_INVALID_ARG;
+  }
+  if (model->kind < FS_THERMAL_NONE || model->kind > FS_THERMAL_EXP) {
+    return FS_ERR_INVALID_ARG;
+  }
+  std::lock_guard<std::mutex> lock(ctx->mu);
+  ctx->topo.devices[dev].thermal_model = *model;
+  return FS_OK;
+}
+
+fs_status_t fs_context_set_device_temp(fs_context_t* ctx, fs_dev_t dev, float junction_temp_c) {
+  if (!ctx || !fs_dev_is_valid(dev)) {
+    return FS_ERR_INVALID_ARG;
+  }
+  std::lock_guard<std::mutex> lock(ctx->mu);
+  ctx->topo.devices[dev].junction_temp_c = junction_temp_c;
+  return FS_OK;
+}
+
+fs_status_t fs_context_set_handoff_policy(fs_context_t* ctx, const fs_handoff_policy_t* policy) {
+  if (!ctx) {
+    return FS_ERR_INVALID_ARG;
+  }
+  std::lock_guard<std::mutex> lock(ctx->mu);
+  return fs_topology_set_handoff_policy(&ctx->topo, policy);
+}
+
+fs_status_t fs_context_set_device_opp_model(fs_context_t* ctx, fs_dev_t dev,
+                                            const fs_dev_info_t* model) {
+  if (!ctx || !fs_dev_is_valid(dev) || !model) {
+    return FS_ERR_INVALID_ARG;
+  }
+  std::lock_guard<std::mutex> lock(ctx->mu);
+  if (model->opp_count > FS_MAX_OPP_POINTS ||
+      model->opp_policy < FS_OPP_POLICY_PEAK || model->opp_policy > FS_OPP_POLICY_BALANCED ||
+      !std::isfinite(model->sram_spill_bw_gbps) || model->sram_spill_bw_gbps < 0.0f) {
+    return FS_ERR_INVALID_ARG;
+  }
+  for (uint32_t i = 0; i < model->opp_count; ++i) {
+    if (!fs_opp_point_valid(model->opp_table[i])) return FS_ERR_INVALID_ARG;
+  }
+  fs_dev_info_t& info = ctx->topo.devices[dev];
+  if (model != &info) {
+    std::memcpy(info.opp_table, model->opp_table, sizeof(info.opp_table));
+  }
+  info.opp_count = model->opp_count;
+  info.opp_policy = model->opp_policy;
+  info.sram_spill_bw_gbps = model->sram_spill_bw_gbps;
+  info.prefer_fp16_dequant = model->prefer_fp16_dequant != 0;
   return FS_OK;
 }
 
@@ -901,6 +1235,14 @@ uint16_t fs_f32_to_f16(float value) {
 
 float fs_f16_to_f32(uint16_t bits) {
   return fs_f16_to_f32_impl(bits);
+}
+
+fs_status_t fs_context_calibrate_vk_caps(fs_context_t* ctx, const fs_vk_gpu_caps_t* caps) {
+  if (!ctx || !caps) {
+    return FS_ERR_INVALID_ARG;
+  }
+  std::lock_guard<std::mutex> lock(ctx->mu);
+  return fs_topology_apply_vk_caps(&ctx->topo, caps);
 }
 
 } /* extern "C" */

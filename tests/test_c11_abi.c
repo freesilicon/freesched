@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 /*
  * Strict C11 ABI verification test for freesched.h and ggml_freesilicon.h.
  *
@@ -10,6 +11,7 @@
 #include "ggml_freesilicon.h"
 #include "pocketcoder_runner.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,6 +37,44 @@ int main(void) {
   CHECK(fs_topology_has_device(&topo, FS_DEV_GPU_VK) == 1);
   CHECK(fs_topology_has_device(&topo, FS_DEV_CPU_NEON) == 1);
   CHECK(fs_topology_has_device(&topo, FS_DEV_CPU_SME2) == 0);
+
+  fs_topology_t iq;
+  CHECK(fs_topology_probe(FS_PROFILE_QCOM_IQ9075, &iq) == FS_OK);
+  CHECK(strcmp(iq.soc_name, "iq9075") == 0);
+  CHECK(strcmp(fs_profile_name(FS_PROFILE_QCOM_IQ9075), "iq9075") == 0);
+  CHECK(iq.unified_ram_bytes == FS_QCOM_IQ9075_RAM_BYTES);
+  CHECK((iq.global_caps & FS_CAP_INLINE_ECC) != 0u);
+  CHECK((iq.global_caps & FS_CAP_EDGETPU_MAP_DMABUF) == 0u);
+  CHECK(fs_topology_has_device(&iq, FS_DEV_GPU_VK) == 1);
+  CHECK(fs_topology_has_device(&iq, FS_DEV_HTP0) == 1);
+  CHECK(fs_topology_has_device(&iq, FS_DEV_HTP1) == 1);
+  CHECK(fs_topology_has_device(&iq, FS_DEV_TPU) == 0);
+  CHECK(fs_topology_has_device(&iq, FS_DEV_CPU_SME2) == 0);
+  CHECK(strcmp(iq.devices[FS_DEV_GPU_VK].name, "Adreno 663 (Vulkan)") == 0);
+  CHECK(strcmp(iq.devices[FS_DEV_HTP0].name, "Hexagon HTP0") == 0);
+  CHECK(strcmp(iq.devices[FS_DEV_HTP1].name, "Hexagon HTP1") == 0);
+  CHECK(strcmp(fs_dev_name(FS_DEV_HTP0), "HTP0") == 0);
+  CHECK(strcmp(fs_dev_name(FS_DEV_HTP1), "HTP1") == 0);
+
+  /* Adversarial: invalid profile IDs must fail closed, never alias to a real profile. */
+  CHECK((FS_QCOM_IQ9075_RAM_BYTES >> 32) != 0ULL);
+  CHECK(fs_topology_probe((fs_hw_profile_t)99, &iq) == FS_ERR_INVALID_ARG);
+  CHECK(fs_topology_probe((fs_hw_profile_t)-1, &iq) == FS_ERR_INVALID_ARG);
+  CHECK(fs_topology_probe(FS_PROFILE_QCOM_IQ9075, NULL) == FS_ERR_INVALID_ARG);
+  CHECK(fs_topology_has_device(&iq, (fs_dev_t)99) == 0);
+  CHECK(fs_topology_has_device(NULL, FS_DEV_GPU_VK) == 0);
+  CHECK(strcmp(fs_dev_name((fs_dev_t)99), "UNKNOWN") == 0);
+  CHECK(strcmp(fs_profile_name((fs_hw_profile_t)99), "unknown") == 0);
+
+  /* Adversarial: every public IQ-9075 alias resolves via the environment. */
+  CHECK(setenv("FREESCHED_PROFILE", "qcs9075", 1) == 0);
+  fs_topology_t via_alias;
+  CHECK(fs_topology_probe(FS_PROFILE_AUTO, &via_alias) == FS_OK);
+  CHECK(via_alias.profile == FS_PROFILE_QCOM_IQ9075);
+  CHECK(setenv("FREESCHED_PROFILE", "qcom-iq9075", 1) == 0);
+  CHECK(fs_topology_probe(FS_PROFILE_AUTO, &via_alias) == FS_OK);
+  CHECK(via_alias.profile == FS_PROFILE_QCOM_IQ9075);
+  CHECK(unsetenv("FREESCHED_PROFILE") == 0);
 
   fs_config_t cfg = fs_config_default();
   cfg.mock_mode   = 1;
@@ -190,6 +230,72 @@ int main(void) {
   fs_sha256_final(&sha, dig);
   fs_sha256_hex(dig, hex);
   CHECK(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
+
+  /* Verify pure C11 ABI for generic thermal power & directional handoff helpers */
+  CHECK(cfg.junction_temp_c == 0.0f);
+  CHECK(cfg.iif_kthread_quirk == 0);
+  CHECK(cfg.iif_kthread_penalty_us == 0.0f);
+  fs_topology_t malibu_t;
+  CHECK(fs_topology_probe(FS_PROFILE_PIXEL11_MALIBU, &malibu_t) == FS_OK);
+  const fs_device_info_t* tpu_info = &malibu_t.devices[FS_DEV_TPU];
+  CHECK(tpu_info->thermal_model.kind == FS_THERMAL_NONE);
+  CHECK(fabsf(fs_eval_device_watts(tpu_info, 75.0f) - tpu_info->typical_watts) < 1e-6f);
+  CHECK(fabsf(fs_topology_handoff_us(&malibu_t, FS_DEV_GPU_VK, FS_DEV_TPU) -
+              tpu_info->handoff_overhead_us) < 1e-6f);
+
+  fs_thermal_power_model_t syn_lin;
+  memset(&syn_lin, 0, sizeof(syn_lin));
+  syn_lin.kind       = FS_THERMAL_LINEAR;
+  syn_lin.p_dyn_w    = 2.0f;
+  syn_lin.p_leak0_w  = 0.5f;
+  syn_lin.coeff      = 0.05f;
+  syn_lin.ref_temp_c = 40.0f;
+  CHECK(fs_topology_set_device_thermal_model(&malibu_t, FS_DEV_TPU, &syn_lin, 60.0f) == FS_OK);
+  CHECK(fabsf(fs_eval_device_watts(&malibu_t.devices[FS_DEV_TPU], 0.0f) - 2.5f) < 1e-5f);
+  CHECK(fabsf(fs_eval_device_watts(&malibu_t.devices[FS_DEV_TPU], 60.0f) - 3.5f) < 1e-5f);
+  CHECK(fs_topology_set_handoff_us(&malibu_t, FS_DEV_TPU, FS_DEV_GPU_VK, 4.0f) == FS_OK);
+  CHECK(fabsf(fs_topology_handoff_us(&malibu_t, FS_DEV_TPU, FS_DEV_GPU_VK) - 4.0f) < 1e-5f);
+
+  const float buses[] = {48.0f, 21.0f, 35.0f};
+  const float invalid_buses[] = {48.0f, NAN};
+  CHECK(fs_eval_serial_bus_bw_gbps(buses, 3u) == 21.0f);
+  CHECK(fs_eval_serial_bus_bw_gbps(buses, 0u) == 0.0f);
+  CHECK(fs_eval_serial_bus_bw_gbps(invalid_buses, 2u) == 0.0f);
+  CHECK(fs_eval_serial_bus_bw_gbps(NULL, 3u) == 0.0f);
+
+  fs_dev_info_t synthetic = {0};
+  fs_opp_point_t selected = {0};
+  CHECK(fs_select_opp_point(&synthetic, FS_OPP_POLICY_PEAK, 0, &selected) == -1);
+  synthetic.peak_gflops_fp16 = 400.0f;
+  synthetic.peak_tops_int8 = 0.8f;
+  synthetic.mem_bw_gbps = 40.0f;
+  synthetic.typical_watts = 5.5f;
+  synthetic.opp_count = 4u;
+  synthetic.opp_table[0] = (fs_opp_point_t){.freq_mhz = 100u, .fp16_gflops = 70.0f, .watts = 0.8f};
+  synthetic.opp_table[1] = (fs_opp_point_t){
+      .freq_mhz = 200u, .mem_bw_gbps = 50.0f, .watts = 1.2f, .fabric_watts = 0.2f,
+      .serial_bus_count = 3u, .serial_bus_bw_gbps = {48.0f, 21.0f, 35.0f}};
+  synthetic.opp_table[2] = (fs_opp_point_t){.freq_mhz = 300u, .watts = 2.7f};
+  synthetic.opp_table[3] = (fs_opp_point_t){.freq_mhz = 400u, .fabric_watts = 0.5f};
+  CHECK(fs_select_opp_point(&synthetic, FS_OPP_POLICY_PEAK, 0, &selected) == 3);
+  CHECK(selected.fp16_gflops == 400.0f && selected.watts == 5.5f);
+  CHECK(fs_select_opp_point(&synthetic, FS_OPP_POLICY_EFFICIENCY, 0, &selected) == 1);
+  CHECK(selected.freq_mhz == 200u && selected.mem_bw_gbps == 21.0f);
+  CHECK(selected.fp16_gflops == 200.0f && selected.int8_gops == 400.0f);
+  CHECK(fs_select_opp_point(&synthetic, FS_OPP_POLICY_BALANCED, 0, &selected) == 2);
+  CHECK(fs_select_opp_point(&synthetic, FS_OPP_POLICY_PEAK, 1, &selected) == 0);
+  synthetic.opp_table[1].serial_bus_bw_gbps[0] = 0.0f;
+  CHECK(fs_select_opp_point(&synthetic, FS_OPP_POLICY_PEAK, 0, &selected) == -1);
+
+  fs_topology_t bridge_topo = {0};
+  fs_handoff_policy_t bridge = {0};
+  CHECK(fs_select_sync_bridge(&bridge_topo, FS_DEV_GPU_VK, FS_DEV_TPU) == FS_SYNC_BRIDGE_IIF_TIMER);
+  bridge.iif_kthread_quirk = 1;
+  CHECK(fs_topology_set_handoff_policy(&bridge_topo, &bridge) == FS_OK);
+  CHECK(fs_select_sync_bridge(&bridge_topo, FS_DEV_GPU_VK, FS_DEV_TPU) == FS_SYNC_BRIDGE_SYNC_FILE);
+  bridge.sync_bridge_mode = FS_SYNC_BRIDGE_IIF_KTHREAD;
+  CHECK(fs_topology_set_handoff_policy(&bridge_topo, &bridge) == FS_OK);
+  CHECK(fs_select_sync_bridge(&bridge_topo, FS_DEV_GPU_VK, FS_DEV_TPU) == FS_SYNC_BRIDGE_IIF_KTHREAD);
 
   printf("[PASS] test_c11_abi: pure C11 header + runtime ABI verified.\n");
   return 0;

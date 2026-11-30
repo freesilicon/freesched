@@ -22,7 +22,9 @@ from .adapters import (
     find_freetile_bin,
     get_registered_adapter,
 )
-from .profiles import list_targets
+from .evolve_runner import AlphaEvolveRunner, DpoTraceExporter, SubprocessEvaluator
+from .map_elites import MapElitesArchive
+from .profiles import OPP_POLICIES, list_targets
 from .roofline import DEFAULT_TENSOR_G5_RECEIPT, eval_freesched_item, score_kernel, verify_sol_receipt
 from .schema import SCHEMA_VERSION, load_reward_schema, validate_verdict
 
@@ -84,6 +86,8 @@ def eval_mixed_batch(
     freepvr_dir: Optional[Path],
     freetile_bin: Optional[Path],
     strict_schema: bool = True,
+    profile_overlay: Optional[List[str]] = None,
+    opp_policy: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], int]:
     """Evaluate a mixed batch of FreeSched, FreePVR, and FreeTile/dgc0 candidates preserving order."""
     results: List[Optional[Dict[str, Any]]] = [None] * len(items)
@@ -94,7 +98,7 @@ def eval_mixed_batch(
         domain = str(item.get("domain", "freesched"))
         workload = str(item.get("workload", "unknown"))
         if domain == "freesched":
-            results[idx] = eval_freesched_item(item)
+            results[idx] = eval_freesched_item(item, profile_overlay=profile_overlay, opp_policy=opp_policy)
         elif domain in ("freecs", "freeusc"):
             hook = get_registered_adapter(domain)
             if hook is not None:
@@ -381,6 +385,10 @@ def cmd_bench(
 
 def main(argv: Optional[List[str]] = None) -> int:
     args_list = list(sys.argv[1:] if argv is None else argv)
+    model_args = argparse.ArgumentParser(prog="freesilicon-twin", add_help=False, allow_abbrev=False)
+    model_args.add_argument("--profile-overlay", action="append", metavar="PATH")
+    model_args.add_argument("--opp-policy", choices=OPP_POLICIES)
+    model, args_list = model_args.parse_known_args(args_list)
 
     explicit_pvr: Optional[str] = None
     explicit_ft: Optional[str] = None
@@ -415,9 +423,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(
             "freesilicon-twin — FreeSilicon Computer 2 Digital Twin CLI (freesilicon.twin.v1)\n\n"
             "Usage:\n"
-            "  freesilicon-twin [--freepvr-dir DIR] [--freetile-bin PATH] [--freesched-bin PATH] <command> [args...]\n\n"
+            "  freesilicon-twin [--freepvr-dir DIR] [--freetile-bin PATH] [--freesched-bin PATH]\n"
+            "                   [--profile-overlay PATH ...] [--opp-policy peak|efficiency|balanced] <command> [args...]\n\n"
             "Commands:\n"
-            "  sched [--target tensor_g5|laguna|malibu] [--native]  Evaluate Layer 2 freesched schedule\n"
+            "  sched [--target tensor_g5|laguna|malibu|iq9075] [--native]  Evaluate Layer 2 freesched schedule\n"
             "  score <JSON | FILE> [--target tensor_g5]             Score a kernel spec via SolarReceipt\n"
             "  targets                                              List supported hardware target profiles\n"
             "  freecs [args...]                                     Run FreePVR command-stream/FW-ABI validator\n"
@@ -426,7 +435,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             "  dgc0 <file.dgc0> [args...]                           Validate a raw .dgc0 wire payload via freetile-twin\n"
             "  eval [--spec FILE | --jsonl] [--pretty]              Evaluate mixed GPU+TPU+Scheduler candidates\n"
             "  validate-verdict <FILE | ->                          Validate JSON/JSONL verdict(s) against REWARD-SCHEMA.json\n"
-            "  verify-receipt [FILE]                                Verify Speed-of-Light silicon calibration receipt\n"
+            "  verify-receipt [[FILE] | --receipt FILE | --target tensor_g5|iq9075]\n"
+            "                                                       Verify Speed-of-Light silicon calibration receipt\n"
+            "  evolve [--target iq9075|tensor_g5|...] [--db PATH] [--budget N]\n"
+            "                                                       Run SQLite MAP-Elites + multi-island archive search\n"
+            "  evolve-run [--target iq9075|...] [--eval-cmd CMD] [--dpo-out PATH]\n"
+            "                                                       Run AlphaEvolve-style ensemble runner + optional DPO export\n"
             "  self-test                                            Run offline verification across all available engines\n"
             "  bench [--freesched N] [--freecs N] [--freeusc N] [--freetile N]\n"
             "                                                       Run combined throughput benchmark (>= 1,000 evals/min)\n"
@@ -447,40 +461,59 @@ def main(argv: Optional[List[str]] = None) -> int:
         p = argparse.ArgumentParser(prog="freesilicon-twin score")
         p.add_argument("spec", help="JSON string or path to a JSON kernel spec file")
         p.add_argument("--target", default="tensor_g5")
+        p.add_argument("--temp-c", type=float, default=None, help="Optional junction/ambient temperature in C")
         p.add_argument("--pretty", action="store_true")
         ns = p.parse_args(rest)
         spec_arg: Any = ns.spec
         cand_path = Path(ns.spec)
         if cand_path.is_file():
             spec_arg = cand_path.read_text(encoding="utf-8")
-        receipt = score_kernel(spec_arg, target=ns.target)
+        if ns.temp_c is not None and isinstance(spec_arg, str):
+            try:
+                loaded = json.loads(spec_arg)
+                if isinstance(loaded, dict) and "temp_c" not in loaded:
+                    loaded["temp_c"] = ns.temp_c
+                    spec_arg = loaded
+            except json.JSONDecodeError:
+                pass
+        receipt = score_kernel(spec_arg, target=ns.target, profile_overlay=model.profile_overlay,
+                               opp_policy=model.opp_policy)
         print(json.dumps(receipt.to_dict(), indent=2 if ns.pretty else None))
         return 0 if receipt.valid else 1
 
     if cmd == "sched":
         p = argparse.ArgumentParser(prog="freesilicon-twin sched")
-        p.add_argument("--target", default="laguna", choices=["tensor_g5", "laguna", "malibu", "host-mock"])
+        p.add_argument("--target", default="laguna", choices=["tensor_g5", "laguna", "malibu", "host-mock", "iq9075"])
         p.add_argument("--workload", default="prefill-decode-attn")
         p.add_argument("--m-prefill", type=int, default=512)
         p.add_argument("--m-decode", type=int, default=1)
+        p.add_argument("--temp-c", type=float, default=None, help="Optional junction temperature in C")
+        p.add_argument("--temps-json", default=None, help="Optional JSON dict or file mapping rail/sensor -> temp_c")
         p.add_argument("--native", action="store_true", help="Run compiled bench_heterogeneous binary")
         p.add_argument("--pretty", action="store_true")
         ns = p.parse_args(rest)
         if ns.native:
+            if model.opp_policy is not None:
+                p.error("--opp-policy applies to the Python model only")
             if bench_bin is None:
                 print(json.dumps({"error": "bench_heterogeneous not built; run `make all` or set --freesched-bin"}), file=sys.stderr)
                 return 2
             verdict = _eval_native_freesched_bench(bench_bin, ns.target)
         else:
-            verdict = eval_freesched_item(
-                {
-                    "domain": "freesched",
-                    "target": ns.target,
-                    "workload": ns.workload,
-                    "m_prefill": ns.m_prefill,
-                    "m_decode": ns.m_decode,
-                }
-            )
+            sched_item: Dict[str, Any] = {
+                "domain": "freesched",
+                "target": ns.target,
+                "workload": ns.workload,
+                "m_prefill": ns.m_prefill,
+                "m_decode": ns.m_decode,
+            }
+            if ns.temp_c is not None:
+                sched_item["temp_c"] = ns.temp_c
+            if ns.temps_json:
+                tp = Path(ns.temps_json)
+                sched_item["junction_temps_c"] = json.loads(tp.read_text(encoding="utf-8") if tp.is_file() else ns.temps_json)
+            verdict = eval_freesched_item(sched_item, profile_overlay=model.profile_overlay,
+                                          opp_policy=model.opp_policy)
         print(json.dumps(verdict, indent=2 if ns.pretty else None))
         return 0 if verdict["pass"] else 1
 
@@ -515,12 +548,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         p = argparse.ArgumentParser(prog="freesilicon-twin eval")
         p.add_argument("--spec", help="JSON file containing one candidate object or a list of candidates")
         p.add_argument("--jsonl", action="store_true", help="Read candidate JSONL from stdin and emit JSONL")
+        p.add_argument("--temp-c", type=float, default=None, help="Optional fallback junction temp in C for items")
         p.add_argument("--pretty", action="store_true", help="Pretty-print single/list JSON output")
         ns = p.parse_args(rest)
         if ns.jsonl:
             items = [json.loads(ln) for ln in sys.stdin if ln.strip()]
+            if ns.temp_c is not None:
+                for it in items:
+                    if isinstance(it, dict) and "temp_c" not in it:
+                        it["temp_c"] = ns.temp_c
             verdicts, errs = eval_mixed_batch(
-                items, freepvr_dir=freepvr_dir, freetile_bin=freetile_bin, strict_schema=True
+                items,
+                freepvr_dir=freepvr_dir,
+                freetile_bin=freetile_bin,
+                strict_schema=True,
+                profile_overlay=model.profile_overlay,
+                opp_policy=model.opp_policy,
             )
             for v in verdicts:
                 print(json.dumps(v, separators=(",", ":")))
@@ -529,8 +572,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             raw = json.loads(Path(ns.spec).read_text(encoding="utf-8"))
             is_list = isinstance(raw, list)
             items = raw if is_list else [raw]
+            if ns.temp_c is not None:
+                for it in items:
+                    if isinstance(it, dict) and "temp_c" not in it:
+                        it["temp_c"] = ns.temp_c
             verdicts, errs = eval_mixed_batch(
-                items, freepvr_dir=freepvr_dir, freetile_bin=freetile_bin, strict_schema=True
+                items,
+                freepvr_dir=freepvr_dir,
+                freetile_bin=freetile_bin,
+                strict_schema=True,
+                profile_overlay=model.profile_overlay,
+                opp_policy=model.opp_policy,
             )
             out_obj: Any = verdicts if is_list else verdicts[0]
             print(json.dumps(out_obj, indent=2 if ns.pretty else None))
@@ -560,10 +612,117 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0 if not bad else 1
 
     if cmd == "verify-receipt":
-        rpath = Path(rest[0]) if rest else DEFAULT_TENSOR_G5_RECEIPT
-        res = verify_sol_receipt(rpath)
+        p = argparse.ArgumentParser(prog="freesilicon-twin verify-receipt")
+        p.add_argument("receipt_positional", nargs="?", help="Receipt JSON path (legacy positional form)")
+        p.add_argument("--receipt", dest="receipt", help="Receipt JSON path")
+        p.add_argument("--target", choices=["tensor_g5", "laguna", "iq9075", "qcs9075"], help="Bundled receipt target")
+        ns = p.parse_args(rest)
+        if ns.receipt_positional and ns.receipt:
+            print(json.dumps({"error": "pass only one receipt path"}), file=sys.stderr)
+            return 2
+        if ns.target and (ns.receipt_positional or ns.receipt):
+            print(json.dumps({"error": "pass only one of --target and a receipt path"}), file=sys.stderr)
+            return 2
+        if ns.target:
+            res = verify_sol_receipt(target=ns.target)
+        else:
+            rpath = Path(ns.receipt or ns.receipt_positional) if (ns.receipt or ns.receipt_positional) else DEFAULT_TENSOR_G5_RECEIPT
+            res = verify_sol_receipt(rpath)
         print(json.dumps(res, indent=2))
         return 0 if res["valid"] else 1
+
+    if cmd == "evolve":
+        p = argparse.ArgumentParser(prog="freesilicon-twin evolve")
+        p.add_argument("--target", default="iq9075")
+        p.add_argument("--db", default=":memory:", help="SQLite WAL archive path (resumes if exists)")
+        p.add_argument("--seed-spec", help="Seed JSON string or file path")
+        p.add_argument("--budget", type=int, default=40)
+        p.add_argument("--islands", type=int, default=4)
+        p.add_argument("--migration-interval", type=int, default=16)
+        p.add_argument("--stagnation-threshold", type=int, default=12)
+        p.add_argument("--seed", type=int, default=42)
+        p.add_argument("--export", help="Optional Pareto-front JSON output path")
+        p.add_argument("--pretty", action="store_true")
+        ns = p.parse_args(rest)
+        if ns.seed_spec:
+            sp = Path(ns.seed_spec)
+            raw_seed = json.loads(sp.read_text(encoding="utf-8")) if sp.is_file() else json.loads(ns.seed_spec)
+            seeds = raw_seed if isinstance(raw_seed, list) else [raw_seed]
+        elif ns.target.lower() in ("iq9075", "iq-9075", "qcs9075", "qcom_iq9075", "qcom-iq9075"):
+            seeds = [{"op": "VLUT4_GEMV", "m": 1, "k": 1024, "n": 1024, "engine": "htp", "htp_count": 1, "dsp_threads": 2, "use_vtcm": True, "clock_mode": "default", "include_rpc": True, "batch_dispatches": 1}]
+        else:
+            seeds = [{"op": "SWIGLU", "m": 1, "k": 576, "h": 1536, "n": 576, "chained_in_sram": False, "num_chunks": 4}]
+        with MapElitesArchive(
+            ns.db,
+            target=ns.target,
+            num_islands=ns.islands,
+            migration_interval=ns.migration_interval,
+            stagnation_threshold=ns.stagnation_threshold,
+            seed=ns.seed,
+        ) as archive:
+            summary = archive.run(seeds, budget=ns.budget)
+            if ns.export:
+                archive.export_json(ns.export, stagnation_signals=summary["stagnation_signals"], migrations=summary["migrations"])
+        print(json.dumps(summary, indent=2 if ns.pretty else None))
+        return 0
+
+    if cmd == "evolve-run":
+        import shlex
+
+        p = argparse.ArgumentParser(prog="freesilicon-twin evolve-run")
+        p.add_argument("--target", default="iq9075")
+        p.add_argument("--db", default=":memory:")
+        p.add_argument("--seed-spec", help="Seed JSON string or file path")
+        p.add_argument("--eval-cmd", help="Optional subprocess verifier command (isolated via --sandbox)")
+        p.add_argument("--eval-timeout", type=float, default=15.0)
+        p.add_argument(
+            "--sandbox",
+            default="strict",
+            choices=["strict", "auto", "none"],
+            help="Subprocess isolation mode (default: strict OS sandbox + stripped env)",
+        )
+        p.add_argument("--budget", type=int, default=32)
+        p.add_argument("--islands", type=int, default=4)
+        p.add_argument("--migration-interval", type=int, default=12)
+        p.add_argument("--stagnation-threshold", type=int, default=6)
+        p.add_argument("--seed", type=int, default=42)
+        p.add_argument("--dpo-out", help="Optional private JSONL path for verified improving DPO pairs")
+        p.add_argument("--export", help="Optional Pareto-front JSON output path")
+        p.add_argument("--pretty", action="store_true")
+        ns = p.parse_args(rest)
+        if ns.seed_spec:
+            sp = Path(ns.seed_spec)
+            raw_seed = json.loads(sp.read_text(encoding="utf-8")) if sp.is_file() else json.loads(ns.seed_spec)
+            seeds = raw_seed if isinstance(raw_seed, list) else [raw_seed]
+        elif ns.target.lower() in ("iq9075", "iq-9075", "qcs9075", "qcom_iq9075", "qcom-iq9075"):
+            seeds = [{"op": "VLUT4_GEMV", "m": 1, "k": 1024, "n": 1024, "engine": "htp", "htp_count": 1, "dsp_threads": 1, "use_vtcm": False, "clock_mode": "default", "include_rpc": True, "batch_dispatches": 1}]
+        else:
+            seeds = [{"op": "SWIGLU", "m": 1, "k": 576, "h": 1536, "n": 576, "chained_in_sram": False, "num_chunks": 4}]
+        evaluator = (
+            SubprocessEvaluator(shlex.split(ns.eval_cmd), timeout_s=ns.eval_timeout, sandbox_mode=ns.sandbox)
+            if ns.eval_cmd
+            else None
+        )
+        dpo_exp = DpoTraceExporter(ns.dpo_out) if ns.dpo_out else None
+        with AlphaEvolveRunner(
+            ns.db,
+            target=ns.target,
+            num_islands=ns.islands,
+            migration_interval=ns.migration_interval,
+            stagnation_threshold=ns.stagnation_threshold,
+            seed=ns.seed,
+            evaluator=evaluator,
+            dpo_exporter=dpo_exp,
+        ) as runner:
+            summary = runner.run(seeds, budget=ns.budget)
+            if ns.export:
+                runner.archive.export_json(
+                    ns.export,
+                    stagnation_signals=summary["stagnation_signals"],
+                    migrations=summary["migrations"],
+                )
+        print(json.dumps(summary, indent=2 if ns.pretty else None))
+        return 0
 
     if cmd == "self-test":
         return cmd_self_test(freepvr_dir=freepvr_dir, freetile_bin=freetile_bin, bench_bin=bench_bin)
@@ -586,3 +745,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     print(f"Unknown subcommand: {cmd}", file=sys.stderr)
     return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

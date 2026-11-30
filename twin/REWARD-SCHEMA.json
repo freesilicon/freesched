@@ -33,7 +33,8 @@
         "buenos-a0",
         "malibu",
         "laguna",
-        "host-mock"
+        "host-mock",
+        "iq9075"
       ]
     },
     "workload": {
@@ -68,6 +69,21 @@
     "est_hw_us": {
       "type": ["number", "null"],
       "minimum": 0.0
+    },
+    "est_watts": {
+      "type": ["number", "null"],
+      "minimum": 0.0,
+      "description": "Optional predicted power in watts from the active device models or thermal profile."
+    },
+    "est_energy_mj": {
+      "type": "number",
+      "minimum": 0.0,
+      "description": "Optional modeled active-stage energy in millijoules, including OPP fabric power."
+    },
+    "rail_watts": {
+      "type": ["object", "null"],
+      "additionalProperties": { "type": "number", "minimum": 0.0 },
+      "description": "Optional per-rail predicted power breakdown in watts."
     },
     "bytes_moved": {
       "type": ["integer", "null"],
@@ -129,6 +145,13 @@
     },
     "checks": {
       "type": "object",
+      "allOf": [{ "$ref": "#/$defs/device_model" }],
+      "properties": {
+        "stage_models": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/device_model" }
+        }
+      },
       "additionalProperties": true
     },
     "reward_breakdown": {
@@ -138,6 +161,20 @@
         "accuracy_score": { "type": "number" },
         "sram_efficiency": { "type": "number" },
         "latency_score": { "type": "number" }
+      }
+    }
+  },
+  "$defs": {
+    "device_model": {
+      "type": "object",
+      "properties": {
+        "selected_opp_mhz": { "type": "number", "exclusiveMinimum": 0.0 },
+        "opp_policy": { "enum": ["peak", "efficiency", "balanced"] },
+        "precision_mode": { "enum": ["fp16_dequant", "int8_dot"] },
+        "peak_gops": { "type": "number", "exclusiveMinimum": 0.0 },
+        "int8_gops": { "type": "number", "minimum": 0.0 },
+        "sram_cliff_hit": { "type": "boolean" },
+        "effective_bw_gbps": { "type": "number", "exclusiveMinimum": 0.0 }
       }
     }
   }

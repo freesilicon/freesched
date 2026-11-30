@@ -677,6 +677,14 @@ static fs_status_t fs_openbuenos_execute(void*               user_data,
     return FS_ERR_UNSUPPORTED;
   }
 
+  /* Reject undersized tensors before the hardware path indexes host_ptr. */
+  {
+    fs_status_t bounds = fs_ref_check_op_bounds(op);
+    if (bounds != FS_OK) {
+      return bounds;
+    }
+  }
+
   if (st->ob_ctx && op->act_dtype == FS_DTYPE_F32 &&
       (op->weight_dtype == FS_DTYPE_Q8_0 || op->weight_dtype == FS_DTYPE_Q4_0)) {
     std::lock_guard<std::mutex> lk(st->mu);

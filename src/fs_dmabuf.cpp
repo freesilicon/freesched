@@ -363,7 +363,9 @@ fs_buf_attr_t fs_buf_attr_default(fs_dev_t dev) {
   a.access = FS_ACCESS_READ_WRITE;
   switch (dev) {
     case FS_DEV_TPU:
-      /* Tensor G5/G6 EdgeTPU requires 128B-aligned pitch-linear non-coherent DMA-BUF */
+    case FS_DEV_HTP0:
+    case FS_DEV_HTP1:
+      /* EdgeTPU and Hexagon HTP take 128B-aligned pitch-linear non-coherent DMA-BUF. */
       a.min_align      = 128u;
       a.stride_align   = 64u;
       a.layout         = FS_LAYOUT_LINEAR;
