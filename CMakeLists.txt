@@ -388,6 +388,33 @@ if (FREESCHED_BUILD_TESTS)
   add_test(NAME sm8850_v81_vla_ahb_mock
     COMMAND sm8850_v81_vla_ahb --mock --shapes 256 --warmup 0 --iters 1 --json)
 
+  add_executable(test_freehexagon_v81_tiled tests/test_freehexagon_v81_tiled.c src/freehexagon_v81_tiled_skel.c)
+  target_include_directories(test_freehexagon_v81_tiled PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  set_target_properties(test_freehexagon_v81_tiled PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(test_freehexagon_v81_tiled PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(test_freehexagon_v81_tiled PRIVATE m)
+  add_test(NAME test_freehexagon_v81_tiled COMMAND test_freehexagon_v81_tiled)
+
+  add_executable(sm8850_v81_tiled_vla_abc tools/sm8850_v81_tiled_vla_abc.c src/freehexagon_v81_tiled_skel.c)
+  target_include_directories(sm8850_v81_tiled_vla_abc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  set_target_properties(sm8850_v81_tiled_vla_abc PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(sm8850_v81_tiled_vla_abc PRIVATE -Wall -Wextra -Werror)
+  if (UNIX AND NOT APPLE)
+    target_link_libraries(sm8850_v81_tiled_vla_abc PRIVATE m ${CMAKE_DL_LIBS})
+  elseif (APPLE)
+    target_link_libraries(sm8850_v81_tiled_vla_abc PRIVATE m)
+  endif()
+  add_test(NAME sm8850_v81_tiled_vla_abc_mock
+    COMMAND sm8850_v81_tiled_vla_abc --mock --shapes 256 --warmup 0 --iters 1 --json)
+
   add_executable(test_freesched tests/test_freesched.cpp)
   target_link_libraries(test_freesched PRIVATE freesched)
   target_compile_features(test_freesched PRIVATE cxx_std_17)

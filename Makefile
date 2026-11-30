@@ -63,6 +63,7 @@ HDRS := \
 	$(THIS_DIR)/include/freehexagon_llm_abi.h \
 	$(THIS_DIR)/include/freehexagon_hmx_abi.h \
 	$(THIS_DIR)/include/freehexagon_v81_hmx_abi.h \
+	$(THIS_DIR)/include/freehexagon_v81_tiled_abi.h \
 	$(THIS_DIR)/include/freehexagon_vla_abi.h \
 	$(THIS_DIR)/src/fs_internal.h
 
@@ -90,6 +91,8 @@ TEST_VLA   := $(BUILD_DIR)/test_freehexagon_vla_abc
 VLA_BENCH  := $(BUILD_DIR)/iq9075_vla_abc_killtest
 TEST_V81   := $(BUILD_DIR)/test_freehexagon_v81_hmx
 V81_VLA    := $(BUILD_DIR)/sm8850_v81_vla_ahb
+TEST_V81T  := $(BUILD_DIR)/test_freehexagon_v81_tiled
+V81T_VLA   := $(BUILD_DIR)/sm8850_v81_tiled_vla_abc
 FH_LIVE    := $(BUILD_DIR)/freehexagon_vlut_live
 FH_OBJS    := $(BUILD_DIR)/obj/freehexagon_session.o $(BUILD_DIR)/obj/freehexagon_vlut.o $(BUILD_DIR)/obj/freehexagon_fastrpc.o
 BENCH_BIN  := $(BUILD_DIR)/bench_heterogeneous
@@ -114,7 +117,7 @@ ANDROID_OBJS     := $(patsubst $(THIS_DIR)/src/%.cpp,$(ANDROID_BUILD)/obj/%.o,$(
 
 .PHONY: all lib test twin-test smoke bench verify-headers audit verify android-arm64 clean
 
-all: lib $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN)
+all: lib $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN)
 
 lib: $(LIB)
 
@@ -186,6 +189,14 @@ $(TEST_V81): $(THIS_DIR)/tests/test_freehexagon_v81_hmx.c $(THIS_DIR)/src/freehe
 $(V81_VLA): $(THIS_DIR)/tools/sm8850_v81_vla_ahb.c $(THIS_DIR)/src/freehexagon_v81_hmx_skel.c $(THIS_DIR)/include/freehexagon_v81_hmx_abi.h $(THIS_DIR)/src/vla_stage_c_spirv_embed.h
 	@mkdir -p $(dir $@)
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror $(INCS) $(THIS_DIR)/tools/sm8850_v81_vla_ahb.c $(THIS_DIR)/src/freehexagon_v81_hmx_skel.c -o $@ $(LDFLAGS)
+
+$(TEST_V81T): $(THIS_DIR)/tests/test_freehexagon_v81_tiled.c $(THIS_DIR)/src/freehexagon_v81_tiled_skel.c $(THIS_DIR)/include/freehexagon_v81_tiled_abi.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/tests/test_freehexagon_v81_tiled.c $(THIS_DIR)/src/freehexagon_v81_tiled_skel.c -o $@ -lm
+
+$(V81T_VLA): $(THIS_DIR)/tools/sm8850_v81_tiled_vla_abc.c $(THIS_DIR)/src/freehexagon_v81_tiled_skel.c $(THIS_DIR)/include/freehexagon_v81_tiled_abi.h $(THIS_DIR)/src/vla_tiled_spirv_embed.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror $(INCS) $(THIS_DIR)/tools/sm8850_v81_tiled_vla_abc.c $(THIS_DIR)/src/freehexagon_v81_tiled_skel.c -o $@ $(LDFLAGS)
 
 # Standalone live-silicon tool: links only the FreeHexagon C11 objects.
 $(FH_LIVE): $(THIS_DIR)/tools/freehexagon_vlut_live.c $(FH_OBJS) $(HDRS)
@@ -288,12 +299,14 @@ verify-headers: $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/fs_vk_adreno
 	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_hmx_abi.h
 	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_v81_hmx_abi.h
 	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_v81_hmx_abi.h
+	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_v81_tiled_abi.h
+	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_v81_tiled_abi.h
 	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_vla_abi.h
 	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_vla_abi.h
 	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_vk_adreno_spirv.h
 	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_vk_adreno_spirv.h
 
-test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) twin-test
+test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RR) $(TEST_FSB) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) twin-test
 	FREESCHED_MOCK=1 $(TEST_C11)
 	FREESCHED_MOCK=1 $(TEST_CXX)
 	FREESCHED_MOCK=1 $(TEST_IQ)
@@ -310,6 +323,8 @@ test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(T
 	$(VLA_BENCH) --mock --shapes 256 --warmup 0 --iters 1 --json > /dev/null
 	$(TEST_V81)
 	$(V81_VLA) --mock --shapes 256 --warmup 0 --iters 1 --json > /dev/null
+	$(TEST_V81T)
+	$(V81T_VLA) --mock --shapes 256 --warmup 0 --iters 1 --json > /dev/null
 	$(FH_LIVE) --mock dual --json
 	$(FH_LIVE) --mock single
 	$(FH_LIVE) --mock signed-pd
