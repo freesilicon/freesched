@@ -426,7 +426,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             "  dgc0 <file.dgc0> [args...]                           Validate a raw .dgc0 wire payload via freetile-twin\n"
             "  eval [--spec FILE | --jsonl] [--pretty]              Evaluate mixed GPU+TPU+Scheduler candidates\n"
             "  validate-verdict <FILE | ->                          Validate JSON/JSONL verdict(s) against REWARD-SCHEMA.json\n"
-            "  verify-receipt [FILE]                                Verify Speed-of-Light silicon calibration receipt\n"
+            "  verify-receipt [[FILE] | --receipt FILE | --target tensor_g5|iq9075]\n"
+            "                                                       Verify Speed-of-Light silicon calibration receipt\n"
             "  self-test                                            Run offline verification across all available engines\n"
             "  bench [--freesched N] [--freecs N] [--freeusc N] [--freetile N]\n"
             "                                                       Run combined throughput benchmark (>= 1,000 evals/min)\n"
@@ -560,8 +561,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0 if not bad else 1
 
     if cmd == "verify-receipt":
-        rpath = Path(rest[0]) if rest else DEFAULT_TENSOR_G5_RECEIPT
-        res = verify_sol_receipt(rpath)
+        p = argparse.ArgumentParser(prog="freesilicon-twin verify-receipt")
+        p.add_argument("receipt_positional", nargs="?", help="Receipt JSON path (legacy positional form)")
+        p.add_argument("--receipt", dest="receipt", help="Receipt JSON path")
+        p.add_argument("--target", choices=["tensor_g5", "laguna", "iq9075", "qcs9075"], help="Bundled receipt target")
+        ns = p.parse_args(rest)
+        if ns.receipt_positional and ns.receipt:
+            print(json.dumps({"error": "pass only one receipt path"}), file=sys.stderr)
+            return 2
+        if ns.target and (ns.receipt_positional or ns.receipt):
+            print(json.dumps({"error": "pass only one of --target and a receipt path"}), file=sys.stderr)
+            return 2
+        if ns.target:
+            res = verify_sol_receipt(target=ns.target)
+        else:
+            rpath = Path(ns.receipt or ns.receipt_positional) if (ns.receipt or ns.receipt_positional) else DEFAULT_TENSOR_G5_RECEIPT
+            res = verify_sol_receipt(rpath)
         print(json.dumps(res, indent=2))
         return 0 if res["valid"] else 1
 
