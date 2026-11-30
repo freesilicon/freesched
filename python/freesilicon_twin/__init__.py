@@ -5,6 +5,14 @@
 from __future__ import annotations
 
 from .adapters import discover_adapters, register_adapter
+from .evolve_runner import (
+    AlphaEvolveRunner,
+    DpoTraceExporter,
+    EnsembleMutator,
+    OpenAICompatDiffMutator,
+    SubprocessEvaluator,
+    apply_diff_blocks,
+)
 from .map_elites import FeatureAxis, MapElitesArchive, StagnationSignal, default_axes
 from .profiles import list_targets, load_profile
 from .receipt import SolarReceipt
@@ -21,6 +29,12 @@ __all__ = [
     "MapElitesArchive",
     "StagnationSignal",
     "default_axes",
+    "AlphaEvolveRunner",
+    "DpoTraceExporter",
+    "EnsembleMutator",
+    "OpenAICompatDiffMutator",
+    "SubprocessEvaluator",
+    "apply_diff_blocks",
     "score_kernel",
     "score_completion",
     "list_targets",
