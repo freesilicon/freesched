@@ -330,6 +330,37 @@ if (FREESCHED_BUILD_TESTS)
   add_test(NAME freehexagon_hmx_bench_selftest
     COMMAND freehexagon_hmx_bench --self-test)
 
+  add_executable(test_freehexagon_vla_abc tests/test_freehexagon_vla_abc.c src/freehexagon_vla_skel.c)
+  target_include_directories(test_freehexagon_vla_abc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  set_target_properties(test_freehexagon_vla_abc PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(test_freehexagon_vla_abc PRIVATE -Wall -Wextra -Werror)
+  if (UNIX AND NOT APPLE)
+    target_link_libraries(test_freehexagon_vla_abc PRIVATE m pthread)
+  elseif (APPLE)
+    target_link_libraries(test_freehexagon_vla_abc PRIVATE m)
+  endif()
+  add_test(NAME test_freehexagon_vla_abc COMMAND test_freehexagon_vla_abc)
+
+  add_executable(iq9075_vla_abc_killtest tools/iq9075_vla_abc_killtest.c src/freehexagon_vla_skel.c)
+  target_include_directories(iq9075_vla_abc_killtest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  set_target_properties(iq9075_vla_abc_killtest PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(iq9075_vla_abc_killtest PRIVATE -Wall -Wextra -Werror)
+  if (UNIX AND NOT APPLE)
+    target_link_libraries(iq9075_vla_abc_killtest PRIVATE m pthread ${CMAKE_DL_LIBS})
+  elseif (APPLE)
+    target_link_libraries(iq9075_vla_abc_killtest PRIVATE m pthread)
+  endif()
+  add_test(NAME iq9075_vla_abc_killtest_mock
+    COMMAND iq9075_vla_abc_killtest --mock --shapes 256 --warmup 0 --iters 1 --json)
+
   add_executable(test_freesched tests/test_freesched.cpp)
   target_link_libraries(test_freesched PRIVATE freesched)
   target_compile_features(test_freesched PRIVATE cxx_std_17)

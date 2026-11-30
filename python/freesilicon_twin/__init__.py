@@ -15,7 +15,13 @@ from .evolve_runner import (
 )
 from .map_elites import FeatureAxis, MapElitesArchive, StagnationSignal, default_axes
 from .profiles import apply_profile_overlay, list_targets, load_profile, load_profile_overlay
-from .receipt import SolarReceipt
+from .receipt import (
+    RECEIPT_VERSION,
+    SolarReceipt,
+    list_bundled_receipts,
+    load_bundled_receipt,
+    validate_calibration_receipt,
+)
 from .roofline import (
     eval_directional_handoff_us,
     eval_profile_thermal_watts,
@@ -31,7 +37,11 @@ __version__ = "0.1.0"
 __all__ = [
     "__version__",
     "SCHEMA_VERSION",
+    "RECEIPT_VERSION",
     "SolarReceipt",
+    "list_bundled_receipts",
+    "load_bundled_receipt",
+    "validate_calibration_receipt",
     "FeatureAxis",
     "MapElitesArchive",
     "StagnationSignal",

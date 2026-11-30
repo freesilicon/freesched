@@ -1,0 +1,440 @@
+{
+  "receipt_version": "freesilicon.sol-receipt.v1",
+  "schema_version": "freesilicon.twin.v1",
+  "title": "QCS9075 (Dragonwing IQ-9075) Dual-HTP HMX FP16 Systolic Calibration Receipt",
+  "target": "iq9075",
+  "accelerator": "Dual Hexagon v73 HTP (2x HMX FP16 systolic + 16 MiB VTCM)",
+  "max_mape_pct": 0.05,
+  "hardware_envelope": {
+    "htp_count_max": 2,
+    "hmx_fp16_flops_per_cycle_per_htp": 4096,
+    "clock_turbo_plus_mhz": 1459.148,
+    "peak_tflops_fp16_single": 5.9767,
+    "peak_tflops_fp16_dual": 11.9533,
+    "vtcm_bytes_per_htp": 8388608,
+    "vtcm_bytes_total": 16777216,
+    "hw_relu_verified": true
+  },
+  "measurement_notes": {
+    "htp_hmx": "On-DSP latencies use the 19.2 MHz hardware timer across VTCM-resident tiles; wall points include host FastRPC round-trip.",
+    "parity": "All passing calibration points verified bit-exact (mismatches=0, max_abs_err=0, nmse=0) against scalar FP16 reference."
+  },
+  "calibration_points": [
+    {
+      "name": "htp_hmx_fp16_m32_n1024_k1024_h1_dsp",
+      "group": "htp_hmx_fp16",
+      "measured_hw_us": 11.25,
+      "tflops": 5.9652,
+      "sol_floor_us": 11.2285,
+      "pct_sol": 0.9981,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_hmx_fp16_m32_n1024_k1024_h1_dsp",
+        "op": "HMX_FP16_GEMM",
+        "m": 32,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_hmx",
+        "htp_count": 1,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 11.25
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.05,
+        "min_pct_sol": 0.95
+      }
+    },
+    {
+      "name": "htp_hmx_fp16_m32_n1024_k1024_h1_wall",
+      "group": "htp_hmx_fp16_wall",
+      "measured_hw_us": 217.024,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_hmx_fp16_m32_n1024_k1024_h1_wall",
+        "op": "HMX_FP16_GEMM",
+        "m": 32,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_hmx",
+        "htp_count": 1,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": true,
+        "measured_hw_us": 217.024
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "htp_hmx_fp16_m32_n1024_k1024_h2_dsp",
+      "group": "htp_hmx_fp16",
+      "measured_hw_us": 5.625,
+      "tflops": 11.9305,
+      "sol_floor_us": 5.6142,
+      "pct_sol": 0.9981,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_hmx_fp16_m32_n1024_k1024_h2_dsp",
+        "op": "HMX_FP16_GEMM",
+        "m": 32,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_hmx",
+        "htp_count": 2,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 5.625
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.05,
+        "min_pct_sol": 0.95
+      }
+    },
+    {
+      "name": "htp_hmx_fp16_m32_n1024_k1024_h2_wall",
+      "group": "htp_hmx_fp16_wall",
+      "measured_hw_us": 158.287,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_hmx_fp16_m32_n1024_k1024_h2_wall",
+        "op": "HMX_FP16_GEMM",
+        "m": 32,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_hmx",
+        "htp_count": 2,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": true,
+        "measured_hw_us": 158.287
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "htp_hmx_fp16_m64_n1024_k1024_h1_dsp",
+      "group": "htp_hmx_fp16",
+      "measured_hw_us": 22.5,
+      "tflops": 5.9652,
+      "sol_floor_us": 22.4569,
+      "pct_sol": 0.9981,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_hmx_fp16_m64_n1024_k1024_h1_dsp",
+        "op": "HMX_FP16_GEMM",
+        "m": 64,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_hmx",
+        "htp_count": 1,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 22.5
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.05,
+        "min_pct_sol": 0.95
+      }
+    },
+    {
+      "name": "htp_hmx_fp16_m64_n1024_k1024_h1_wall",
+      "group": "htp_hmx_fp16_wall",
+      "measured_hw_us": 255.235,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_hmx_fp16_m64_n1024_k1024_h1_wall",
+        "op": "HMX_FP16_GEMM",
+        "m": 64,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_hmx",
+        "htp_count": 1,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": true,
+        "measured_hw_us": 255.235
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "htp_hmx_fp16_m64_n1024_k1024_h2_dsp",
+      "group": "htp_hmx_fp16",
+      "measured_hw_us": 11.25,
+      "tflops": 11.9305,
+      "sol_floor_us": 11.2285,
+      "pct_sol": 0.9981,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_hmx_fp16_m64_n1024_k1024_h2_dsp",
+        "op": "HMX_FP16_GEMM",
+        "m": 64,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_hmx",
+        "htp_count": 2,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 11.25
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.05,
+        "min_pct_sol": 0.95
+      }
+    },
+    {
+      "name": "htp_hmx_fp16_m64_n1024_k1024_h2_wall",
+      "group": "htp_hmx_fp16_wall",
+      "measured_hw_us": 218.573,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_hmx_fp16_m64_n1024_k1024_h2_wall",
+        "op": "HMX_FP16_GEMM",
+        "m": 64,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_hmx",
+        "htp_count": 2,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": true,
+        "measured_hw_us": 218.573
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "htp_hmx_fp16_m256_n1024_k1024_h1_dsp",
+      "group": "htp_hmx_fp16",
+      "measured_hw_us": 89.844,
+      "tflops": 5.9756,
+      "sol_floor_us": 89.8278,
+      "pct_sol": 0.9998,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_hmx_fp16_m256_n1024_k1024_h1_dsp",
+        "op": "HMX_FP16_GEMM",
+        "m": 256,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_hmx",
+        "htp_count": 1,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 89.844
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.05,
+        "min_pct_sol": 0.95
+      }
+    },
+    {
+      "name": "htp_hmx_fp16_m256_n1024_k1024_h1_wall",
+      "group": "htp_hmx_fp16_wall",
+      "measured_hw_us": 782.848,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_hmx_fp16_m256_n1024_k1024_h1_wall",
+        "op": "HMX_FP16_GEMM",
+        "m": 256,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_hmx",
+        "htp_count": 1,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": true,
+        "measured_hw_us": 782.848
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "htp_hmx_fp16_m256_n1024_k1024_h2_dsp",
+      "group": "htp_hmx_fp16",
+      "measured_hw_us": 44.948,
+      "tflops": 11.9443,
+      "sol_floor_us": 44.9139,
+      "pct_sol": 0.9992,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_hmx_fp16_m256_n1024_k1024_h2_dsp",
+        "op": "HMX_FP16_GEMM",
+        "m": 256,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_hmx",
+        "htp_count": 2,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 44.948
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.05,
+        "min_pct_sol": 0.95
+      }
+    },
+    {
+      "name": "htp_hmx_fp16_m256_n1024_k1024_h2_wall",
+      "group": "htp_hmx_fp16_wall",
+      "measured_hw_us": 564.145,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_hmx_fp16_m256_n1024_k1024_h2_wall",
+        "op": "HMX_FP16_GEMM",
+        "m": 256,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_hmx",
+        "htp_count": 2,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": true,
+        "measured_hw_us": 564.145
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "htp_hmx_fp16_m1024_n1024_k1024_h1_dsp",
+      "group": "htp_hmx_fp16",
+      "measured_hw_us": 359.323,
+      "tflops": 5.9765,
+      "sol_floor_us": 359.3111,
+      "pct_sol": 1.0,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_hmx_fp16_m1024_n1024_k1024_h1_dsp",
+        "op": "HMX_FP16_GEMM",
+        "m": 1024,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_hmx",
+        "htp_count": 1,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 359.323
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.05,
+        "min_pct_sol": 0.95
+      }
+    },
+    {
+      "name": "htp_hmx_fp16_m1024_n1024_k1024_h1_wall",
+      "group": "htp_hmx_fp16_wall",
+      "measured_hw_us": 3129.096,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_hmx_fp16_m1024_n1024_k1024_h1_wall",
+        "op": "HMX_FP16_GEMM",
+        "m": 1024,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_hmx",
+        "htp_count": 1,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": true,
+        "measured_hw_us": 3129.096
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    },
+    {
+      "name": "htp_hmx_fp16_m1024_n1024_k1024_h2_dsp",
+      "group": "htp_hmx_fp16",
+      "measured_hw_us": 179.688,
+      "tflops": 11.9512,
+      "sol_floor_us": 179.6555,
+      "pct_sol": 0.9998,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_hmx_fp16_m1024_n1024_k1024_h2_dsp",
+        "op": "HMX_FP16_GEMM",
+        "m": 1024,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_hmx",
+        "htp_count": 2,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 179.688
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.05,
+        "min_pct_sol": 0.95
+      }
+    },
+    {
+      "name": "htp_hmx_fp16_m1024_n1024_k1024_h2_wall",
+      "group": "htp_hmx_fp16_wall",
+      "measured_hw_us": 1987.225,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_hmx_fp16_m1024_n1024_k1024_h2_wall",
+        "op": "HMX_FP16_GEMM",
+        "m": 1024,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_hmx",
+        "htp_count": 2,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": true,
+        "measured_hw_us": 1987.225
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.15
+      }
+    }
+  ]
+}
