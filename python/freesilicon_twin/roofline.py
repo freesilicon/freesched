@@ -19,7 +19,13 @@ from .adapters import (
     find_freetile_bin,
     get_registered_adapter,
 )
-from .profiles import resolve_profile_or_none
+from .profiles import (
+    OPP_POLICIES,
+    _mif_tier_points,
+    _normalize_opp_point,
+    _serial_bus_ceiling,
+    resolve_profile_or_none,
+)
 from .receipt import SolarReceipt
 from .schema import SCHEMA_VERSION, VALID_DOMAINS, validate_verdict
 
@@ -91,6 +97,7 @@ _KNOWN_SPEC_KEYS = frozenset(
         "decode_dev",
         "handoff_edges",
         "profile_overlay",
+        "opp_policy",
     }
 )
 
@@ -111,6 +118,124 @@ _DTYPE_BYTES = {
     "Q8_0": 34.0 / 32.0,
     "Q4_0": 18.0 / 32.0,
 }
+_QUANTIZED_DTYPES = {"I8", "INT8", "INT8_EXT2_Q8_0", "Q8_0", "Q4_0"}
+
+
+def eval_serial_bus_bw_gbps(bus_bw_gbps: Iterable[float]) -> float:
+    """Return the slowest bus ceiling, or zero for an invalid or empty chain."""
+    try:
+        return _serial_bus_ceiling(tuple(bus_bw_gbps))
+    except TypeError:
+        return 0.0
+
+
+def select_opp_point(
+    ladder: Iterable[Dict[str, Any]], policy: str = "peak", memory_bound: bool = False,
+) -> Optional[Dict[str, float]]:
+    """Return the best normalized point, or None when no point can be scored."""
+    if policy not in OPP_POLICIES:
+        raise ValueError("opp_policy must be peak, efficiency, or balanced")
+    return _best_opp((_normalize_opp_point(point, memory_bound) for point in ladder), policy, memory_bound)
+
+
+def _best_opp(
+    points: Iterable[Dict[str, float]], policy: str, memory_bound: bool,
+    *, bw_ceiling: float = math.inf, bw_ratio: float = 1.0,
+) -> Optional[Dict[str, float]]:
+    best = None
+    best_score = 0.0
+    for point in points:
+        if memory_bound:
+            ratio = 1.0 if point["measured_bw"] else bw_ratio
+            rate = min(point["mem_bw_gbps"] * ratio, bw_ceiling)
+        else:
+            rate = point["fp16_gflops"]
+        watts = point["watts"] + point["fabric_watts"]
+        if rate <= 0 or (policy != "peak" and watts <= 0):
+            continue
+        score = rate
+        if policy != "peak":
+            score = rate / watts
+            if policy == "balanced":
+                score *= rate
+        if score > best_score:
+            best = point
+            best_score = score
+    return best
+
+
+def _device_roofline(
+    prof: Dict[str, Any], dev: str, policy: str, flops: float, traffic_bytes: float,
+    weight_bytes: float, quantized: bool, thermal_watts: Dict[str, float],
+) -> Tuple[float, float, float, Dict[str, Any]]:
+    """Return the ideal time, effective time, device power, and model details."""
+    role = _canonical_dev_role(dev)
+    is_tpu = role == "tpu" and not dev.lower().startswith("htp")
+    is_gpu = role == "gpu"
+    device = role if role in ("gpu", "tpu") else "cpu"
+    fp16 = (float(prof["tpu_tops"]) * 1000.0 if device == "tpu"
+            else float(prof[f"{device}_gflops"]))
+    int8 = float(prof.get("gpu_gops_int8_dot4x8", 0.0)) if is_gpu else 0.0
+    watts = thermal_watts.get(device, float(prof[f"{device}_watts"]))
+    bw = float(prof["mem_bw_gbps"])
+    ratio = float(prof["eff_bw_ratio"])
+    bw_ratio = ratio
+    details: Dict[str, Any] = {}
+
+    mif = prof.get("mif_floor_characterization", {})
+    serial_ceiling = _serial_bus_ceiling(mif.get("serial_bus_bw_gbps")) if is_gpu else 0.0
+    if serial_ceiling:
+        bw = min(bw, serial_ceiling)
+    spill = float(prof.get("tpu_weight_stream_peak_gbps", 0.0)) if is_tpu else 0.0
+    cliff = spill > 0 and weight_bytes > prof["sram_limit_bytes"]
+    ceiling = spill if cliff else math.inf
+
+    dequant = is_gpu and bool(prof.get("prefer_fp16_dequant") or (0 < int8 < fp16))
+    peak = int8 if quantized and int8 and not dequant else fp16
+    ladder = prof.get(f"{role}_opp_ladder", ()) if is_gpu or is_tpu else ()
+    if ladder:
+        memory_bound = traffic_bytes / min(bw * ratio, ceiling) > flops / max(peak, 1e-9)
+        points = [_normalize_opp_point(point, memory_bound) for point in ladder]
+        if memory_bound and is_gpu:
+            core_points = {point["freq_mhz"]: point for point in points}
+            for tier in _mif_tier_points(mif):
+                core = core_points.get(tier["freq_mhz"])
+                if core:
+                    tier["fp16_gflops"] = core["fp16_gflops"]
+                    tier["int8_gops"] = core["int8_gops"]
+                    points.append(tier)
+        max_mhz = max(point["freq_mhz"] for point in points)
+        for point in points:
+            scale = point["freq_mhz"] / max_mhz
+            point["fp16_gflops"] = point["fp16_gflops"] or fp16 * scale
+            point["int8_gops"] = point["int8_gops"] or int8 * scale
+            point["mem_bw_gbps"] = point["mem_bw_gbps"] or bw
+            if serial_ceiling:
+                point["mem_bw_gbps"] = min(point["mem_bw_gbps"], serial_ceiling)
+            point["watts"] = point["watts"] or watts
+        selected = _best_opp(points, policy, memory_bound, bw_ceiling=ceiling, bw_ratio=ratio)
+        if selected:
+            fp16, int8 = selected["fp16_gflops"], selected["int8_gops"]
+            bw = selected["mem_bw_gbps"]
+            if selected["measured_bw"]:
+                bw_ratio = 1.0
+            watts = selected["watts"] + selected["fabric_watts"]
+            details.update(selected_opp_mhz=selected["freq_mhz"], opp_policy=policy)
+            dequant = dequant or (is_gpu and 0 < int8 < fp16)
+            peak = int8 if quantized and int8 and not dequant else fp16
+
+    if is_gpu and quantized and (int8 or dequant):
+        details.update(precision_mode="fp16_dequant" if dequant else "int8_dot",
+                       peak_gops=peak, int8_gops=int8)
+    if cliff:
+        details["sram_cliff_hit"] = True
+    eff_bw = min(bw * bw_ratio, ceiling)
+    if details or serial_ceiling:
+        details["effective_bw_gbps"] = eff_bw
+    compute_us = (flops / max(peak * 1e9, 1.0)) * 1e6
+    floor_us = max(compute_us, (traffic_bytes / (min(bw, ceiling) * 1e9)) * 1e6)
+    active_us = max(compute_us, (traffic_bytes / (eff_bw * 1e9)) * 1e6)
+    return floor_us, active_us, watts, details
 
 
 def _extract_text_from_completion(completion: Any) -> Any:
@@ -932,6 +1057,7 @@ def eval_freesched_item(
     *,
     default_target: str = "tensor_g5",
     profile_overlay: Any = None,
+    opp_policy: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Evaluate a Layer 2 freesched kernel or schedule candidate deterministically."""
     t0 = time.perf_counter()
@@ -1010,6 +1136,14 @@ def eval_freesched_item(
             t0=t0,
         )
     op_upper = op_raw.strip().upper()
+
+    policy = opp_policy if opp_policy is not None else item.get("opp_policy", prof.get("opp_policy", "peak"))
+    if policy not in OPP_POLICIES:
+        return _fail_verdict(
+            domain="freesched", target=sdk_target, workload=workload, code="INVALID_SPEC",
+            message="opp_policy must be peak, efficiency, or balanced", field="opp_policy",
+            reward=-1.0, t0=t0,
+        )
 
     if _is_qcs9075_calibrated(item, prof, op_upper):
         return _eval_qcs9075_item(item, prof=prof, sdk_target=sdk_target, workload=workload, op_upper=op_upper, t0=t0)
@@ -1127,10 +1261,43 @@ def eval_freesched_item(
             t0=t0,
         )
     weight_elem_bytes = _DTYPE_BYTES.get(dtype_str, 1.0)
+    quantized = dtype_str in _QUANTIZED_DTYPES
+
+    try:
+        thermal_eval = eval_profile_thermal_watts(prof, temp_c=temp_c, junction_temps_c=junction_temps_c)
+    except ValueError as exc:
+        return _fail_verdict(
+            domain="freesched", target=sdk_target, workload=workload, code="INVALID_SPEC",
+            message=str(exc), field="temp_c", reward=-1.0, t0=t0,
+        )
+    thermal_watts: Dict[str, float] = {}
+    if thermal_eval is not None:
+        for name, watts in thermal_eval["rail_watts"].items():
+            for role in re.findall(r"[a-z0-9]+", name.lower()):
+                if role in ("gpu", "tpu", "cpu"):
+                    thermal_watts[role] = thermal_watts.get(role, 0.0) + watts
 
     sram_limit = int(prof["sram_limit_bytes"])
-    bw_bps = float(prof["mem_bw_gbps"]) * 1e9
-    eff_bw_bps = bw_bps * float(prof["eff_bw_ratio"])
+    stage_models: Dict[str, Dict[str, Any]] = {}
+    active_us = 0.0
+    energy_mj = 0.0
+
+    def stage_roofline(
+        stage: str, dev: str, flops: float, traffic: float, weights: float,
+        launches: int = 1,
+    ) -> Tuple[float, float]:
+        nonlocal active_us, energy_mj
+        floor, active, watts, details = _device_roofline(
+            prof, dev, policy, flops, traffic, weights, quantized and weights > 0, thermal_watts,
+        )
+        role = _canonical_dev_role(dev)
+        launch_key = f"{role}_launch_us" if role in ("gpu", "tpu") else "cpu_launch_us"
+        elapsed = active + launches * float(prof[launch_key])
+        active_us += elapsed
+        energy_mj += elapsed * watts / 1000.0
+        if details:
+            stage_models[stage] = details
+        return floor, elapsed
 
     if is_swiglu:
         m_val = max(1, m_decode)
@@ -1151,27 +1318,29 @@ def eval_freesched_item(
         decode_dev = prefill_dev
         handoffs = 0
 
-        peak_ops = (float(prof["tpu_tops"]) * 1e12) if (tpu_online and prof["tpu_tops"] > 0) else (float(prof["cpu_gflops"]) * 1e9)
-        compute_sol_us = (flops_int / peak_ops) * 1e6
-        mem_sol_us = (bytes_moved_int / bw_bps) * 1e6
-        sol_floor_us = max(compute_sol_us, mem_sol_us)
-
         num_launches = num_chunks if chained_in_sram else (3 * num_chunks)
         sync_gap_us = 0.0 if chained_in_sram else (2.0 * num_chunks * 11.0)
-        launch_us = float(prof["tpu_launch_us"]) if (tpu_online and prof["tpu_tops"] > 0) else float(prof["cpu_launch_us"])
-        twin_pred_us = num_launches * launch_us + sync_gap_us + max((bytes_moved_int / eff_bw_bps) * 1e6, compute_sol_us)
+        model_dev = prefill_dev if tpu_online and prof["tpu_tops"] > 0 else "CPU_NEON"
+        sol_floor_us, elapsed = stage_roofline(
+            "kernel", model_dev, flops_int, bytes_moved_int, weight_bytes, num_launches,
+        )
+        twin_pred_us = elapsed + sync_gap_us
         est_hw_us = twin_pred_us
     elif is_single_op:
         m_val = max(1, m_generic)
         if op_upper in ("ATTN_SOFTMAX", "ROPE", "RMS_NORM"):
+            weight_bytes = 0
+            weight_sram_bytes = 0
             flops_int = int(6 * m_val * n_dim)
             bytes_moved_int = int(2 * m_val * n_dim * 4)
             default_sram = m_val * n_dim * 4
             assigned = "CPU_SME2" if prof["sme2"] else "CPU_NEON"
         else:
             flops_int = int(2 * m_val * k_dim * n_dim)
-            bytes_moved_int = int(round((m_val * (k_dim + n_dim)) * 2.0 + (n_dim * k_dim) * weight_elem_bytes))
-            default_sram = (m_val * (k_dim + n_dim) * 2) + (k_dim * n_dim // 4)
+            weight_bytes = n_dim * k_dim * weight_elem_bytes
+            bytes_moved_int = int(round((m_val * (k_dim + n_dim)) * 2.0 + weight_bytes))
+            weight_sram_bytes = k_dim * n_dim // 4
+            default_sram = (m_val * (k_dim + n_dim) * 2) + weight_sram_bytes
             if op_upper == "VISION_CONV" or (op_upper in ("GEMM", "PREFILL_GEMM") and m_val >= threshold):
                 if gpu_online:
                     assigned = "GPU_VK"
@@ -1197,20 +1366,11 @@ def eval_freesched_item(
         decode_dev = assigned
         handoffs = 0
 
-        if assigned == "GPU_VK":
-            peak_ops = float(prof["gpu_gflops"]) * 1e9
-            launch_us = float(prof["gpu_launch_us"])
-        elif assigned == "TPU" or assigned == "HTP":
-            peak_ops = float(prof["tpu_tops"]) * 1e12
-            launch_us = float(prof["tpu_launch_us"])
-        else:
-            peak_ops = float(prof["cpu_gflops"]) * 1e9
-            launch_us = float(prof["cpu_launch_us"])
-
-        compute_sol_us = (flops_int / peak_ops) * 1e6
-        mem_sol_us = (bytes_moved_int / bw_bps) * 1e6
-        sol_floor_us = max(compute_sol_us, mem_sol_us)
-        twin_pred_us = max((bytes_moved_int / eff_bw_bps) * 1e6, compute_sol_us) + launch_us
+        sol_floor_us, twin_pred_us = stage_roofline(
+            "kernel", assigned, flops_int, bytes_moved_int, weight_bytes,
+        )
+        if item.get("sram_bytes") is None and stage_models.get("kernel", {}).get("sram_cliff_hit"):
+            sram_bytes -= weight_sram_bytes
         est_hw_us = twin_pred_us
     else:
         default_sram = (m_decode * (k_dim + h_dim + n_dim) * 4) + (h_dim * k_dim)
@@ -1265,22 +1425,16 @@ def eval_freesched_item(
         decode_bytes = (max(m_decode, 1) * (k_dim + n_dim) * 4) + (n_dim * k_dim + 2 * h_dim * k_dim + n_dim * h_dim)
         bytes_moved_int = int(prefill_bytes + attn_bytes + decode_bytes)
 
-        gpu_peak = float(prof["gpu_gflops"]) * 1e9
-        tpu_peak = max(float(prof["tpu_tops"]) * 1e12, 1.0)
-        cpu_peak = float(prof["cpu_gflops"]) * 1e9
-
-        def _stage_us(dev: str, stage_flops: float, stage_bytes: float) -> float:
-            role = _canonical_dev_role(dev)
-            if role == "gpu":
-                return max((stage_flops / gpu_peak) * 1e6, (stage_bytes / eff_bw_bps) * 1e6) + float(prof["gpu_launch_us"])
-            if role == "tpu":
-                return max((stage_flops / tpu_peak) * 1e6, (stage_bytes / eff_bw_bps) * 1e6) + float(prof["tpu_launch_us"])
-            return max((stage_flops / cpu_peak) * 1e6, (stage_bytes / eff_bw_bps) * 1e6) + float(prof["cpu_launch_us"])
-
-        def _stage_sol_us(dev: str, stage_flops: float, stage_bytes: float) -> float:
-            role = _canonical_dev_role(dev)
-            peak = gpu_peak if role == "gpu" else (tpu_peak if role == "tpu" else cpu_peak)
-            return max((stage_flops / peak) * 1e6, (stage_bytes / bw_bps) * 1e6)
+        prefill_floor, prefill_active = stage_roofline(
+            "prefill", prefill_dev, prefill_flops, prefill_bytes, k_dim * n_dim * weight_elem_bytes,
+        )
+        attn_floor, attn_active = stage_roofline("attn", attn_dev, attn_flops, attn_bytes, 0)
+        decode_weights = (n_dim * k_dim + 2 * h_dim * k_dim + n_dim * h_dim) * weight_elem_bytes
+        decode_floor, decode_active = stage_roofline(
+            "decode", decode_dev, decode_flops, decode_bytes, decode_weights,
+        )
+        if item.get("sram_bytes") is None and stage_models.get("decode", {}).get("sram_cliff_hit"):
+            sram_bytes -= h_dim * k_dim
 
         stage_pairs: List[Tuple[str, str]] = []
         if _canonical_dev_role(prefill_dev) != _canonical_dev_role(attn_dev):
@@ -1302,17 +1456,8 @@ def eval_freesched_item(
             dir_details.append(hd)
             handoff_total_us += hd["total_us"]
 
-        sol_floor_us = (
-            _stage_sol_us(prefill_dev, prefill_flops, prefill_bytes)
-            + _stage_sol_us(attn_dev, attn_flops, attn_bytes)
-            + _stage_sol_us(decode_dev, decode_flops, decode_bytes)
-        )
-        twin_pred_us = (
-            _stage_us(prefill_dev, prefill_flops, prefill_bytes)
-            + _stage_us(attn_dev, attn_flops, attn_bytes)
-            + _stage_us(decode_dev, decode_flops, decode_bytes)
-            + handoff_total_us
-        )
+        sol_floor_us = prefill_floor + attn_floor + decode_floor
+        twin_pred_us = prefill_active + attn_active + decode_active + handoff_total_us
         est_hw_us = twin_pred_us
 
     explicit_edges = item.get("handoff_edges")
@@ -1415,25 +1560,6 @@ def eval_freesched_item(
         checks["handoff_edges"] = dir_details
         checks["handoff_total_us"] = round(sum(d["total_us"] for d in dir_details), 6)
 
-    thermal_eval: Optional[Dict[str, Any]] = None
-    if "thermal_power_model" in prof:
-        try:
-            thermal_eval = eval_profile_thermal_watts(
-                prof,
-                temp_c=temp_c,
-                junction_temps_c=junction_temps_c,
-            )
-        except ValueError as exc:
-            return _fail_verdict(
-                domain="freesched",
-                target=sdk_target,
-                workload=workload,
-                code="INVALID_SPEC",
-                message=str(exc),
-                field="temp_c",
-                reward=-1.0,
-                t0=t0,
-            )
     if thermal_eval is not None:
         checks["est_watts"] = round(thermal_eval["est_watts"], 6)
         checks["rail_watts"] = {k: round(v, 6) for k, v in thermal_eval["rail_watts"].items()}
@@ -1443,6 +1569,15 @@ def eval_freesched_item(
         checks["temp_c"] = temp_c
     if junction_temps_c is not None:
         checks["junction_temps_c"] = junction_temps_c
+
+    if stage_models:
+        if not is_swiglu and not is_single_op:
+            checks["stage_models"] = stage_models
+        for details in stage_models.values():
+            for key, value in details.items():
+                checks.setdefault(key, value)
+        checks["est_watts"] = round(1000.0 * energy_mj / active_us, 6)
+        checks["est_energy_mj"] = round(energy_mj, 6)
 
     if ownership_race:
         fault_reason = "DMABUF_OWNERSHIP_RACE: double-owner or use-after-handoff detected"
@@ -1541,8 +1676,11 @@ def eval_freesched_item(
         "reward_breakdown": breakdown,
     }
     if thermal_eval is not None:
-        verdict_out["est_watts"] = round(thermal_eval["est_watts"], 6)
         verdict_out["rail_watts"] = {k: round(v, 6) for k, v in thermal_eval["rail_watts"].items()}
+    if "est_watts" in checks:
+        verdict_out["est_watts"] = checks["est_watts"]
+    if stage_models:
+        verdict_out["est_energy_mj"] = checks["est_energy_mj"]
     return verdict_out
 
 
@@ -1589,6 +1727,7 @@ def score_kernel(
     target: str = "tensor_g5",
     *,
     profile_overlay: Any = None,
+    opp_policy: Optional[str] = None,
 ) -> SolarReceipt:
     """Score a kernel or schedule specification against a calibrated SOLAR target profile.
 
@@ -1629,7 +1768,9 @@ def score_kernel(
     req_target_str = effective_target if isinstance(effective_target, str) else str(target)
 
     if domain == "freesched":
-        verdict = eval_freesched_item(parsed, default_target=target, profile_overlay=profile_overlay)
+        verdict = eval_freesched_item(
+            parsed, default_target=target, profile_overlay=profile_overlay, opp_policy=opp_policy,
+        )
         return _verdict_to_receipt(verdict, req_target_str)
 
     if domain in ("freecs", "freeusc"):

@@ -588,6 +588,10 @@ static fs_status_t fs_execute_single_step(fs_context_t*       ctx,
       if (st != FS_OK) {
         return st;
       }
+      {
+        std::lock_guard<std::mutex> lock(ctx->mu);
+        ho_fence.bridge_mode = fs_select_sync_bridge(&ctx->topo, ho_fence.producer_dev, target_dev);
+      }
       wait_fence     = ho_fence;
       has_wait_fence = 1;
     } else {
@@ -643,7 +647,13 @@ static fs_status_t fs_execute_single_step(fs_context_t*       ctx,
   {
     std::lock_guard<std::mutex> lock(ctx->mu);
     ctx->telemetry.total_wall_us += wall_us;
-    const float watts = fs_resolve_device_watts_internal(ctx, &ctx->topo.devices[target_dev]);
+    const fs_dev_info_t* dev = &ctx->topo.devices[target_dev];
+    float watts;
+    if (dev->opp_count != 0u) {
+      fs_estimate_op_internal(ctx, dev, op, ctx->topo.prefill_m_threshold, &watts);
+    } else {
+      watts = fs_resolve_device_watts_internal(ctx, dev);
+    }
     ctx->telemetry.total_energy_mj += (static_cast<float>(dev_us) * 1e-6f) * watts * 1000.0f;
 
     if (target_dev == FS_DEV_TPU) {
@@ -830,11 +840,35 @@ fs_status_t fs_context_set_device_temp(fs_context_t* ctx, fs_dev_t dev, float ju
 }
 
 fs_status_t fs_context_set_handoff_policy(fs_context_t* ctx, const fs_handoff_policy_t* policy) {
-  if (!ctx || !policy) {
+  if (!ctx) {
     return FS_ERR_INVALID_ARG;
   }
   std::lock_guard<std::mutex> lock(ctx->mu);
-  ctx->topo.handoff_policy = *policy;
+  return fs_topology_set_handoff_policy(&ctx->topo, policy);
+}
+
+fs_status_t fs_context_set_device_opp_model(fs_context_t* ctx, fs_dev_t dev,
+                                            const fs_dev_info_t* model) {
+  if (!ctx || !fs_dev_is_valid(dev) || !model) {
+    return FS_ERR_INVALID_ARG;
+  }
+  std::lock_guard<std::mutex> lock(ctx->mu);
+  if (model->opp_count > FS_MAX_OPP_POINTS ||
+      model->opp_policy < FS_OPP_POLICY_PEAK || model->opp_policy > FS_OPP_POLICY_BALANCED ||
+      !std::isfinite(model->sram_spill_bw_gbps) || model->sram_spill_bw_gbps < 0.0f) {
+    return FS_ERR_INVALID_ARG;
+  }
+  for (uint32_t i = 0; i < model->opp_count; ++i) {
+    if (!fs_opp_point_valid(model->opp_table[i])) return FS_ERR_INVALID_ARG;
+  }
+  fs_dev_info_t& info = ctx->topo.devices[dev];
+  if (model != &info) {
+    std::memcpy(info.opp_table, model->opp_table, sizeof(info.opp_table));
+  }
+  info.opp_count = model->opp_count;
+  info.opp_policy = model->opp_policy;
+  info.sram_spill_bw_gbps = model->sram_spill_bw_gbps;
+  info.prefer_fp16_dequant = model->prefer_fp16_dequant != 0;
   return FS_OK;
 }
 

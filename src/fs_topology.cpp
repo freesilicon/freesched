@@ -487,6 +487,70 @@ fs_status_t fs_topology_probe_mode(fs_hw_profile_t profile_hint,
   return FS_OK;
 }
 
+bool fs_opp_point_valid(const fs_opp_point_t& point) {
+  if (point.freq_mhz == 0u || point.serial_bus_count > FS_MAX_SERIAL_BUSES ||
+      (point.serial_bus_count != 0u &&
+       fs_eval_serial_bus_bw_gbps(point.serial_bus_bw_gbps, point.serial_bus_count) == 0.0f)) {
+    return false;
+  }
+  for (float value : {point.fp16_gflops, point.int8_gops, point.mem_bw_gbps,
+                      point.watts, point.fabric_watts}) {
+    if (!std::isfinite(value) || value < 0.0f) {
+      return false;
+    }
+  }
+  return true;
+}
+
+int fs_select_opp_point_internal(const fs_dev_info_t* dev, fs_opp_policy_t policy,
+                                 int is_memory_bound, float inherited_watts,
+                                 fs_opp_point_t* out_opp) {
+  if (!dev || !out_opp || dev->opp_count > FS_MAX_OPP_POINTS ||
+      policy < FS_OPP_POLICY_PEAK || policy > FS_OPP_POLICY_BALANCED) {
+    return -1;
+  }
+  uint32_t max_mhz = 0u;
+  for (uint32_t i = 0; i < dev->opp_count; ++i) {
+    if (!fs_opp_point_valid(dev->opp_table[i])) {
+      return -1;
+    }
+    if (dev->opp_table[i].freq_mhz > max_mhz) {
+      max_mhz = dev->opp_table[i].freq_mhz;
+    }
+  }
+
+  int best_index = -1;
+  double best_score = 0.0;
+  for (uint32_t i = 0; i < dev->opp_count; ++i) {
+    fs_opp_point_t point = dev->opp_table[i];
+    const float scale = static_cast<float>(point.freq_mhz) / static_cast<float>(max_mhz);
+    if (point.fp16_gflops == 0.0f) point.fp16_gflops = dev->peak_gflops_fp16 * scale;
+    if (point.int8_gops == 0.0f) point.int8_gops = (dev->peak_tops_int8 * scale) * 1000.0f;
+    if (point.watts == 0.0f) point.watts = inherited_watts;
+    if (point.serial_bus_count != 0u) {
+      const float ceiling = fs_eval_serial_bus_bw_gbps(point.serial_bus_bw_gbps,
+                                                       point.serial_bus_count);
+      if (point.mem_bw_gbps == 0.0f || point.mem_bw_gbps > ceiling) point.mem_bw_gbps = ceiling;
+    } else if (point.mem_bw_gbps == 0.0f) {
+      point.mem_bw_gbps = dev->mem_bw_gbps;
+    }
+    const double rate = is_memory_bound ? point.mem_bw_gbps : point.fp16_gflops;
+    if (!(rate > 0.0) || !std::isfinite(rate)) continue;
+    double score = rate;
+    if (policy != FS_OPP_POLICY_PEAK) {
+      const double watts = static_cast<double>(point.watts) + point.fabric_watts;
+      if (!(watts > 0.0) || !std::isfinite(watts)) continue;
+      score = policy == FS_OPP_POLICY_BALANCED ? rate * rate / watts : rate / watts;
+    }
+    if (score > best_score) {
+      best_index = static_cast<int>(i);
+      best_score = score;
+      *out_opp = point;
+    }
+  }
+  return best_index;
+}
+
 extern "C" {
 
 fs_status_t fs_topology_probe(fs_hw_profile_t profile_hint, fs_topology_t* out_topo) {
@@ -541,6 +605,36 @@ float fs_eval_device_watts(const fs_dev_info_t* dev, float junction_temp_c) {
   return (w < 0.0f) ? 0.0f : w;
 }
 
+float fs_eval_serial_bus_bw_gbps(const float* bus_bw_gbps, uint32_t bus_count) {
+  if (!bus_bw_gbps || bus_count == 0u) return 0.0f;
+  float ceiling = bus_bw_gbps[0];
+  for (uint32_t i = 0; i < bus_count; ++i) {
+    const float bw = bus_bw_gbps[i];
+    if (!(bw > 0.0f) || !std::isfinite(bw)) return 0.0f;
+    if (bw < ceiling) ceiling = bw;
+  }
+  return ceiling;
+}
+
+int fs_select_opp_point(const fs_dev_info_t* dev, fs_opp_policy_t policy,
+                        int is_memory_bound, fs_opp_point_t* out_opp) {
+  return fs_select_opp_point_internal(dev, policy, is_memory_bound,
+                                      dev ? fs_eval_device_watts(dev, dev->junction_temp_c) : 0.0f,
+                                      out_opp);
+}
+
+fs_sync_bridge_mode_t fs_select_sync_bridge(const fs_topology_t* topo, fs_dev_t src, fs_dev_t dst) {
+  if (!topo || !fs_dev_is_valid(src) || !fs_dev_is_valid(dst) || src == dst) {
+    return FS_SYNC_BRIDGE_SYNC_FILE;
+  }
+  const fs_handoff_policy_t& policy = topo->handoff_policy;
+  if (policy.sync_bridge_mode >= FS_SYNC_BRIDGE_SYNC_FILE &&
+      policy.sync_bridge_mode <= FS_SYNC_BRIDGE_IIF_TIMER) {
+    return policy.sync_bridge_mode;
+  }
+  return policy.iif_kthread_quirk ? FS_SYNC_BRIDGE_SYNC_FILE : FS_SYNC_BRIDGE_IIF_TIMER;
+}
+
 float fs_topology_handoff_us(const fs_topology_t* topo, fs_dev_t src, fs_dev_t dst) {
   if (!topo || !fs_dev_is_valid(dst) || src == FS_DEV_NONE || src == dst) {
     return 0.0f;
@@ -549,7 +643,10 @@ float fs_topology_handoff_us(const fs_topology_t* topo, fs_dev_t src, fs_dev_t d
   if (fs_dev_is_valid(src) && topo->handoff_policy.directional_us[src][dst] > 0.0f) {
     base_us = topo->handoff_policy.directional_us[src][dst];
   }
-  if (topo->handoff_policy.iif_kthread_quirk != 0 && dst == FS_DEV_TPU && src != FS_DEV_TPU) {
+  /* AUTO preserves the calibrated handoff estimate. Explicit modes can bypass the penalty. */
+  const fs_sync_bridge_mode_t mode = topo->handoff_policy.sync_bridge_mode;
+  if (topo->handoff_policy.iif_kthread_quirk != 0 && dst == FS_DEV_TPU && src != FS_DEV_TPU &&
+      (mode == FS_SYNC_BRIDGE_AUTO || mode == FS_SYNC_BRIDGE_IIF_KTHREAD)) {
     const float pen = (topo->handoff_policy.iif_kthread_penalty_us > 0.0f)
                           ? topo->handoff_policy.iif_kthread_penalty_us
                           : FS_DEFAULT_IIF_KTHREAD_PENALTY_US;
@@ -572,7 +669,8 @@ fs_status_t fs_topology_set_handoff_us(fs_topology_t* topo,
 
 fs_status_t fs_topology_set_handoff_policy(fs_topology_t*             topo,
                                            const fs_handoff_policy_t* policy) {
-  if (!topo || !policy) {
+  if (!topo || !policy || policy->sync_bridge_mode < FS_SYNC_BRIDGE_AUTO ||
+      policy->sync_bridge_mode > FS_SYNC_BRIDGE_IIF_TIMER) {
     return FS_ERR_INVALID_ARG;
   }
   topo->handoff_policy = *policy;

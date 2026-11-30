@@ -24,7 +24,7 @@ from .adapters import (
 )
 from .evolve_runner import AlphaEvolveRunner, DpoTraceExporter, SubprocessEvaluator
 from .map_elites import MapElitesArchive
-from .profiles import list_targets
+from .profiles import OPP_POLICIES, list_targets
 from .roofline import DEFAULT_TENSOR_G5_RECEIPT, eval_freesched_item, score_kernel, verify_sol_receipt
 from .schema import SCHEMA_VERSION, load_reward_schema, validate_verdict
 
@@ -86,7 +86,8 @@ def eval_mixed_batch(
     freepvr_dir: Optional[Path],
     freetile_bin: Optional[Path],
     strict_schema: bool = True,
-    profile_overlay: Optional[str] = None,
+    profile_overlay: Optional[List[str]] = None,
+    opp_policy: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], int]:
     """Evaluate a mixed batch of FreeSched, FreePVR, and FreeTile/dgc0 candidates preserving order."""
     results: List[Optional[Dict[str, Any]]] = [None] * len(items)
@@ -97,7 +98,7 @@ def eval_mixed_batch(
         domain = str(item.get("domain", "freesched"))
         workload = str(item.get("workload", "unknown"))
         if domain == "freesched":
-            results[idx] = eval_freesched_item(item, profile_overlay=profile_overlay)
+            results[idx] = eval_freesched_item(item, profile_overlay=profile_overlay, opp_policy=opp_policy)
         elif domain in ("freecs", "freeusc"):
             hook = get_registered_adapter(domain)
             if hook is not None:
@@ -384,11 +385,14 @@ def cmd_bench(
 
 def main(argv: Optional[List[str]] = None) -> int:
     args_list = list(sys.argv[1:] if argv is None else argv)
+    model_args = argparse.ArgumentParser(prog="freesilicon-twin", add_help=False, allow_abbrev=False)
+    model_args.add_argument("--profile-overlay", action="append", metavar="PATH")
+    model_args.add_argument("--opp-policy", choices=OPP_POLICIES)
+    model, args_list = model_args.parse_known_args(args_list)
 
     explicit_pvr: Optional[str] = None
     explicit_ft: Optional[str] = None
     explicit_fs: Optional[str] = None
-    explicit_overlay: Optional[str] = None
     filtered: List[str] = []
     i = 0
     while i < len(args_list):
@@ -411,12 +415,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif tok.startswith("--freesched-bin="):
             explicit_fs = tok.split("=", 1)[1]
             i += 1
-        elif tok == "--profile-overlay" and i + 1 < len(args_list):
-            explicit_overlay = args_list[i + 1]
-            i += 2
-        elif tok.startswith("--profile-overlay="):
-            explicit_overlay = tok.split("=", 1)[1]
-            i += 1
         else:
             filtered.append(tok)
             i += 1
@@ -425,7 +423,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(
             "freesilicon-twin — FreeSilicon Computer 2 Digital Twin CLI (freesilicon.twin.v1)\n\n"
             "Usage:\n"
-            "  freesilicon-twin [--freepvr-dir DIR] [--freetile-bin PATH] [--freesched-bin PATH] [--profile-overlay PATH] <command> [args...]\n\n"
+            "  freesilicon-twin [--freepvr-dir DIR] [--freetile-bin PATH] [--freesched-bin PATH]\n"
+            "                   [--profile-overlay PATH ...] [--opp-policy peak|efficiency|balanced] <command> [args...]\n\n"
             "Commands:\n"
             "  sched [--target tensor_g5|laguna|malibu|iq9075] [--native]  Evaluate Layer 2 freesched schedule\n"
             "  score <JSON | FILE> [--target tensor_g5]             Score a kernel spec via SolarReceipt\n"
@@ -477,7 +476,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     spec_arg = loaded
             except json.JSONDecodeError:
                 pass
-        receipt = score_kernel(spec_arg, target=ns.target, profile_overlay=explicit_overlay)
+        receipt = score_kernel(spec_arg, target=ns.target, profile_overlay=model.profile_overlay,
+                               opp_policy=model.opp_policy)
         print(json.dumps(receipt.to_dict(), indent=2 if ns.pretty else None))
         return 0 if receipt.valid else 1
 
@@ -493,6 +493,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         p.add_argument("--pretty", action="store_true")
         ns = p.parse_args(rest)
         if ns.native:
+            if model.opp_policy is not None:
+                p.error("--opp-policy applies to the Python model only")
             if bench_bin is None:
                 print(json.dumps({"error": "bench_heterogeneous not built; run `make all` or set --freesched-bin"}), file=sys.stderr)
                 return 2
@@ -510,7 +512,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             if ns.temps_json:
                 tp = Path(ns.temps_json)
                 sched_item["junction_temps_c"] = json.loads(tp.read_text(encoding="utf-8") if tp.is_file() else ns.temps_json)
-            verdict = eval_freesched_item(sched_item, profile_overlay=explicit_overlay)
+            verdict = eval_freesched_item(sched_item, profile_overlay=model.profile_overlay,
+                                          opp_policy=model.opp_policy)
         print(json.dumps(verdict, indent=2 if ns.pretty else None))
         return 0 if verdict["pass"] else 1
 
@@ -559,7 +562,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 freepvr_dir=freepvr_dir,
                 freetile_bin=freetile_bin,
                 strict_schema=True,
-                profile_overlay=explicit_overlay,
+                profile_overlay=model.profile_overlay,
+                opp_policy=model.opp_policy,
             )
             for v in verdicts:
                 print(json.dumps(v, separators=(",", ":")))
@@ -577,7 +581,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 freepvr_dir=freepvr_dir,
                 freetile_bin=freetile_bin,
                 strict_schema=True,
-                profile_overlay=explicit_overlay,
+                profile_overlay=model.profile_overlay,
+                opp_policy=model.opp_policy,
             )
             out_obj: Any = verdicts if is_list else verdicts[0]
             print(json.dumps(out_obj, indent=2 if ns.pretty else None))
@@ -740,3 +745,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     print(f"Unknown subcommand: {cmd}", file=sys.stderr)
     return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

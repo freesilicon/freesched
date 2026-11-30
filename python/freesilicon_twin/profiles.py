@@ -7,12 +7,16 @@ from __future__ import annotations
 import copy
 import functools
 import json
+import math
 import os
+import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Sequence
 
 _PROFILES_DIR = Path(__file__).resolve().parent / "data" / "profiles"
 OVERLAY_ENV_VAR = "FREESILICON_TWIN_OVERLAY"
+OPP_POLICIES = ("peak", "efficiency", "balanced")
+ProfileOverlay = str | Path | Dict[str, Any]
 
 CANONICAL_TARGETS = (
     "tensor_g5",
@@ -77,12 +81,12 @@ _DMABUF_STAGES = (
 
 
 def _finite_number(value: Any) -> bool:
-    return (
-        not isinstance(value, bool)
-        and isinstance(value, (int, float))
-        and float(value) == float(value)
-        and float(value) not in (float("inf"), float("-inf"))
-    )
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _require_positive_number(block: Dict[str, Any], key: str, ctx: str, target: str) -> None:
@@ -134,8 +138,28 @@ _OVERLAY_SCALAR_KEYS = (
     "sme2",
     "iif_kthread_quirk",
     "iif_kthread_penalty_us",
+    "gpu_gflops_fp32",
+    "gpu_gops_int8_dot4x8",
+    "eff_bw_ratio_concurrent_gpu_cpu",
+    "tpu_weight_stream_peak_gbps",
+    "prefer_fp16_dequant",
+    "opp_policy",
 )
 
+_OPP_LADDER_KEYS = ("gpu_opp_ladder", "tpu_opp_ladder")
+_MEASUREMENT_BLOCK_KEYS = (
+    "mif_floor_characterization",
+    "precision_summary",
+    "sram_residency_cliff",
+    "systolic_characterization",
+    "sustained_observed",
+    "volcanic_ddx_chase_handoff",
+    "stock_devfreq_bounds_hz",
+    "mte_state",
+    "odpm",
+    "dmesg_hygiene",
+    "pf_state_provenance",
+)
 _OVERLAY_BLOCK_KEYS = (
     "thermal_power_model",
     "directional_handoff_us",
@@ -144,7 +168,144 @@ _OVERLAY_BLOCK_KEYS = (
     "htp_calibration",
     "adreno_vulkan",
     "dmabuf_handoff",
+    *_OPP_LADDER_KEYS,
+    *_MEASUREMENT_BLOCK_KEYS,
 )
+
+
+def _validate_measurements(value: Any, field: str) -> None:
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError(f"{field} must have non-empty string keys")
+            _validate_measurements(child, f"{field}.{key}")
+    elif isinstance(value, list):
+        for child in value:
+            _validate_measurements(child, field)
+    elif not isinstance(value, (str, bool)) and not _finite_number(value):
+        raise ValueError(f"{field} must contain finite JSON measurements")
+
+
+def _serial_bus_ceiling(buses: Any) -> float:
+    if not isinstance(buses, (list, tuple)) or not buses:
+        return 0.0
+    if any(not _finite_number(bw) or bw <= 0 for bw in buses):
+        return 0.0
+    return float(min(buses))
+
+
+def _normalize_opp_point(point: Any, memory_bound: bool) -> Dict[str, float]:
+    """Normalize flat OPPs and per-kernel measurements to MHz, Gops/s, GB/s, and W."""
+    if not isinstance(point, dict):
+        raise ValueError("OPP point must be an object")
+    _validate_measurements(point, "OPP point")
+
+    def number(record: Dict[str, Any], key: str, scale: float = 1.0) -> float:
+        value = record.get(key, 0.0)
+        if not _finite_number(value) or value < 0 or not math.isfinite(float(value) * scale):
+            raise ValueError(f"OPP {key} must resolve to a finite number >= 0")
+        return float(value) * scale
+
+    freq = 0.0
+    for key in ("freq_mhz", "gpu_freq_mhz", "tpu_freq_mhz", "freq_hz", "gpu_freq_hz", "tpu_freq_hz"):
+        if key in point:
+            value = number(point, key, 1e-6 if key.endswith("_hz") else 1.0)
+            if value <= 0:
+                raise ValueError(f"OPP {key} must be > 0")
+            freq = freq or value
+    if not freq:
+        raise ValueError("OPP point requires a positive frequency")
+
+    kernels = point.get("kernels", {})
+    if not isinstance(kernels, dict) or any(not isinstance(row, dict) for row in kernels.values()):
+        raise ValueError("OPP kernels must map names to measurement objects")
+    fp16, int8, gemv = (kernels.get(name, {}) for name in ("fp16", "int8", "gemv"))
+    measured = gemv if memory_bound and gemv else fp16
+    fp16_rate = number(point, "fp16_gflops")
+    int8_rate = number(point, "int8_gops")
+    tpu_rate = number(point, "tops", 1000.0)
+    measured_fp16 = number(fp16, "metric_value")
+    measured_int8 = number(int8, "metric_value")
+    measured_bw = number(gemv, "metric_value")
+    bw = number(point, "mem_bw_gbps") or measured_bw
+    if "serial_bus_bw_gbps" in point:
+        ceiling = _serial_bus_ceiling(point["serial_bus_bw_gbps"])
+        if not ceiling:
+            raise ValueError("OPP serial_bus_bw_gbps requires positive, finite ceilings")
+        bw = min(bw, ceiling) if bw else ceiling
+    gpu_watts = number(measured, "gpu_watts") or number(point, "gpu_watts")
+    tpu_watts = number(point, "tpu_watts")
+    watts = number(point, "watts") or gpu_watts or tpu_watts
+    fabric = (number(point, "fabric_watts") if "fabric_watts" in point
+              else number(measured if "gmc_watts" in measured else point, "gmc_watts"))
+    if not math.isfinite(watts + fabric):
+        raise ValueError("OPP total power must be finite")
+    return {
+        "freq_mhz": freq,
+        "fp16_gflops": fp16_rate or measured_fp16 or tpu_rate,
+        "int8_gops": int8_rate or measured_int8 or tpu_rate,
+        "mem_bw_gbps": bw,
+        "watts": watts,
+        "fabric_watts": fabric,
+        "measured_bw": measured_bw > 0 and not point.get("mem_bw_gbps"),
+    }
+
+
+def _mif_tier_points(mif: Dict[str, Any]) -> Iterable[Dict[str, float]]:
+    """Decode measured memory-fabric configurations at a fixed core clock."""
+    for key, rows in mif.items():
+        match = re.fullmatch(r"mif_tier_knee_(\d+(?:\.\d+)?)mhz", key)
+        if match is None:
+            continue
+        if not isinstance(rows, list) or not rows:
+            raise ValueError(f"{key} must be a non-empty list")
+        for row in rows:
+            if not isinstance(row, dict) or "gemv_gbps" not in row:
+                raise ValueError(f"{key} rows require gemv_gbps")
+            point = _normalize_opp_point({
+                "freq_mhz": float(match[1]),
+                "kernels": {"gemv": {
+                    "metric_value": row["gemv_gbps"],
+                    "gpu_watts": row.get("gpu_watts", 0.0),
+                    "gmc_watts": row.get("gmc_watts", 0.0),
+                }},
+            }, memory_bound=True)
+            if point["mem_bw_gbps"] <= 0:
+                raise ValueError(f"{key} gemv_gbps must be > 0")
+            yield point
+
+
+def _validate_opp_profile(profile: Dict[str, Any], target: str) -> None:
+    for key in ("gpu_gflops_fp32", "gpu_gops_int8_dot4x8", "tpu_weight_stream_peak_gbps"):
+        if key in profile:
+            _require_nonnegative_number(profile, key, "profile", target)
+    ratio = "eff_bw_ratio_concurrent_gpu_cpu"
+    if ratio in profile:
+        _require_positive_number(profile, ratio, "profile", target)
+        if profile[ratio] > 1.0:
+            raise ValueError(f"Invalid profile for {target!r}: {ratio} must be <= 1")
+    if "prefer_fp16_dequant" in profile:
+        _require_bool(profile, "prefer_fp16_dequant", "profile", target)
+    if "opp_policy" in profile and profile["opp_policy"] not in OPP_POLICIES:
+        raise ValueError(f"Invalid profile for {target!r}: opp_policy must be peak, efficiency, or balanced")
+    for key in _OPP_LADDER_KEYS:
+        if key in profile:
+            ladder = profile[key]
+            if not isinstance(ladder, list) or not ladder:
+                raise ValueError(f"{key} must be a non-empty list of points")
+            for point in ladder:
+                _normalize_opp_point(point, memory_bound=False)
+                _normalize_opp_point(point, memory_bound=True)
+    for key in _MEASUREMENT_BLOCK_KEYS:
+        if key in profile:
+            if not isinstance(profile[key], dict):
+                raise ValueError(f"{key} must be an object")
+            _validate_measurements(profile[key], key)
+    mif = profile.get("mif_floor_characterization", {})
+    if "serial_bus_bw_gbps" in mif and not _serial_bus_ceiling(mif["serial_bus_bw_gbps"]):
+        raise ValueError("mif_floor_characterization.serial_bus_bw_gbps requires positive, finite ceilings")
+    for _ in _mif_tier_points(mif):
+        pass
 
 
 def _validate_thermal_power_model(block: Any, target: str) -> None:
@@ -297,11 +458,9 @@ def _validate_profile(profile: Any, target: str) -> None:
             raise ValueError(f"Invalid profile for {target!r}: {key} must be an integer >= {minimum}")
     for key, (exclusive, is_ratio) in _FLOAT_FIELDS.items():
         value = profile[key]
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError(f"Invalid profile for {target!r}: {key} must be numeric")
+        if not _finite_number(value):
+            raise ValueError(f"Invalid profile for {target!r}: {key} must be a finite number")
         number = float(value)
-        if number != number or number in (float("inf"), float("-inf")):
-            raise ValueError(f"Invalid profile for {target!r}: {key} must be finite")
         if exclusive and number <= 0.0:
             raise ValueError(f"Invalid profile for {target!r}: {key} must be > 0")
         if not exclusive and number < 0.0:
@@ -313,6 +472,7 @@ def _validate_profile(profile: Any, target: str) -> None:
         if isinstance(ram, bool) or not isinstance(ram, int) or ram <= 0:
             raise ValueError(f"Invalid profile for {target!r}: ram_bytes must be a positive integer")
     _validate_calibration_blocks(profile, target)
+    _validate_opp_profile(profile, target)
 
 
 def list_targets() -> List[str]:
@@ -344,6 +504,7 @@ def load_profile_overlay(overlay_path: str | Path) -> Dict[str, Any]:
         raise ValueError(f"Failed to parse profile overlay {path}: {exc}") from exc
     if not isinstance(raw, dict):
         raise ValueError(f"Profile overlay {path} must be a JSON object")
+    _validate_opp_profile(raw, path.name)
     return raw
 
 
@@ -354,30 +515,41 @@ def apply_profile_overlay(
     target: str = "",
 ) -> Dict[str, Any]:
     """Merge an external profile overlay onto a deep copy of ``base_profile``."""
-    if not isinstance(overlay, dict):
-        raise ValueError("Profile overlay must be a JSON object")
+    return apply_profile_overlays(base_profile, (overlay,), target=target)
+
+
+def apply_profile_overlays(
+    base_profile: Dict[str, Any],
+    overlays: Iterable[Dict[str, Any]],
+    *,
+    target: str = "",
+) -> Dict[str, Any]:
+    """Apply overlays in order. Each supplied field replaces the previous value."""
     merged = copy.deepcopy(base_profile)
     base_target = str(merged.get("schema_target") or merged.get("soc") or target or "overlay")
-
-    overlay_target = overlay.get("schema_target") or overlay.get("soc")
-    if isinstance(overlay_target, str) and overlay_target.strip():
-        norm_base = base_target.strip().lower()
-        norm_over = overlay_target.strip().lower()
-        base_file = _TARGET_FILES.get(norm_base)
-        over_file = _TARGET_FILES.get(norm_over)
-        if norm_over != norm_base and (base_file is None or over_file != base_file):
-            raise ValueError(
-                f"Profile overlay schema_target={overlay_target!r} does not match target {base_target!r}"
-            )
-
-    for key in _OVERLAY_SCALAR_KEYS:
-        if key in overlay:
-            merged[key] = copy.deepcopy(overlay[key])
-    for key in _OVERLAY_BLOCK_KEYS:
-        if key in overlay:
-            merged[key] = copy.deepcopy(overlay[key])
-
-    _validate_profile(merged, target or base_target)
+    norm_base = base_target.strip().lower()
+    base_file = _TARGET_FILES.get(norm_base)
+    validated = False
+    for overlay in overlays:
+        if not isinstance(overlay, dict):
+            raise ValueError("Profile overlay must be a JSON object")
+        target_key = "schema_target" if "schema_target" in overlay else "soc"
+        if target_key in overlay:
+            overlay_target = overlay[target_key]
+            if not isinstance(overlay_target, str) or not overlay_target.strip():
+                raise ValueError(f"Profile overlay {target_key} must be a non-empty string")
+            norm_over = overlay_target.strip().lower()
+            if norm_over != norm_base and (base_file is None or _TARGET_FILES.get(norm_over) != base_file):
+                raise ValueError(
+                    f"Profile overlay {target_key}={overlay_target!r} does not match target {base_target!r}"
+                )
+        for key in (*_OVERLAY_SCALAR_KEYS, *_OVERLAY_BLOCK_KEYS):
+            if key in overlay:
+                merged[key] = copy.deepcopy(overlay[key])
+        _validate_profile(merged, target or base_target)
+        validated = True
+    if not validated:
+        _validate_profile(merged, target or base_target)
     return merged
 
 
@@ -387,26 +559,39 @@ def _load_overlay_cached(path_str: str, mtime_ns: int) -> Dict[str, Any]:
     return load_profile_overlay(path_str)
 
 
-def _resolve_overlay_arg(profile_overlay: str | Path | Dict[str, Any] | None) -> Dict[str, Any] | None:
+def _resolve_overlay_arg(
+    profile_overlay: ProfileOverlay | Sequence[ProfileOverlay] | None,
+) -> List[Dict[str, Any]]:
     if profile_overlay is None:
-        env_path = os.environ.get(OVERLAY_ENV_VAR, "").strip()
-        if not env_path:
-            return None
-        profile_overlay = env_path
-    if isinstance(profile_overlay, dict):
-        return profile_overlay
-    path = Path(profile_overlay).expanduser()
-    try:
-        st = path.stat()
-    except OSError as exc:
-        raise ValueError(f"Profile overlay not found: {path}") from exc
-    return _load_overlay_cached(str(path.resolve()), st.st_mtime_ns)
+        env_paths = os.environ.get(OVERLAY_ENV_VAR, "").strip()
+        if not env_paths:
+            return []
+        # An existing single path can contain a literal separator.
+        profile_overlay = (
+            env_paths if Path(env_paths).expanduser().is_file()
+            else [path.strip() for path in re.split(f"[,{re.escape(os.pathsep)}]", env_paths)]
+        )
+    entries = profile_overlay if isinstance(profile_overlay, (list, tuple)) else (profile_overlay,)
+    overlays: List[Dict[str, Any]] = []
+    for entry in entries:
+        if isinstance(entry, dict):
+            overlays.append(entry)
+            continue
+        if not isinstance(entry, (str, Path)) or entry == "":
+            raise ValueError("Profile overlay must be a path or an object")
+        path = Path(entry).expanduser()
+        try:
+            st = path.stat()
+        except OSError as exc:
+            raise ValueError(f"Profile overlay not found: {path}") from exc
+        overlays.append(_load_overlay_cached(str(path.resolve()), st.st_mtime_ns))
+    return overlays
 
 
 def resolve_profile_or_none(
     target: Any,
     *,
-    profile_overlay: str | Path | Dict[str, Any] | None = None,
+    profile_overlay: ProfileOverlay | Sequence[ProfileOverlay] | None = None,
 ) -> Dict[str, Any] | None:
     """Fast cached profile lookup returning None if target is unsupported."""
     if not isinstance(target, str) or not target.strip():
@@ -415,22 +600,18 @@ def resolve_profile_or_none(
     if key not in _TARGET_FILES:
         return None
     base = _load_profile_cached(key)
-    overlay_dict = _resolve_overlay_arg(profile_overlay)
-    if overlay_dict is None:
-        return base
-    return apply_profile_overlay(base, overlay_dict, target=target)
+    overlays = _resolve_overlay_arg(profile_overlay)
+    return apply_profile_overlays(base, overlays, target=target) if overlays else base
 
 
 def load_profile(
     target: str = "tensor_g5",
     *,
-    profile_overlay: str | Path | Dict[str, Any] | None = None,
+    profile_overlay: ProfileOverlay | Sequence[ProfileOverlay] | None = None,
 ) -> Dict[str, Any]:
     """Load a bundled SOLAR hardware profile by target name (returns a deep copy)."""
     if not isinstance(target, str):
         raise ValueError(f"target must be a string, got {type(target).__name__}")
-    base = copy.deepcopy(_load_profile_cached(target))
-    overlay_dict = _resolve_overlay_arg(profile_overlay)
-    if overlay_dict is None:
-        return base
-    return apply_profile_overlay(base, overlay_dict, target=target)
+    base = _load_profile_cached(target)
+    overlays = _resolve_overlay_arg(profile_overlay)
+    return apply_profile_overlays(base, overlays, target=target) if overlays else copy.deepcopy(base)
