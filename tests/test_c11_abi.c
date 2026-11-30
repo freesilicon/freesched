@@ -11,6 +11,7 @@
 #include "ggml_freesilicon.h"
 #include "pocketcoder_runner.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -229,6 +230,31 @@ int main(void) {
   fs_sha256_final(&sha, dig);
   fs_sha256_hex(dig, hex);
   CHECK(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
+
+  /* Verify pure C11 ABI for generic thermal power & directional handoff helpers */
+  CHECK(cfg.junction_temp_c == 0.0f);
+  CHECK(cfg.iif_kthread_quirk == 0);
+  CHECK(cfg.iif_kthread_penalty_us == 0.0f);
+  fs_topology_t malibu_t;
+  CHECK(fs_topology_probe(FS_PROFILE_PIXEL11_MALIBU, &malibu_t) == FS_OK);
+  const fs_device_info_t* tpu_info = &malibu_t.devices[FS_DEV_TPU];
+  CHECK(tpu_info->thermal_model.kind == FS_THERMAL_NONE);
+  CHECK(fabsf(fs_eval_device_watts(tpu_info, 75.0f) - tpu_info->typical_watts) < 1e-6f);
+  CHECK(fabsf(fs_topology_handoff_us(&malibu_t, FS_DEV_GPU_VK, FS_DEV_TPU) -
+              tpu_info->handoff_overhead_us) < 1e-6f);
+
+  fs_thermal_power_model_t syn_lin;
+  memset(&syn_lin, 0, sizeof(syn_lin));
+  syn_lin.kind       = FS_THERMAL_LINEAR;
+  syn_lin.p_dyn_w    = 2.0f;
+  syn_lin.p_leak0_w  = 0.5f;
+  syn_lin.coeff      = 0.05f;
+  syn_lin.ref_temp_c = 40.0f;
+  CHECK(fs_topology_set_device_thermal_model(&malibu_t, FS_DEV_TPU, &syn_lin, 60.0f) == FS_OK);
+  CHECK(fabsf(fs_eval_device_watts(&malibu_t.devices[FS_DEV_TPU], 0.0f) - 2.5f) < 1e-5f);
+  CHECK(fabsf(fs_eval_device_watts(&malibu_t.devices[FS_DEV_TPU], 60.0f) - 3.5f) < 1e-5f);
+  CHECK(fs_topology_set_handoff_us(&malibu_t, FS_DEV_TPU, FS_DEV_GPU_VK, 4.0f) == FS_OK);
+  CHECK(fabsf(fs_topology_handoff_us(&malibu_t, FS_DEV_TPU, FS_DEV_GPU_VK) - 4.0f) < 1e-5f);
 
   printf("[PASS] test_c11_abi: pure C11 header + runtime ABI verified.\n");
   return 0;

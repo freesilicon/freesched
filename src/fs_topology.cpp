@@ -7,6 +7,7 @@
 #include "fs_internal.h"
 #include "fs_vk_adreno.h"
 
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -505,6 +506,92 @@ int fs_topology_has_device(const fs_topology_t* topo, fs_dev_t dev) {
     return 0;
   }
   return topo->devices[dev].available ? 1 : 0;
+}
+
+float fs_eval_device_watts(const fs_dev_info_t* dev, float junction_temp_c) {
+  if (!dev) {
+    return 0.0f;
+  }
+  const fs_thermal_power_model_t& m = dev->thermal_model;
+  if (m.kind == FS_THERMAL_NONE) {
+    return dev->typical_watts;
+  }
+  float t = (junction_temp_c == 0.0f || std::isnan(junction_temp_c)) ? m.ref_temp_c : junction_temp_c;
+  if (m.tj_ceiling_c > 0.0f && t > m.tj_ceiling_c) {
+    t = m.tj_ceiling_c;
+  }
+  const float dt = t - m.ref_temp_c;
+  float       w  = dev->typical_watts;
+  if (m.kind == FS_THERMAL_LINEAR) {
+    w = m.p_dyn_w + m.p_leak0_w + m.coeff * dt;
+  } else if (m.kind == FS_THERMAL_EXP) {
+    float arg = m.coeff * dt;
+    if (arg > 20.0f) {
+      arg = 20.0f;
+    } else if (arg < -20.0f) {
+      arg = -20.0f;
+    }
+    w = m.p_dyn_w + m.p_leak0_w * std::exp(arg);
+  } else {
+    return dev->typical_watts;
+  }
+  if (std::isnan(w) || std::isinf(w)) {
+    return dev->typical_watts;
+  }
+  return (w < 0.0f) ? 0.0f : w;
+}
+
+float fs_topology_handoff_us(const fs_topology_t* topo, fs_dev_t src, fs_dev_t dst) {
+  if (!topo || !fs_dev_is_valid(dst) || src == FS_DEV_NONE || src == dst) {
+    return 0.0f;
+  }
+  float base_us = topo->devices[dst].handoff_overhead_us;
+  if (fs_dev_is_valid(src) && topo->handoff_policy.directional_us[src][dst] > 0.0f) {
+    base_us = topo->handoff_policy.directional_us[src][dst];
+  }
+  if (topo->handoff_policy.iif_kthread_quirk != 0 && dst == FS_DEV_TPU && src != FS_DEV_TPU) {
+    const float pen = (topo->handoff_policy.iif_kthread_penalty_us > 0.0f)
+                          ? topo->handoff_policy.iif_kthread_penalty_us
+                          : FS_DEFAULT_IIF_KTHREAD_PENALTY_US;
+    base_us += pen;
+  }
+  return (base_us < 0.0f) ? 0.0f : base_us;
+}
+
+fs_status_t fs_topology_set_handoff_us(fs_topology_t* topo,
+                                       fs_dev_t       src,
+                                       fs_dev_t       dst,
+                                       float          handoff_us) {
+  if (!topo || !fs_dev_is_valid(src) || !fs_dev_is_valid(dst) ||
+      handoff_us < 0.0f || std::isnan(handoff_us) || std::isinf(handoff_us)) {
+    return FS_ERR_INVALID_ARG;
+  }
+  topo->handoff_policy.directional_us[src][dst] = handoff_us;
+  return FS_OK;
+}
+
+fs_status_t fs_topology_set_handoff_policy(fs_topology_t*             topo,
+                                           const fs_handoff_policy_t* policy) {
+  if (!topo || !policy) {
+    return FS_ERR_INVALID_ARG;
+  }
+  topo->handoff_policy = *policy;
+  return FS_OK;
+}
+
+fs_status_t fs_topology_set_device_thermal_model(fs_topology_t*                  topo,
+                                                 fs_dev_t                        dev,
+                                                 const fs_thermal_power_model_t* model,
+                                                 float                           junction_temp_c) {
+  if (!topo || !fs_dev_is_valid(dev) || !model) {
+    return FS_ERR_INVALID_ARG;
+  }
+  if (model->kind < FS_THERMAL_NONE || model->kind > FS_THERMAL_EXP) {
+    return FS_ERR_INVALID_ARG;
+  }
+  topo->devices[dev].thermal_model   = *model;
+  topo->devices[dev].junction_temp_c = junction_temp_c;
+  return FS_OK;
 }
 
 const char* fs_status_string(fs_status_t status) {

@@ -86,6 +86,7 @@ def eval_mixed_batch(
     freepvr_dir: Optional[Path],
     freetile_bin: Optional[Path],
     strict_schema: bool = True,
+    profile_overlay: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], int]:
     """Evaluate a mixed batch of FreeSched, FreePVR, and FreeTile/dgc0 candidates preserving order."""
     results: List[Optional[Dict[str, Any]]] = [None] * len(items)
@@ -96,7 +97,7 @@ def eval_mixed_batch(
         domain = str(item.get("domain", "freesched"))
         workload = str(item.get("workload", "unknown"))
         if domain == "freesched":
-            results[idx] = eval_freesched_item(item)
+            results[idx] = eval_freesched_item(item, profile_overlay=profile_overlay)
         elif domain in ("freecs", "freeusc"):
             hook = get_registered_adapter(domain)
             if hook is not None:
@@ -387,6 +388,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     explicit_pvr: Optional[str] = None
     explicit_ft: Optional[str] = None
     explicit_fs: Optional[str] = None
+    explicit_overlay: Optional[str] = None
     filtered: List[str] = []
     i = 0
     while i < len(args_list):
@@ -409,6 +411,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif tok.startswith("--freesched-bin="):
             explicit_fs = tok.split("=", 1)[1]
             i += 1
+        elif tok == "--profile-overlay" and i + 1 < len(args_list):
+            explicit_overlay = args_list[i + 1]
+            i += 2
+        elif tok.startswith("--profile-overlay="):
+            explicit_overlay = tok.split("=", 1)[1]
+            i += 1
         else:
             filtered.append(tok)
             i += 1
@@ -417,7 +425,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(
             "freesilicon-twin — FreeSilicon Computer 2 Digital Twin CLI (freesilicon.twin.v1)\n\n"
             "Usage:\n"
-            "  freesilicon-twin [--freepvr-dir DIR] [--freetile-bin PATH] [--freesched-bin PATH] <command> [args...]\n\n"
+            "  freesilicon-twin [--freepvr-dir DIR] [--freetile-bin PATH] [--freesched-bin PATH] [--profile-overlay PATH] <command> [args...]\n\n"
             "Commands:\n"
             "  sched [--target tensor_g5|laguna|malibu|iq9075] [--native]  Evaluate Layer 2 freesched schedule\n"
             "  score <JSON | FILE> [--target tensor_g5]             Score a kernel spec via SolarReceipt\n"
@@ -454,13 +462,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         p = argparse.ArgumentParser(prog="freesilicon-twin score")
         p.add_argument("spec", help="JSON string or path to a JSON kernel spec file")
         p.add_argument("--target", default="tensor_g5")
+        p.add_argument("--temp-c", type=float, default=None, help="Optional junction/ambient temperature in C")
         p.add_argument("--pretty", action="store_true")
         ns = p.parse_args(rest)
         spec_arg: Any = ns.spec
         cand_path = Path(ns.spec)
         if cand_path.is_file():
             spec_arg = cand_path.read_text(encoding="utf-8")
-        receipt = score_kernel(spec_arg, target=ns.target)
+        if ns.temp_c is not None and isinstance(spec_arg, str):
+            try:
+                loaded = json.loads(spec_arg)
+                if isinstance(loaded, dict) and "temp_c" not in loaded:
+                    loaded["temp_c"] = ns.temp_c
+                    spec_arg = loaded
+            except json.JSONDecodeError:
+                pass
+        receipt = score_kernel(spec_arg, target=ns.target, profile_overlay=explicit_overlay)
         print(json.dumps(receipt.to_dict(), indent=2 if ns.pretty else None))
         return 0 if receipt.valid else 1
 
@@ -470,6 +487,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         p.add_argument("--workload", default="prefill-decode-attn")
         p.add_argument("--m-prefill", type=int, default=512)
         p.add_argument("--m-decode", type=int, default=1)
+        p.add_argument("--temp-c", type=float, default=None, help="Optional junction temperature in C")
+        p.add_argument("--temps-json", default=None, help="Optional JSON dict or file mapping rail/sensor -> temp_c")
         p.add_argument("--native", action="store_true", help="Run compiled bench_heterogeneous binary")
         p.add_argument("--pretty", action="store_true")
         ns = p.parse_args(rest)
@@ -479,15 +498,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                 return 2
             verdict = _eval_native_freesched_bench(bench_bin, ns.target)
         else:
-            verdict = eval_freesched_item(
-                {
-                    "domain": "freesched",
-                    "target": ns.target,
-                    "workload": ns.workload,
-                    "m_prefill": ns.m_prefill,
-                    "m_decode": ns.m_decode,
-                }
-            )
+            sched_item: Dict[str, Any] = {
+                "domain": "freesched",
+                "target": ns.target,
+                "workload": ns.workload,
+                "m_prefill": ns.m_prefill,
+                "m_decode": ns.m_decode,
+            }
+            if ns.temp_c is not None:
+                sched_item["temp_c"] = ns.temp_c
+            if ns.temps_json:
+                tp = Path(ns.temps_json)
+                sched_item["junction_temps_c"] = json.loads(tp.read_text(encoding="utf-8") if tp.is_file() else ns.temps_json)
+            verdict = eval_freesched_item(sched_item, profile_overlay=explicit_overlay)
         print(json.dumps(verdict, indent=2 if ns.pretty else None))
         return 0 if verdict["pass"] else 1
 
@@ -522,12 +545,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         p = argparse.ArgumentParser(prog="freesilicon-twin eval")
         p.add_argument("--spec", help="JSON file containing one candidate object or a list of candidates")
         p.add_argument("--jsonl", action="store_true", help="Read candidate JSONL from stdin and emit JSONL")
+        p.add_argument("--temp-c", type=float, default=None, help="Optional fallback junction temp in C for items")
         p.add_argument("--pretty", action="store_true", help="Pretty-print single/list JSON output")
         ns = p.parse_args(rest)
         if ns.jsonl:
             items = [json.loads(ln) for ln in sys.stdin if ln.strip()]
+            if ns.temp_c is not None:
+                for it in items:
+                    if isinstance(it, dict) and "temp_c" not in it:
+                        it["temp_c"] = ns.temp_c
             verdicts, errs = eval_mixed_batch(
-                items, freepvr_dir=freepvr_dir, freetile_bin=freetile_bin, strict_schema=True
+                items,
+                freepvr_dir=freepvr_dir,
+                freetile_bin=freetile_bin,
+                strict_schema=True,
+                profile_overlay=explicit_overlay,
             )
             for v in verdicts:
                 print(json.dumps(v, separators=(",", ":")))
@@ -536,8 +568,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             raw = json.loads(Path(ns.spec).read_text(encoding="utf-8"))
             is_list = isinstance(raw, list)
             items = raw if is_list else [raw]
+            if ns.temp_c is not None:
+                for it in items:
+                    if isinstance(it, dict) and "temp_c" not in it:
+                        it["temp_c"] = ns.temp_c
             verdicts, errs = eval_mixed_batch(
-                items, freepvr_dir=freepvr_dir, freetile_bin=freetile_bin, strict_schema=True
+                items,
+                freepvr_dir=freepvr_dir,
+                freetile_bin=freetile_bin,
+                strict_schema=True,
+                profile_overlay=explicit_overlay,
             )
             out_obj: Any = verdicts if is_list else verdicts[0]
             print(json.dumps(out_obj, indent=2 if ns.pretty else None))

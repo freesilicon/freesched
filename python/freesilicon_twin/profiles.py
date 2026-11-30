@@ -7,10 +7,12 @@ from __future__ import annotations
 import copy
 import functools
 import json
+import os
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 _PROFILES_DIR = Path(__file__).resolve().parent / "data" / "profiles"
+OVERLAY_ENV_VAR = "FREESILICON_TWIN_OVERLAY"
 
 CANONICAL_TARGETS = (
     "tensor_g5",
@@ -114,6 +116,92 @@ def _require_bool(block: Dict[str, Any], key: str, ctx: str, target: str) -> Non
         raise ValueError(f"Invalid profile for {target!r}: {ctx}.{key} must be a boolean")
 
 
+_OVERLAY_SCALAR_KEYS = (
+    "eff_bw_ratio",
+    "mem_bw_gbps",
+    "handoff_us",
+    "tpu_tops",
+    "tpu_watts",
+    "tpu_launch_us",
+    "gpu_gflops",
+    "gpu_watts",
+    "gpu_launch_us",
+    "cpu_gflops",
+    "cpu_watts",
+    "cpu_launch_us",
+    "sram_limit_bytes",
+    "prefill_m_threshold",
+    "sme2",
+    "iif_kthread_quirk",
+    "iif_kthread_penalty_us",
+)
+
+_OVERLAY_BLOCK_KEYS = (
+    "thermal_power_model",
+    "directional_handoff_us",
+    "iif_kthread_quirk_edges",
+    "calibration",
+    "htp_calibration",
+    "adreno_vulkan",
+    "dmabuf_handoff",
+)
+
+
+def _validate_thermal_power_model(block: Any, target: str) -> None:
+    if not isinstance(block, dict):
+        raise ValueError(f"Invalid profile for {target!r}: thermal_power_model must be an object")
+    rails = block.get("rails")
+    if not isinstance(rails, dict) or not rails:
+        raise ValueError(f"Invalid profile for {target!r}: thermal_power_model.rails must be a non-empty object")
+    for rail_name, rail_spec in rails.items():
+        if not isinstance(rail_name, str) or not rail_name.strip():
+            raise ValueError(f"Invalid profile for {target!r}: thermal_power_model.rails keys must be non-empty strings")
+        if not isinstance(rail_spec, dict):
+            raise ValueError(f"Invalid profile for {target!r}: rail {rail_name!r} must be an object")
+        params = rail_spec.get("parameters") if isinstance(rail_spec.get("parameters"), dict) else rail_spec
+        if "parameters" in rail_spec and not isinstance(rail_spec["parameters"], dict):
+            raise ValueError(f"Invalid profile for {target!r}: rail {rail_name!r}.parameters must be an object")
+        model = str(rail_spec.get("model") or params.get("model") or "linear").strip().lower()
+        if model not in ("linear", "linearized", "exp", "exponential"):
+            raise ValueError(f"Invalid profile for {target!r}: unsupported thermal rail model {model!r} on {rail_name!r}")
+        for num_key in (
+            "t0_c",
+            "t_ref_c",
+            "ref_temp_c",
+            "k_t_w_per_c",
+            "k_w_per_c",
+            "slope_w_per_c",
+            "k_t_mw_per_c",
+            "alpha_per_c",
+            "coeff",
+        ):
+            if num_key in params and not _finite_number(params[num_key]):
+                raise ValueError(f"Invalid profile for {target!r}: {rail_name}.{num_key} must be a finite number")
+        for nonneg_key in ("p0_w", "p_dyn_w", "p_leak0_w"):
+            if nonneg_key in params:
+                _require_nonnegative_number(params, nonneg_key, f"thermal_power_model.rails.{rail_name}", target)
+
+
+def _validate_directional_handoff(profile: Dict[str, Any], target: str) -> None:
+    if "directional_handoff_us" in profile:
+        dmap = profile["directional_handoff_us"]
+        if not isinstance(dmap, dict):
+            raise ValueError(f"Invalid profile for {target!r}: directional_handoff_us must be an object")
+        for edge_key, edge_val in dmap.items():
+            if not isinstance(edge_key, str) or not edge_key.strip():
+                raise ValueError(f"Invalid profile for {target!r}: directional_handoff_us keys must be strings")
+            if not _finite_number(edge_val) or float(edge_val) < 0.0:
+                raise ValueError(f"Invalid profile for {target!r}: directional_handoff_us[{edge_key!r}] must be >= 0")
+    if "iif_kthread_quirk" in profile and not isinstance(profile["iif_kthread_quirk"], bool):
+        raise ValueError(f"Invalid profile for {target!r}: iif_kthread_quirk must be a boolean")
+    if "iif_kthread_penalty_us" in profile:
+        _require_nonnegative_number(profile, "iif_kthread_penalty_us", "profile", target)
+    if "iif_kthread_quirk_edges" in profile:
+        edges = profile["iif_kthread_quirk_edges"]
+        if not isinstance(edges, list) or any(not isinstance(e, str) or not e.strip() for e in edges):
+            raise ValueError(f"Invalid profile for {target!r}: iif_kthread_quirk_edges must be a list of strings")
+
+
 def _validate_calibration_blocks(profile: Dict[str, Any], target: str) -> None:
     """Fail closed on malformed optional QCS9075 calibration blocks."""
     if "htp_calibration" in profile:
@@ -186,6 +274,9 @@ def _validate_calibration_blocks(profile: Dict[str, Any], target: str) -> None:
             value = block["points"]
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"Invalid profile for {target!r}: calibration.points must be an integer >= 1")
+    if "thermal_power_model" in profile:
+        _validate_thermal_power_model(profile["thermal_power_model"], target)
+    _validate_directional_handoff(profile, target)
 
 
 def _validate_profile(profile: Any, target: str) -> None:
@@ -242,18 +333,104 @@ def _load_profile_cached(target: str) -> Dict[str, Any]:
     return profile
 
 
-def resolve_profile_or_none(target: Any) -> Dict[str, Any] | None:
+def load_profile_overlay(overlay_path: str | Path) -> Dict[str, Any]:
+    """Load and validate an external JSON profile overlay without mutating bundled defaults."""
+    path = Path(overlay_path).expanduser()
+    if not path.is_file():
+        raise ValueError(f"Profile overlay not found: {path}")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Failed to parse profile overlay {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"Profile overlay {path} must be a JSON object")
+    return raw
+
+
+def apply_profile_overlay(
+    base_profile: Dict[str, Any],
+    overlay: Dict[str, Any],
+    *,
+    target: str = "",
+) -> Dict[str, Any]:
+    """Merge an external profile overlay onto a deep copy of ``base_profile``."""
+    if not isinstance(overlay, dict):
+        raise ValueError("Profile overlay must be a JSON object")
+    merged = copy.deepcopy(base_profile)
+    base_target = str(merged.get("schema_target") or merged.get("soc") or target or "overlay")
+
+    overlay_target = overlay.get("schema_target") or overlay.get("soc")
+    if isinstance(overlay_target, str) and overlay_target.strip():
+        norm_base = base_target.strip().lower()
+        norm_over = overlay_target.strip().lower()
+        base_file = _TARGET_FILES.get(norm_base)
+        over_file = _TARGET_FILES.get(norm_over)
+        if norm_over != norm_base and (base_file is None or over_file != base_file):
+            raise ValueError(
+                f"Profile overlay schema_target={overlay_target!r} does not match target {base_target!r}"
+            )
+
+    for key in _OVERLAY_SCALAR_KEYS:
+        if key in overlay:
+            merged[key] = copy.deepcopy(overlay[key])
+    for key in _OVERLAY_BLOCK_KEYS:
+        if key in overlay:
+            merged[key] = copy.deepcopy(overlay[key])
+
+    _validate_profile(merged, target or base_target)
+    return merged
+
+
+@functools.lru_cache(maxsize=32)
+def _load_overlay_cached(path_str: str, mtime_ns: int) -> Dict[str, Any]:
+    _ = mtime_ns
+    return load_profile_overlay(path_str)
+
+
+def _resolve_overlay_arg(profile_overlay: str | Path | Dict[str, Any] | None) -> Dict[str, Any] | None:
+    if profile_overlay is None:
+        env_path = os.environ.get(OVERLAY_ENV_VAR, "").strip()
+        if not env_path:
+            return None
+        profile_overlay = env_path
+    if isinstance(profile_overlay, dict):
+        return profile_overlay
+    path = Path(profile_overlay).expanduser()
+    try:
+        st = path.stat()
+    except OSError as exc:
+        raise ValueError(f"Profile overlay not found: {path}") from exc
+    return _load_overlay_cached(str(path.resolve()), st.st_mtime_ns)
+
+
+def resolve_profile_or_none(
+    target: Any,
+    *,
+    profile_overlay: str | Path | Dict[str, Any] | None = None,
+) -> Dict[str, Any] | None:
     """Fast cached profile lookup returning None if target is unsupported."""
     if not isinstance(target, str) or not target.strip():
         return None
     key = target.strip().lower()
     if key not in _TARGET_FILES:
         return None
-    return _load_profile_cached(key)
+    base = _load_profile_cached(key)
+    overlay_dict = _resolve_overlay_arg(profile_overlay)
+    if overlay_dict is None:
+        return base
+    return apply_profile_overlay(base, overlay_dict, target=target)
 
 
-def load_profile(target: str = "tensor_g5") -> Dict[str, Any]:
+def load_profile(
+    target: str = "tensor_g5",
+    *,
+    profile_overlay: str | Path | Dict[str, Any] | None = None,
+) -> Dict[str, Any]:
     """Load a bundled SOLAR hardware profile by target name (returns a deep copy)."""
     if not isinstance(target, str):
         raise ValueError(f"target must be a string, got {type(target).__name__}")
-    return copy.deepcopy(_load_profile_cached(target))
+    base = copy.deepcopy(_load_profile_cached(target))
+    overlay_dict = _resolve_overlay_arg(profile_overlay)
+    if overlay_dict is None:
+        return base
+    return apply_profile_overlay(base, overlay_dict, target=target)

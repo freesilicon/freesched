@@ -70,6 +70,16 @@
       "type": ["number", "null"],
       "minimum": 0.0
     },
+    "est_watts": {
+      "type": ["number", "null"],
+      "minimum": 0.0,
+      "description": "Optional predicted total power in watts when a thermal power model is active."
+    },
+    "rail_watts": {
+      "type": ["object", "null"],
+      "additionalProperties": { "type": "number", "minimum": 0.0 },
+      "description": "Optional per-rail predicted power breakdown in watts."
+    },
     "bytes_moved": {
       "type": ["integer", "null"],
       "minimum": 0,
