@@ -32,9 +32,15 @@ extern "C" {
 #define FS_API_VERSION_MINOR 1u
 #define FS_API_VERSION_PATCH 0u
 
-#define FS_QK8_0             32u
-#define FS_MAX_NAME_LEN      64u
-#define FS_DEFAULT_PREFILL_M 32u
+#define FS_QK8_0                    32u
+#define FS_MAX_NAME_LEN             64u
+#define FS_MAX_OPP_POINTS           16u
+#define FS_MAX_SERIAL_BUSES         8u
+#define FS_DEFAULT_PREFILL_M        32u
+#define FS_DEFAULT_IIF_KTHREAD_PENALTY_US 18.0f
+
+/* Public IQ-9075 addressable memory: 36 GB LPDDR5 with inline ECC. */
+#define FS_QCOM_IQ9075_RAM_BYTES (36ULL * 1000ULL * 1000ULL * 1000ULL)
 
 /* =========================================================================
  * Status Codes
@@ -67,7 +73,9 @@ typedef enum fs_dev {
   FS_DEV_GPU_VK   = 2, /* Vulkan GPU (PowerVR Volcanic DXT / CXTP) */
   FS_DEV_CPU_NEON = 3, /* ARMv9 NEON (or portable host CPU fallback) */
   FS_DEV_CPU_SME2 = 4, /* ARMv9 SME2 matrix-tile CPU extension */
-  FS_DEV_COUNT    = 5
+  FS_DEV_HTP0     = 5, /* Hexagon tensor processor 0 (decode) */
+  FS_DEV_HTP1     = 6, /* Hexagon tensor processor 1 (decode) */
+  FS_DEV_COUNT    = 7
 } fs_dev_t;
 
 /* Hardware & transport capability bitmask */
@@ -84,39 +92,102 @@ enum fs_cap_flags {
   FS_CAP_Q8_0               = (1u << 9),
   FS_CAP_Q4_0               = (1u << 10),
   FS_CAP_SME2_MATMUL        = (1u << 11),
-  FS_CAP_MOCK               = (1u << 12)
+  FS_CAP_MOCK               = (1u << 12),
+  FS_CAP_INLINE_ECC         = (1u << 13), /* Inline ECC on unified LPDDR */
+  FS_CAP_VK_SUBGROUP_OPS    = (1u << 14), /* Vulkan compute subgroup arithmetic/shuffle */
+  FS_CAP_VK_COOP_MATRIX     = (1u << 15), /* VK_KHR_cooperative_matrix */
+  FS_CAP_VK_INT8_DOT        = (1u << 16), /* VK_KHR_shader_integer_dot_product (DP4A/u8dot) */
+  FS_CAP_VK_STORAGE_8_16    = (1u << 17), /* VK_KHR_8bit_storage + VK_KHR_16bit_storage */
+  FS_CAP_HTP_VLUT4          = (1u << 18)  /* Hexagon HVX 4-bit vlut codebook decode */
 };
 
 typedef enum fs_hw_profile {
   FS_PROFILE_AUTO           = 0,
   FS_PROFILE_HOST_MOCK      = 1,
   FS_PROFILE_PIXEL10_LAGUNA = 2, /* Tensor G5 laguna: BUENOS_A0 + DXT-48-1536 + NEON */
-  FS_PROFILE_PIXEL11_MALIBU = 3  /* Tensor G6 malibu: malibu TPU + CXTP-48-1536 + SME2 */
+  FS_PROFILE_PIXEL11_MALIBU = 3, /* Tensor G6 malibu: malibu TPU + CXTP-48-1536 + SME2 */
+  FS_PROFILE_QCOM_IQ9075    = 4  /* IQ-9075: Adreno 663 + dual Hexagon HTP, 36 GB ECC */
 } fs_hw_profile_t;
 
+typedef enum fs_thermal_model_kind {
+  FS_THERMAL_NONE   = 0, /* Fallback to fs_dev_info_t::typical_watts */
+  FS_THERMAL_LINEAR = 1, /* P(T) = p_dyn_w + p_leak0_w + coeff * (T - ref_temp_c) */
+  FS_THERMAL_EXP    = 2  /* P(T) = p_dyn_w + p_leak0_w * exp(coeff * (T - ref_temp_c)) */
+} fs_thermal_model_kind_t;
+
+typedef struct fs_thermal_power_model {
+  fs_thermal_model_kind_t kind;
+  float                   p_dyn_w;      /* Baseline dynamic power (W) */
+  float                   p_leak0_w;    /* Baseline static/leakage power at ref_temp_c (W) */
+  float                   coeff;        /* Linear slope (W/degC) or exponential alpha (1/degC) */
+  float                   ref_temp_c;   /* Reference temperature T_ref (degC) */
+  float                   tj_ceiling_c; /* Optional thermal ceiling (degC); <= 0 = unclamped */
+} fs_thermal_power_model_t;
+
+typedef enum fs_opp_policy {
+  FS_OPP_POLICY_PEAK       = 0,
+  FS_OPP_POLICY_EFFICIENCY = 1,
+  FS_OPP_POLICY_BALANCED   = 2
+} fs_opp_policy_t;
+
+typedef struct fs_opp_point {
+  uint32_t freq_mhz;
+  float    fp16_gflops;   /* 0 = scale device peak by relative frequency */
+  float    int8_gops;     /* 0 = scale device peak by relative frequency */
+  float    mem_bw_gbps;   /* 0 = inherit device BW or use serial bus ceiling */
+  float    watts;         /* 0 = inherit device thermal/typical power */
+  float    fabric_watts;
+  uint32_t serial_bus_count;
+  float    serial_bus_bw_gbps[FS_MAX_SERIAL_BUSES];
+} fs_opp_point_t;
+
 typedef struct fs_dev_info {
-  fs_dev_t dev;
-  int      available;           /* 1 = online and schedulable, 0 = offline/disabled */
-  uint32_t caps;                /* Bitmask of enum fs_cap_flags */
-  char     name[FS_MAX_NAME_LEN];
-  float    peak_gflops_fp16;
-  float    peak_tops_int8;
-  float    mem_bw_gbps;
-  float    launch_overhead_us;
-  float    handoff_overhead_us; /* Expected sync_file / cache-sync handoff latency */
-  float    typical_watts;
-  uint32_t sram_kb;
-  uint32_t max_inflight;        /* Matches OB_MAX_CREDITS (16) on EdgeTPU */
+  fs_dev_t                 dev;
+  int                      available;           /* 1 = online and schedulable, 0 = offline/disabled */
+  uint32_t                 caps;                /* Bitmask of enum fs_cap_flags */
+  char                     name[FS_MAX_NAME_LEN];
+  float                    peak_gflops_fp16;
+  float                    peak_tops_int8;
+  float                    mem_bw_gbps;
+  float                    launch_overhead_us;
+  float                    handoff_overhead_us; /* Baseline sync_file / cache-sync handoff latency */
+  float                    typical_watts;
+  uint32_t                 sram_kb;
+  uint32_t                 max_inflight;        /* Matches OB_MAX_CREDITS (16) on EdgeTPU */
+  fs_thermal_power_model_t thermal_model;       /* Zero-init (NONE) falls back to typical_watts */
+  float                    junction_temp_c;     /* Default T_j (degC); 0 or NaN -> ref_temp_c */
+  uint32_t                 opp_count;           /* 0 = use device peaks */
+  fs_opp_point_t           opp_table[FS_MAX_OPP_POINTS];
+  fs_opp_policy_t          opp_policy;
+  float                    sram_spill_bw_gbps;  /* 0 = use regular memory BW */
+  int                      prefer_fp16_dequant;
 } fs_dev_info_t;
 
+typedef fs_dev_info_t fs_device_info_t;
+
+typedef enum fs_sync_bridge_mode {
+  FS_SYNC_BRIDGE_AUTO        = 0,
+  FS_SYNC_BRIDGE_SYNC_FILE   = 1,
+  FS_SYNC_BRIDGE_IIF_KTHREAD = 2,
+  FS_SYNC_BRIDGE_IIF_TIMER   = 3
+} fs_sync_bridge_mode_t;
+
+typedef struct fs_handoff_policy {
+  float directional_us[FS_DEV_COUNT][FS_DEV_COUNT]; /* 0 = inherit dst.handoff_overhead_us */
+  int   iif_kthread_quirk;                          /* 1 = penalize non-TPU -> TPU wait bridge */
+  float iif_kthread_penalty_us;                     /* Extra us added when quirk=1; <= 0 -> default */
+  fs_sync_bridge_mode_t sync_bridge_mode;
+} fs_handoff_policy_t;
+
 typedef struct fs_topology {
-  uint32_t        struct_size;
-  fs_hw_profile_t profile;
-  char            soc_name[FS_MAX_NAME_LEN];
-  uint64_t        unified_ram_bytes;
-  uint32_t        global_caps;         /* Bitmask of enum fs_cap_flags */
-  uint32_t        prefill_m_threshold; /* M >= threshold routes PREFILL_GEMM to GPU */
-  fs_dev_info_t   devices[FS_DEV_COUNT];
+  uint32_t            struct_size;
+  fs_hw_profile_t     profile;
+  char                soc_name[FS_MAX_NAME_LEN];
+  uint64_t            unified_ram_bytes;
+  uint32_t            global_caps;         /* Bitmask of enum fs_cap_flags */
+  uint32_t            prefill_m_threshold; /* M >= threshold routes PREFILL_GEMM to GPU */
+  fs_dev_info_t       devices[FS_DEV_COUNT];
+  fs_handoff_policy_t handoff_policy;
 } fs_topology_t;
 
 /* =========================================================================
@@ -252,6 +323,7 @@ typedef struct fs_fence {
   fs_dev_t         producer_dev;   /* Device that emits this fence */
   fs_fence_state_t state;
   uint64_t         signaled_at_us;
+  fs_sync_bridge_mode_t bridge_mode; /* Backend wait preference; sync_file_fd remains usable */
 } fs_fence_t;
 
 /*
@@ -383,6 +455,8 @@ typedef struct fs_telemetry {
   float    total_energy_mj;
   uint64_t dma_sync_calls;    /* Cumulative DMA_BUF_IOCTL_SYNC / cache-sync calls */
   uint64_t sync_file_exports; /* Cumulative DMA_BUF_IOCTL_EXPORT_SYNC_FILE calls */
+  uint64_t htp_us;            /* Hexagon HTP decode time (IQ-9075); 0 on other profiles */
+  uint64_t htp_ops;
 } fs_telemetry_t;
 
 typedef struct fs_parity {
@@ -407,9 +481,12 @@ typedef struct fs_config {
   uint32_t        prefill_m_threshold;   /* 0 -> profile default (32) */
   float           continuity_bonus_us;   /* <= 0 -> default 45.0 us */
   uint32_t        buffer_pool_max_bytes; /* 0 -> default 128 MiB */
-  int             enable_tpu;            /* -1 = profile default, 0 = disable, 1 = enable */
-  int             enable_gpu;            /* -1 = profile default, 0 = disable, 1 = enable */
-  int             enable_sme2;           /* -1 = profile default, 0 = disable, 1 = enable */
+  int             enable_tpu;             /* -1 = profile default, 0 = disable, 1 = enable */
+  int             enable_gpu;             /* -1 = profile default, 0 = disable, 1 = enable */
+  int             enable_sme2;            /* -1 = profile default, 0 = disable, 1 = enable */
+  float           junction_temp_c;        /* Context T_j override (degC); 0/NaN -> device/ref */
+  int             iif_kthread_quirk;      /* 1 = enable non-TPU -> TPU sync_fd bridge penalty */
+  float           iif_kthread_penalty_us; /* <= 0 -> FS_DEFAULT_IIF_KTHREAD_PENALTY_US when quirk=1 */
 } fs_config_t;
 
 /*
@@ -471,11 +548,35 @@ typedef struct fs_openbuenos_profile {
 typedef struct fs_vulkan_dmabuf_config {
   uint32_t    struct_size;           /* Optional: sizeof(fs_vulkan_dmabuf_config_t) or 0 */
   const char* loader_path;           /* NULL -> "libvulkan.so.1" / "libvulkan.so" */
-  const char* preferred_driver;      /* Optional ICD filter substring (e.g. "pvr", "PowerVR") */
+  const char* preferred_driver;      /* Optional ICD filter substring (e.g. "Adreno", "PowerVR") */
   int         require_dmabuf_ext;    /* 1 = require VK_EXT_external_memory_dma_buf */
   int         allow_mock_fallback;   /* 1 = run exact host reference if Vulkan ICD absent */
   int         require_linear_layout; /* 1 = fail closed on tiled buffers during import */
 } fs_vulkan_dmabuf_config_t;
+
+typedef struct fs_vulkan_dmabuf_profile {
+  int      hw_probe_ok;
+  int      device_active;
+  int      has_ext_memory_fd;
+  int      has_ext_memory_dmabuf;
+  int      has_ext_semaphore_fd;
+  int      has_buffer_device_address;
+  int      has_subgroup_ops;
+  int      has_coop_matrix;
+  int      has_int8_dot;
+  int      has_storage_8_16;
+  uint32_t subgroup_size;
+  uint32_t vendor_id;
+  uint32_t device_id;
+  uint32_t compute_queue_family;
+  uint32_t dmabuf_memory_type_bits;
+  uint64_t active_imports;
+  uint64_t total_imports;
+  uint64_t total_releases;
+  uint64_t sync_fd_imports;
+  uint64_t sync_fd_exports;
+  char     driver_name[256];
+} fs_vulkan_dmabuf_profile_t;
 
 /* =========================================================================
  * Topology & Diagnostics API
@@ -484,6 +585,24 @@ typedef struct fs_vulkan_dmabuf_config {
 fs_status_t fs_topology_probe(fs_hw_profile_t profile_hint, fs_topology_t* out_topo);
 fs_status_t fs_topology_set_device_enabled(fs_topology_t* topo, fs_dev_t dev, int enabled);
 int         fs_topology_has_device(const fs_topology_t* topo, fs_dev_t dev);
+float       fs_eval_device_watts(const fs_dev_info_t* dev, float junction_temp_c);
+/* Return zero for an empty list or any invalid (nonpositive/nonfinite) ceiling. */
+float       fs_eval_serial_bus_bw_gbps(const float* bus_bw_gbps, uint32_t bus_count);
+/* Returns an index and the resolved point, or -1 if no valid point can be selected. */
+int         fs_select_opp_point(const fs_dev_info_t* dev, fs_opp_policy_t policy,
+                               int is_memory_bound, fs_opp_point_t* out_opp);
+fs_sync_bridge_mode_t fs_select_sync_bridge(const fs_topology_t* topo, fs_dev_t src, fs_dev_t dst);
+float       fs_topology_handoff_us(const fs_topology_t* topo, fs_dev_t src, fs_dev_t dst);
+fs_status_t fs_topology_set_handoff_us(fs_topology_t* topo,
+                                       fs_dev_t       src,
+                                       fs_dev_t       dst,
+                                       float          handoff_us);
+fs_status_t fs_topology_set_handoff_policy(fs_topology_t*             topo,
+                                           const fs_handoff_policy_t* policy);
+fs_status_t fs_topology_set_device_thermal_model(fs_topology_t*                  topo,
+                                                 fs_dev_t                        dev,
+                                                 const fs_thermal_power_model_t* model,
+                                                 float                           junction_temp_c);
 
 const char* fs_status_string(fs_status_t status);
 const char* fs_dev_name(fs_dev_t dev);
@@ -498,11 +617,22 @@ fs_config_t            fs_config_default(void);
 fs_status_t            fs_context_create(const fs_config_t* cfg, fs_context_t** out_ctx);
 void                   fs_context_destroy(fs_context_t* ctx);
 const fs_topology_t*   fs_context_topology(const fs_context_t* ctx);
+/* Copies only the OPP table, policy, SRAM spill BW, and precision preference. */
+fs_status_t            fs_context_set_device_opp_model(fs_context_t* ctx, fs_dev_t dev,
+                                                       const fs_dev_info_t* model);
 const char*            fs_context_last_error(const fs_context_t* ctx);
 int                    fs_context_is_mock(const fs_context_t* ctx);
 fs_status_t            fs_context_set_device_enabled(fs_context_t* ctx,
                                                      fs_dev_t      dev,
                                                      int           enabled);
+fs_status_t            fs_context_set_device_thermal_model(fs_context_t*                   ctx,
+                                                           fs_dev_t                        dev,
+                                                           const fs_thermal_power_model_t* model);
+fs_status_t            fs_context_set_device_temp(fs_context_t* ctx,
+                                                  fs_dev_t      dev,
+                                                  float         junction_temp_c);
+fs_status_t            fs_context_set_handoff_policy(fs_context_t*              ctx,
+                                                     const fs_handoff_policy_t* policy);
 fs_status_t            fs_context_register_backend(fs_context_t*           ctx,
                                                    const fs_backend_ops_t* ops);
 
@@ -518,6 +648,8 @@ fs_status_t fs_backend_openbuenos_get_profile(const fs_context_t*      ctx,
                                               fs_openbuenos_profile_t* out_profile);
 fs_status_t fs_backend_register_vulkan_dmabuf(fs_context_t*                    ctx,
                                               const fs_vulkan_dmabuf_config_t* cfg);
+fs_status_t fs_backend_vulkan_dmabuf_get_profile(const fs_context_t*         ctx,
+                                                 fs_vulkan_dmabuf_profile_t* out_profile);
 
 /* =========================================================================
  * Zero-Copy DMA-BUF Buffer Pool, Reconciliation & Ownership Handoff API

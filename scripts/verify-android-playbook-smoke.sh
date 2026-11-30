@@ -24,11 +24,14 @@ step() { echo "==> $*"; }
 
 step "Playbook covers required Tier 1 / Tier 2 / release topics"
 for needle in \
-  "Tier 1" "Tier 2" "fs_fspack_open_fd" "getNoBackupFilesDir" "ContentResolver" \
-  "getThermalHeadroom" "getThermalStatus" "spinlock" "FS_IO_PREAD_BUFFERED" \
+  "Tier 1" "Tier 2" "fs_fspack_open_fd" "fs_android_sdk.h" "getNoBackupFilesDir" "ContentResolver" \
+  "AThermal_getThermalHeadroom" "getThermalHeadroom" "getThermalStatus" "fs_thermal_calendar.h" \
+  "spinlock" "FS_IO_PREAD_BUFFERED" \
   "/dev/edgetpu-soc" "/dev/dma_heap/system" "EDGETPU_MAP_DMABUF" \
   "libopenbuenos" "DSpark" "SELinux" "lmkd" "FUSE" \
-  "max-page-size=16384" "readelf -l" "readelf -d" "DT_NEEDED" \
+  "max-page-size=16384" "verify-android-16k-aar.sh" "audit-no-async-ring.sh" \
+  "proof/sm8850-v81-hmx/PROOF.md" "proof/sm8850-v81-tiled-vla/PROOF.md" \
+  "readelf -l" "readelf -d" "DT_NEEDED" \
   "make android-arm64" "io_uring_probed" "host-mock"; do
   grep -qF "$needle" "$PLAYBOOK" || fail "playbook missing required topic: $needle"
 done
@@ -107,7 +110,8 @@ else
   echo "    SKIP: no build/android-arm64/fsbench (run: NDK=<path> make android-arm64)"
 fi
 
-step "Clean-room audit"
+step "Async-ring & clean-room audits"
+./scripts/audit-no-async-ring.sh
 ./scripts/clean-room-audit.sh
 
 echo "PASS: Android playbook smoke (host-mock) — all checks green"

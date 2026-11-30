@@ -1,0 +1,892 @@
+{
+  "receipt_version": "freesilicon.sol-receipt.v1",
+  "schema_version": "freesilicon.twin.v1",
+  "title": "QCS9075 (Dragonwing IQ-9075) Released-Chip Calibrated Roofline Receipt",
+  "target": "iq9075",
+  "accelerator": "Dual Hexagon HTP (HVX) + Adreno 663 Vulkan + 3-way zero-copy DMA-BUF handoff",
+  "max_mape_pct": 0.1,
+  "hardware_envelope": {
+    "htp_count_max": 2,
+    "hvx_threads_per_htp_max": 4,
+    "hvx_vector_bytes": 128,
+    "vtcm_bytes_per_htp": 8388608,
+    "vtcm_bytes_total": 16777216,
+    "clock_turbo_plus_mhz": 1460.0,
+    "clock_default_mhz": 1130.0,
+    "adreno_subgroup_size": 64,
+    "adreno_coalesced_bw_gbps": 8.65,
+    "adreno_dp4a_sustained_gops": 44.5,
+    "adreno_fp16_sustained_gflops": 30.3,
+    "adreno_has_storage_8bit": false,
+    "dmabuf_reference_buffers": 3,
+    "dmabuf_full_handoff_us_nominal": 2490.4
+  },
+  "measurement_notes": {
+    "htp": "On-DSP latencies use the 19.2 MHz DSP timer and exclude host RPC unless include_rpc is true; wall points include one amortized host RPC dispatch.",
+    "adreno": "Vulkan GPU timestamp p50 latencies for packed int8 DP4A and FP16 kernels at the reference shape.",
+    "dmabuf": "Per-stage zero-copy handoff latencies at three buffers; the full point is the sum of all stages with zero host copies.",
+    "reference_shape": "[M,1024] x [1024,1024] for HTP and Adreno points"
+  },
+  "calibration_points": [
+    {
+      "name": "htp_vlut4_m1_h1_t1_vtcm_turbo_dsp",
+      "group": "htp_vtcm",
+      "measured_hw_us": 137.76,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_vlut4_m1_h1_t1_vtcm_turbo_dsp",
+        "op": "VLUT4_GEMV",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 1,
+        "dsp_threads": 1,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 137.76
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "htp_vlut4_m1_h2_t1_vtcm_turbo_dsp",
+      "group": "htp_vtcm",
+      "measured_hw_us": 68.958,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_vlut4_m1_h2_t1_vtcm_turbo_dsp",
+        "op": "VLUT4_GEMV",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 2,
+        "dsp_threads": 1,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 68.958
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "htp_vlut4_m1_h1_t4_vtcm_turbo_dsp",
+      "group": "htp_vtcm",
+      "measured_hw_us": 36.927,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_vlut4_m1_h1_t4_vtcm_turbo_dsp",
+        "op": "VLUT4_GEMV",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 1,
+        "dsp_threads": 4,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 36.927
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "htp_vlut4_m1_h2_t4_vtcm_turbo_dsp",
+      "group": "htp_vtcm",
+      "measured_hw_us": 19.792,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_vlut4_m1_h2_t4_vtcm_turbo_dsp",
+        "op": "VLUT4_GEMV",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 2,
+        "dsp_threads": 4,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 19.792
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "htp_vlut4_m16_h1_t1_vtcm_turbo_dsp",
+      "group": "htp_vtcm",
+      "measured_hw_us": 1823.698,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_vlut4_m16_h1_t1_vtcm_turbo_dsp",
+        "op": "VLUT4_GEMV",
+        "m": 16,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 1,
+        "dsp_threads": 1,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 1823.698
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "htp_vlut4_m16_h2_t1_vtcm_turbo_dsp",
+      "group": "htp_vtcm",
+      "measured_hw_us": 911.927,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_vlut4_m16_h2_t1_vtcm_turbo_dsp",
+        "op": "VLUT4_GEMV",
+        "m": 16,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 2,
+        "dsp_threads": 1,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 911.927
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "htp_vlut4_m16_h1_t4_vtcm_turbo_dsp",
+      "group": "htp_vtcm",
+      "measured_hw_us": 508.802,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_vlut4_m16_h1_t4_vtcm_turbo_dsp",
+        "op": "VLUT4_GEMV",
+        "m": 16,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 1,
+        "dsp_threads": 4,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 508.802
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "htp_vlut4_m16_h2_t4_vtcm_turbo_dsp",
+      "group": "htp_vtcm",
+      "measured_hw_us": 254.896,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_vlut4_m16_h2_t4_vtcm_turbo_dsp",
+        "op": "VLUT4_GEMV",
+        "m": 16,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 2,
+        "dsp_threads": 4,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 254.896
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "htp_vlut4_m1_h1_t1_ddr_turbo_dsp",
+      "group": "htp_ddr_turbo",
+      "measured_hw_us": 123.385,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_vlut4_m1_h1_t1_ddr_turbo_dsp",
+        "op": "VLUT4_GEMV",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 1,
+        "dsp_threads": 1,
+        "use_vtcm": false,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 123.385
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "htp_vlut4_m1_h2_t1_ddr_turbo_dsp",
+      "group": "htp_ddr_turbo",
+      "measured_hw_us": 61.823,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_vlut4_m1_h2_t1_ddr_turbo_dsp",
+        "op": "VLUT4_GEMV",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 2,
+        "dsp_threads": 1,
+        "use_vtcm": false,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 61.823
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "htp_vlut4_m16_h1_t1_ddr_turbo_dsp",
+      "group": "htp_ddr_turbo",
+      "measured_hw_us": 1876.979,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_vlut4_m16_h1_t1_ddr_turbo_dsp",
+        "op": "VLUT4_GEMV",
+        "m": 16,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 1,
+        "dsp_threads": 1,
+        "use_vtcm": false,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 1876.979
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "htp_vlut4_m16_h2_t1_ddr_turbo_dsp",
+      "group": "htp_ddr_turbo",
+      "measured_hw_us": 942.656,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_vlut4_m16_h2_t1_ddr_turbo_dsp",
+        "op": "VLUT4_GEMV",
+        "m": 16,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 2,
+        "dsp_threads": 1,
+        "use_vtcm": false,
+        "clock_mode": "turbo_plus",
+        "include_rpc": false,
+        "measured_hw_us": 942.656
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "htp_vlut4_m1_h1_t1_ddr_default_dsp",
+      "group": "htp_ddr_default",
+      "measured_hw_us": 171.042,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_vlut4_m1_h1_t1_ddr_default_dsp",
+        "op": "VLUT4_GEMV",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 1,
+        "dsp_threads": 1,
+        "use_vtcm": false,
+        "clock_mode": "default",
+        "include_rpc": false,
+        "measured_hw_us": 171.042
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "htp_vlut4_m1_h2_t1_ddr_default_dsp",
+      "group": "htp_ddr_default",
+      "measured_hw_us": 84.219,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_vlut4_m1_h2_t1_ddr_default_dsp",
+        "op": "VLUT4_GEMV",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 2,
+        "dsp_threads": 1,
+        "use_vtcm": false,
+        "clock_mode": "default",
+        "include_rpc": false,
+        "measured_hw_us": 84.219
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "htp_vlut4_m16_h1_t1_ddr_default_dsp",
+      "group": "htp_ddr_default",
+      "measured_hw_us": 2354.01,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_vlut4_m16_h1_t1_ddr_default_dsp",
+        "op": "VLUT4_GEMV",
+        "m": 16,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 1,
+        "dsp_threads": 1,
+        "use_vtcm": false,
+        "clock_mode": "default",
+        "include_rpc": false,
+        "measured_hw_us": 2354.01
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "htp_vlut4_m16_h2_t1_ddr_default_dsp",
+      "group": "htp_ddr_default",
+      "measured_hw_us": 1182.708,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_vlut4_m16_h2_t1_ddr_default_dsp",
+        "op": "VLUT4_GEMV",
+        "m": 16,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 2,
+        "dsp_threads": 1,
+        "use_vtcm": false,
+        "clock_mode": "default",
+        "include_rpc": false,
+        "measured_hw_us": 1182.708
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "htp_vlut4_m1_h1_t1_vtcm_turbo_wall_rpc",
+      "group": "htp_wall_rpc",
+      "measured_hw_us": 172.877,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_vlut4_m1_h1_t1_vtcm_turbo_wall_rpc",
+        "op": "VLUT4_GEMV",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 1,
+        "dsp_threads": 1,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": true,
+        "measured_hw_us": 172.877
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "htp_vlut4_m1_h2_t1_vtcm_turbo_wall_rpc",
+      "group": "htp_wall_rpc",
+      "measured_hw_us": 139.168,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_vlut4_m1_h2_t1_vtcm_turbo_wall_rpc",
+        "op": "VLUT4_GEMV",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 2,
+        "dsp_threads": 1,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": true,
+        "measured_hw_us": 139.168
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "htp_vlut4_m1_h1_t4_vtcm_turbo_wall_rpc",
+      "group": "htp_wall_rpc",
+      "measured_hw_us": 58.001,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_vlut4_m1_h1_t4_vtcm_turbo_wall_rpc",
+        "op": "VLUT4_GEMV",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 1,
+        "dsp_threads": 4,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": true,
+        "measured_hw_us": 58.001
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "htp_vlut4_m1_h2_t4_vtcm_turbo_wall_rpc",
+      "group": "htp_wall_rpc",
+      "measured_hw_us": 90.596,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_vlut4_m1_h2_t4_vtcm_turbo_wall_rpc",
+        "op": "VLUT4_GEMV",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 2,
+        "dsp_threads": 4,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": true,
+        "measured_hw_us": 90.596
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "htp_vlut4_m16_h1_t1_vtcm_turbo_wall_rpc",
+      "group": "htp_wall_rpc",
+      "measured_hw_us": 1915.478,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_vlut4_m16_h1_t1_vtcm_turbo_wall_rpc",
+        "op": "VLUT4_GEMV",
+        "m": 16,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 1,
+        "dsp_threads": 1,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": true,
+        "measured_hw_us": 1915.478
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "htp_vlut4_m16_h2_t1_vtcm_turbo_wall_rpc",
+      "group": "htp_wall_rpc",
+      "measured_hw_us": 1015.755,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_vlut4_m16_h2_t1_vtcm_turbo_wall_rpc",
+        "op": "VLUT4_GEMV",
+        "m": 16,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 2,
+        "dsp_threads": 1,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": true,
+        "measured_hw_us": 1015.755
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "htp_vlut4_m16_h1_t4_vtcm_turbo_wall_rpc",
+      "group": "htp_wall_rpc",
+      "measured_hw_us": 590.28,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_vlut4_m16_h1_t4_vtcm_turbo_wall_rpc",
+        "op": "VLUT4_GEMV",
+        "m": 16,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 1,
+        "dsp_threads": 4,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": true,
+        "measured_hw_us": 590.28
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "htp_vlut4_m16_h2_t4_vtcm_turbo_wall_rpc",
+      "group": "htp_wall_rpc",
+      "measured_hw_us": 331.274,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "htp_vlut4_m16_h2_t4_vtcm_turbo_wall_rpc",
+        "op": "VLUT4_GEMV",
+        "m": 16,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp",
+        "htp_count": 2,
+        "dsp_threads": 4,
+        "use_vtcm": true,
+        "clock_mode": "turbo_plus",
+        "include_rpc": true,
+        "measured_hw_us": 331.274
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "adreno663_dp4a_gemv_m1",
+      "group": "adreno_vulkan",
+      "measured_hw_us": 121.356,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "adreno663_dp4a_gemv_m1",
+        "op": "GEMM",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "dtype": "INT8",
+        "engine": "adreno_vk",
+        "measured_hw_us": 121.356
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "adreno663_fp16_gemv_m1",
+      "group": "adreno_vulkan",
+      "measured_hw_us": 244.326,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "adreno663_fp16_gemv_m1",
+        "op": "GEMM",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "dtype": "FP16",
+        "engine": "adreno_vk",
+        "measured_hw_us": 244.326
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "adreno663_dp4a_gemm_m16",
+      "group": "adreno_vulkan",
+      "measured_hw_us": 755.993,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "adreno663_dp4a_gemm_m16",
+        "op": "GEMM",
+        "m": 16,
+        "k": 1024,
+        "n": 1024,
+        "dtype": "INT8",
+        "engine": "adreno_vk",
+        "measured_hw_us": 755.993
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "adreno663_fp16_gemm_m16",
+      "group": "adreno_vulkan",
+      "measured_hw_us": 1108.841,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "adreno663_fp16_gemm_m16",
+        "op": "GEMM",
+        "m": 16,
+        "k": 1024,
+        "n": 1024,
+        "dtype": "FP16",
+        "engine": "adreno_vk",
+        "measured_hw_us": 1108.841
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "dmabuf_3way_stage_dma_heap_alloc",
+      "group": "dmabuf_3way",
+      "measured_hw_us": 162.0,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "dmabuf_3way_stage_dma_heap_alloc",
+        "op": "DMABUF_3WAY_HANDOFF",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "dmabuf_3way",
+        "handoff_buffers": 3,
+        "handoff_stage": "dma_heap_alloc",
+        "measured_hw_us": 162.0
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "dmabuf_3way_stage_dma_buf_sync",
+      "group": "dmabuf_3way",
+      "measured_hw_us": 3.0,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "dmabuf_3way_stage_dma_buf_sync",
+        "op": "DMABUF_3WAY_HANDOFF",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "dmabuf_3way",
+        "handoff_buffers": 3,
+        "handoff_stage": "dma_buf_sync",
+        "measured_hw_us": 3.0
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "dmabuf_3way_stage_vk_dmabuf_import",
+      "group": "dmabuf_3way",
+      "measured_hw_us": 284.6,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "dmabuf_3way_stage_vk_dmabuf_import",
+        "op": "DMABUF_3WAY_HANDOFF",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "dmabuf_3way",
+        "handoff_buffers": 3,
+        "handoff_stage": "vk_dmabuf_import",
+        "measured_hw_us": 284.6
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "dmabuf_3way_stage_sync_fd_fence",
+      "group": "dmabuf_3way",
+      "measured_hw_us": 37.0,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "dmabuf_3way_stage_sync_fd_fence",
+        "op": "DMABUF_3WAY_HANDOFF",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "dmabuf_3way",
+        "handoff_buffers": 3,
+        "handoff_stage": "sync_fd_fence",
+        "measured_hw_us": 37.0
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "dmabuf_3way_stage_fastrpc_mem_map",
+      "group": "dmabuf_3way",
+      "measured_hw_us": 1342.9,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "dmabuf_3way_stage_fastrpc_mem_map",
+        "op": "DMABUF_3WAY_HANDOFF",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "dmabuf_3way",
+        "handoff_buffers": 3,
+        "handoff_stage": "fastrpc_mem_map",
+        "measured_hw_us": 1342.9
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "dmabuf_3way_stage_fastrpc_mem_unmap",
+      "group": "dmabuf_3way",
+      "measured_hw_us": 613.1,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "dmabuf_3way_stage_fastrpc_mem_unmap",
+        "op": "DMABUF_3WAY_HANDOFF",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "dmabuf_3way",
+        "handoff_buffers": 3,
+        "handoff_stage": "fastrpc_mem_unmap",
+        "measured_hw_us": 613.1
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "dmabuf_3way_stage_cpu_readback_sync",
+      "group": "dmabuf_3way",
+      "measured_hw_us": 47.8,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "dmabuf_3way_stage_cpu_readback_sync",
+        "op": "DMABUF_3WAY_HANDOFF",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "dmabuf_3way",
+        "handoff_buffers": 3,
+        "handoff_stage": "cpu_readback_sync",
+        "measured_hw_us": 47.8
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    },
+    {
+      "name": "dmabuf_3way_full_handoff_3buf",
+      "group": "dmabuf_3way",
+      "measured_hw_us": 2490.4,
+      "candidate": {
+        "domain": "freesched",
+        "target": "iq9075",
+        "workload": "dmabuf_3way_full_handoff_3buf",
+        "op": "DMABUF_3WAY_HANDOFF",
+        "m": 1,
+        "k": 1024,
+        "n": 1024,
+        "engine": "dmabuf_3way",
+        "handoff_buffers": 3,
+        "handoff_stage": "full",
+        "measured_hw_us": 2490.4
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.1
+      }
+    }
+  ]
+}

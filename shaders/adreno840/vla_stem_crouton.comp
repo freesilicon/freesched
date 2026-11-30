@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 FreeSilicon Contributors
+// SM8850 Adreno 840 Vision Stem -> direct Hexagon HMX F16Crouton_TCM
+// (Arm A zero_copy_ahb): exact 3x3 Gaussian spatial filter + per-channel affine
+// + patch sub-grid average pool into S[M,64] FP16, then grouped-4 FP16 channel
+// expansion with ReLU into A[M,1024] written DIRECTLY into shared AHardwareBuffer
+// in F16Crouton_TCM layout (tile_idx = mt * 32 + kt, elem = crouton_idx(r, oc)).
+// Dispatch: (M, 1, 1) workgroups of 64 lanes (matches Adreno 840 subgroup=64).
+// Vulkan 1.2, 16-bit storage only: zero StorageBuffer8BitAccess.
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer FrameBuf { float16_t Frame[]; };
+layout(std430, binding = 1) readonly buffer StemBuf { float16_t Stem[]; };
+layout(std430, binding = 2) writeonly buffer ABuf { float16_t Aout[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint M;        // number of patches (256 or 1024)
+    uint grid_w;   // patches per row (16 or 32)
+    uint patch_px; // patch edge in pixels (32 or 16)
+    uint block_px; // sub-block edge in pixels (8 or 4)
+} pc;
+
+shared float sS[64];
+
+uint crouton_idx(uint m, uint c) {
+    return (((m >> 2u) & 7u) << 7u) | (((m >> 1u) & 1u) << 6u) |
+           ((c & 31u) << 1u) | (m & 1u);
+}
+
+float frame_at(int y, int x, uint c) {
+    int cy = clamp(y, 0, 511);
+    int cx = clamp(x, 0, 511);
+    return float(Frame[(uint(cy) * 512u + uint(cx)) * 4u + c]);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.x;
+    if (m >= pc.M) return;
+
+    float gain[4];
+    gain[0] = 1.05; gain[1] = 0.95; gain[2] = 1.10; gain[3] = 0.90;
+    float bias[4];
+    bias[0] = 0.02; bias[1] = -0.02; bias[2] = 0.01; bias[3] = -0.01;
+    float wgt[9];
+    wgt[0] = 1.0; wgt[1] = 2.0; wgt[2] = 1.0;
+    wgt[3] = 2.0; wgt[4] = 4.0; wgt[5] = 2.0;
+    wgt[6] = 1.0; wgt[7] = 2.0; wgt[8] = 1.0;
+
+    uint py = m / pc.grid_w;
+    uint px = m % pc.grid_w;
+    uint sb = t >> 2u;
+    uint c = t & 3u;
+    uint by = sb >> 2u;
+    uint bx = sb & 3u;
+    int y0 = int(py * pc.patch_px + by * pc.block_px);
+    int x0 = int(px * pc.patch_px + bx * pc.block_px);
+
+    float sum = 0.0;
+    for (uint yy = 0u; yy < pc.block_px; yy++) {
+        for (uint xx = 0u; xx < pc.block_px; xx++) {
+            int y = y0 + int(yy);
+            int x = x0 + int(xx);
+            float acc = 0.0;
+            for (int dy = -1; dy <= 1; dy++) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    acc += wgt[(dy + 1) * 3 + (dx + 1)] * frame_at(y + dy, x + dx, c);
+                }
+            }
+            float norm = (acc * (1.0 / 16.0)) * gain[c] + bias[c];
+            sum += norm;
+        }
+    }
+    float npix = float(pc.block_px * pc.block_px);
+    sS[t] = float(float16_t(sum / npix));
+    barrier();
+
+    uint mt = m >> 5u;
+    uint r = m & 31u;
+    for (uint i = 0u; i < 16u; i++) {
+        uint oc = t + i * 64u;
+        uint g = oc >> 8u;
+        float acc = float(Stem[16384u + oc]);
+        for (uint j = 0u; j < 16u; j++) {
+            acc += sS[g * 16u + j] * float(Stem[oc * 16u + j]);
+        }
+        float v = (acc > 0.0) ? acc : 0.0;
+        uint kt = oc >> 5u;
+        uint tile = (mt * 32u + kt) * 1024u;
+        Aout[tile + crouton_idx(r, oc & 31u)] = float16_t(v);
+    }
+}

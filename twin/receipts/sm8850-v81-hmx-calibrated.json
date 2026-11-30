@@ -1,0 +1,154 @@
+{
+  "receipt_version": "freesilicon.sol-receipt.v1",
+  "schema_version": "freesilicon.twin.v1",
+  "title": "SM8850 (Snapdragon 8 Elite Gen 5) Hexagon v81 HMX FP16 Systolic Calibration Receipt",
+  "target": "sm8850-v81",
+  "accelerator": "Hexagon v81 HTP (23.19 TFLOPS HMX FP16 systolic + 8x128B HVX + 8 MiB VTCM)",
+  "max_mape_pct": 0.05,
+  "hardware_envelope": {
+    "soc": "SM8850",
+    "isa": "hexagonv81",
+    "htp_count_max": 1,
+    "hvx_128b_units": 8,
+    "vtcm_bytes_per_htp": 8388608,
+    "clock_q6_hmx_v2_max_mhz": 1823.974,
+    "peak_tflops_fp16_single": 23.1899,
+    "peak_flops_per_q6_cycle_fp16": 12701.14,
+    "hmx_power_v2_required": true,
+    "hmx_mode_used": 1,
+    "hw_relu_verified": true,
+    "uid_tested": 2000,
+    "selinux_enforce": "1"
+  },
+  "measurement_notes": {
+    "timing": "Pure on-DSP HMX execution timed via 19.2 MHz hardware timer (UTIMER: 46.302 us on 512x1024x1024 -> 23.1899 TFLOPS).",
+    "clock_attribution": "12,701.14 FLOPs/Q6-cycle is measured against the 1.824 GHz Q6 UPCYCLE clock and reflects v81 systolic width and/or the independent HMX_v2 clock rail without asserting an unmeasured internal HMX clock frequency.",
+    "parity": "All 4 shapes verified bit-exact (mismatches=0, max_abs_err=0, nmse=0) against scalar FP16 reference."
+  },
+  "calibration_points": [
+    {
+      "name": "sm8850_v81_hmx_fp16_m32_n1024_k1024_dsp",
+      "group": "htp_v81_hmx_fp16",
+      "measured_hw_us": 2.969,
+      "tflops": 22.6051,
+      "flops_per_cycle": 12324.86,
+      "utimer_per_iter": 57,
+      "upcycle_per_iter": 5445,
+      "max_abs_err": 0.0,
+      "nmse": 0.0,
+      "mismatches": 0,
+      "candidate": {
+        "domain": "freesched",
+        "target": "sm8850-v81",
+        "workload": "sm8850_v81_hmx_fp16_m32_n1024_k1024_dsp",
+        "op": "HMX_FP16_GEMM",
+        "m": 32,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_v81_hmx",
+        "htp_count": 1,
+        "use_vtcm": true,
+        "clock_mode": "hmx_v2_max",
+        "include_rpc": false,
+        "measured_hw_us": 2.969
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.05
+      }
+    },
+    {
+      "name": "sm8850_v81_hmx_fp16_m256_n1024_k1024_dsp",
+      "group": "htp_v81_hmx_fp16",
+      "measured_hw_us": 23.177,
+      "tflops": 23.1639,
+      "flops_per_cycle": 12690.48,
+      "utimer_per_iter": 445,
+      "upcycle_per_iter": 42305,
+      "max_abs_err": 0.0,
+      "nmse": 0.0,
+      "mismatches": 0,
+      "candidate": {
+        "domain": "freesched",
+        "target": "sm8850-v81",
+        "workload": "sm8850_v81_hmx_fp16_m256_n1024_k1024_dsp",
+        "op": "HMX_FP16_GEMM",
+        "m": 256,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_v81_hmx",
+        "htp_count": 1,
+        "use_vtcm": true,
+        "clock_mode": "hmx_v2_max",
+        "include_rpc": false,
+        "measured_hw_us": 23.177
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.05
+      }
+    },
+    {
+      "name": "sm8850_v81_hmx_fp16_m512_n1024_k1024_dsp",
+      "group": "htp_v81_hmx_fp16",
+      "measured_hw_us": 46.302,
+      "tflops": 23.1899,
+      "flops_per_cycle": 12701.14,
+      "utimer_per_iter": 889,
+      "upcycle_per_iter": 84539,
+      "max_abs_err": 0.0,
+      "nmse": 0.0,
+      "mismatches": 0,
+      "candidate": {
+        "domain": "freesched",
+        "target": "sm8850-v81",
+        "workload": "sm8850_v81_hmx_fp16_m512_n1024_k1024_dsp",
+        "op": "HMX_FP16_GEMM",
+        "m": 512,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_v81_hmx",
+        "htp_count": 1,
+        "use_vtcm": true,
+        "clock_mode": "hmx_v2_max",
+        "include_rpc": false,
+        "measured_hw_us": 46.302
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.05
+      }
+    },
+    {
+      "name": "sm8850_v81_hmx_fp16_m1024_n1024_k1024_dsp",
+      "group": "htp_v81_hmx_fp16",
+      "measured_hw_us": 92.865,
+      "tflops": 23.1249,
+      "flops_per_cycle": 12674.46,
+      "utimer_per_iter": 1783,
+      "upcycle_per_iter": 169434,
+      "max_abs_err": 0.0,
+      "nmse": 0.0,
+      "mismatches": 0,
+      "candidate": {
+        "domain": "freesched",
+        "target": "sm8850-v81",
+        "workload": "sm8850_v81_hmx_fp16_m1024_n1024_k1024_dsp",
+        "op": "HMX_FP16_GEMM",
+        "m": 1024,
+        "k": 1024,
+        "n": 1024,
+        "engine": "htp_v81_hmx",
+        "htp_count": 1,
+        "use_vtcm": true,
+        "clock_mode": "hmx_v2_max",
+        "include_rpc": false,
+        "measured_hw_us": 92.865
+      },
+      "expected": {
+        "pass": true,
+        "max_twin_error_pct": 0.05
+      }
+    }
+  ]
+}
