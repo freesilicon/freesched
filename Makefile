@@ -38,7 +38,8 @@ SRCS := \
 	$(THIS_DIR)/src/fs_fspack.cpp \
 	$(THIS_DIR)/src/fs_moe_stream.cpp \
 	$(THIS_DIR)/src/fs_kv_slack_ring.cpp \
-	$(THIS_DIR)/src/fs_route_replay.cpp
+	$(THIS_DIR)/src/fs_route_replay.cpp \
+	$(THIS_DIR)/src/fs_android_sdk.cpp
 
 CSRCS := \
 	$(THIS_DIR)/src/fs_vk_adreno_caps.c \
@@ -54,6 +55,7 @@ HDRS := \
 	$(THIS_DIR)/include/pocketcoder_runner.h \
 	$(THIS_DIR)/include/fs_moe_stream.h \
 	$(THIS_DIR)/include/fs_route_replay.h \
+	$(THIS_DIR)/include/fs_android_sdk.h \
 	$(THIS_DIR)/include/fs_vk_adreno_spirv.h \
 	$(THIS_DIR)/include/freehexagon.h \
 	$(THIS_DIR)/include/freehexagon_vlut.h \
@@ -79,6 +81,8 @@ TEST_PC    := $(BUILD_DIR)/test_pocketcoder
 TEST_MOE   := $(BUILD_DIR)/test_moe_stream
 TEST_RETIRE:= $(BUILD_DIR)/test_slot_retirement
 TEST_RR    := $(BUILD_DIR)/test_route_replay
+TEST_ANDROID := $(BUILD_DIR)/test_android_sdk
+TEST_ADV     := $(BUILD_DIR)/test_adversarial
 TEST_GGML  := $(BUILD_DIR)/test_ggml_zerocopy_hardening
 TEST_FSB   := $(BUILD_DIR)/test_fsbench
 TEST_FH    := $(BUILD_DIR)/test_freehexagon
@@ -115,12 +119,13 @@ ANDROID_SRCS     := \
 	$(THIS_DIR)/src/fs_topology.cpp \
 	$(THIS_DIR)/src/fs_fspack.cpp \
 	$(THIS_DIR)/src/fs_moe_stream.cpp \
-	$(THIS_DIR)/src/fs_route_replay.cpp
+	$(THIS_DIR)/src/fs_route_replay.cpp \
+	$(THIS_DIR)/src/fs_android_sdk.cpp
 ANDROID_OBJS     := $(patsubst $(THIS_DIR)/src/%.cpp,$(ANDROID_BUILD)/obj/%.o,$(ANDROID_SRCS))
 
 .PHONY: all lib test twin-test smoke bench verify-headers audit verify android-arm64 clean
 
-all: lib $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX)
+all: lib $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_ADV) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX)
 
 lib: $(LIB)
 
@@ -136,7 +141,7 @@ $(LIB): $(OBJS)
 	@mkdir -p $(dir $@)
 	$(HOST_AR) rcs $@ $(OBJS)
 
-$(TEST_C11): $(THIS_DIR)/tests/test_c11_abi.c $(LIB) $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/ggml_freesilicon.h $(THIS_DIR)/include/pocketcoder_runner.h $(THIS_DIR)/include/fs_moe_stream.h $(THIS_DIR)/include/fs_route_replay.h
+$(TEST_C11): $(THIS_DIR)/tests/test_c11_abi.c $(LIB) $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/ggml_freesilicon.h $(THIS_DIR)/include/pocketcoder_runner.h $(THIS_DIR)/include/fs_moe_stream.h $(THIS_DIR)/include/fs_route_replay.h $(THIS_DIR)/include/fs_android_sdk.h
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(CFLAGS) -c $< -o $(BUILD_DIR)/obj/test_c11_abi.o
 	$(HOST_CXX) $(BUILD_DIR)/obj/test_c11_abi.o $(LIB) -o $@ $(LDFLAGS)
@@ -235,6 +240,14 @@ $(TEST_RR): $(THIS_DIR)/tests/test_route_replay.cpp $(LIB) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
 
+$(TEST_ANDROID): $(THIS_DIR)/tests/test_android_sdk.cpp $(LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
+
+$(TEST_ADV): $(THIS_DIR)/tests/test_adversarial.cpp $(LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
+
 $(TEST_GGML): $(THIS_DIR)/tests/test_ggml_zerocopy_hardening.cpp $(LIB) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
@@ -285,7 +298,7 @@ $(GGML_EX): $(THIS_DIR)/tools/ggml_zerocopy_example.cpp $(LIB) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
 
-verify-headers: $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/fs_vk_adreno.h $(THIS_DIR)/include/ggml_freesilicon.h $(THIS_DIR)/include/pocketcoder_runner.h $(THIS_DIR)/include/fs_moe_stream.h $(THIS_DIR)/include/fs_route_replay.h $(THIS_DIR)/include/freehexagon_dsp_abi.h
+verify-headers: $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/fs_vk_adreno.h $(THIS_DIR)/include/ggml_freesilicon.h $(THIS_DIR)/include/pocketcoder_runner.h $(THIS_DIR)/include/fs_moe_stream.h $(THIS_DIR)/include/fs_route_replay.h $(THIS_DIR)/include/fs_android_sdk.h $(THIS_DIR)/include/freehexagon_dsp_abi.h
 	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freesched.h
 	$(HOST_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freesched.h
 	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_vk_adreno.h
@@ -298,6 +311,8 @@ verify-headers: $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/fs_vk_adreno
 	$(HOST_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_moe_stream.h
 	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_route_replay.h
 	$(HOST_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_route_replay.h
+	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_android_sdk.h
+	$(HOST_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_android_sdk.h
 	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon.h
 	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon.h
 	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_vlut.h
@@ -320,8 +335,9 @@ verify-headers: $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/fs_vk_adreno
 	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_vla_abi.h
 	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_vk_adreno_spirv.h
 	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_vk_adreno_spirv.h
+	$(THIS_DIR)/scripts/audit-no-async-ring.sh
 
-test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) twin-test
+test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_ADV) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) twin-test
 	FREESCHED_MOCK=1 $(TEST_C11)
 	FREESCHED_MOCK=1 $(TEST_CXX)
 	FREESCHED_MOCK=1 $(TEST_IQ)
@@ -348,6 +364,8 @@ test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(T
 	FREESCHED_MOCK=1 $(TEST_MOE)
 	FREESCHED_MOCK=1 $(TEST_RETIRE)
 	FREESCHED_MOCK=1 $(TEST_RR)
+	FREESCHED_MOCK=1 $(TEST_ANDROID)
+	FREESCHED_MOCK=1 $(TEST_ADV)
 	FREESCHED_MOCK=1 $(TEST_GGML)
 	FSBENCH_BIN=$(FSB_BIN) $(TEST_FSB)
 	$(PC_BIN) --bench-synthetic --iters 20
@@ -378,7 +396,7 @@ android-arm64:
 	CXX="$$TOOLCHAIN/bin/aarch64-linux-android$(ANDROID_API)-clang++"; \
 	AR="$$TOOLCHAIN/bin/llvm-ar"; \
 	AFLAGS="-std=c++17 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti $(INCS) -fPIE"; \
-	ALDFLAGS="-Wl,-z,max-page-size=16384 -pie -static-libstdc++ -lm -ldl"; \
+	ALDFLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -pie -static-libstdc++ -lm -ldl"; \
 	mkdir -p "$(ANDROID_BUILD)/obj"; \
 	for src in $(ANDROID_SRCS); do \
 		base="$$(basename "$$src" .cpp)"; \

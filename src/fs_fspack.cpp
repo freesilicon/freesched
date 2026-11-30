@@ -13,6 +13,7 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <new>
 #include <limits>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -344,7 +345,8 @@ fs_status_t fs_fspack_open_fd(int                fd,
     }
   }
 
-  auto* f = new fs_fspack_file();
+  auto* f = new (std::nothrow) fs_fspack_file();
+  if (!f) return FS_ERR_NO_MEMORY;
   std::memset(f, 0, sizeof(*f));
   f->fd          = fd;
   f->owns_fd     = take_ownership ? 1 : 0;

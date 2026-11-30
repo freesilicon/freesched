@@ -7,6 +7,7 @@
  */
 #include "freesched.h"
 #include "fs_moe_stream.h"
+#include "fs_android_sdk.h"
 #include "fs_route_replay.h"
 #include "ggml_freesilicon.h"
 #include "pocketcoder_runner.h"
@@ -247,6 +248,15 @@ int main(void) {
   fs_sha256_final(&sha, dig);
   fs_sha256_hex(dig, hex);
   CHECK(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
+
+  /* Verify fs_android_sdk C11 ABI (#19) */
+  CHECK(fs_android_sdk_abi_version() == ((FS_ANDROID_SDK_ABI_MAJOR << 16) | FS_ANDROID_SDK_ABI_MINOR));
+  fs_android_config_t a_cfg = fs_android_config_default();
+  CHECK(a_cfg.slot_count == 24u && a_cfg.io_threads == 4u);
+  CHECK(FS_ANDROID_SDK_PAGE_SIZE_16K == 16384u);
+  CHECK(fs_android_session_open(NULL, NULL, NULL) == FS_ERR_INVALID_ARG);
+  CHECK(fs_android_session_read(NULL, 0u, NULL, 0u, NULL) == FS_ERR_INVALID_ARG);
+  fs_android_session_close(NULL);
 
   /* Verify pure C11 ABI for generic thermal power & directional handoff helpers */
   CHECK(cfg.junction_temp_c == 0.0f);

@@ -25,12 +25,22 @@ add_library(freesched STATIC
   src/fs_moe_stream.cpp
   src/fs_kv_slack_ring.cpp
   src/fs_route_replay.cpp
+  src/fs_android_sdk.cpp
   src/freehexagon_session.c
   src/freehexagon_vlut.c
   src/freehexagon_fastrpc.c
 )
 
 add_library(freesched::freesched ALIAS freesched)
+
+if (ANDROID)
+  add_library(freesched_jni SHARED android/src/main/cpp/fs_jni.cpp)
+  target_link_libraries(freesched_jni PRIVATE freesched log)
+  target_compile_features(freesched_jni PRIVATE cxx_std_17)
+  target_compile_options(freesched_jni PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+  target_link_options(freesched_jni PRIVATE -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
+  set_target_properties(freesched_jni PROPERTIES OUTPUT_NAME freesched)
+endif()
 
 target_compile_features(freesched PRIVATE cxx_std_17 c_std_11)
 set_source_files_properties(src/freehexagon_session.c src/freehexagon_vlut.c
@@ -126,7 +136,7 @@ target_link_libraries(fs_route_replay PRIVATE freesched)
 target_compile_features(fs_route_replay PRIVATE cxx_std_17)
 target_compile_options(fs_route_replay PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
 if (ANDROID)
-  target_link_options(fs_route_replay PRIVATE -Wl,-z,max-page-size=16384)
+  target_link_options(fs_route_replay PRIVATE -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
 endif()
 
 add_executable(fsbench tools/fsbench.cpp)
@@ -134,7 +144,7 @@ target_link_libraries(fsbench PRIVATE freesched)
 target_compile_features(fsbench PRIVATE cxx_std_17)
 target_compile_options(fsbench PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
 if (ANDROID)
-  target_link_options(fsbench PRIVATE -Wl,-z,max-page-size=16384)
+  target_link_options(fsbench PRIVATE -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
 endif()
 
 add_executable(ggml_zerocopy_example tools/ggml_zerocopy_example.cpp)
@@ -451,6 +461,18 @@ if (FREESCHED_BUILD_TESTS)
   target_compile_options(test_route_replay PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
   add_test(NAME test_route_replay COMMAND test_route_replay)
 
+  add_executable(test_android_sdk tests/test_android_sdk.cpp)
+  target_link_libraries(test_android_sdk PRIVATE freesched)
+  target_compile_features(test_android_sdk PRIVATE cxx_std_17)
+  target_compile_options(test_android_sdk PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+  add_test(NAME test_android_sdk COMMAND test_android_sdk)
+
+  add_executable(test_adversarial tests/test_adversarial.cpp)
+  target_link_libraries(test_adversarial PRIVATE freesched)
+  target_compile_features(test_adversarial PRIVATE cxx_std_17)
+  target_compile_options(test_adversarial PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+  add_test(NAME test_adversarial COMMAND test_adversarial)
+
   add_executable(test_ggml_zerocopy_hardening tests/test_ggml_zerocopy_hardening.cpp)
   target_link_libraries(test_ggml_zerocopy_hardening PRIVATE freesched)
   target_compile_features(test_ggml_zerocopy_hardening PRIVATE cxx_std_17)
@@ -465,7 +487,7 @@ if (FREESCHED_BUILD_TESTS)
   set_tests_properties(test_fsbench PROPERTIES ENVIRONMENT "FSBENCH_BIN=$<TARGET_FILE:fsbench>")
 
   set_tests_properties(test_c11_abi test_freesched test_adreno663_iq9075 test_pocketcoder test_moe_stream test_slot_retirement test_route_replay
-    test_ggml_zerocopy_hardening
+    test_android_sdk test_adversarial test_ggml_zerocopy_hardening
     PROPERTIES ENVIRONMENT "FREESCHED_MOCK=1")
 
   add_executable(bench_heterogeneous tests/bench_heterogeneous.cpp)
