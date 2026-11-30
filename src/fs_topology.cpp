@@ -751,6 +751,37 @@ const char* fs_op_type_name(fs_op_type_t type) {
   }
 }
 
+/* Uncalibrated GPU peak/handoff for a known profile. A repeat apply must not
+ * compound the previous call's fp16 peak or no-DMA-BUF handoff penalty. */
+static void fs_profile_gpu_baseline(fs_hw_profile_t profile,
+                                    float*          fp16,
+                                    float*          handoff,
+                                    int*            known) {
+  switch (profile) {
+    case FS_PROFILE_PIXEL10_LAGUNA:
+      *fp16    = 2400.0f;
+      *handoff = 10.0f;
+      *known   = 1;
+      break;
+    case FS_PROFILE_PIXEL11_MALIBU:
+    case FS_PROFILE_HOST_MOCK:
+      *fp16    = 3600.0f;
+      *handoff = 8.0f;
+      *known   = 1;
+      break;
+    case FS_PROFILE_QCOM_IQ9075:
+      *fp16    = 1536.0f;
+      *handoff = 8.0f;
+      *known   = 1;
+      break;
+    default:
+      *fp16    = 0.0f;
+      *handoff = 0.0f;
+      *known   = 0;
+      break;
+  }
+}
+
 fs_status_t fs_topology_apply_vk_caps(fs_topology_t* topo, const fs_vk_gpu_caps_t* caps) {
   if (!topo || !caps) {
     return FS_ERR_INVALID_ARG;
@@ -768,7 +799,14 @@ fs_status_t fs_topology_apply_vk_caps(fs_topology_t* topo, const fs_vk_gpu_caps_
     fs_copy_str(gpu.name, sizeof(gpu.name), caps->device_name);
   }
 
-  const float base_fp16 = (topo->profile == FS_PROFILE_QCOM_IQ9075) ? 1536.0f : gpu.peak_gflops_fp16;
+  float base_fp16    = 0.0f;
+  float base_handoff = 0.0f;
+  int   profile_known = 0;
+  fs_profile_gpu_baseline(topo->profile, &base_fp16, &base_handoff, &profile_known);
+  if (!profile_known) {
+    base_fp16 = gpu.peak_gflops_fp16;
+  }
+
   if ((mapped & FS_CAP_VK_COOP_MATRIX) != 0u) {
     gpu.peak_gflops_fp16      = base_fp16 * 1.5f;
     gpu.peak_tops_int8        = 3.072f;
@@ -785,6 +823,8 @@ fs_status_t fs_topology_apply_vk_caps(fs_topology_t* topo, const fs_vk_gpu_caps_
 
   if (caps->fence_handoff_p50_us > 0.0f) {
     gpu.handoff_overhead_us = caps->fence_handoff_p50_us;
+  } else if (profile_known) {
+    gpu.handoff_overhead_us = base_handoff;
   }
 
   if ((mapped & FS_CAP_DMABUF) == 0u) {

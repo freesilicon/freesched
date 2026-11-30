@@ -72,6 +72,7 @@ fs_status_t fs_dmabuf_ensure_mapped(fs_context_t* ctx, fs_dmabuf_t* buf, fs_dev_
 fs_status_t fs_install_builtin_backends(fs_context_t* ctx);
 void        fs_shutdown_backends(fs_context_t* ctx);
 fs_status_t fs_ref_execute_any_internal(const fs_op_desc_t* op);
+fs_status_t fs_ref_check_op_bounds(const fs_op_desc_t* op);
 
 /* Router & topology internal helpers */
 fs_status_t fs_topology_probe_mode(fs_hw_profile_t profile_hint,
