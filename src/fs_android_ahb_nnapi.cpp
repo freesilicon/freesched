@@ -26,6 +26,7 @@
 #if defined(__linux__) || defined(__ANDROID__)
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -212,7 +213,7 @@ struct AndroidNdkRuntime {
   int (*nn_exec_compute)(void*)                                            = nullptr;
   int (*nn_exec_start_with_deps)(void*, const void* const*, uint32_t, uint64_t, void**) = nullptr;
   int (*nn_event_create_from_sync_fd)(int, void**)                         = nullptr;
-  int (*nn_event_get_sync_fd)(const void*, bool)                           = nullptr;
+  int (*nn_event_get_sync_fd)(const void*, int*)                           = nullptr;
   int (*nn_event_wait)(void*)                                              = nullptr;
   void (*nn_event_free)(void*)                                             = nullptr;
 
@@ -613,11 +614,10 @@ fs_status_t android_start_compute_with_deps(void*  /*ud*/,
       android_free_event(nullptr, ev);
       return FS_ERR_IO;
     }
-    if (ev->out_event) {
-      const int done_fd = rt.nn_event_get_sync_fd(ev->out_event, false);
-      if (done_fd >= 0) {
-        *out_done_sync_fd = done_fd;
-      }
+    int done_fd = -1;
+    if (ev->out_event && rt.nn_event_get_sync_fd(ev->out_event, &done_fd) == kNnNoError &&
+        done_fd >= 0) {
+      *out_done_sync_fd = done_fd;
     }
     *out_event_handle = ev;
     return FS_OK;
