@@ -47,7 +47,11 @@ check_so() {
       return 1
     fi
   done
-  echo "OK 16 KiB LOAD alignment: $so"
+  local bytes
+  bytes="$(wc -c < "$so" | tr -d ' ')"
+  local align_summary
+  align_summary="$(echo "$aligns" | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+  echo "OK 16 KiB LOAD alignment: $so (bytes=${bytes}, PT_LOAD align=[${align_summary}])"
 }
 
 FAIL=0
@@ -117,6 +121,8 @@ PY
       else
         echo "NOTE: zipalign not found; skipped zipalign -P 16 check for $artifact"
       fi
+      AAR_BYTES="$(wc -c < "$artifact" | tr -d ' ')"
+      echo "OK AAR package: $artifact (bytes=${AAR_BYTES})"
       rm -rf "$TMP"
       trap - EXIT
       ;;

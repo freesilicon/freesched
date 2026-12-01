@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "freesched.h"
+#include "fs_android_ahb_nnapi.h"
 #include "fs_iova_pool.h"
 #include "fs_moe_stream.h"
 #include "fs_android_sdk.h"
