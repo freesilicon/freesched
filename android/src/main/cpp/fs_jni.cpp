@@ -14,6 +14,7 @@
 #include <jni.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <new>
 
@@ -202,11 +203,42 @@ Java_com_freesilicon_freesched_FreeSchedNative_nativeAbiVersion(JNIEnv* /*env*/,
   return static_cast<jint>(fs_android_sdk_abi_version());
 }
 
+JNIEXPORT jobjectArray JNICALL
+Java_com_freesilicon_freesched_FreeSchedNative_nativeAhbNnapiDiscoverDevices(JNIEnv* env,
+                                                                             jclass /*clazz*/) {
+  fs_ahb_npu_device_info_t devs[FS_AHB_MAX_DISCOVERED_DEVICES];
+  std::memset(devs, 0, sizeof(devs));
+  uint32_t count = 0u;
+  if (fs_ahb_nnapi_discover_devices(nullptr, devs, FS_AHB_MAX_DISCOVERED_DEVICES, &count) !=
+      FS_OK) {
+    return nullptr;
+  }
+  const uint32_t n =
+      (count > FS_AHB_MAX_DISCOVERED_DEVICES) ? FS_AHB_MAX_DISCOVERED_DEVICES : count;
+  jclass str_cls = env->FindClass("java/lang/String");
+  if (!str_cls) return nullptr;
+  jobjectArray arr = env->NewObjectArray(static_cast<jsize>(n), str_cls, nullptr);
+  if (!arr) return nullptr;
+  for (uint32_t i = 0u; i < n; ++i) {
+    char line[160];
+    std::snprintf(line, sizeof(line), "%s|%d|%d|%d|%d|%d", devs[i].name,
+                  static_cast<int>(devs[i].nnapi_device_type), static_cast<int>(devs[i].vendor),
+                  static_cast<int>(devs[i].preferred_lowering), devs[i].priority_rank,
+                  devs[i].supports_sync_fd);
+    jstring js = env->NewStringUTF(line);
+    if (!js) return nullptr;
+    env->SetObjectArrayElement(arr, static_cast<jsize>(i), js);
+    env->DeleteLocalRef(js);
+  }
+  return arr;
+}
+
 JNIEXPORT jlong JNICALL
-Java_com_freesilicon_freesched_FreeSchedNative_nativeAhbNnapiCreate(
+Java_com_freesilicon_freesched_FreeSchedNative_nativeAhbNnapiCreateEx(
     JNIEnv* env, jclass /*clazz*/, jint seq_len, jint d_in, jint d_mid, jint d_out,
     jint slot_count, jfloatArray w1_arr, jfloatArray b1_arr, jfloatArray w2_arr,
-    jfloatArray b2_arr, jboolean allow_serial_fallback) {
+    jfloatArray b2_arr, jboolean allow_serial_fallback, jint preferred_vendor,
+    jint preferred_backend, jint op_lowering, jstring qnn_htp_lib_path) {
   if (seq_len <= 0 || d_in <= 0 || d_mid <= 0 || d_out <= 0 || !w1_arr || !w2_arr) {
     return 0;
   }
@@ -221,6 +253,9 @@ Java_com_freesilicon_freesched_FreeSchedNative_nativeAhbNnapiCreate(
   fs_ahb_nnapi_config_t cfg = fs_ahb_nnapi_config_default();
   if (slot_count > 0) cfg.slot_count = static_cast<uint32_t>(slot_count);
   cfg.allow_serial_fallback = allow_serial_fallback ? 1 : 0;
+  cfg.preferred_vendor      = static_cast<fs_ahb_npu_vendor_t>(preferred_vendor);
+  cfg.preferred_backend     = static_cast<fs_ahb_npu_backend_t>(preferred_backend);
+  cfg.op_lowering           = static_cast<fs_nnapi_op_lowering_t>(op_lowering);
   if (fs_nnapi_ffn_plan_conv1x1(static_cast<uint32_t>(seq_len), static_cast<uint32_t>(d_in),
                                 static_cast<uint32_t>(d_mid), static_cast<uint32_t>(d_out), 0u,
                                 &cfg.ffn_spec) != FS_OK) {
@@ -250,13 +285,31 @@ Java_com_freesilicon_freesched_FreeSchedNative_nativeAhbNnapiCreate(
     return 0;
   }
 
+  const char* qnn_path = qnn_htp_lib_path ? env->GetStringUTFChars(qnn_htp_lib_path, nullptr)
+                                          : nullptr;
+  cfg.qnn_htp_lib_path = qnn_path;
+
   fs_ahb_nnapi_pipeline_t* pipe = nullptr;
   const fs_status_t        cst  = fs_ahb_nnapi_pipeline_create(&cfg, &packed, nullptr, &pipe);
+  if (qnn_path) {
+    env->ReleaseStringUTFChars(qnn_htp_lib_path, qnn_path);
+  }
   fs_nnapi_conv1x1_packed_destroy(&packed);
   if (cst != FS_OK || !pipe) {
     return 0;
   }
   return to_pipe_handle(pipe);
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_freesilicon_freesched_FreeSchedNative_nativeAhbNnapiCreate(
+    JNIEnv* env, jclass clazz, jint seq_len, jint d_in, jint d_mid, jint d_out,
+    jint slot_count, jfloatArray w1_arr, jfloatArray b1_arr, jfloatArray w2_arr,
+    jfloatArray b2_arr, jboolean allow_serial_fallback) {
+  return Java_com_freesilicon_freesched_FreeSchedNative_nativeAhbNnapiCreateEx(
+      env, clazz, seq_len, d_in, d_mid, d_out, slot_count, w1_arr, b1_arr, w2_arr, b2_arr,
+      allow_serial_fallback, static_cast<jint>(FS_AHB_NPU_VENDOR_NONE),
+      static_cast<jint>(FS_AHB_BACKEND_AUTO), static_cast<jint>(FS_NNAPI_LOWERING_AUTO), nullptr);
 }
 
 JNIEXPORT jint JNICALL
@@ -370,7 +423,7 @@ Java_com_freesilicon_freesched_FreeSchedNative_nativeAhbNnapiGetStats(JNIEnv* en
   if (fs_ahb_nnapi_pipeline_get_stats(from_pipe_handle(handle), &st) != FS_OK) {
     return nullptr;
   }
-  constexpr jsize kStatCount = 16;
+  constexpr jsize kStatCount = 20;
   jlongArray      arr        = env->NewLongArray(kStatCount);
   if (!arr) return nullptr;
   jlong vals[kStatCount] = {
@@ -390,6 +443,10 @@ Java_com_freesilicon_freesched_FreeSchedNative_nativeAhbNnapiGetStats(JNIEnv* en
       static_cast<jlong>(st.canceled_pending_drains),
       static_cast<jlong>(st.sync_fds_imported),
       static_cast<jlong>(st.sync_fds_closed),
+      static_cast<jlong>(st.active_vendor),
+      static_cast<jlong>(st.active_backend),
+      static_cast<jlong>(st.active_lowering),
+      static_cast<jlong>(st.discovered_device_count),
   };
   env->SetLongArrayRegion(arr, 0, kStatCount, vals);
   return arr;

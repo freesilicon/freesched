@@ -1,19 +1,25 @@
 /*
- * fs_android_ahb_nnapi - Stock-Android GPU<->NPU Async Pipeline
+ * fs_android_ahb_nnapi - Multi-Vendor Stock-Android GPU<->NPU Async Pipeline
  *
  * Copyright 2026 FreeSilicon Contributors
  * SPDX-License-Identifier: Apache-2.0
  *
  * Clean-room public Android NDK (API 29+) implementation of:
- *   1. Bit-identical 2-op FFN -> NHWC/OHWI 1x1 CONV_2D lowering + memfd weight packing.
- *   2. Pre-pinned AHardwareBuffer (USAGE_GPU_DATA_BUFFER = 0x1000000, DEVICE_ONLY)
+ *   1. Vendor-agnostic NNAPI NPU discovery & selection across Google Tensor
+ *      EdgeTPU (google-edgetpu), Qualcomm Snapdragon Hexagon (qti-htp, qti-dsp,
+ *      qti-default + optional caller-supplied public QNN HTP dlopen hook), and
+ *      MediaTek APU (mtk-neuron, mtk-mdla).
+ *   2. Bit-identical 2-op FFN -> NHWC/OHWI 1x1 CONV_2D vs 2D FULLY_CONNECTED
+ *      lowering + memfd weight packing for setOperandValueFromMemory.
+ *   3. Pre-pinned AHardwareBuffer (USAGE_GPU_DATA_BUFFER = 0x1000000, DEVICE_ONLY)
  *      double-buffered ring with zero hot-loop allocations, locks, or DMA-BUF sync ioctls.
- *   3. Async sync_file GPU<->NPU handover orchestrator with Pinning != Synchronization
+ *   4. Async sync_file GPU<->NPU handover orchestrator with Pinning != Synchronization
  *      fence-drain quarantine, graceful serial fallback, and runtime dlopen bindings
  *      for libandroid.so / libneuralnetworks.so on stock unrooted Android.
  */
 #include "fs_android_ahb_nnapi.h"
 
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -43,7 +49,8 @@
 
 namespace {
 
-constexpr size_t kWeightAlignBytes = 16u;
+constexpr size_t  kWeightAlignBytes        = 16u;
+constexpr int32_t kNnDeviceAcceleratorType = 4;
 
 size_t align_up_size(size_t val, size_t align) {
   if (align == 0u) return val;
@@ -74,8 +81,45 @@ bool add_size_overflow(size_t a, size_t b, size_t* out) {
   return false;
 }
 
+bool contains_icase(const char* haystack, const char* needle) {
+  if (!haystack || !needle || !needle[0]) return false;
+  const size_t nlen = std::strlen(needle);
+  for (size_t i = 0u; haystack[i] != '\0'; ++i) {
+    size_t j = 0u;
+    while (j < nlen && haystack[i + j] != '\0' &&
+           std::tolower(static_cast<unsigned char>(haystack[i + j])) ==
+               std::tolower(static_cast<unsigned char>(needle[j]))) {
+      ++j;
+    }
+    if (j == nlen) return true;
+  }
+  return false;
+}
+
 int valid_activation(fs_ahb_nnapi_activation_t a) {
   return (a == FS_AHB_ACT_NONE || a == FS_AHB_ACT_RELU) ? 1 : 0;
+}
+
+int valid_vendor(fs_ahb_npu_vendor_t v) {
+  return (v == FS_AHB_NPU_VENDOR_NONE || v == FS_AHB_NPU_VENDOR_GOOGLE_EDGETPU ||
+          v == FS_AHB_NPU_VENDOR_QUALCOMM_HTP || v == FS_AHB_NPU_VENDOR_MEDIATEK_APU ||
+          v == FS_AHB_NPU_VENDOR_GENERIC_NNAPI)
+             ? 1
+             : 0;
+}
+
+int valid_backend(fs_ahb_npu_backend_t b) {
+  return (b == FS_AHB_BACKEND_AUTO || b == FS_AHB_BACKEND_NNAPI_SYNC_FD ||
+          b == FS_AHB_BACKEND_QNN_HTP_DLOPEN || b == FS_AHB_BACKEND_SERIAL_FALLBACK)
+             ? 1
+             : 0;
+}
+
+int valid_lowering(fs_nnapi_op_lowering_t l) {
+  return (l == FS_NNAPI_LOWERING_AUTO || l == FS_NNAPI_LOWERING_CONV1X1 ||
+          l == FS_NNAPI_LOWERING_FULLY_CONNECTED)
+             ? 1
+             : 0;
 }
 
 int valid_ffn_spec(const fs_nnapi_ffn_conv1x1_spec_t* s) {
@@ -161,16 +205,21 @@ struct fs_nn_operand_type {
   int32_t         zeroPoint;
 };
 
-constexpr uint32_t kAhbFormatBlob           = 0x21u;
-constexpr int32_t  kNnNoError               = 0;
-constexpr int32_t  kNnInt32                 = 1;
-constexpr int32_t  kNnTensorFloat32         = 3;
-constexpr int32_t  kNnConv2d                = 3;
-constexpr int32_t  kNnFusedNone             = 0;
-constexpr int32_t  kNnFusedRelu             = 1;
-constexpr int32_t  kNnPaddingValid          = 2;
-constexpr int32_t  kNnPreferSustainedSpeed  = 2;
-constexpr int32_t  kNnDeviceAccelerator     = 4;
+constexpr uint32_t kAhbFormatBlob          = 0x21u;
+constexpr int32_t  kNnNoError              = 0;
+constexpr int32_t  kNnInt32                = 1;
+constexpr int32_t  kNnTensorFloat32        = 3;
+constexpr int32_t  kNnConv2d               = 3;
+constexpr int32_t  kNnFullyConnected       = 9;
+constexpr int32_t  kNnFusedNone            = 0;
+constexpr int32_t  kNnFusedRelu            = 1;
+constexpr int32_t  kNnPaddingValid         = 2;
+constexpr int32_t  kNnPreferSustainedSpeed = 2;
+
+struct AndroidNdkDeviceEntry {
+  void*                    handle = nullptr;
+  fs_ahb_npu_device_info_t info{};
+};
 
 struct AndroidNdkRuntime {
   void* libandroid = nullptr;
@@ -217,14 +266,13 @@ struct AndroidNdkRuntime {
   int (*nn_event_wait)(void*)                                              = nullptr;
   void (*nn_event_free)(void*)                                             = nullptr;
 
-  void* accel_device = nullptr;
-  char  accel_name[FS_AHB_ACCEL_NAME_CAP]{};
-  int   initialized = 0;
+  std::vector<AndroidNdkDeviceEntry> devices;
+  int                                sync_fd_api_present = 0;
+  int                                initialized         = 0;
 
   void init_once() {
     if (initialized) return;
-    initialized   = 1;
-    accel_name[0] = '\0';
+    initialized = 1;
 
     libandroid = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
     if (libandroid) {
@@ -300,28 +348,56 @@ struct AndroidNdkRuntime {
       nn_event_free =
           reinterpret_cast<decltype(nn_event_free)>(dlsym(libnnapi, "ANeuralNetworksEvent_free"));
 
+      sync_fd_api_present = (nn_exec_start_with_deps && nn_event_create_from_sync_fd &&
+                             nn_event_get_sync_fd && nn_mem_create_from_ahb && ahb_allocate)
+                                ? 1
+                                : 0;
+
       if (nn_get_device_count && nn_get_device && nn_device_get_type && nn_device_get_name) {
         uint32_t count = 0u;
         if (nn_get_device_count(&count) == kNnNoError) {
-          for (uint32_t i = 0u; i < count; ++i) {
+          for (uint32_t i = 0u; i < count && devices.size() < FS_AHB_MAX_DISCOVERED_DEVICES; ++i) {
             void* dev = nullptr;
             if (nn_get_device(i, &dev) == kNnNoError && dev) {
-              int32_t dtype = 0;
-              if (nn_device_get_type(dev, &dtype) == kNnNoError && dtype == kNnDeviceAccelerator) {
-                accel_device    = dev;
-                const char* nm  = nullptr;
-                if (nn_device_get_name(dev, &nm) == kNnNoError && nm) {
-                  std::snprintf(accel_name, sizeof(accel_name), "%s", nm);
-                } else {
-                  std::snprintf(accel_name, sizeof(accel_name), "nnapi-accelerator");
-                }
-                break;
+              int32_t     dtype = 0;
+              const char* nm    = nullptr;
+              (void)nn_device_get_type(dev, &dtype);
+              (void)nn_device_get_name(dev, &nm);
+
+              AndroidNdkDeviceEntry entry;
+              entry.handle = dev;
+              std::memset(&entry.info, 0, sizeof(entry.info));
+              std::snprintf(entry.info.name, sizeof(entry.info.name), "%s",
+                            nm ? nm : "nnapi-unnamed");
+              entry.info.nnapi_device_type = dtype;
+              int                    prio  = 0;
+              fs_nnapi_op_lowering_t pref  = FS_NNAPI_LOWERING_CONV1X1;
+              entry.info.vendor            = fs_ahb_classify_npu_device(entry.info.name, &prio, &pref);
+              if (dtype != kNnDeviceAcceleratorType) {
+                entry.info.vendor        = FS_AHB_NPU_VENDOR_NONE;
+                entry.info.priority_rank = 0;
+              } else {
+                entry.info.priority_rank = prio;
               }
+              entry.info.preferred_lowering = pref;
+              entry.info.supports_sync_fd   =
+                  (dtype == kNnDeviceAcceleratorType && sync_fd_api_present) ? 1 : 0;
+              devices.push_back(entry);
             }
           }
         }
       }
     }
+  }
+
+  void* find_device_handle(const char* target_name) const {
+    if (!target_name || !target_name[0]) return nullptr;
+    for (const AndroidNdkDeviceEntry& e : devices) {
+      if (std::strcmp(e.info.name, target_name) == 0) {
+        return e.handle;
+      }
+    }
+    return nullptr;
   }
 };
 
@@ -333,12 +409,13 @@ AndroidNdkRuntime& android_ndk_rt() {
   return rt;
 }
 
-struct AndroidCompiledConv1x1 {
-  void* model       = nullptr;
-  void* compilation = nullptr;
-  void* weight_mem  = nullptr;
-  size_t in_bytes   = 0u;
-  size_t out_bytes  = 0u;
+struct AndroidCompiledFfn {
+  void*                  model       = nullptr;
+  void*                  compilation = nullptr;
+  void*                  weight_mem  = nullptr;
+  size_t                 in_bytes    = 0u;
+  size_t                 out_bytes   = 0u;
+  fs_nnapi_op_lowering_t lowering    = FS_NNAPI_LOWERING_CONV1X1;
 };
 
 struct AndroidExecEvent {
@@ -349,23 +426,76 @@ struct AndroidExecEvent {
   void* out_event = nullptr;
 };
 
-fs_status_t android_probe_npu(void* /*ud*/,
+fs_status_t android_enumerate_devices(void*                     /*ud*/,
+                                      fs_ahb_npu_device_info_t* out_devs,
+                                      uint32_t                  max_devs,
+                                      uint32_t*                 out_count) {
+  if (!out_count) return FS_ERR_INVALID_ARG;
+  AndroidNdkRuntime& rt    = android_ndk_rt();
+  const uint32_t     total = static_cast<uint32_t>(rt.devices.size());
+  *out_count               = total;
+  if (out_devs && max_devs > 0u) {
+    const uint32_t n = (total < max_devs) ? total : max_devs;
+    for (uint32_t i = 0u; i < n; ++i) {
+      out_devs[i] = rt.devices[i].info;
+    }
+  }
+  return FS_OK;
+}
+
+fs_status_t android_probe_npu(void*  /*ud*/,
                               int*   out_has_npu,
                               int*   out_supports_sync_fd,
                               char*  out_accel_name,
                               size_t accel_name_cap) {
-  AndroidNdkRuntime& rt = android_ndk_rt();
-  const int has_npu     = (rt.accel_device != nullptr) ? 1 : 0;
-  const int has_sync_fd = (has_npu && rt.nn_exec_start_with_deps &&
-                           rt.nn_event_create_from_sync_fd && rt.nn_event_get_sync_fd &&
-                           rt.nn_mem_create_from_ahb && rt.ahb_allocate)
-                              ? 1
-                              : 0;
+  AndroidNdkRuntime&               rt = android_ndk_rt();
+  std::vector<fs_ahb_npu_device_info_t> infos;
+  infos.reserve(rt.devices.size());
+  for (const AndroidNdkDeviceEntry& e : rt.devices) {
+    infos.push_back(e.info);
+  }
+  uint32_t sel_idx = 0u;
+  const int has_npu =
+      (!infos.empty() &&
+       fs_ahb_select_npu_device(infos.data(), static_cast<uint32_t>(infos.size()),
+                                FS_AHB_NPU_VENDOR_NONE, &sel_idx) == FS_OK)
+          ? 1
+          : 0;
+  const int has_sync_fd = (has_npu && infos[sel_idx].supports_sync_fd) ? 1 : 0;
   if (out_has_npu) *out_has_npu = has_npu;
   if (out_supports_sync_fd) *out_supports_sync_fd = has_sync_fd;
   if (out_accel_name && accel_name_cap > 0u) {
     std::snprintf(out_accel_name, accel_name_cap, "%s",
-                  has_npu ? rt.accel_name : "cpu-serial-fallback");
+                  has_npu ? infos[sel_idx].name : "cpu-serial-fallback");
+  }
+  return FS_OK;
+}
+
+fs_status_t android_probe_qnn_htp_dlopen(void*       /*ud*/,
+                                         const char* lib_path,
+                                         int*        out_available,
+                                         int*        out_supports_sync_fd,
+                                         char*       out_name,
+                                         size_t      name_cap) {
+  if (out_available) *out_available = 0;
+  if (out_supports_sync_fd) *out_supports_sync_fd = 0;
+  if (!lib_path || !lib_path[0]) return FS_ERR_INVALID_ARG;
+
+  /* Caller-bundled public QNN HTP shared library only; never bundles or searches private paths. */
+  void* handle = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
+  if (!handle) {
+    return FS_ERR_UNSUPPORTED;
+  }
+  void* get_providers = dlsym(handle, "QnnInterface_getProviders");
+  dlclose(handle);
+  if (!get_providers) {
+    return FS_ERR_UNSUPPORTED;
+  }
+  AndroidNdkRuntime& rt = android_ndk_rt();
+  if (out_available) *out_available = 1;
+  if (out_supports_sync_fd) *out_supports_sync_fd = rt.ahb_allocate ? 1 : 0;
+  if (out_name && name_cap > 0u) {
+    std::snprintf(out_name, name_cap, "qnn-htp-dlopen");
   }
   return FS_OK;
 }
@@ -410,11 +540,13 @@ fs_status_t android_ahb_unlock(void* /*ud*/, void* ahb) {
   return (rt.ahb_unlock(ahb, nullptr) == 0) ? FS_OK : FS_ERR_IO;
 }
 
-fs_status_t android_compile_conv1x1(void*                              /*ud*/,
-                                    const fs_nnapi_ffn_conv1x1_spec_t* spec,
-                                    const fs_nnapi_conv1x1_packed_t*   packed,
-                                    int                                use_npu_accelerator,
-                                    void**                             out_compiled) {
+fs_status_t android_compile_ffn_ex(void*                              /*ud*/,
+                                   const fs_nnapi_ffn_conv1x1_spec_t* spec,
+                                   const fs_nnapi_conv1x1_packed_t*   packed,
+                                   const char*                        target_device_name,
+                                   fs_nnapi_op_lowering_t             lowering,
+                                   int                                use_npu_accelerator,
+                                   void**                             out_compiled) {
   if (!spec || !packed || !out_compiled) return FS_ERR_INVALID_ARG;
   AndroidNdkRuntime& rt = android_ndk_rt();
   if (!rt.nn_model_create || !rt.nn_model_add_operand || !rt.nn_model_set_val ||
@@ -424,10 +556,12 @@ fs_status_t android_compile_conv1x1(void*                              /*ud*/,
   }
   if (packed->weight_memfd < 0) return FS_ERR_INVALID_ARG;
 
-  auto* c = new (std::nothrow) AndroidCompiledConv1x1();
+  auto* c = new (std::nothrow) AndroidCompiledFfn();
   if (!c) return FS_ERR_NO_MEMORY;
   c->in_bytes  = static_cast<size_t>(spec->seq_len) * static_cast<size_t>(spec->d_in) * sizeof(float);
   c->out_bytes = static_cast<size_t>(spec->seq_len) * static_cast<size_t>(spec->d_out) * sizeof(float);
+  c->lowering  = (lowering == FS_NNAPI_LOWERING_FULLY_CONNECTED) ? FS_NNAPI_LOWERING_FULLY_CONNECTED
+                                                                 : FS_NNAPI_LOWERING_CONV1X1;
 
   auto cleanup_fail = [&](fs_status_t err) -> fs_status_t {
     if (c->compilation && rt.nn_comp_free) rt.nn_comp_free(c->compilation);
@@ -445,84 +579,129 @@ fs_status_t android_compile_conv1x1(void*                              /*ud*/,
     return cleanup_fail(FS_ERR_NO_MEMORY);
   }
 
-  /* Operands:
-   * 0: input  [1, H, W, d_in]
-   * 1: W1     [d_mid, 1, 1, d_in]   (OHWI, from weight_mem)
-   * 2: b1     [d_mid]               (from weight_mem)
-   * 3: pad    INT32 (VALID)
-   * 4: stride INT32 (1)
-   * 5: act1   INT32 (mid_activation)
-   * 6: mid    [1, H, W, d_mid]
-   * 7: W2     [d_out, 1, 1, d_mid]  (OHWI, from weight_mem)
-   * 8: b2     [d_out]               (from weight_mem)
-   * 9: act2   INT32 (out_activation)
-   * 10: out   [1, H, W, d_out]
-   */
-  const uint32_t d_in_dims[4]  = {1u, spec->nhwc_h, spec->nhwc_w, spec->d_in};
-  const uint32_t w1_dims[4]    = {spec->d_mid, 1u, 1u, spec->d_in};
-  const uint32_t b1_dims[1]    = {spec->d_mid};
-  const uint32_t mid_dims[4]   = {1u, spec->nhwc_h, spec->nhwc_w, spec->d_mid};
-  const uint32_t w2_dims[4]    = {spec->d_out, 1u, 1u, spec->d_mid};
-  const uint32_t b2_dims[1]    = {spec->d_out};
-  const uint32_t d_out_dims[4] = {1u, spec->nhwc_h, spec->nhwc_w, spec->d_out};
-
+  const int32_t act1 = (spec->mid_activation == FS_AHB_ACT_RELU) ? kNnFusedRelu : kNnFusedNone;
+  const int32_t act2 = (spec->out_activation == FS_AHB_ACT_RELU) ? kNnFusedRelu : kNnFusedNone;
   const fs_nn_operand_type scalar_i32 = {kNnInt32, 0u, nullptr, 0.0f, 0};
-  const fs_nn_operand_type ops_desc[11] = {
-      {kNnTensorFloat32, 4u, d_in_dims, 0.0f, 0},
-      {kNnTensorFloat32, 4u, w1_dims, 0.0f, 0},
-      {kNnTensorFloat32, 1u, b1_dims, 0.0f, 0},
-      scalar_i32,
-      scalar_i32,
-      scalar_i32,
-      {kNnTensorFloat32, 4u, mid_dims, 0.0f, 0},
-      {kNnTensorFloat32, 4u, w2_dims, 0.0f, 0},
-      {kNnTensorFloat32, 1u, b2_dims, 0.0f, 0},
-      scalar_i32,
-      {kNnTensorFloat32, 4u, d_out_dims, 0.0f, 0},
-  };
-  for (int i = 0; i < 11; ++i) {
-    if (rt.nn_model_add_operand(c->model, &ops_desc[i]) != kNnNoError) {
+
+  if (c->lowering == FS_NNAPI_LOWERING_FULLY_CONNECTED) {
+    /* 2-op 2D FULLY_CONNECTED graph:
+     * 0: input [S, d_in], 1: W1 [d_mid, d_in], 2: b1 [d_mid], 3: act1,
+     * 4: mid   [S, d_mid], 5: W2 [d_out, d_mid], 6: b2 [d_out], 7: act2,
+     * 8: out   [S, d_out] */
+    const uint32_t in_dims[2]  = {spec->seq_len, spec->d_in};
+    const uint32_t w1_dims[2]  = {spec->d_mid, spec->d_in};
+    const uint32_t b1_dims[1]  = {spec->d_mid};
+    const uint32_t mid_dims[2] = {spec->seq_len, spec->d_mid};
+    const uint32_t w2_dims[2]  = {spec->d_out, spec->d_mid};
+    const uint32_t b2_dims[1]  = {spec->d_out};
+    const uint32_t out_dims[2] = {spec->seq_len, spec->d_out};
+
+    const fs_nn_operand_type ops_desc[9] = {
+        {kNnTensorFloat32, 2u, in_dims, 0.0f, 0},
+        {kNnTensorFloat32, 2u, w1_dims, 0.0f, 0},
+        {kNnTensorFloat32, 1u, b1_dims, 0.0f, 0},
+        scalar_i32,
+        {kNnTensorFloat32, 2u, mid_dims, 0.0f, 0},
+        {kNnTensorFloat32, 2u, w2_dims, 0.0f, 0},
+        {kNnTensorFloat32, 1u, b2_dims, 0.0f, 0},
+        scalar_i32,
+        {kNnTensorFloat32, 2u, out_dims, 0.0f, 0},
+    };
+    for (int i = 0; i < 9; ++i) {
+      if (rt.nn_model_add_operand(c->model, &ops_desc[i]) != kNnNoError) {
+        return cleanup_fail(FS_ERR_INVALID_ARG);
+      }
+    }
+    if (rt.nn_model_set_val_mem(c->model, 1, c->weight_mem, packed->w1_offset_bytes,
+                                packed->w1_size_bytes) != kNnNoError ||
+        rt.nn_model_set_val_mem(c->model, 2, c->weight_mem, packed->b1_offset_bytes,
+                                packed->b1_size_bytes) != kNnNoError ||
+        rt.nn_model_set_val(c->model, 3, &act1, sizeof(act1)) != kNnNoError ||
+        rt.nn_model_set_val_mem(c->model, 5, c->weight_mem, packed->w2_offset_bytes,
+                                packed->w2_size_bytes) != kNnNoError ||
+        rt.nn_model_set_val_mem(c->model, 6, c->weight_mem, packed->b2_offset_bytes,
+                                packed->b2_size_bytes) != kNnNoError ||
+        rt.nn_model_set_val(c->model, 7, &act2, sizeof(act2)) != kNnNoError) {
+      return cleanup_fail(FS_ERR_IO);
+    }
+    const uint32_t fc1_in[4]   = {0u, 1u, 2u, 3u};
+    const uint32_t fc1_out[1]  = {4u};
+    const uint32_t fc2_in[4]   = {4u, 5u, 6u, 7u};
+    const uint32_t fc2_out[1]  = {8u};
+    const uint32_t model_in[1] = {0u};
+    const uint32_t model_out[1] = {8u};
+    if (rt.nn_model_add_op(c->model, kNnFullyConnected, 4u, fc1_in, 1u, fc1_out) != kNnNoError ||
+        rt.nn_model_add_op(c->model, kNnFullyConnected, 4u, fc2_in, 1u, fc2_out) != kNnNoError ||
+        rt.nn_model_id_io(c->model, 1u, model_in, 1u, model_out) != kNnNoError ||
+        rt.nn_model_finish(c->model) != kNnNoError) {
+      return cleanup_fail(FS_ERR_INVALID_ARG);
+    }
+  } else {
+    /* 2-op NHWC 1x1 CONV_2D graph. */
+    const uint32_t d_in_dims[4]  = {1u, spec->nhwc_h, spec->nhwc_w, spec->d_in};
+    const uint32_t w1_dims[4]    = {spec->d_mid, 1u, 1u, spec->d_in};
+    const uint32_t b1_dims[1]    = {spec->d_mid};
+    const uint32_t mid_dims[4]   = {1u, spec->nhwc_h, spec->nhwc_w, spec->d_mid};
+    const uint32_t w2_dims[4]    = {spec->d_out, 1u, 1u, spec->d_mid};
+    const uint32_t b2_dims[1]    = {spec->d_out};
+    const uint32_t d_out_dims[4] = {1u, spec->nhwc_h, spec->nhwc_w, spec->d_out};
+
+    const fs_nn_operand_type ops_desc[11] = {
+        {kNnTensorFloat32, 4u, d_in_dims, 0.0f, 0},
+        {kNnTensorFloat32, 4u, w1_dims, 0.0f, 0},
+        {kNnTensorFloat32, 1u, b1_dims, 0.0f, 0},
+        scalar_i32,
+        scalar_i32,
+        scalar_i32,
+        {kNnTensorFloat32, 4u, mid_dims, 0.0f, 0},
+        {kNnTensorFloat32, 4u, w2_dims, 0.0f, 0},
+        {kNnTensorFloat32, 1u, b2_dims, 0.0f, 0},
+        scalar_i32,
+        {kNnTensorFloat32, 4u, d_out_dims, 0.0f, 0},
+    };
+    for (int i = 0; i < 11; ++i) {
+      if (rt.nn_model_add_operand(c->model, &ops_desc[i]) != kNnNoError) {
+        return cleanup_fail(FS_ERR_INVALID_ARG);
+      }
+    }
+
+    const int32_t pad_valid = kNnPaddingValid;
+    const int32_t stride_1  = 1;
+
+    if (rt.nn_model_set_val_mem(c->model, 1, c->weight_mem, packed->w1_offset_bytes,
+                                packed->w1_size_bytes) != kNnNoError ||
+        rt.nn_model_set_val_mem(c->model, 2, c->weight_mem, packed->b1_offset_bytes,
+                                packed->b1_size_bytes) != kNnNoError ||
+        rt.nn_model_set_val(c->model, 3, &pad_valid, sizeof(pad_valid)) != kNnNoError ||
+        rt.nn_model_set_val(c->model, 4, &stride_1, sizeof(stride_1)) != kNnNoError ||
+        rt.nn_model_set_val(c->model, 5, &act1, sizeof(act1)) != kNnNoError ||
+        rt.nn_model_set_val_mem(c->model, 7, c->weight_mem, packed->w2_offset_bytes,
+                                packed->w2_size_bytes) != kNnNoError ||
+        rt.nn_model_set_val_mem(c->model, 8, c->weight_mem, packed->b2_offset_bytes,
+                                packed->b2_size_bytes) != kNnNoError ||
+        rt.nn_model_set_val(c->model, 9, &act2, sizeof(act2)) != kNnNoError) {
+      return cleanup_fail(FS_ERR_IO);
+    }
+
+    const uint32_t conv1_in[7]  = {0u, 1u, 2u, 3u, 4u, 4u, 5u};
+    const uint32_t conv1_out[1] = {6u};
+    const uint32_t conv2_in[7]  = {6u, 7u, 8u, 3u, 4u, 4u, 9u};
+    const uint32_t conv2_out[1] = {10u};
+    const uint32_t model_in[1]  = {0u};
+    const uint32_t model_out[1] = {10u};
+
+    if (rt.nn_model_add_op(c->model, kNnConv2d, 7u, conv1_in, 1u, conv1_out) != kNnNoError ||
+        rt.nn_model_add_op(c->model, kNnConv2d, 7u, conv2_in, 1u, conv2_out) != kNnNoError ||
+        rt.nn_model_id_io(c->model, 1u, model_in, 1u, model_out) != kNnNoError ||
+        rt.nn_model_finish(c->model) != kNnNoError) {
       return cleanup_fail(FS_ERR_INVALID_ARG);
     }
   }
 
-  const int32_t pad_valid = kNnPaddingValid;
-  const int32_t stride_1  = 1;
-  const int32_t act1      = (spec->mid_activation == FS_AHB_ACT_RELU) ? kNnFusedRelu : kNnFusedNone;
-  const int32_t act2      = (spec->out_activation == FS_AHB_ACT_RELU) ? kNnFusedRelu : kNnFusedNone;
-
-  if (rt.nn_model_set_val_mem(c->model, 1, c->weight_mem, packed->w1_offset_bytes,
-                              packed->w1_size_bytes) != kNnNoError ||
-      rt.nn_model_set_val_mem(c->model, 2, c->weight_mem, packed->b1_offset_bytes,
-                              packed->b1_size_bytes) != kNnNoError ||
-      rt.nn_model_set_val(c->model, 3, &pad_valid, sizeof(pad_valid)) != kNnNoError ||
-      rt.nn_model_set_val(c->model, 4, &stride_1, sizeof(stride_1)) != kNnNoError ||
-      rt.nn_model_set_val(c->model, 5, &act1, sizeof(act1)) != kNnNoError ||
-      rt.nn_model_set_val_mem(c->model, 7, c->weight_mem, packed->w2_offset_bytes,
-                              packed->w2_size_bytes) != kNnNoError ||
-      rt.nn_model_set_val_mem(c->model, 8, c->weight_mem, packed->b2_offset_bytes,
-                              packed->b2_size_bytes) != kNnNoError ||
-      rt.nn_model_set_val(c->model, 9, &act2, sizeof(act2)) != kNnNoError) {
-    return cleanup_fail(FS_ERR_IO);
-  }
-
-  const uint32_t conv1_in[7]  = {0u, 1u, 2u, 3u, 4u, 4u, 5u};
-  const uint32_t conv1_out[1] = {6u};
-  const uint32_t conv2_in[7]  = {6u, 7u, 8u, 3u, 4u, 4u, 9u};
-  const uint32_t conv2_out[1] = {10u};
-  const uint32_t model_in[1]  = {0u};
-  const uint32_t model_out[1] = {10u};
-
-  if (rt.nn_model_add_op(c->model, kNnConv2d, 7u, conv1_in, 1u, conv1_out) != kNnNoError ||
-      rt.nn_model_add_op(c->model, kNnConv2d, 7u, conv2_in, 1u, conv2_out) != kNnNoError ||
-      rt.nn_model_id_io(c->model, 1u, model_in, 1u, model_out) != kNnNoError ||
-      rt.nn_model_finish(c->model) != kNnNoError) {
-    return cleanup_fail(FS_ERR_INVALID_ARG);
-  }
-
-  int cr = -1;
-  if (use_npu_accelerator && rt.accel_device && rt.nn_comp_create_for_devs) {
-    const void* devs[1] = {rt.accel_device};
+  int   cr         = -1;
+  void* target_dev = use_npu_accelerator ? rt.find_device_handle(target_device_name) : nullptr;
+  if (use_npu_accelerator && target_dev && rt.nn_comp_create_for_devs) {
+    const void* devs[1] = {target_dev};
     cr                  = rt.nn_comp_create_for_devs(c->model, devs, 1u, &c->compilation);
   } else if (rt.nn_comp_create) {
     cr = rt.nn_comp_create(c->model, &c->compilation);
@@ -541,8 +720,17 @@ fs_status_t android_compile_conv1x1(void*                              /*ud*/,
   return FS_OK;
 }
 
+fs_status_t android_compile_conv1x1(void*                              ud,
+                                    const fs_nnapi_ffn_conv1x1_spec_t* spec,
+                                    const fs_nnapi_conv1x1_packed_t*   packed,
+                                    int                                use_npu_accelerator,
+                                    void**                             out_compiled) {
+  return android_compile_ffn_ex(ud, spec, packed, nullptr, FS_NNAPI_LOWERING_CONV1X1,
+                                use_npu_accelerator, out_compiled);
+}
+
 void android_free_compiled(void* /*ud*/, void* compiled) {
-  auto* c = static_cast<AndroidCompiledConv1x1*>(compiled);
+  auto* c = static_cast<AndroidCompiledFfn*>(compiled);
   if (!c) return;
   AndroidNdkRuntime& rt = android_ndk_rt();
   if (c->compilation && rt.nn_comp_free) rt.nn_comp_free(c->compilation);
@@ -571,7 +759,7 @@ fs_status_t android_start_compute_with_deps(void*  /*ud*/,
                                             int    async_mode,
                                             int*   out_done_sync_fd,
                                             void** out_event_handle) {
-  auto* c = static_cast<AndroidCompiledConv1x1*>(compiled);
+  auto* c = static_cast<AndroidCompiledFfn*>(compiled);
   if (!c || !in_ahb || !out_ahb || !out_done_sync_fd || !out_event_handle) {
     return FS_ERR_INVALID_ARG;
   }
@@ -662,12 +850,22 @@ struct HostAhbBuffer {
   uint64_t             usage = 0u;
 };
 
-struct HostCompiledConv1x1 {
+struct HostCompiledFfn {
   fs_nnapi_ffn_conv1x1_spec_t spec;
   fs_nnapi_conv1x1_packed_t   packed_copy;
+  fs_nnapi_op_lowering_t      lowering = FS_NNAPI_LOWERING_CONV1X1;
 };
 
-fs_status_t host_probe_npu(void* /*ud*/,
+fs_status_t host_enumerate_devices(void*                     /*ud*/,
+                                   fs_ahb_npu_device_info_t* /*out_devs*/,
+                                   uint32_t                  /*max_devs*/,
+                                   uint32_t*                 out_count) {
+  if (!out_count) return FS_ERR_INVALID_ARG;
+  *out_count = 0u;
+  return FS_OK;
+}
+
+fs_status_t host_probe_npu(void*  /*ud*/,
                            int*   out_has_npu,
                            int*   out_supports_sync_fd,
                            char*  out_accel_name,
@@ -678,6 +876,17 @@ fs_status_t host_probe_npu(void* /*ud*/,
     std::snprintf(out_accel_name, accel_name_cap, "host-serial-fallback");
   }
   return FS_OK;
+}
+
+fs_status_t host_probe_qnn_htp_dlopen(void*       /*ud*/,
+                                      const char* /*lib_path*/,
+                                      int*        out_available,
+                                      int*        out_supports_sync_fd,
+                                      char*       /*out_name*/,
+                                      size_t      /*name_cap*/) {
+  if (out_available) *out_available = 0;
+  if (out_supports_sync_fd) *out_supports_sync_fd = 0;
+  return FS_ERR_UNSUPPORTED;
 }
 
 fs_status_t host_ahb_alloc(void* /*ud*/, size_t bytes, uint64_t usage_flags, void** out_ahb) {
@@ -705,29 +914,42 @@ fs_status_t host_ahb_unlock(void* /*ud*/, void* ahb) {
   return ahb ? FS_OK : FS_ERR_INVALID_ARG;
 }
 
-fs_status_t host_compile_conv1x1(void*                              /*ud*/,
-                                 const fs_nnapi_ffn_conv1x1_spec_t* spec,
-                                 const fs_nnapi_conv1x1_packed_t*   packed,
-                                 int                                /*use_npu*/,
-                                 void**                             out_compiled) {
+fs_status_t host_compile_ffn_ex(void*                              /*ud*/,
+                                const fs_nnapi_ffn_conv1x1_spec_t* spec,
+                                const fs_nnapi_conv1x1_packed_t*   packed,
+                                const char*                        /*target_device_name*/,
+                                fs_nnapi_op_lowering_t             lowering,
+                                int                                /*use_npu*/,
+                                void**                             out_compiled) {
   if (!spec || !packed || !packed->host_blob || !out_compiled) return FS_ERR_INVALID_ARG;
-  auto* c = new (std::nothrow) HostCompiledConv1x1();
+  auto* c = new (std::nothrow) HostCompiledFfn();
   if (!c) return FS_ERR_NO_MEMORY;
-  c->spec                   = *spec;
-  c->packed_copy            = *packed;
+  c->spec                     = *spec;
+  c->packed_copy              = *packed;
   c->packed_copy.weight_memfd = -1;
-  c->packed_copy.host_blob  = static_cast<float*>(std::malloc(packed->total_bytes));
+  c->packed_copy.host_blob    = static_cast<float*>(std::malloc(packed->total_bytes));
   if (!c->packed_copy.host_blob) {
     delete c;
     return FS_ERR_NO_MEMORY;
   }
   std::memcpy(c->packed_copy.host_blob, packed->host_blob, packed->total_bytes);
+  c->lowering   = (lowering == FS_NNAPI_LOWERING_FULLY_CONNECTED) ? FS_NNAPI_LOWERING_FULLY_CONNECTED
+                                                                  : FS_NNAPI_LOWERING_CONV1X1;
   *out_compiled = c;
   return FS_OK;
 }
 
+fs_status_t host_compile_conv1x1(void*                              ud,
+                                 const fs_nnapi_ffn_conv1x1_spec_t* spec,
+                                 const fs_nnapi_conv1x1_packed_t*   packed,
+                                 int                                use_npu,
+                                 void**                             out_compiled) {
+  return host_compile_ffn_ex(ud, spec, packed, nullptr, FS_NNAPI_LOWERING_CONV1X1, use_npu,
+                             out_compiled);
+}
+
 void host_free_compiled(void* /*ud*/, void* compiled) {
-  auto* c = static_cast<HostCompiledConv1x1*>(compiled);
+  auto* c = static_cast<HostCompiledFfn*>(compiled);
   if (!c) return;
   std::free(c->packed_copy.host_blob);
   delete c;
@@ -741,15 +963,15 @@ fs_status_t host_start_compute_with_deps(void*  /*ud*/,
                                          int    /*async_mode*/,
                                          int*   out_done_sync_fd,
                                          void** out_event_handle) {
-  auto* c   = static_cast<HostCompiledConv1x1*>(compiled);
+  auto* c   = static_cast<HostCompiledFfn*>(compiled);
   auto* inb = static_cast<HostAhbBuffer*>(in_ahb);
   auto* oub = static_cast<HostAhbBuffer*>(out_ahb);
   if (!c || !inb || !oub || !out_done_sync_fd || !out_event_handle) return FS_ERR_INVALID_ARG;
   *out_done_sync_fd = -1;
   *out_event_handle = nullptr;
-  return fs_nnapi_ffn_eval_conv1x1_ref(&c->spec, &c->packed_copy,
-                                       reinterpret_cast<const float*>(inb->bytes.data()),
-                                       reinterpret_cast<float*>(oub->bytes.data()));
+  return fs_nnapi_ffn_eval_ref(&c->spec, &c->packed_copy, c->lowering,
+                               reinterpret_cast<const float*>(inb->bytes.data()),
+                               reinterpret_cast<float*>(oub->bytes.data()));
 }
 
 fs_status_t host_wait_event(void* /*ud*/, void* /*ev*/, uint32_t /*timeout_ms*/) {
@@ -801,11 +1023,14 @@ fs_ahb_nnapi_ops_t make_default_ops() {
   std::memset(&ops, 0, sizeof(ops));
 #if defined(__ANDROID__)
   ops.probe_npu_accelerator         = android_probe_npu;
+  ops.enumerate_npu_devices         = android_enumerate_devices;
+  ops.probe_qnn_htp_dlopen          = android_probe_qnn_htp_dlopen;
   ops.ahb_alloc                     = android_ahb_alloc;
   ops.ahb_release                   = android_ahb_release;
   ops.ahb_lock                      = android_ahb_lock;
   ops.ahb_unlock                    = android_ahb_unlock;
   ops.nnapi_compile_ffn_conv1x1     = android_compile_conv1x1;
+  ops.nnapi_compile_ffn_ex          = android_compile_ffn_ex;
   ops.nnapi_free_compiled           = android_free_compiled;
   ops.nnapi_start_compute_with_deps = android_start_compute_with_deps;
   ops.nnapi_wait_event              = android_wait_event;
@@ -814,11 +1039,14 @@ fs_ahb_nnapi_ops_t make_default_ops() {
   ops.sync_fd_close                 = posix_sync_fd_close;
 #else
   ops.probe_npu_accelerator         = host_probe_npu;
+  ops.enumerate_npu_devices         = host_enumerate_devices;
+  ops.probe_qnn_htp_dlopen          = host_probe_qnn_htp_dlopen;
   ops.ahb_alloc                     = host_ahb_alloc;
   ops.ahb_release                   = host_ahb_release;
   ops.ahb_lock                      = host_ahb_lock;
   ops.ahb_unlock                    = host_ahb_unlock;
   ops.nnapi_compile_ffn_conv1x1     = host_compile_conv1x1;
+  ops.nnapi_compile_ffn_ex          = host_compile_ffn_ex;
   ops.nnapi_free_compiled           = host_free_compiled;
   ops.nnapi_start_compute_with_deps = host_start_compute_with_deps;
   ops.nnapi_wait_event              = host_wait_event;
@@ -845,39 +1073,43 @@ struct fs_ahb_ring_slot {
 } /* namespace */
 
 struct fs_ahb_nnapi_pipeline {
-  fs_ahb_nnapi_config_t        cfg;
-  fs_ahb_nnapi_ops_t           ops;
-  void*                        compiled_model;
-  fs_ahb_nnapi_mode_t          active_mode;
-  int                          npu_accelerator_found;
-  int                          sync_fd_async_supported;
-  char                         accelerator_name[FS_AHB_ACCEL_NAME_CAP];
-  std::mutex                   mu;
+  fs_ahb_nnapi_config_t         cfg;
+  fs_ahb_nnapi_ops_t            ops;
+  void*                         compiled_model;
+  fs_ahb_nnapi_mode_t           active_mode;
+  fs_ahb_npu_vendor_t           active_vendor;
+  fs_ahb_npu_backend_t          active_backend;
+  fs_nnapi_op_lowering_t        active_lowering;
+  uint32_t                      discovered_device_count;
+  int                           npu_accelerator_found;
+  int                           sync_fd_async_supported;
+  char                          accelerator_name[FS_AHB_ACCEL_NAME_CAP];
+  std::mutex                    mu;
   std::vector<fs_ahb_ring_slot> slots;
-  int                          hot_loop_active;
-  uint64_t                     next_token_id;
-  uint64_t                     upfront_ahb_allocs;
-  uint64_t                     upfront_ahb_releases;
-  uint64_t                     hot_loop_ahb_allocs;
-  uint64_t                     hot_loop_ahb_locks;
-  uint64_t                     hot_loop_dmabuf_sync_ioctls;
-  uint64_t                     hot_loop_guard_rejections;
-  uint64_t                     gpu_submissions;
-  uint64_t                     npu_submissions;
-  uint64_t                     completed_frames;
-  uint64_t                     overlapped_dispatches;
-  uint64_t                     g2n_handovers;
-  uint64_t                     g2n_unsignaled_handovers;
-  uint64_t                     n2g_handovers;
-  uint64_t                     n2g_unsignaled_handovers;
-  uint64_t                     serial_fallback_dispatches;
-  uint64_t                     canceled_pending_drains;
-  uint64_t                     completed_drains;
-  uint64_t                     premature_reuse_rejections;
-  uint64_t                     premature_destroy_rejections;
-  uint64_t                     stale_completion_rejections;
-  uint64_t                     sync_fds_imported;
-  uint64_t                     sync_fds_closed;
+  int                           hot_loop_active;
+  uint64_t                      next_token_id;
+  uint64_t                      upfront_ahb_allocs;
+  uint64_t                      upfront_ahb_releases;
+  uint64_t                      hot_loop_ahb_allocs;
+  uint64_t                      hot_loop_ahb_locks;
+  uint64_t                      hot_loop_dmabuf_sync_ioctls;
+  uint64_t                      hot_loop_guard_rejections;
+  uint64_t                      gpu_submissions;
+  uint64_t                      npu_submissions;
+  uint64_t                      completed_frames;
+  uint64_t                      overlapped_dispatches;
+  uint64_t                      g2n_handovers;
+  uint64_t                      g2n_unsignaled_handovers;
+  uint64_t                      n2g_handovers;
+  uint64_t                      n2g_unsignaled_handovers;
+  uint64_t                      serial_fallback_dispatches;
+  uint64_t                      canceled_pending_drains;
+  uint64_t                      completed_drains;
+  uint64_t                      premature_reuse_rejections;
+  uint64_t                      premature_destroy_rejections;
+  uint64_t                      stale_completion_rejections;
+  uint64_t                      sync_fds_imported;
+  uint64_t                      sync_fds_closed;
 };
 
 static uint64_t next_pipeline_token(fs_ahb_nnapi_pipeline_t* pipe) {
@@ -900,7 +1132,153 @@ static void close_owned_fd_locked(fs_ahb_nnapi_pipeline_t* pipe, int* fd_slot) {
 extern "C" {
 
 /* =========================================================================
- * 1x1 CONV_2D NHWC/OHWI FFN Lowering Helpers
+ * Multi-Vendor NPU Discovery, Classification & Op-Lowering Helpers
+ * ========================================================================= */
+
+fs_ahb_npu_vendor_t fs_ahb_classify_npu_device(const char*             device_name,
+                                               int*                    out_priority_rank,
+                                               fs_nnapi_op_lowering_t* out_preferred_lowering) {
+  fs_ahb_npu_vendor_t    vendor   = FS_AHB_NPU_VENDOR_NONE;
+  int                    priority = 0;
+  fs_nnapi_op_lowering_t lowering = FS_NNAPI_LOWERING_CONV1X1;
+
+  if (device_name && device_name[0]) {
+    if (contains_icase(device_name, "nnapi-reference") ||
+        contains_icase(device_name, "cpu-only") ||
+        contains_icase(device_name, "cpu-serial")) {
+      vendor   = FS_AHB_NPU_VENDOR_NONE;
+      priority = 0;
+    } else if (contains_icase(device_name, "google-edgetpu") ||
+               contains_icase(device_name, "edgetpu")) {
+      vendor   = FS_AHB_NPU_VENDOR_GOOGLE_EDGETPU;
+      priority = 100;
+      lowering = FS_NNAPI_LOWERING_CONV1X1;
+    } else if (contains_icase(device_name, "qti-htp") || contains_icase(device_name, "qnn-htp")) {
+      vendor   = FS_AHB_NPU_VENDOR_QUALCOMM_HTP;
+      priority = 95;
+      lowering = FS_NNAPI_LOWERING_CONV1X1;
+    } else if (contains_icase(device_name, "mtk-neuron")) {
+      vendor   = FS_AHB_NPU_VENDOR_MEDIATEK_APU;
+      priority = 90;
+      lowering = FS_NNAPI_LOWERING_CONV1X1;
+    } else if (contains_icase(device_name, "qti-dsp")) {
+      vendor   = FS_AHB_NPU_VENDOR_QUALCOMM_HTP;
+      priority = 85;
+      lowering = FS_NNAPI_LOWERING_CONV1X1;
+    } else if (contains_icase(device_name, "mtk-mdla")) {
+      vendor   = FS_AHB_NPU_VENDOR_MEDIATEK_APU;
+      priority = 85;
+      lowering = FS_NNAPI_LOWERING_CONV1X1;
+    } else if (contains_icase(device_name, "qti-default")) {
+      vendor   = FS_AHB_NPU_VENDOR_QUALCOMM_HTP;
+      priority = 80;
+      lowering = FS_NNAPI_LOWERING_CONV1X1;
+    } else {
+      vendor   = FS_AHB_NPU_VENDOR_GENERIC_NNAPI;
+      priority = 50;
+      lowering = FS_NNAPI_LOWERING_CONV1X1;
+    }
+  }
+
+  if (out_priority_rank) *out_priority_rank = priority;
+  if (out_preferred_lowering) *out_preferred_lowering = lowering;
+  return vendor;
+}
+
+fs_status_t fs_ahb_select_npu_device(const fs_ahb_npu_device_info_t* devs,
+                                     uint32_t                        count,
+                                     fs_ahb_npu_vendor_t             preferred_vendor,
+                                     uint32_t*                       out_selected_index) {
+  if (!devs || count == 0u || !out_selected_index || !valid_vendor(preferred_vendor)) {
+    return FS_ERR_INVALID_ARG;
+  }
+
+  int      found      = 0;
+  uint32_t best_index = 0u;
+  int      best_score = -1;
+
+  for (uint32_t i = 0u; i < count; ++i) {
+    const fs_ahb_npu_device_info_t& d = devs[i];
+    if (d.nnapi_device_type != kNnDeviceAcceleratorType || d.vendor == FS_AHB_NPU_VENDOR_NONE) {
+      continue;
+    }
+    if (preferred_vendor != FS_AHB_NPU_VENDOR_NONE && d.vendor != preferred_vendor) {
+      continue;
+    }
+    int prio = d.priority_rank;
+    if (prio <= 0) {
+      (void)fs_ahb_classify_npu_device(d.name, &prio, nullptr);
+    }
+    /* Prefer sync_fd-capable accelerators over non-sync_fd accelerators of equal rank. */
+    const int score = prio * 2 + (d.supports_sync_fd ? 1 : 0);
+    if (!found || score > best_score) {
+      found      = 1;
+      best_index = i;
+      best_score = score;
+    }
+  }
+
+  if (!found) {
+    return FS_ERR_UNSUPPORTED;
+  }
+  *out_selected_index = best_index;
+  return FS_OK;
+}
+
+fs_nnapi_op_lowering_t fs_ahb_resolve_op_lowering(fs_ahb_npu_vendor_t                vendor,
+                                                  fs_nnapi_op_lowering_t             requested,
+                                                  const fs_nnapi_ffn_conv1x1_spec_t* spec) {
+  if (requested == FS_NNAPI_LOWERING_CONV1X1) {
+    return FS_NNAPI_LOWERING_CONV1X1;
+  }
+  if (requested == FS_NNAPI_LOWERING_FULLY_CONNECTED) {
+    /* On Google EdgeTPU, large FFN blocks hit compiler rejections under FC;
+     * honor explicit FC on Qualcomm HTP/DSP, MediaTek APU, generic & small blocks. */
+    if (vendor == FS_AHB_NPU_VENDOR_GOOGLE_EDGETPU && spec &&
+        static_cast<uint64_t>(spec->seq_len) * static_cast<uint64_t>(spec->d_mid) > 65536ULL) {
+      return FS_NNAPI_LOWERING_CONV1X1;
+    }
+    return FS_NNAPI_LOWERING_FULLY_CONNECTED;
+  }
+  /* AUTO: bit-identical 1x1 CONV_2D is the safest high-throughput lowering across all 3 vendors. */
+  return FS_NNAPI_LOWERING_CONV1X1;
+}
+
+fs_status_t fs_ahb_nnapi_discover_devices(const fs_ahb_nnapi_ops_t* ops_or_null,
+                                          fs_ahb_npu_device_info_t* out_devs,
+                                          uint32_t                  max_devs,
+                                          uint32_t*                 out_count) {
+  if (!out_count) return FS_ERR_INVALID_ARG;
+  *out_count = 0u;
+  const fs_ahb_nnapi_ops_t ops = ops_or_null ? *ops_or_null : make_default_ops();
+  if (ops.enumerate_npu_devices) {
+    return ops.enumerate_npu_devices(ops.user_data, out_devs, max_devs, out_count);
+  }
+  if (ops.probe_npu_accelerator) {
+    int  has_npu     = 0;
+    int  has_sync_fd = 0;
+    char nm[FS_AHB_ACCEL_NAME_CAP];
+    std::memset(nm, 0, sizeof(nm));
+    fs_status_t st = ops.probe_npu_accelerator(ops.user_data, &has_npu, &has_sync_fd, nm, sizeof(nm));
+    if (st != FS_OK) return st;
+    if (has_npu) {
+      *out_count = 1u;
+      if (out_devs && max_devs >= 1u) {
+        std::memset(&out_devs[0], 0, sizeof(out_devs[0]));
+        std::snprintf(out_devs[0].name, sizeof(out_devs[0].name), "%s", nm);
+        out_devs[0].nnapi_device_type = kNnDeviceAcceleratorType;
+        out_devs[0].vendor = fs_ahb_classify_npu_device(
+            out_devs[0].name, &out_devs[0].priority_rank, &out_devs[0].preferred_lowering);
+        out_devs[0].supports_sync_fd = has_sync_fd ? 1 : 0;
+      }
+    }
+    return FS_OK;
+  }
+  return FS_OK;
+}
+
+/* =========================================================================
+ * 1x1 CONV_2D / FULLY_CONNECTED NHWC/OHWI FFN Lowering Helpers
  * ========================================================================= */
 
 fs_status_t fs_nnapi_ffn_plan_conv1x1(uint32_t                     seq_len,
@@ -917,7 +1295,6 @@ fs_status_t fs_nnapi_ffn_plan_conv1x1(uint32_t                     seq_len,
   uint32_t h = 1u;
   uint32_t w = seq_len;
   if (seq_len > cap) {
-    /* Factor seq_len = h * w with both <= cap, preferring largest valid divisor <= cap. */
     uint32_t best_h = 0u;
     for (uint32_t cand = cap; cand >= 1u; --cand) {
       if ((seq_len % cand) == 0u) {
@@ -936,7 +1313,6 @@ fs_status_t fs_nnapi_ffn_plan_conv1x1(uint32_t                     seq_len,
     h = best_h;
   }
 
-  /* Guard against downstream FP32 tensor byte-size overflow. */
   size_t elems_in = 0u, elems_mid = 0u, elems_out = 0u, bytes_tmp = 0u;
   if (mul_size_overflow(seq_len, d_in, &elems_in) ||
       mul_size_overflow(elems_in, sizeof(float), &bytes_tmp) ||
@@ -1069,7 +1445,6 @@ fs_status_t fs_nnapi_ffn_eval_conv1x1_ref(const fs_nnapi_ffn_conv1x1_spec_t* spe
 
   std::vector<float> mid(d_mid, 0.0f);
 
-  /* Explicit NHWC [1, H, W, C] x OHWI [O, 1, 1, I] 1x1 CONV_2D traversal. */
   for (uint32_t y = 0u; y < H; ++y) {
     for (uint32_t x = 0u; x < W; ++x) {
       const size_t spatial_idx = static_cast<size_t>(y) * static_cast<size_t>(W) + x;
@@ -1104,6 +1479,55 @@ fs_status_t fs_nnapi_ffn_eval_conv1x1_ref(const fs_nnapi_ffn_conv1x1_spec_t* spe
   return FS_OK;
 }
 
+fs_status_t fs_nnapi_ffn_eval_ref(const fs_nnapi_ffn_conv1x1_spec_t* spec,
+                                  const fs_nnapi_conv1x1_packed_t*   packed,
+                                  fs_nnapi_op_lowering_t             lowering,
+                                  const float*                       input,
+                                  float*                             output) {
+  if (!valid_lowering(lowering)) return FS_ERR_INVALID_ARG;
+  if (lowering != FS_NNAPI_LOWERING_FULLY_CONNECTED) {
+    return fs_nnapi_ffn_eval_conv1x1_ref(spec, packed, input, output);
+  }
+  if (!valid_ffn_spec(spec) || !packed || !packed->host_blob || !input || !output) {
+    return FS_ERR_INVALID_ARG;
+  }
+  const auto* base = reinterpret_cast<const uint8_t*>(packed->host_blob);
+  const auto* w1   = reinterpret_cast<const float*>(base + packed->w1_offset_bytes);
+  const auto* b1   = reinterpret_cast<const float*>(base + packed->b1_offset_bytes);
+  const auto* w2   = reinterpret_cast<const float*>(base + packed->w2_offset_bytes);
+  const auto* b2   = reinterpret_cast<const float*>(base + packed->b2_offset_bytes);
+
+  const uint32_t     S     = spec->seq_len;
+  const uint32_t     d_in  = spec->d_in;
+  const uint32_t     d_mid = spec->d_mid;
+  const uint32_t     d_out = spec->d_out;
+  std::vector<float> mid(d_mid, 0.0f);
+
+  for (uint32_t s = 0u; s < S; ++s) {
+    const float* x_row = input + static_cast<size_t>(s) * static_cast<size_t>(d_in);
+    float*       y_row = output + static_cast<size_t>(s) * static_cast<size_t>(d_out);
+    for (uint32_t m = 0u; m < d_mid; ++m) {
+      const float* w1_row = w1 + static_cast<size_t>(m) * static_cast<size_t>(d_in);
+      float        acc    = b1[m];
+      for (uint32_t i = 0u; i < d_in; ++i) {
+        acc += x_row[i] * w1_row[i];
+      }
+      if (spec->mid_activation == FS_AHB_ACT_RELU && acc < 0.0f) acc = 0.0f;
+      mid[m] = acc;
+    }
+    for (uint32_t o = 0u; o < d_out; ++o) {
+      const float* w2_row = w2 + static_cast<size_t>(o) * static_cast<size_t>(d_mid);
+      float        acc    = b2[o];
+      for (uint32_t m = 0u; m < d_mid; ++m) {
+        acc += mid[m] * w2_row[m];
+      }
+      if (spec->out_activation == FS_AHB_ACT_RELU && acc < 0.0f) acc = 0.0f;
+      y_row[o] = acc;
+    }
+  }
+  return FS_OK;
+}
+
 /* =========================================================================
  * Pre-Pinned AHardwareBuffer 2-Slot Ring & Async sync_file Orchestrator
  * ========================================================================= */
@@ -1118,6 +1542,10 @@ fs_ahb_nnapi_config_t fs_ahb_nnapi_config_default(void) {
   cfg.ahb_usage             = FS_AHB_USAGE_GPU_DATA_BUFFER;
   cfg.require_device_only   = 1;
   cfg.allow_serial_fallback = 1;
+  cfg.preferred_vendor      = FS_AHB_NPU_VENDOR_NONE;
+  cfg.preferred_backend     = FS_AHB_BACKEND_AUTO;
+  cfg.op_lowering           = FS_NNAPI_LOWERING_AUTO;
+  cfg.qnn_htp_lib_path      = nullptr;
   (void)fs_nnapi_ffn_plan_conv1x1(64u, 64u, 128u, 64u, 0u, &cfg.ffn_spec);
   return cfg;
 }
@@ -1130,7 +1558,8 @@ fs_status_t fs_ahb_nnapi_pipeline_create(const fs_ahb_nnapi_config_t*     cfg,
   *out_pipe = nullptr;
 
   if (cfg->slot_count == 0u || cfg->slot_count > FS_AHB_RING_MAX_SLOTS ||
-      !valid_ffn_spec(&cfg->ffn_spec)) {
+      !valid_ffn_spec(&cfg->ffn_spec) || !valid_vendor(cfg->preferred_vendor) ||
+      !valid_backend(cfg->preferred_backend) || !valid_lowering(cfg->op_lowering)) {
     return FS_ERR_INVALID_ARG;
   }
   if (cfg->require_device_only != 0) {
@@ -1158,30 +1587,94 @@ fs_status_t fs_ahb_nnapi_pipeline_create(const fs_ahb_nnapi_config_t*     cfg,
   }
 
   const fs_ahb_nnapi_ops_t ops = ops_or_null ? *ops_or_null : make_default_ops();
-  if (!ops.ahb_alloc || !ops.ahb_release || !ops.nnapi_compile_ffn_conv1x1 ||
+  if (!ops.ahb_alloc || !ops.ahb_release ||
+      (!ops.nnapi_compile_ffn_ex && !ops.nnapi_compile_ffn_conv1x1) ||
       !ops.nnapi_free_compiled || !ops.nnapi_start_compute_with_deps) {
     return FS_ERR_INVALID_ARG;
   }
 
-  int  has_npu     = 0;
-  int  has_sync_fd = 0;
-  char accel_name[FS_AHB_ACCEL_NAME_CAP];
+  /* Discover NNAPI devices across all vendors (Google EdgeTPU, Qualcomm HTP/DSP, MediaTek APU). */
+  fs_ahb_npu_device_info_t discovered[FS_AHB_MAX_DISCOVERED_DEVICES];
+  std::memset(discovered, 0, sizeof(discovered));
+  uint32_t discovered_count = 0u;
+  (void)fs_ahb_nnapi_discover_devices(&ops, discovered, FS_AHB_MAX_DISCOVERED_DEVICES,
+                                      &discovered_count);
+  const uint32_t clamped_count = (discovered_count > FS_AHB_MAX_DISCOVERED_DEVICES)
+                                     ? FS_AHB_MAX_DISCOVERED_DEVICES
+                                     : discovered_count;
+
+  int                    has_npu     = 0;
+  int                    has_sync_fd = 0;
+  fs_ahb_npu_vendor_t    vendor      = FS_AHB_NPU_VENDOR_NONE;
+  fs_ahb_npu_backend_t   backend     = FS_AHB_BACKEND_SERIAL_FALLBACK;
+  fs_ahb_nnapi_mode_t    mode        = FS_AHB_NNAPI_MODE_SERIAL_FALLBACK;
+  char                   accel_name[FS_AHB_ACCEL_NAME_CAP];
   std::memset(accel_name, 0, sizeof(accel_name));
-  if (ops.probe_npu_accelerator) {
-    fs_status_t pst = ops.probe_npu_accelerator(ops.user_data, &has_npu, &has_sync_fd, accel_name,
-                                                sizeof(accel_name));
-    if (pst != FS_OK) {
-      has_npu     = 0;
-      has_sync_fd = 0;
+
+  /* Optional caller-supplied public QNN HTP dlopen backend (explicit request). */
+  if (cfg->preferred_backend == FS_AHB_BACKEND_QNN_HTP_DLOPEN) {
+    if (cfg->qnn_htp_lib_path && cfg->qnn_htp_lib_path[0] && ops.probe_qnn_htp_dlopen) {
+      int qnn_ok = 0, qnn_sync = 0;
+      if (ops.probe_qnn_htp_dlopen(ops.user_data, cfg->qnn_htp_lib_path, &qnn_ok, &qnn_sync,
+                                   accel_name, sizeof(accel_name)) == FS_OK &&
+          qnn_ok) {
+        has_npu     = 1;
+        has_sync_fd = qnn_sync ? 1 : 0;
+        vendor      = FS_AHB_NPU_VENDOR_QUALCOMM_HTP;
+        backend     = FS_AHB_BACKEND_QNN_HTP_DLOPEN;
+        mode        = has_sync_fd ? FS_AHB_NNAPI_MODE_ASYNC_SYNC_FD
+                                  : FS_AHB_NNAPI_MODE_SERIAL_FALLBACK;
+      }
     }
   }
 
-  fs_ahb_nnapi_mode_t mode = FS_AHB_NNAPI_MODE_SERIAL_FALLBACK;
-  if (has_npu && has_sync_fd) {
-    mode = FS_AHB_NNAPI_MODE_ASYNC_SYNC_FD;
-  } else if (!cfg->allow_serial_fallback) {
-    return FS_ERR_UNSUPPORTED;
+  /* Vendor-agnostic NNAPI device selection unless forced to SERIAL or satisfied by QNN hook. */
+  if (!has_npu && cfg->preferred_backend != FS_AHB_BACKEND_SERIAL_FALLBACK && clamped_count > 0u) {
+    uint32_t sel_idx = 0u;
+    if (fs_ahb_select_npu_device(discovered, clamped_count, cfg->preferred_vendor, &sel_idx) ==
+        FS_OK) {
+      has_npu     = 1;
+      has_sync_fd = discovered[sel_idx].supports_sync_fd ? 1 : 0;
+      vendor      = discovered[sel_idx].vendor;
+      std::snprintf(accel_name, sizeof(accel_name), "%s", discovered[sel_idx].name);
+      if (has_sync_fd) {
+        backend = FS_AHB_BACKEND_NNAPI_SYNC_FD;
+        mode    = FS_AHB_NNAPI_MODE_ASYNC_SYNC_FD;
+      }
+    }
   }
+
+  /* AUTO fallback to optional caller-supplied QNN HTP dlopen if NNAPI had no accelerator. */
+  if (!has_npu && cfg->preferred_backend == FS_AHB_BACKEND_AUTO && cfg->qnn_htp_lib_path &&
+      cfg->qnn_htp_lib_path[0] && ops.probe_qnn_htp_dlopen &&
+      (cfg->preferred_vendor == FS_AHB_NPU_VENDOR_NONE ||
+       cfg->preferred_vendor == FS_AHB_NPU_VENDOR_QUALCOMM_HTP)) {
+    int qnn_ok = 0, qnn_sync = 0;
+    if (ops.probe_qnn_htp_dlopen(ops.user_data, cfg->qnn_htp_lib_path, &qnn_ok, &qnn_sync,
+                                 accel_name, sizeof(accel_name)) == FS_OK &&
+        qnn_ok) {
+      has_npu     = 1;
+      has_sync_fd = qnn_sync ? 1 : 0;
+      vendor      = FS_AHB_NPU_VENDOR_QUALCOMM_HTP;
+      backend     = FS_AHB_BACKEND_QNN_HTP_DLOPEN;
+      mode        = has_sync_fd ? FS_AHB_NNAPI_MODE_ASYNC_SYNC_FD
+                                : FS_AHB_NNAPI_MODE_SERIAL_FALLBACK;
+    }
+  }
+
+  if (mode != FS_AHB_NNAPI_MODE_ASYNC_SYNC_FD) {
+    if (cfg->preferred_backend != FS_AHB_BACKEND_SERIAL_FALLBACK && !cfg->allow_serial_fallback) {
+      return FS_ERR_UNSUPPORTED;
+    }
+    backend = FS_AHB_BACKEND_SERIAL_FALLBACK;
+    mode    = FS_AHB_NNAPI_MODE_SERIAL_FALLBACK;
+    if (!accel_name[0]) {
+      std::snprintf(accel_name, sizeof(accel_name), "serial-fallback");
+    }
+  }
+
+  fs_nnapi_op_lowering_t eff_lowering =
+      fs_ahb_resolve_op_lowering(vendor, cfg->op_lowering, &cfg->ffn_spec);
 
   auto* pipe = new (std::nothrow) fs_ahb_nnapi_pipeline_t();
   if (!pipe) return FS_ERR_NO_MEMORY;
@@ -1189,9 +1682,14 @@ fs_status_t fs_ahb_nnapi_pipeline_create(const fs_ahb_nnapi_config_t*     cfg,
   pipe->cfg                          = *cfg;
   pipe->cfg.input_bytes              = in_bytes;
   pipe->cfg.output_bytes             = out_bytes;
+  pipe->cfg.qnn_htp_lib_path         = nullptr; /* Do not retain non-owned caller pointer. */
   pipe->ops                          = ops;
   pipe->compiled_model               = nullptr;
   pipe->active_mode                  = mode;
+  pipe->active_vendor                = vendor;
+  pipe->active_backend               = backend;
+  pipe->active_lowering              = eff_lowering;
+  pipe->discovered_device_count      = discovered_count;
   pipe->npu_accelerator_found        = has_npu;
   pipe->sync_fd_async_supported      = has_sync_fd;
   std::snprintf(pipe->accelerator_name, sizeof(pipe->accelerator_name), "%s",
@@ -1221,14 +1719,27 @@ fs_status_t fs_ahb_nnapi_pipeline_create(const fs_ahb_nnapi_config_t*     cfg,
   pipe->sync_fds_imported            = 0u;
   pipe->sync_fds_closed              = 0u;
 
-  /* Compile 1x1 CONV_2D model upfront; downgrade cleanly to serial if NPU compile fails. */
-  fs_status_t cst = ops.nnapi_compile_ffn_conv1x1(
-      ops.user_data, &cfg->ffn_spec, packed_weights,
-      (mode == FS_AHB_NNAPI_MODE_ASYNC_SYNC_FD) ? 1 : 0, &pipe->compiled_model);
+  auto compile_model = [&](const char* dev_nm, fs_nnapi_op_lowering_t low, int use_npu) -> fs_status_t {
+    if (ops.nnapi_compile_ffn_ex) {
+      return ops.nnapi_compile_ffn_ex(ops.user_data, &cfg->ffn_spec, packed_weights, dev_nm, low,
+                                      use_npu, &pipe->compiled_model);
+    }
+    return ops.nnapi_compile_ffn_conv1x1(ops.user_data, &cfg->ffn_spec, packed_weights, use_npu,
+                                         &pipe->compiled_model);
+  };
+
+  /* Compile upfront; if FULLY_CONNECTED fails on an NPU, cleanly retry 1x1 CONV_2D, then serial. */
+  const int   use_npu = (mode == FS_AHB_NNAPI_MODE_ASYNC_SYNC_FD) ? 1 : 0;
+  fs_status_t cst     = compile_model(pipe->accelerator_name, eff_lowering, use_npu);
+  if (cst != FS_OK && eff_lowering == FS_NNAPI_LOWERING_FULLY_CONNECTED) {
+    eff_lowering          = FS_NNAPI_LOWERING_CONV1X1;
+    pipe->active_lowering = eff_lowering;
+    cst                   = compile_model(pipe->accelerator_name, eff_lowering, use_npu);
+  }
   if (cst != FS_OK && mode == FS_AHB_NNAPI_MODE_ASYNC_SYNC_FD && cfg->allow_serial_fallback) {
-    pipe->active_mode = FS_AHB_NNAPI_MODE_SERIAL_FALLBACK;
-    cst               = ops.nnapi_compile_ffn_conv1x1(ops.user_data, &cfg->ffn_spec, packed_weights,
-                                                      0, &pipe->compiled_model);
+    pipe->active_mode    = FS_AHB_NNAPI_MODE_SERIAL_FALLBACK;
+    pipe->active_backend = FS_AHB_BACKEND_SERIAL_FALLBACK;
+    cst                  = compile_model(nullptr, eff_lowering, 0);
   }
   if (cst != FS_OK || !pipe->compiled_model) {
     delete pipe;
@@ -1406,7 +1917,6 @@ fs_status_t fs_ahb_nnapi_submit_gpu_stage(fs_ahb_nnapi_pipeline_t* pipe,
     return FS_ERR_OWNERSHIP;
   }
 
-  /* Detect genuine double-buffered overlap with another in-flight slot. */
   int other_active = 0;
   for (uint32_t i = 0u; i < pipe->slots.size(); ++i) {
     if (i != slot_index && (pipe->slots[i].state == FS_AHB_SLOT_GPU_INFLIGHT ||
@@ -1485,7 +1995,6 @@ fs_status_t fs_ahb_nnapi_handoff_gpu_to_npu(fs_ahb_nnapi_pipeline_t* pipe,
     async_mode               = (pipe->active_mode == FS_AHB_NNAPI_MODE_ASYNC_SYNC_FD) ? 1 : 0;
   }
 
-  /* Execute NNAPI startComputeWithDependencies outside pipe->mu for concurrent slot overlap. */
   int         done_sync_fd = -1;
   void*       event_handle = nullptr;
   fs_status_t st           = pipe->ops.nnapi_start_compute_with_deps(
@@ -1552,7 +2061,6 @@ fs_status_t fs_ahb_nnapi_cancel_slot(fs_ahb_nnapi_pipeline_t* pipe, fs_ahb_nnapi
     return FS_ERR_OWNERSHIP;
   }
 
-  /* Pinning != Synchronization: quarantine slot until late hardware fence drains! */
   slot.state    = FS_AHB_SLOT_CANCELED_DRAINING;
   slot.canceled = 1;
   tok->canceled = 1;
@@ -1589,7 +2097,6 @@ fs_status_t fs_ahb_nnapi_complete_slot(fs_ahb_nnapi_pipeline_t* pipe,
     wait_fd      = (slot.n2g_sync_fd >= 0) ? slot.n2g_sync_fd : slot.g2n_sync_fd;
   }
 
-  /* Wait on hardware fence/event OUTSIDE pipe->mu; NEVER retire slot on timeout! */
   if (wait_fd >= 0 && pipe->ops.sync_fd_poll) {
     int         signaled = 0;
     fs_status_t pst      = pipe->ops.sync_fd_poll(pipe->ops.user_data, wait_fd, timeout_ms, &signaled);
@@ -1686,6 +2193,10 @@ fs_status_t fs_ahb_nnapi_pipeline_get_stats(const fs_ahb_nnapi_pipeline_t* pipe,
   std::lock_guard<std::mutex> lock(mp->mu);
 
   out_stats->active_mode                  = pipe->active_mode;
+  out_stats->active_vendor                = pipe->active_vendor;
+  out_stats->active_backend               = pipe->active_backend;
+  out_stats->active_lowering              = pipe->active_lowering;
+  out_stats->discovered_device_count      = pipe->discovered_device_count;
   out_stats->npu_accelerator_found        = pipe->npu_accelerator_found;
   out_stats->sync_fd_async_supported      = pipe->sync_fd_async_supported;
   out_stats->hot_loop_active              = pipe->hot_loop_active;
@@ -1744,6 +2255,36 @@ const char* fs_ahb_nnapi_slot_state_name(fs_ahb_nnapi_slot_state_t state) {
     case FS_AHB_SLOT_GPU_INFLIGHT: return "GPU_INFLIGHT";
     case FS_AHB_SLOT_NPU_INFLIGHT: return "NPU_INFLIGHT";
     case FS_AHB_SLOT_CANCELED_DRAINING: return "CANCELED_DRAINING";
+    default: return "UNKNOWN";
+  }
+}
+
+const char* fs_ahb_npu_vendor_name(fs_ahb_npu_vendor_t vendor) {
+  switch (vendor) {
+    case FS_AHB_NPU_VENDOR_NONE: return "NONE";
+    case FS_AHB_NPU_VENDOR_GOOGLE_EDGETPU: return "GOOGLE_EDGETPU";
+    case FS_AHB_NPU_VENDOR_QUALCOMM_HTP: return "QUALCOMM_HTP";
+    case FS_AHB_NPU_VENDOR_MEDIATEK_APU: return "MEDIATEK_APU";
+    case FS_AHB_NPU_VENDOR_GENERIC_NNAPI: return "GENERIC_NNAPI";
+    default: return "UNKNOWN";
+  }
+}
+
+const char* fs_ahb_npu_backend_name(fs_ahb_npu_backend_t backend) {
+  switch (backend) {
+    case FS_AHB_BACKEND_AUTO: return "AUTO";
+    case FS_AHB_BACKEND_NNAPI_SYNC_FD: return "NNAPI_SYNC_FD";
+    case FS_AHB_BACKEND_QNN_HTP_DLOPEN: return "QNN_HTP_DLOPEN";
+    case FS_AHB_BACKEND_SERIAL_FALLBACK: return "SERIAL_FALLBACK";
+    default: return "UNKNOWN";
+  }
+}
+
+const char* fs_nnapi_op_lowering_name(fs_nnapi_op_lowering_t lowering) {
+  switch (lowering) {
+    case FS_NNAPI_LOWERING_AUTO: return "AUTO";
+    case FS_NNAPI_LOWERING_CONV1X1: return "CONV1X1";
+    case FS_NNAPI_LOWERING_FULLY_CONNECTED: return "FULLY_CONNECTED";
     default: return "UNKNOWN";
   }
 }
