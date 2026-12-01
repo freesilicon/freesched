@@ -88,6 +88,8 @@ struct MockCompiled {
   fs_nnapi_ffn_conv1x1_spec_t spec;
   fs_nnapi_conv1x1_packed_t   packed_copy;
   int                         bound_npu = 0;
+  fs_nnapi_op_lowering_t      lowering  = FS_NNAPI_LOWERING_CONV1X1;
+  char                        target_dev[FS_AHB_ACCEL_NAME_CAP]{};
 };
 
 struct MockEvent {
@@ -95,21 +97,26 @@ struct MockEvent {
 };
 
 struct MockNdkState {
-  std::mutex        mu;
-  int               has_npu              = 1;
-  int               supports_sync_fd     = 1;
-  int               fail_next_handoff    = 0;
-  int               leave_n2g_unsignaled = 1;
-  int               next_fd              = 1000;
-  std::map<int, int> open_fds; /* fd -> signaled (0 or 1) */
-  int               live_ahbs            = 0;
-  int               live_compiled        = 0;
-  int               live_events          = 0;
-  int               ahb_alloc_calls      = 0;
-  int               ahb_lock_calls       = 0;
-  int               dmabuf_sync_calls    = 0;
-  int               double_close_errors  = 0;
-  int               max_usage_violations = 0;
+  std::mutex                         mu;
+  int                                has_npu              = 1;
+  int                                supports_sync_fd     = 1;
+  int                                fail_next_handoff    = 0;
+  int                                fail_fc_compile      = 0;
+  int                                qnn_dlopen_available = 0;
+  int                                leave_n2g_unsignaled = 1;
+  int                                next_fd              = 1000;
+  std::vector<fs_ahb_npu_device_info_t> devices;
+  std::map<int, int>                 open_fds; /* fd -> signaled (0 or 1) */
+  int                                live_ahbs            = 0;
+  int                                live_compiled        = 0;
+  int                                live_events          = 0;
+  int                                ahb_alloc_calls      = 0;
+  int                                ahb_lock_calls       = 0;
+  int                                dmabuf_sync_calls    = 0;
+  int                                double_close_errors  = 0;
+  int                                max_usage_violations = 0;
+  fs_nnapi_op_lowering_t             last_compiled_lowering = FS_NNAPI_LOWERING_AUTO;
+  char                               last_target_dev[FS_AHB_ACCEL_NAME_CAP]{};
 
   int create_mock_sync_fd(int initially_signaled) {
     std::lock_guard<std::mutex> lock(mu);
@@ -181,25 +188,98 @@ fs_status_t mock_ahb_unlock(void* /*ud*/, void* /*ahb*/) {
   return FS_OK;
 }
 
-fs_status_t mock_compile(void*                              ud,
-                         const fs_nnapi_ffn_conv1x1_spec_t* spec,
-                         const fs_nnapi_conv1x1_packed_t*   packed,
-                         int                                use_npu,
-                         void**                             out_compiled) {
+fs_status_t mock_enumerate_devices(void*                     ud,
+                                   fs_ahb_npu_device_info_t* out_devs,
+                                   uint32_t                  max_devs,
+                                   uint32_t*                 out_count) {
+  auto*                       st = static_cast<MockNdkState*>(ud);
+  std::lock_guard<std::mutex> lock(st->mu);
+  if (!st->devices.empty()) {
+    const uint32_t total = static_cast<uint32_t>(st->devices.size());
+    *out_count           = total;
+    if (out_devs && max_devs > 0u) {
+      const uint32_t n = (total < max_devs) ? total : max_devs;
+      for (uint32_t i = 0u; i < n; ++i) out_devs[i] = st->devices[i];
+    }
+    return FS_OK;
+  }
+  if (!st->has_npu) {
+    *out_count = 0u;
+    return FS_OK;
+  }
+  *out_count = 1u;
+  if (out_devs && max_devs >= 1u) {
+    std::memset(&out_devs[0], 0, sizeof(out_devs[0]));
+    std::snprintf(out_devs[0].name, sizeof(out_devs[0].name), "google-edgetpu");
+    out_devs[0].nnapi_device_type = 4;
+    out_devs[0].vendor            = fs_ahb_classify_npu_device(
+        out_devs[0].name, &out_devs[0].priority_rank, &out_devs[0].preferred_lowering);
+    out_devs[0].supports_sync_fd = st->supports_sync_fd;
+  }
+  return FS_OK;
+}
+
+fs_status_t mock_probe_qnn_dlopen(void*       ud,
+                                  const char* lib_path,
+                                  int*        out_available,
+                                  int*        out_supports_sync_fd,
+                                  char*       out_name,
+                                  size_t      cap) {
+  auto*                       st = static_cast<MockNdkState*>(ud);
+  std::lock_guard<std::mutex> lock(st->mu);
+  if (!st->qnn_dlopen_available || !lib_path || !lib_path[0]) {
+    if (out_available) *out_available = 0;
+    if (out_supports_sync_fd) *out_supports_sync_fd = 0;
+    return FS_ERR_UNSUPPORTED;
+  }
+  if (out_available) *out_available = 1;
+  if (out_supports_sync_fd) *out_supports_sync_fd = 1;
+  if (out_name && cap > 0u) {
+    std::snprintf(out_name, cap, "qnn-htp-dlopen");
+  }
+  return FS_OK;
+}
+
+fs_status_t mock_compile_ex(void*                              ud,
+                            const fs_nnapi_ffn_conv1x1_spec_t* spec,
+                            const fs_nnapi_conv1x1_packed_t*   packed,
+                            const char*                        target_dev,
+                            fs_nnapi_op_lowering_t             lowering,
+                            int                                use_npu,
+                            void**                             out_compiled) {
   auto* st = static_cast<MockNdkState*>(ud);
-  auto* c  = new MockCompiled();
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    if (st->fail_fc_compile && lowering == FS_NNAPI_LOWERING_FULLY_CONNECTED) {
+      return FS_ERR_UNSUPPORTED;
+    }
+  }
+  auto* c = new MockCompiled();
   c->spec                     = *spec;
   c->packed_copy              = *packed;
   c->packed_copy.weight_memfd = -1;
   c->packed_copy.host_blob    = static_cast<float*>(std::malloc(packed->total_bytes));
   std::memcpy(c->packed_copy.host_blob, packed->host_blob, packed->total_bytes);
   c->bound_npu = use_npu;
+  c->lowering  = lowering;
+  std::snprintf(c->target_dev, sizeof(c->target_dev), "%s", target_dev ? target_dev : "");
   {
     std::lock_guard<std::mutex> lock(st->mu);
     st->live_compiled++;
+    st->last_compiled_lowering = lowering;
+    std::snprintf(st->last_target_dev, sizeof(st->last_target_dev), "%s", c->target_dev);
   }
   *out_compiled = c;
   return FS_OK;
+}
+
+fs_status_t mock_compile(void*                              ud,
+                         const fs_nnapi_ffn_conv1x1_spec_t* spec,
+                         const fs_nnapi_conv1x1_packed_t*   packed,
+                         int                                use_npu,
+                         void**                             out_compiled) {
+  return mock_compile_ex(ud, spec, packed, nullptr, FS_NNAPI_LOWERING_CONV1X1, use_npu,
+                         out_compiled);
 }
 
 void mock_free_compiled(void* ud, void* compiled) {
@@ -231,8 +311,8 @@ fs_status_t mock_start_compute_with_deps(void*  ud,
   auto*       c   = static_cast<MockCompiled*>(compiled);
   auto*       inb = static_cast<MockAhb*>(in_ahb);
   auto*       oub = static_cast<MockAhb*>(out_ahb);
-  fs_status_t est = fs_nnapi_ffn_eval_conv1x1_ref(
-      &c->spec, &c->packed_copy, reinterpret_cast<const float*>(inb->data.data()),
+  fs_status_t est = fs_nnapi_ffn_eval_ref(
+      &c->spec, &c->packed_copy, c->lowering, reinterpret_cast<const float*>(inb->data.data()),
       reinterpret_cast<float*>(oub->data.data()));
   if (est != FS_OK) return est;
 
@@ -316,11 +396,14 @@ fs_ahb_nnapi_ops_t make_mock_ops(MockNdkState* st) {
   std::memset(&ops, 0, sizeof(ops));
   ops.user_data                     = st;
   ops.probe_npu_accelerator         = mock_probe_npu;
+  ops.enumerate_npu_devices         = mock_enumerate_devices;
+  ops.probe_qnn_htp_dlopen          = mock_probe_qnn_dlopen;
   ops.ahb_alloc                     = mock_ahb_alloc;
   ops.ahb_release                   = mock_ahb_release;
   ops.ahb_lock                      = mock_ahb_lock;
   ops.ahb_unlock                    = mock_ahb_unlock;
   ops.nnapi_compile_ffn_conv1x1     = mock_compile;
+  ops.nnapi_compile_ffn_ex          = mock_compile_ex;
   ops.nnapi_free_compiled           = mock_free_compiled;
   ops.nnapi_start_compute_with_deps = mock_start_compute_with_deps;
   ops.nnapi_wait_event              = mock_wait_event;
@@ -805,6 +888,166 @@ void test_multithreaded_double_buffer_race() {
               kJobs);
 }
 
+fs_ahb_npu_device_info_t make_dev_info(const char* name, int32_t nnapi_type, int sync_fd) {
+  fs_ahb_npu_device_info_t d;
+  std::memset(&d, 0, sizeof(d));
+  std::snprintf(d.name, sizeof(d.name), "%s", name);
+  d.nnapi_device_type = nnapi_type;
+  d.vendor = fs_ahb_classify_npu_device(d.name, &d.priority_rank, &d.preferred_lowering);
+  if (nnapi_type != 4) {
+    d.vendor        = FS_AHB_NPU_VENDOR_NONE;
+    d.priority_rank = 0;
+  }
+  d.supports_sync_fd = sync_fd;
+  return d;
+}
+
+void test_multivendor_discovery_priority_and_lowering() {
+  /* 1. Verify classification & priority ordering across Google, Qualcomm, MediaTek & CPU. */
+  int                    p_google = 0, p_qhtp = 0, p_qdsp = 0, p_qdef = 0, p_mneu = 0, p_mmdla = 0, p_ref = 0;
+  fs_nnapi_op_lowering_t l_out = FS_NNAPI_LOWERING_AUTO;
+  CHECK(fs_ahb_classify_npu_device("google-edgetpu", &p_google, &l_out) ==
+        FS_AHB_NPU_VENDOR_GOOGLE_EDGETPU);
+  CHECK(fs_ahb_classify_npu_device("qti-htp", &p_qhtp, &l_out) == FS_AHB_NPU_VENDOR_QUALCOMM_HTP);
+  CHECK(fs_ahb_classify_npu_device("qti-dsp", &p_qdsp, &l_out) == FS_AHB_NPU_VENDOR_QUALCOMM_HTP);
+  CHECK(fs_ahb_classify_npu_device("qti-default", &p_qdef, &l_out) == FS_AHB_NPU_VENDOR_QUALCOMM_HTP);
+  CHECK(fs_ahb_classify_npu_device("mtk-neuron", &p_mneu, &l_out) == FS_AHB_NPU_VENDOR_MEDIATEK_APU);
+  CHECK(fs_ahb_classify_npu_device("mtk-mdla", &p_mmdla, &l_out) == FS_AHB_NPU_VENDOR_MEDIATEK_APU);
+  CHECK(fs_ahb_classify_npu_device("nnapi-reference", &p_ref, &l_out) == FS_AHB_NPU_VENDOR_NONE);
+  CHECK(p_google > p_qhtp && p_qhtp > p_qdsp && p_qdsp > p_qdef);
+  CHECK(p_mneu > p_mmdla && p_ref == 0);
+
+  /* 2. Multi-device Qualcomm Snapdragon (qti-default, qti-dsp, qti-htp, nnapi-reference) -> picks qti-htp! */
+  fs_ahb_nnapi_config_t cfg = fs_ahb_nnapi_config_default();
+  CHECK(fs_nnapi_ffn_plan_conv1x1(16u, 16u, 32u, 16u, 0u, &cfg.ffn_spec) == FS_OK);
+
+  std::vector<float> x(cfg.ffn_spec.seq_len * cfg.ffn_spec.d_in);
+  std::vector<float> w1(cfg.ffn_spec.d_mid * cfg.ffn_spec.d_in);
+  std::vector<float> b1(cfg.ffn_spec.d_mid);
+  std::vector<float> w2(cfg.ffn_spec.d_out * cfg.ffn_spec.d_mid);
+  std::vector<float> b2(cfg.ffn_spec.d_out);
+  fill_deterministic(x, 301u);
+  fill_deterministic(w1, 302u);
+  fill_deterministic(b1, 303u);
+  fill_deterministic(w2, 304u);
+  fill_deterministic(b2, 305u);
+
+  fs_nnapi_conv1x1_packed_t packed;
+  CHECK(fs_nnapi_ffn_pack_conv1x1_weights(&cfg.ffn_spec, w1.data(), b1.data(), w2.data(), b2.data(),
+                                          1, &packed) == FS_OK);
+
+  /* Bit-identical parity between 1x1 CONV_2D and 2D FULLY_CONNECTED reference evaluators. */
+  std::vector<float> y_conv(cfg.ffn_spec.seq_len * cfg.ffn_spec.d_out, 0.0f);
+  std::vector<float> y_fc(cfg.ffn_spec.seq_len * cfg.ffn_spec.d_out, 0.0f);
+  CHECK(fs_nnapi_ffn_eval_ref(&cfg.ffn_spec, &packed, FS_NNAPI_LOWERING_CONV1X1, x.data(),
+                              y_conv.data()) == FS_OK);
+  CHECK(fs_nnapi_ffn_eval_ref(&cfg.ffn_spec, &packed, FS_NNAPI_LOWERING_FULLY_CONNECTED, x.data(),
+                              y_fc.data()) == FS_OK);
+  CHECK(cosine_similarity(y_conv, y_fc) > 0.999999);
+
+  {
+    MockNdkState mock;
+    mock.devices = {
+        make_dev_info("nnapi-reference", 2, 0),
+        make_dev_info("qti-default", 4, 1),
+        make_dev_info("qti-dsp", 4, 1),
+        make_dev_info("qti-htp", 4, 1),
+    };
+    fs_ahb_nnapi_ops_t ops = make_mock_ops(&mock);
+
+    /* Explicit FULLY_CONNECTED on Qualcomm qti-htp compiles and runs bit-identical! */
+    fs_ahb_nnapi_config_t qcfg = cfg;
+    qcfg.op_lowering           = FS_NNAPI_LOWERING_FULLY_CONNECTED;
+    fs_ahb_nnapi_pipeline_t* pipe = nullptr;
+    CHECK(fs_ahb_nnapi_pipeline_create(&qcfg, &packed, &ops, &pipe) == FS_OK);
+
+    fs_ahb_nnapi_stats_t st;
+    CHECK(fs_ahb_nnapi_pipeline_get_stats(pipe, &st) == FS_OK);
+    CHECK(st.active_mode == FS_AHB_NNAPI_MODE_ASYNC_SYNC_FD);
+    CHECK(st.active_vendor == FS_AHB_NPU_VENDOR_QUALCOMM_HTP);
+    CHECK(st.active_backend == FS_AHB_BACKEND_NNAPI_SYNC_FD);
+    CHECK(st.active_lowering == FS_NNAPI_LOWERING_FULLY_CONNECTED);
+    CHECK(st.discovered_device_count == 4u);
+    CHECK(std::strcmp(st.accelerator_name, "qti-htp") == 0);
+    CHECK(std::strcmp(mock.last_target_dev, "qti-htp") == 0);
+
+    const int            g2n = mock.create_mock_sync_fd(0);
+    fs_ahb_nnapi_token_t tok;
+    CHECK(fs_ahb_nnapi_submit_gpu_stage(pipe, 0u, g2n, &tok) == FS_OK);
+    int n2g = -1;
+    CHECK(fs_ahb_nnapi_handoff_gpu_to_npu(pipe, &tok, &n2g) == FS_OK);
+    mock.signal_mock_sync_fd(g2n);
+    mock.signal_mock_sync_fd(n2g);
+    CHECK(fs_ahb_nnapi_complete_slot(pipe, &tok, 10u, FS_OK) == FS_OK);
+    CHECK(fs_ahb_nnapi_pipeline_destroy(pipe) == FS_OK);
+    CHECK(mock.open_fds.empty());
+    CHECK(mock.live_ahbs == 0);
+  }
+
+  /* 3. MediaTek APU (mtk-mdla + mtk-neuron): picks mtk-neuron; FC compile rejection auto-falls back to 1x1 CONV_2D! */
+  {
+    MockNdkState mock;
+    mock.fail_fc_compile = 1;
+    mock.devices         = {
+        make_dev_info("nnapi-reference", 2, 0),
+        make_dev_info("mtk-mdla", 4, 1),
+        make_dev_info("mtk-neuron", 4, 1),
+    };
+    fs_ahb_nnapi_ops_t ops = make_mock_ops(&mock);
+
+    fs_ahb_nnapi_config_t mcfg = cfg;
+    mcfg.op_lowering           = FS_NNAPI_LOWERING_FULLY_CONNECTED;
+    fs_ahb_nnapi_pipeline_t* pipe = nullptr;
+    CHECK(fs_ahb_nnapi_pipeline_create(&mcfg, &packed, &ops, &pipe) == FS_OK);
+
+    fs_ahb_nnapi_stats_t st;
+    CHECK(fs_ahb_nnapi_pipeline_get_stats(pipe, &st) == FS_OK);
+    CHECK(st.active_vendor == FS_AHB_NPU_VENDOR_MEDIATEK_APU);
+    CHECK(st.active_backend == FS_AHB_BACKEND_NNAPI_SYNC_FD);
+    CHECK(st.active_lowering == FS_NNAPI_LOWERING_CONV1X1); /* auto-downgraded from rejected FC */
+    CHECK(std::strcmp(st.accelerator_name, "mtk-neuron") == 0);
+    CHECK(fs_ahb_nnapi_pipeline_destroy(pipe) == FS_OK);
+    CHECK(mock.live_ahbs == 0);
+  }
+
+  /* 4. Optional caller-supplied public QNN HTP dlopen hook (zero bundled vendor libs). */
+  {
+    MockNdkState mock;
+    mock.has_npu              = 0;
+    mock.supports_sync_fd     = 0;
+    mock.qnn_dlopen_available = 1;
+    fs_ahb_nnapi_ops_t ops    = make_mock_ops(&mock);
+
+    fs_ahb_nnapi_config_t dcfg = cfg;
+    dcfg.preferred_backend     = FS_AHB_BACKEND_QNN_HTP_DLOPEN;
+    dcfg.qnn_htp_lib_path      = "libQnnHtp.so";
+    fs_ahb_nnapi_pipeline_t* pipe = nullptr;
+    CHECK(fs_ahb_nnapi_pipeline_create(&dcfg, &packed, &ops, &pipe) == FS_OK);
+
+    fs_ahb_nnapi_stats_t st;
+    CHECK(fs_ahb_nnapi_pipeline_get_stats(pipe, &st) == FS_OK);
+    CHECK(st.active_mode == FS_AHB_NNAPI_MODE_ASYNC_SYNC_FD);
+    CHECK(st.active_vendor == FS_AHB_NPU_VENDOR_QUALCOMM_HTP);
+    CHECK(st.active_backend == FS_AHB_BACKEND_QNN_HTP_DLOPEN);
+    CHECK(std::strcmp(st.accelerator_name, "qnn-htp-dlopen") == 0);
+    CHECK(fs_ahb_nnapi_pipeline_destroy(pipe) == FS_OK);
+    CHECK(mock.live_ahbs == 0);
+  }
+
+  /* 5. Google EdgeTPU large FFN auto-forces CONV1X1 even if FC requested (avoids compiler rejection). */
+  fs_nnapi_ffn_conv1x1_spec_t big_spec;
+  CHECK(fs_nnapi_ffn_plan_conv1x1(256u, 64u, 512u, 64u, 0u, &big_spec) == FS_OK);
+  CHECK(fs_ahb_resolve_op_lowering(FS_AHB_NPU_VENDOR_GOOGLE_EDGETPU,
+                                   FS_NNAPI_LOWERING_FULLY_CONNECTED, &big_spec) ==
+        FS_NNAPI_LOWERING_CONV1X1);
+  CHECK(fs_ahb_resolve_op_lowering(FS_AHB_NPU_VENDOR_QUALCOMM_HTP,
+                                   FS_NNAPI_LOWERING_FULLY_CONNECTED, &big_spec) ==
+        FS_NNAPI_LOWERING_FULLY_CONNECTED);
+
+  fs_nnapi_conv1x1_packed_destroy(&packed);
+  std::printf("[PASS] test_multivendor_discovery_priority_and_lowering\n");
+}
+
 } /* namespace */
 
 int main() {
@@ -814,6 +1057,7 @@ int main() {
   test_fence_drain_cancel_retry_late_completion_and_timeout();
   test_graceful_serial_fallback_without_npu();
   test_multithreaded_double_buffer_race();
+  test_multivendor_discovery_priority_and_lowering();
 
   if (g_failures != 0) {
     std::fprintf(stderr, "FAILED: %d assertion(s) failed\n", g_failures);

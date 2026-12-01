@@ -12,7 +12,59 @@ enum class AhbNnapiMode(val nativeValue: Int) {
     }
 }
 
-/** Configuration for a pre-pinned DEVICE_ONLY AHardwareBuffer + 1x1 CONV_2D NNAPI ring. */
+/** Multi-vendor NPU accelerator family discovered via public Android NNAPI. */
+enum class AhbNpuVendor(val nativeValue: Int) {
+    NONE(0),
+    GOOGLE_EDGETPU(1),
+    QUALCOMM_HTP(2),
+    MEDIATEK_APU(3),
+    GENERIC_NNAPI(4),
+    ;
+
+    companion object {
+        fun fromNative(v: Int): AhbNpuVendor =
+            values().firstOrNull { it.nativeValue == v } ?: NONE
+    }
+}
+
+/** Backend dispatch path selected for the GPU<->NPU pipeline. */
+enum class AhbNpuBackend(val nativeValue: Int) {
+    AUTO(0),
+    NNAPI_SYNC_FD(1),
+    QNN_HTP_DLOPEN(2),
+    SERIAL_FALLBACK(3),
+    ;
+
+    companion object {
+        fun fromNative(v: Int): AhbNpuBackend =
+            values().firstOrNull { it.nativeValue == v } ?: SERIAL_FALLBACK
+    }
+}
+
+/** Op-lowering strategy for 2-op FFN/linear blocks on NNAPI accelerators. */
+enum class NnapiOpLowering(val nativeValue: Int) {
+    AUTO(0),
+    CONV1X1(1),
+    FULLY_CONNECTED(2),
+    ;
+
+    companion object {
+        fun fromNative(v: Int): NnapiOpLowering =
+            values().firstOrNull { it.nativeValue == v } ?: CONV1X1
+    }
+}
+
+/** One NNAPI device reported by [FreeSchedAhbNnapiPipeline.discoverDevices]. */
+data class AhbNpuDeviceInfo(
+    val name: String,
+    val nnapiDeviceType: Int,
+    val vendor: AhbNpuVendor,
+    val preferredLowering: NnapiOpLowering,
+    val priorityRank: Int,
+    val supportsSyncFd: Boolean,
+)
+
+/** Configuration for a pre-pinned DEVICE_ONLY AHardwareBuffer + multi-vendor NNAPI ring. */
 data class AhbNnapiConfig(
     val seqLen: Int,
     val dIn: Int,
@@ -20,6 +72,10 @@ data class AhbNnapiConfig(
     val dOut: Int,
     val slotCount: Int = 2,
     val allowSerialFallback: Boolean = true,
+    val preferredVendor: AhbNpuVendor = AhbNpuVendor.NONE,
+    val preferredBackend: AhbNpuBackend = AhbNpuBackend.AUTO,
+    val opLowering: NnapiOpLowering = NnapiOpLowering.AUTO,
+    val qnnHtpLibPath: String? = null,
 )
 
 /** Monotonic generation token tracking one in-flight GPU<->NPU slot. */
@@ -47,12 +103,18 @@ data class AhbNnapiStats(
     val canceledPendingDrains: Long,
     val syncFdsImported: Long,
     val syncFdsClosed: Long,
+    val activeVendor: AhbNpuVendor = AhbNpuVendor.NONE,
+    val activeBackend: AhbNpuBackend = AhbNpuBackend.SERIAL_FALLBACK,
+    val activeLowering: NnapiOpLowering = NnapiOpLowering.CONV1X1,
+    val discoveredDeviceCount: Int = 0,
 )
 
 /**
- * Zero-permission unrooted stock-Android GPU<->NPU async pipeline facade over
- * `AHardwareBuffer` (`USAGE_GPU_DATA_BUFFER = 0x1000000`, `DEVICE_ONLY`),
- * 1x1 `CONV_2D` NNAPI lowering, and `sync_file` fences.
+ * Zero-permission unrooted stock-Android multi-vendor GPU<->NPU async pipeline
+ * facade over `AHardwareBuffer` (`USAGE_GPU_DATA_BUFFER = 0x1000000`,
+ * `DEVICE_ONLY`), `1x1 CONV_2D` / `FULLY_CONNECTED` NNAPI lowering (Google
+ * Tensor EdgeTPU, Qualcomm Snapdragon Hexagon HTP/DSP, MediaTek APU), and
+ * `sync_file` fences.
  *
  * Call [exitHotLoop] and drain all in-flight slots via [completeSlot] before
  * [close]; closing while hot-loop or in-flight work remains fails closed.
@@ -143,6 +205,10 @@ class FreeSchedAhbNnapiPipeline private constructor(
             canceledPendingDrains = raw[13],
             syncFdsImported = raw[14],
             syncFdsClosed = raw[15],
+            activeVendor = if (raw.size > 16) AhbNpuVendor.fromNative(raw[16].toInt()) else AhbNpuVendor.NONE,
+            activeBackend = if (raw.size > 17) AhbNpuBackend.fromNative(raw[17].toInt()) else AhbNpuBackend.SERIAL_FALLBACK,
+            activeLowering = if (raw.size > 18) NnapiOpLowering.fromNative(raw[18].toInt()) else NnapiOpLowering.CONV1X1,
+            discoveredDeviceCount = if (raw.size > 19) raw[19].toInt() else 0,
         )
     }
 
@@ -164,6 +230,22 @@ class FreeSchedAhbNnapiPipeline private constructor(
     private fun checkOpen() = check(!closed && handle != 0L) { "FreeSchedAhbNnapiPipeline is closed" }
 
     companion object {
+        fun discoverDevices(): List<AhbNpuDeviceInfo> {
+            val raw = FreeSchedNative.nativeAhbNnapiDiscoverDevices() ?: return emptyList()
+            return raw.mapNotNull { entry ->
+                val parts = entry.split('|')
+                if (parts.size < 6) return@mapNotNull null
+                AhbNpuDeviceInfo(
+                    name = parts[0],
+                    nnapiDeviceType = parts[1].toIntOrNull() ?: 0,
+                    vendor = AhbNpuVendor.fromNative(parts[2].toIntOrNull() ?: 0),
+                    preferredLowering = NnapiOpLowering.fromNative(parts[3].toIntOrNull() ?: 1),
+                    priorityRank = parts[4].toIntOrNull() ?: 0,
+                    supportsSyncFd = (parts[5].toIntOrNull() ?: 0) != 0,
+                )
+            }
+        }
+
         fun create(
             config: AhbNnapiConfig,
             w1: FloatArray,
@@ -171,9 +253,11 @@ class FreeSchedAhbNnapiPipeline private constructor(
             w2: FloatArray,
             b2: FloatArray? = null,
         ): FreeSchedAhbNnapiPipeline {
-            val h = FreeSchedNative.nativeAhbNnapiCreate(
+            val h = FreeSchedNative.nativeAhbNnapiCreateEx(
                 config.seqLen, config.dIn, config.dMid, config.dOut,
                 config.slotCount, w1, b1, w2, b2, config.allowSerialFallback,
+                config.preferredVendor.nativeValue, config.preferredBackend.nativeValue,
+                config.opLowering.nativeValue, config.qnnHtpLibPath,
             )
             check(h != 0L) { "FreeSchedAhbNnapiPipeline create failed" }
             return FreeSchedAhbNnapiPipeline(h)

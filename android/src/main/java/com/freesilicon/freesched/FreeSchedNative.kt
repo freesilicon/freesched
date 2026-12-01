@@ -39,7 +39,26 @@ object FreeSchedNative {
 
     external fun nativeResume(handle: Long, checkpoint: LongArray): Int
 
-    /* Play-Store-ready AHardwareBuffer + 1x1 CONV_2D NNAPI + sync_file pipeline. */
+    /* Play-Store-ready multi-vendor AHardwareBuffer + NNAPI + sync_file pipeline. */
+    external fun nativeAhbNnapiDiscoverDevices(): Array<String>?
+
+    external fun nativeAhbNnapiCreateEx(
+        seqLen: Int,
+        dIn: Int,
+        dMid: Int,
+        dOut: Int,
+        slotCount: Int,
+        w1: FloatArray,
+        b1: FloatArray?,
+        w2: FloatArray,
+        b2: FloatArray?,
+        allowSerialFallback: Boolean,
+        preferredVendor: Int,
+        preferredBackend: Int,
+        opLowering: Int,
+        qnnHtpLibPath: String?,
+    ): Long
+
     external fun nativeAhbNnapiCreate(
         seqLen: Int,
         dIn: Int,
