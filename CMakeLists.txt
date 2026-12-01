@@ -27,6 +27,7 @@ add_library(freesched STATIC
   src/fs_route_replay.cpp
   src/fs_android_sdk.cpp
   src/fs_thermal_calendar.cpp
+  src/fs_iova_pool.cpp
   src/freehexagon_session.c
   src/freehexagon_vlut.c
   src/freehexagon_fastrpc.c
@@ -152,6 +153,14 @@ add_executable(ggml_zerocopy_example tools/ggml_zerocopy_example.cpp)
 target_link_libraries(ggml_zerocopy_example PRIVATE freesched)
 target_compile_features(ggml_zerocopy_example PRIVATE cxx_std_17)
 target_compile_options(ggml_zerocopy_example PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+
+add_executable(fs_coherency_sweep tools/fs_coherency_sweep.cpp)
+target_link_libraries(fs_coherency_sweep PRIVATE freesched)
+target_compile_features(fs_coherency_sweep PRIVATE cxx_std_17)
+target_compile_options(fs_coherency_sweep PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+if (ANDROID)
+  target_link_options(fs_coherency_sweep PRIVATE -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
+endif()
 
 # Standalone live-silicon test tool: links only the FreeHexagon C11
 # translation units so it also cross-compiles on its own for aarch64.
@@ -486,6 +495,15 @@ if (FREESCHED_BUILD_TESTS)
   target_compile_options(fuzz_thermal_calendar PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
   add_test(NAME fuzz_thermal_calendar COMMAND fuzz_thermal_calendar)
 
+  add_executable(test_iova_pinning_coherency tests/test_iova_pinning_coherency.cpp)
+  target_link_libraries(test_iova_pinning_coherency PRIVATE freesched)
+  target_compile_features(test_iova_pinning_coherency PRIVATE cxx_std_17)
+  target_compile_options(test_iova_pinning_coherency PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+  add_test(NAME test_iova_pinning_coherency COMMAND test_iova_pinning_coherency)
+
+  add_test(NAME fs_coherency_sweep_mock
+    COMMAND fs_coherency_sweep --mock --profile laguna --min-kib 4 --max-kib 1024 --warmup 1 --iters 2 --json)
+
   add_executable(test_ggml_zerocopy_hardening tests/test_ggml_zerocopy_hardening.cpp)
   target_link_libraries(test_ggml_zerocopy_hardening PRIVATE freesched)
   target_compile_features(test_ggml_zerocopy_hardening PRIVATE cxx_std_17)
@@ -500,7 +518,7 @@ if (FREESCHED_BUILD_TESTS)
   set_tests_properties(test_fsbench PROPERTIES ENVIRONMENT "FSBENCH_BIN=$<TARGET_FILE:fsbench>")
 
   set_tests_properties(test_c11_abi test_freesched test_adreno663_iq9075 test_pocketcoder test_moe_stream test_slot_retirement test_route_replay
-    test_android_sdk test_adversarial test_thermal_calendar fuzz_thermal_calendar test_ggml_zerocopy_hardening
+    test_android_sdk test_adversarial test_thermal_calendar fuzz_thermal_calendar test_iova_pinning_coherency test_ggml_zerocopy_hardening
     PROPERTIES ENVIRONMENT "FREESCHED_MOCK=1")
 
   add_executable(bench_heterogeneous tests/bench_heterogeneous.cpp)

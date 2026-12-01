@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "freesched.h"
+#include "fs_iova_pool.h"
 #include "fs_moe_stream.h"
 #include "fs_android_sdk.h"
 #include "fs_route_replay.h"
@@ -323,6 +324,17 @@ int main(void) {
   bridge.sync_bridge_mode = FS_SYNC_BRIDGE_IIF_KTHREAD;
   CHECK(fs_topology_set_handoff_policy(&bridge_topo, &bridge) == FS_OK);
   CHECK(fs_select_sync_bridge(&bridge_topo, FS_DEV_GPU_VK, FS_DEV_TPU) == FS_SYNC_BRIDGE_IIF_KTHREAD);
+
+  /* Verify pure C11 ABI for fs_iova_pool (upfront pinning, fence-drain & coherency policy) */
+  fs_iova_pool_config_t ip_cfg = fs_iova_pool_config_default();
+  CHECK(ip_cfg.slot_count == 4u && ip_cfg.slot_bytes == 65536u);
+  CHECK(ip_cfg.cacheability == FS_CACHE_CACHED);
+  CHECK(ip_cfg.coherency_policy == FS_COHERENCY_POLICY_DEVICE_ONLY);
+  CHECK(strcmp(fs_cacheability_name(FS_CACHE_UNCACHED), "UNCACHED") == 0);
+  CHECK(strcmp(fs_coherency_policy_name(FS_COHERENCY_POLICY_DEVICE_ONLY), "DEVICE_ONLY") == 0);
+  CHECK(strcmp(fs_iova_slot_state_name(FS_IOVA_SLOT_CANCELED_DRAINING), "CANCELED_DRAINING") == 0);
+  CHECK(fs_context_set_hot_loop_mode(NULL, 1) == FS_ERR_INVALID_ARG);
+  CHECK(fs_iova_pool_create(NULL, &ip_cfg, NULL) == FS_ERR_INVALID_ARG);
 
   printf("[PASS] test_c11_abi: pure C11 header + runtime ABI verified.\n");
   return 0;

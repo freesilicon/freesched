@@ -26,6 +26,7 @@ add_library(freesched SHARED
   ${FS_ROOT}/src/fs_kv_slack_ring.cpp
   ${FS_ROOT}/src/fs_route_replay.cpp
   ${FS_ROOT}/src/fs_android_sdk.cpp
+  ${FS_ROOT}/src/fs_iova_pool.cpp
   ${FS_ROOT}/src/freehexagon_session.c
   ${FS_ROOT}/src/freehexagon_vlut.c
   ${FS_ROOT}/src/freehexagon_fastrpc.c
