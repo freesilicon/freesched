@@ -8,6 +8,7 @@
 #define FS_INTERNAL_H_
 
 #include "freesched.h"
+#include "fs_iova_pool.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -20,17 +21,23 @@ static_assert(sizeof(fs_block_q4_0_t) == 18u, "fs_block_q4_0_t must be 18 bytes"
 #define FS_BUF_MAGIC 0x4653444255463031ULL /* "FSDBUF01" */
 
 struct fs_dmabuf_record {
-  fs_dmabuf_t pub; /* Must remain first member for pointer interconvertibility */
-  uint64_t    magic;
-  fs_context_t* owner_ctx;
-  size_t      alloc_size;
-  int         is_imported;
-  int         is_mmap;
-  int         in_pool;
-  fs_dev_t    active_accessor;
-  uint32_t    active_access_count;
-  uint32_t    mapped_dev_mask;
-  fs_fence_t  last_fence;
+  fs_dmabuf_t           pub; /* Must remain first member for pointer interconvertibility */
+  uint64_t              magic;
+  fs_context_t*         owner_ctx;
+  size_t                alloc_size;
+  int                   is_imported;
+  int                   is_mmap;
+  int                   in_pool;
+  fs_dev_t              active_accessor;
+  uint32_t              active_access_count;
+  uint32_t              mapped_dev_mask;
+  fs_fence_t            last_fence;
+  fs_cacheability_t     cacheability;
+  fs_coherency_policy_t coherency_policy;
+  fs_coherency_policy_t importer_coherency[FS_DEV_COUNT];
+  int                   cpu_sync_active;
+  int                   pinned_in_iova_pool;
+  uint32_t              iova_inflight_count;
 };
 
 struct fs_backend_slot {
@@ -51,6 +58,13 @@ struct fs_context {
   size_t          pooled_bytes;
   uint64_t        pool_hits;
   uint64_t        pool_misses;
+  int             hot_loop_active;
+  uint64_t        upfront_pin_count;
+  uint64_t        upfront_unpin_count;
+  uint64_t        hot_loop_map_count;
+  uint64_t        hot_loop_unmap_count;
+  uint64_t        hot_loop_map_rejections;
+  uint64_t        hot_loop_unmap_rejections;
   std::mutex      mu;
   std::vector<fs_dmabuf_record*> live_buffers;
   std::vector<fs_dmabuf_record*> pooled_buffers;
@@ -64,9 +78,12 @@ int      fs_dev_is_valid(fs_dev_t dev);
 int      fs_dev_is_cpu(fs_dev_t dev);
 size_t   fs_align_up(size_t value, size_t alignment);
 
-/* Internal buffer pool teardown called from fs_context_destroy */
-void fs_dmabuf_destroy_all(fs_context_t* ctx);
+/* Internal buffer pool teardown & IOVA helpers implemented in fs_dmabuf.cpp */
+void        fs_dmabuf_destroy_all(fs_context_t* ctx);
 fs_status_t fs_dmabuf_ensure_mapped(fs_context_t* ctx, fs_dmabuf_t* buf, fs_dev_t dev);
+fs_status_t fs_dmabuf_unpin_all_devices(fs_context_t* ctx, fs_dmabuf_t* buf);
+fs_dmabuf_record* fs_dmabuf_record_from_pub_internal(fs_dmabuf_t* buf);
+uint64_t    fs_dmabuf_next_fence_seq_internal(fs_context_t* ctx);
 
 /* Internal built-in backend installation & reference math */
 fs_status_t fs_install_builtin_backends(fs_context_t* ctx);

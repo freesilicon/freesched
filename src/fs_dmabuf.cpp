@@ -69,12 +69,20 @@ static fs_dmabuf_record* fs_record_from_pub(fs_dmabuf_t* buf) {
   return rec;
 }
 
+fs_dmabuf_record* fs_dmabuf_record_from_pub_internal(fs_dmabuf_t* buf) {
+  return fs_record_from_pub(buf);
+}
+
 static uint64_t fs_next_fence_seq(fs_context_t* ctx) {
   uint64_t next = ++ctx->next_fence_seq;
   if (next == 0u) {
     next = ++ctx->next_fence_seq;
   }
   return next;
+}
+
+uint64_t fs_dmabuf_next_fence_seq_internal(fs_context_t* ctx) {
+  return fs_next_fence_seq(ctx);
 }
 
 static size_t fs_page_size(void) {
@@ -92,6 +100,11 @@ static void fs_release_backend_mappings_locked(fs_context_t* ctx, fs_dmabuf_reco
         ctx->backends[d].ops.release_dmabuf(ctx->backends[d].ops.user_data, &rec->pub);
       }
       rec->mapped_dev_mask &= ~(1u << d);
+      if (ctx->hot_loop_active != 0) {
+        ctx->hot_loop_unmap_count++;
+      } else {
+        ctx->upfront_unpin_count++;
+      }
     }
   }
   rec->pub.tpu_iova       = 0u;
@@ -279,6 +292,12 @@ fs_status_t fs_dmabuf_ensure_mapped(fs_context_t* ctx, fs_dmabuf_t* buf, fs_dev_
   if ((rec->mapped_dev_mask & bit) != 0u) {
     return FS_OK;
   }
+  if (ctx->hot_loop_active != 0) {
+    ctx->hot_loop_map_rejections++;
+    fs_set_error(ctx, "hot-loop dynamic map rejected on buf %llu for %s (must pin upfront)",
+                 static_cast<unsigned long long>(rec->pub.buf_id), fs_dev_name(dev));
+    return FS_ERR_BUSY;
+  }
   if (ctx->backends[dev].registered && ctx->backends[dev].ops.import_dmabuf) {
     fs_status_t st = ctx->backends[dev].ops.import_dmabuf(ctx->backends[dev].ops.user_data, buf);
     if (st != FS_OK) {
@@ -286,6 +305,37 @@ fs_status_t fs_dmabuf_ensure_mapped(fs_context_t* ctx, fs_dmabuf_t* buf, fs_dev_
     }
   }
   rec->mapped_dev_mask |= bit;
+  ctx->upfront_pin_count++;
+  return FS_OK;
+}
+
+fs_status_t fs_dmabuf_unpin_all_devices(fs_context_t* ctx, fs_dmabuf_t* buf) {
+  if (!ctx || !buf) {
+    return FS_ERR_INVALID_ARG;
+  }
+  std::lock_guard<std::mutex> lock(ctx->mu);
+  fs_dmabuf_record*           rec = fs_record_from_pub(buf);
+  if (!rec || rec->owner_ctx != ctx || rec->in_pool) {
+    return FS_ERR_INVALID_ARG;
+  }
+  if (ctx->hot_loop_active != 0) {
+    ctx->hot_loop_unmap_rejections++;
+    fs_set_error(ctx, "hot-loop dynamic unmap rejected on buf %llu",
+                 static_cast<unsigned long long>(rec->pub.buf_id));
+    return FS_ERR_BUSY;
+  }
+  if (rec->iova_inflight_count > 0u || rec->active_access_count > 0u) {
+    fs_set_error(ctx, "cannot unpin buf %llu while %u fence(s) or %u access(es) are in flight",
+                 static_cast<unsigned long long>(rec->pub.buf_id), rec->iova_inflight_count,
+                 rec->active_access_count);
+    return FS_ERR_BUSY;
+  }
+  if (rec->mapped_dev_mask == 0u) {
+    fs_set_error(ctx, "double-unpin rejected on buf %llu (no active device mappings)",
+                 static_cast<unsigned long long>(rec->pub.buf_id));
+    return FS_ERR_OWNERSHIP;
+  }
+  fs_release_backend_mappings_locked(ctx, rec);
   return FS_OK;
 }
 
@@ -556,6 +606,20 @@ fs_status_t fs_buffer_dma_sync(fs_context_t* ctx, fs_dmabuf_t* buf, uint32_t syn
   if (!rec || rec->owner_ctx != ctx || rec->in_pool) {
     return FS_ERR_INVALID_ARG;
   }
+  const uint32_t valid_mask =
+      static_cast<uint32_t>(FS_DMA_SYNC_RW) | static_cast<uint32_t>(FS_DMA_SYNC_END);
+  if ((sync_flags & ~valid_mask) != 0u || (sync_flags & static_cast<uint32_t>(FS_DMA_SYNC_RW)) == 0u) {
+    return FS_ERR_INVALID_ARG;
+  }
+  if (rec->coherency_policy == FS_COHERENCY_POLICY_DEVICE_ONLY) {
+    fs_set_error(ctx, "DMA_BUF_IOCTL_SYNC rejected on DEVICE_ONLY buf %llu",
+                 static_cast<unsigned long long>(rec->pub.buf_id));
+    return FS_ERR_UNSUPPORTED;
+  }
+  if (rec->coherency_policy == FS_COHERENCY_POLICY_COHERENT) {
+    /* Hardware I/O coherent: zero manual CPU cache maintenance required. */
+    return FS_OK;
+  }
   return fs_dma_sync_record_locked(ctx, rec, sync_flags);
 }
 
@@ -710,6 +774,12 @@ fs_status_t fs_buffer_alloc(fs_context_t* ctx,
         rec->in_pool             = 0;
         rec->active_accessor     = FS_DEV_NONE;
         rec->active_access_count = 0u;
+        rec->cacheability        = FS_CACHE_CACHED;
+        rec->coherency_policy    = FS_COHERENCY_POLICY_DEFAULT;
+        std::memset(rec->importer_coherency, 0, sizeof(rec->importer_coherency));
+        rec->cpu_sync_active     = 0;
+        rec->pinned_in_iova_pool = 0;
+        rec->iova_inflight_count = 0u;
         rec->pub.buf_id          = ++ctx->next_buf_id;
         rec->pub.size            = size_bytes;
         rec->pub.offset          = 0u;
@@ -896,6 +966,16 @@ void fs_buffer_release(fs_context_t* ctx, fs_dmabuf_t* buf) {
   if (!rec || rec->owner_ctx != ctx || rec->in_pool) {
     return;
   }
+  if (rec->iova_inflight_count > 0u) {
+    fs_set_error(ctx, "cannot release buf %llu while %u IOVA fence(s) remain in flight",
+                 static_cast<unsigned long long>(rec->pub.buf_id), rec->iova_inflight_count);
+    return;
+  }
+  if (rec->pinned_in_iova_pool != 0 && rec->pub.refcount <= 1u) {
+    fs_set_error(ctx, "cannot release buf %llu while owned/pinned by an active IOVA pool",
+                 static_cast<unsigned long long>(rec->pub.buf_id));
+    return;
+  }
   if (rec->pub.refcount > 1u) {
     rec->pub.refcount--;
     return;
@@ -972,6 +1052,33 @@ fs_status_t fs_buffer_handoff(fs_context_t* ctx,
       return FS_OK;
     }
 
+    const fs_coherency_policy_t eff_from =
+        (rec->importer_coherency[from_dev] != FS_COHERENCY_POLICY_DEFAULT)
+            ? rec->importer_coherency[from_dev]
+            : rec->coherency_policy;
+    const fs_coherency_policy_t eff_to =
+        (rec->importer_coherency[to_dev] != FS_COHERENCY_POLICY_DEFAULT)
+            ? rec->importer_coherency[to_dev]
+            : rec->coherency_policy;
+
+    if ((rec->coherency_policy == FS_COHERENCY_POLICY_DEVICE_ONLY ||
+         (fs_dev_is_cpu(from_dev) && eff_from == FS_COHERENCY_POLICY_DEVICE_ONLY) ||
+         (fs_dev_is_cpu(to_dev) && eff_to == FS_COHERENCY_POLICY_DEVICE_ONLY)) &&
+        (fs_dev_is_cpu(from_dev) || fs_dev_is_cpu(to_dev))) {
+      fs_set_error(ctx, "DEVICE_ONLY buf %llu rejects CPU handoff (%s -> %s)",
+                   static_cast<unsigned long long>(rec->pub.buf_id), fs_dev_name(from_dev),
+                   fs_dev_name(to_dev));
+      return FS_ERR_UNSUPPORTED;
+    }
+
+    const uint32_t to_bit = (1u << static_cast<uint32_t>(to_dev));
+    if (ctx->hot_loop_active != 0 && (rec->mapped_dev_mask & to_bit) == 0u) {
+      ctx->hot_loop_map_rejections++;
+      fs_set_error(ctx, "hot-loop handoff rejected on buf %llu: %s is not pinned upfront",
+                   static_cast<unsigned long long>(rec->pub.buf_id), fs_dev_name(to_dev));
+      return FS_ERR_BUSY;
+    }
+
     const int force_copy = ((rec->pub.flags & FS_BUF_FORCE_HOST_COPY) != 0u) ||
                            ((ctx->topo.global_caps & FS_CAP_DMABUF) == 0u);
 
@@ -986,6 +1093,11 @@ fs_status_t fs_buffer_handoff(fs_context_t* ctx,
                                    ? FS_COHERENCY_BIT(rec->pub.coherency)
                                    : 0u;
       pair[1]                = fs_buf_attr_default(to_dev);
+      if (rec->coherency_policy == FS_COHERENCY_POLICY_COHERENT ||
+          eff_to == FS_COHERENCY_POLICY_COHERENT) {
+        pair[1].coherency      = FS_COHERENCY_COHERENT;
+        pair[1].coherency_mask = FS_COHERENCY_BIT(FS_COHERENCY_COHERENT);
+      }
 
       fs_buf_reconciled_t rcheck;
       int                 zc_ok = 1;
@@ -1061,9 +1173,27 @@ fs_status_t fs_buffer_handoff(fs_context_t* ctx,
       rec->pub.sync_file_fd          = -1;
     }
 
-    /* Non-coherent DMA-BUF cache maintenance (critical for PowerVR Volcanic GPU <-> TPU <-> CPU) */
-    if (rec->pub.coherency != FS_COHERENCY_COHERENT) {
-      if (fs_dev_is_cpu(from_dev)) {
+    /* Policy-governed DMA-BUF cache maintenance:
+     *   - COHERENT: 0 DMA_BUF_IOCTL_SYNC calls (hardware I/O coherent, fence ordering only).
+     *   - DEVICE_ONLY: 0 DMA_BUF_IOCTL_SYNC calls on GPU<->TPU device handoffs (fence-only).
+     *   - CACHED_SYNC: DMA_BUF_IOCTL_SYNC START/END brackets ONLY around CPU touches
+     *     (0 syncs on pure device-to-device handoffs).
+     *   - DEFAULT: legacy non-coherent behavior. */
+    const bool is_coherent =
+        (rec->pub.coherency == FS_COHERENCY_COHERENT) ||
+        (rec->coherency_policy == FS_COHERENCY_POLICY_COHERENT) ||
+        (eff_from == FS_COHERENCY_POLICY_COHERENT && eff_to == FS_COHERENCY_POLICY_COHERENT);
+    const bool is_device_only =
+        (rec->coherency_policy == FS_COHERENCY_POLICY_DEVICE_ONLY) ||
+        (!fs_dev_is_cpu(from_dev) && !fs_dev_is_cpu(to_dev) &&
+         eff_from == FS_COHERENCY_POLICY_DEVICE_ONLY && eff_to == FS_COHERENCY_POLICY_DEVICE_ONLY);
+    const bool is_cached_sync =
+        (rec->coherency_policy == FS_COHERENCY_POLICY_CACHED_SYNC) ||
+        (eff_from == FS_COHERENCY_POLICY_CACHED_SYNC) ||
+        (eff_to == FS_COHERENCY_POLICY_CACHED_SYNC);
+
+    if (!is_coherent && !is_device_only) {
+      if (fs_dev_is_cpu(from_dev) && eff_from != FS_COHERENCY_POLICY_COHERENT) {
         fs_status_t st = fs_dma_sync_record_locked(
             ctx, rec,
             static_cast<uint32_t>(FS_DMA_SYNC_END) | static_cast<uint32_t>(FS_DMA_SYNC_RW));
@@ -1073,7 +1203,7 @@ fs_status_t fs_buffer_handoff(fs_context_t* ctx,
           return st;
         }
       }
-      if (fs_dev_is_cpu(to_dev)) {
+      if (fs_dev_is_cpu(to_dev) && eff_to != FS_COHERENCY_POLICY_COHERENT) {
         fs_status_t st = fs_dma_sync_record_locked(
             ctx, rec,
             static_cast<uint32_t>(FS_DMA_SYNC_START) | static_cast<uint32_t>(FS_DMA_SYNC_RW));
@@ -1083,8 +1213,8 @@ fs_status_t fs_buffer_handoff(fs_context_t* ctx,
           return st;
         }
       }
-      if (!fs_dev_is_cpu(from_dev) && !fs_dev_is_cpu(to_dev)) {
-        /* Accelerator-to-accelerator non-coherent boundary sync + optional sync_file export */
+      if (!fs_dev_is_cpu(from_dev) && !fs_dev_is_cpu(to_dev) && !is_cached_sync) {
+        /* Legacy DEFAULT non-coherent accelerator boundary sync */
         fs_status_t st = fs_dma_sync_record_locked(
             ctx, rec,
             static_cast<uint32_t>(FS_DMA_SYNC_END) | static_cast<uint32_t>(FS_DMA_SYNC_RW));
@@ -1098,21 +1228,22 @@ fs_status_t fs_buffer_handoff(fs_context_t* ctx,
                        static_cast<unsigned long long>(rec->pub.buf_id));
           return st;
         }
-#ifdef __linux__
-        if ((rec->pub.backing == FS_BACKING_DMA_HEAP || rec->pub.backing == FS_BACKING_IMPORTED) &&
-            rec->pub.dmabuf_fd >= 0 && io_fence && io_fence->sync_file_fd < 0) {
-          int exp_fd = -1;
-          if (fs_linux_export_sync_file(rec->pub.dmabuf_fd, static_cast<uint32_t>(FS_DMA_SYNC_RW),
-                                        &exp_fd) == FS_OK &&
-              exp_fd >= 0) {
-            io_fence->sync_file_fd = exp_fd;
-            rec->pub.sync_file_fd  = exp_fd;
-            ctx->telemetry.sync_file_exports++;
-          }
-        }
-#endif
       }
     }
+#ifdef __linux__
+    if (!fs_dev_is_cpu(from_dev) && !fs_dev_is_cpu(to_dev) &&
+        (rec->pub.backing == FS_BACKING_DMA_HEAP || rec->pub.backing == FS_BACKING_IMPORTED) &&
+        rec->pub.dmabuf_fd >= 0 && io_fence && io_fence->sync_file_fd < 0) {
+      int exp_fd = -1;
+      if (fs_linux_export_sync_file(rec->pub.dmabuf_fd, static_cast<uint32_t>(FS_DMA_SYNC_RW),
+                                    &exp_fd) == FS_OK &&
+          exp_fd >= 0) {
+        io_fence->sync_file_fd = exp_fd;
+        rec->pub.sync_file_fd  = exp_fd;
+        ctx->telemetry.sync_file_exports++;
+      }
+    }
+#endif
 
     if (force_copy) {
       /* Simulate host bounce copy when DMA-BUF is unavailable or forced for diagnostics */

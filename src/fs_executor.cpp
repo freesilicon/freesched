@@ -964,9 +964,16 @@ fs_status_t fs_context_create(const fs_config_t* cfg, fs_context_t** out_ctx) {
   ctx->next_fence_seq = 0u;
   ctx->pool_max_bytes = eff.buffer_pool_max_bytes;
   ctx->pooled_bytes   = 0u;
-  ctx->pool_hits      = 0u;
-  ctx->pool_misses    = 0u;
-  ctx->last_error[0]  = '\0';
+  ctx->pool_hits                 = 0u;
+  ctx->pool_misses               = 0u;
+  ctx->hot_loop_active           = 0;
+  ctx->upfront_pin_count         = 0u;
+  ctx->upfront_unpin_count       = 0u;
+  ctx->hot_loop_map_count        = 0u;
+  ctx->hot_loop_unmap_count      = 0u;
+  ctx->hot_loop_map_rejections   = 0u;
+  ctx->hot_loop_unmap_rejections = 0u;
+  ctx->last_error[0]             = '\0';
   std::memset(&ctx->telemetry, 0, sizeof(ctx->telemetry));
   std::memset(&ctx->backends, 0, sizeof(ctx->backends));
 
