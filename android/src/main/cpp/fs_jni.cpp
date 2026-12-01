@@ -17,6 +17,7 @@
 #include <cstring>
 #include <new>
 
+#include "fs_android_ahb_nnapi.h"
 #include "fs_android_sdk.h"
 
 namespace {
@@ -26,6 +27,12 @@ fs_android_session_t* from_handle(jlong handle) {
 }
 jlong to_handle(fs_android_session_t* s) {
   return static_cast<jlong>(reinterpret_cast<uintptr_t>(s));
+}
+fs_ahb_nnapi_pipeline_t* from_pipe_handle(jlong handle) {
+  return reinterpret_cast<fs_ahb_nnapi_pipeline_t*>(static_cast<uintptr_t>(handle));
+}
+jlong to_pipe_handle(fs_ahb_nnapi_pipeline_t* p) {
+  return static_cast<jlong>(reinterpret_cast<uintptr_t>(p));
 }
 
 } /* namespace */
@@ -193,6 +200,199 @@ JNIEXPORT jint JNICALL
 Java_com_freesilicon_freesched_FreeSchedNative_nativeAbiVersion(JNIEnv* /*env*/,
                                                                 jclass /*clazz*/) {
   return static_cast<jint>(fs_android_sdk_abi_version());
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_freesilicon_freesched_FreeSchedNative_nativeAhbNnapiCreate(
+    JNIEnv* env, jclass /*clazz*/, jint seq_len, jint d_in, jint d_mid, jint d_out,
+    jint slot_count, jfloatArray w1_arr, jfloatArray b1_arr, jfloatArray w2_arr,
+    jfloatArray b2_arr, jboolean allow_serial_fallback) {
+  if (seq_len <= 0 || d_in <= 0 || d_mid <= 0 || d_out <= 0 || !w1_arr || !w2_arr) {
+    return 0;
+  }
+  const int64_t expected_w1 = static_cast<int64_t>(d_mid) * static_cast<int64_t>(d_in);
+  const int64_t expected_w2 = static_cast<int64_t>(d_out) * static_cast<int64_t>(d_mid);
+  if (env->GetArrayLength(w1_arr) != expected_w1 || env->GetArrayLength(w2_arr) != expected_w2) {
+    return 0;
+  }
+  if (b1_arr && env->GetArrayLength(b1_arr) != d_mid) return 0;
+  if (b2_arr && env->GetArrayLength(b2_arr) != d_out) return 0;
+
+  fs_ahb_nnapi_config_t cfg = fs_ahb_nnapi_config_default();
+  if (slot_count > 0) cfg.slot_count = static_cast<uint32_t>(slot_count);
+  cfg.allow_serial_fallback = allow_serial_fallback ? 1 : 0;
+  if (fs_nnapi_ffn_plan_conv1x1(static_cast<uint32_t>(seq_len), static_cast<uint32_t>(d_in),
+                                static_cast<uint32_t>(d_mid), static_cast<uint32_t>(d_out), 0u,
+                                &cfg.ffn_spec) != FS_OK) {
+    return 0;
+  }
+
+  jfloat* w1 = env->GetFloatArrayElements(w1_arr, nullptr);
+  jfloat* w2 = env->GetFloatArrayElements(w2_arr, nullptr);
+  jfloat* b1 = b1_arr ? env->GetFloatArrayElements(b1_arr, nullptr) : nullptr;
+  jfloat* b2 = b2_arr ? env->GetFloatArrayElements(b2_arr, nullptr) : nullptr;
+
+  fs_nnapi_conv1x1_packed_t packed;
+  std::memset(&packed, 0, sizeof(packed));
+  packed.weight_memfd = -1;
+
+  fs_status_t pst = FS_ERR_NO_MEMORY;
+  if (w1 && w2 && (!b1_arr || b1) && (!b2_arr || b2)) {
+    pst = fs_nnapi_ffn_pack_conv1x1_weights(&cfg.ffn_spec, w1, b1, w2, b2, 1, &packed);
+  }
+  if (b2) env->ReleaseFloatArrayElements(b2_arr, b2, JNI_ABORT);
+  if (b1) env->ReleaseFloatArrayElements(b1_arr, b1, JNI_ABORT);
+  if (w2) env->ReleaseFloatArrayElements(w2_arr, w2, JNI_ABORT);
+  if (w1) env->ReleaseFloatArrayElements(w1_arr, w1, JNI_ABORT);
+
+  if (pst != FS_OK) {
+    fs_nnapi_conv1x1_packed_destroy(&packed);
+    return 0;
+  }
+
+  fs_ahb_nnapi_pipeline_t* pipe = nullptr;
+  const fs_status_t        cst  = fs_ahb_nnapi_pipeline_create(&cfg, &packed, nullptr, &pipe);
+  fs_nnapi_conv1x1_packed_destroy(&packed);
+  if (cst != FS_OK || !pipe) {
+    return 0;
+  }
+  return to_pipe_handle(pipe);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_freesilicon_freesched_FreeSchedNative_nativeAhbNnapiDestroy(JNIEnv* /*env*/,
+                                                                     jclass /*clazz*/,
+                                                                     jlong handle) {
+  return static_cast<jint>(fs_ahb_nnapi_pipeline_destroy(from_pipe_handle(handle)));
+}
+
+JNIEXPORT jint JNICALL
+Java_com_freesilicon_freesched_FreeSchedNative_nativeAhbNnapiEnterHotLoop(JNIEnv* /*env*/,
+                                                                          jclass /*clazz*/,
+                                                                          jlong handle) {
+  return static_cast<jint>(fs_ahb_nnapi_pipeline_enter_hot_loop(from_pipe_handle(handle)));
+}
+
+JNIEXPORT jint JNICALL
+Java_com_freesilicon_freesched_FreeSchedNative_nativeAhbNnapiExitHotLoop(JNIEnv* /*env*/,
+                                                                         jclass /*clazz*/,
+                                                                         jlong handle) {
+  return static_cast<jint>(fs_ahb_nnapi_pipeline_exit_hot_loop(from_pipe_handle(handle)));
+}
+
+JNIEXPORT jint JNICALL
+Java_com_freesilicon_freesched_FreeSchedNative_nativeAhbNnapiAcquireSlot(JNIEnv* /*env*/,
+                                                                         jclass /*clazz*/,
+                                                                         jlong handle) {
+  uint32_t          slot = 0u;
+  const fs_status_t rc   = fs_ahb_nnapi_acquire_slot(from_pipe_handle(handle), &slot);
+  return (rc == FS_OK) ? static_cast<jint>(slot) : static_cast<jint>(rc);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_freesilicon_freesched_FreeSchedNative_nativeAhbNnapiSubmitGpuStage(
+    JNIEnv* env, jclass /*clazz*/, jlong handle, jint slot_index, jint g2n_sync_fd,
+    jlongArray out_token_meta) {
+  if (slot_index < 0 || !out_token_meta || env->GetArrayLength(out_token_meta) < 3) {
+    return static_cast<jint>(FS_ERR_INVALID_ARG);
+  }
+  fs_ahb_nnapi_token_t tok;
+  const fs_status_t    rc = fs_ahb_nnapi_submit_gpu_stage(
+      from_pipe_handle(handle), static_cast<uint32_t>(slot_index), static_cast<int>(g2n_sync_fd),
+      &tok);
+  if (rc != FS_OK) return static_cast<jint>(rc);
+  jlong meta[3] = {static_cast<jlong>(tok.slot_index), static_cast<jlong>(tok.generation),
+                   static_cast<jlong>(tok.token_id)};
+  env->SetLongArrayRegion(out_token_meta, 0, 3, meta);
+  return static_cast<jint>(FS_OK);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_freesilicon_freesched_FreeSchedNative_nativeAhbNnapiHandoffGpuToNpu(
+    JNIEnv* env, jclass /*clazz*/, jlong handle, jint slot_index, jlong generation, jlong token_id,
+    jintArray out_n2g_sync_fd) {
+  if (slot_index < 0 || generation <= 0 || token_id <= 0) {
+    return static_cast<jint>(FS_ERR_INVALID_ARG);
+  }
+  fs_ahb_nnapi_token_t tok;
+  std::memset(&tok, 0, sizeof(tok));
+  tok.slot_index        = static_cast<uint32_t>(slot_index);
+  tok.generation        = static_cast<uint64_t>(generation);
+  tok.token_id          = static_cast<uint64_t>(token_id);
+  tok.g2n_sync_fd       = -1;
+  tok.n2g_sync_fd       = -1;
+  int               fd  = -1;
+  const fs_status_t rc  = fs_ahb_nnapi_handoff_gpu_to_npu(from_pipe_handle(handle), &tok, &fd);
+  if (rc == FS_OK && out_n2g_sync_fd && env->GetArrayLength(out_n2g_sync_fd) >= 1) {
+    jint out_fd = static_cast<jint>(fd);
+    env->SetIntArrayRegion(out_n2g_sync_fd, 0, 1, &out_fd);
+  }
+  return static_cast<jint>(rc);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_freesilicon_freesched_FreeSchedNative_nativeAhbNnapiCancelSlot(
+    JNIEnv* /*env*/, jclass /*clazz*/, jlong handle, jint slot_index, jlong generation,
+    jlong token_id) {
+  if (slot_index < 0 || generation <= 0 || token_id <= 0) {
+    return static_cast<jint>(FS_ERR_INVALID_ARG);
+  }
+  fs_ahb_nnapi_token_t tok;
+  std::memset(&tok, 0, sizeof(tok));
+  tok.slot_index = static_cast<uint32_t>(slot_index);
+  tok.generation = static_cast<uint64_t>(generation);
+  tok.token_id   = static_cast<uint64_t>(token_id);
+  return static_cast<jint>(fs_ahb_nnapi_cancel_slot(from_pipe_handle(handle), &tok));
+}
+
+JNIEXPORT jint JNICALL
+Java_com_freesilicon_freesched_FreeSchedNative_nativeAhbNnapiCompleteSlot(
+    JNIEnv* /*env*/, jclass /*clazz*/, jlong handle, jint slot_index, jlong generation,
+    jlong token_id, jint timeout_ms, jint completion_status) {
+  if (slot_index < 0 || generation <= 0 || token_id <= 0 || timeout_ms < 0) {
+    return static_cast<jint>(FS_ERR_INVALID_ARG);
+  }
+  fs_ahb_nnapi_token_t tok;
+  std::memset(&tok, 0, sizeof(tok));
+  tok.slot_index = static_cast<uint32_t>(slot_index);
+  tok.generation = static_cast<uint64_t>(generation);
+  tok.token_id   = static_cast<uint64_t>(token_id);
+  return static_cast<jint>(fs_ahb_nnapi_complete_slot(
+      from_pipe_handle(handle), &tok, static_cast<uint32_t>(timeout_ms),
+      static_cast<fs_status_t>(completion_status)));
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_com_freesilicon_freesched_FreeSchedNative_nativeAhbNnapiGetStats(JNIEnv* env,
+                                                                      jclass /*clazz*/,
+                                                                      jlong handle) {
+  fs_ahb_nnapi_stats_t st;
+  if (fs_ahb_nnapi_pipeline_get_stats(from_pipe_handle(handle), &st) != FS_OK) {
+    return nullptr;
+  }
+  constexpr jsize kStatCount = 16;
+  jlongArray      arr        = env->NewLongArray(kStatCount);
+  if (!arr) return nullptr;
+  jlong vals[kStatCount] = {
+      static_cast<jlong>(st.active_mode),
+      static_cast<jlong>(st.npu_accelerator_found),
+      static_cast<jlong>(st.sync_fd_async_supported),
+      static_cast<jlong>(st.slot_count),
+      static_cast<jlong>(st.upfront_ahb_allocs),
+      static_cast<jlong>(st.hot_loop_ahb_allocs),
+      static_cast<jlong>(st.hot_loop_ahb_locks),
+      static_cast<jlong>(st.hot_loop_dmabuf_sync_ioctls),
+      static_cast<jlong>(st.completed_frames),
+      static_cast<jlong>(st.overlapped_dispatches),
+      static_cast<jlong>(st.g2n_unsignaled_handovers),
+      static_cast<jlong>(st.n2g_unsignaled_handovers),
+      static_cast<jlong>(st.serial_fallback_dispatches),
+      static_cast<jlong>(st.canceled_pending_drains),
+      static_cast<jlong>(st.sync_fds_imported),
+      static_cast<jlong>(st.sync_fds_closed),
+  };
+  env->SetLongArrayRegion(arr, 0, kStatCount, vals);
+  return arr;
 }
 
 } /* extern "C" */

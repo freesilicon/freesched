@@ -18,6 +18,8 @@ PAT='io''_uring|__NR_''io''_uring|SYS_''io''_uring|io''_uring''_setup|lib''uring
 TARGETS=(
   include/fs_android_sdk.h
   src/fs_android_sdk.cpp
+  include/fs_android_ahb_nnapi.h
+  src/fs_android_ahb_nnapi.cpp
   android
 )
 

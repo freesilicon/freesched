@@ -38,4 +38,56 @@ object FreeSchedNative {
     external fun nativeCheckpoint(handle: Long, tokensReplayed: Long): LongArray?
 
     external fun nativeResume(handle: Long, checkpoint: LongArray): Int
+
+    /* Play-Store-ready AHardwareBuffer + 1x1 CONV_2D NNAPI + sync_file pipeline. */
+    external fun nativeAhbNnapiCreate(
+        seqLen: Int,
+        dIn: Int,
+        dMid: Int,
+        dOut: Int,
+        slotCount: Int,
+        w1: FloatArray,
+        b1: FloatArray?,
+        w2: FloatArray,
+        b2: FloatArray?,
+        allowSerialFallback: Boolean,
+    ): Long
+
+    external fun nativeAhbNnapiDestroy(handle: Long): Int
+    external fun nativeAhbNnapiEnterHotLoop(handle: Long): Int
+    external fun nativeAhbNnapiExitHotLoop(handle: Long): Int
+    external fun nativeAhbNnapiAcquireSlot(handle: Long): Int
+
+    external fun nativeAhbNnapiSubmitGpuStage(
+        handle: Long,
+        slotIndex: Int,
+        g2nSyncFd: Int,
+        outTokenMeta: LongArray,
+    ): Int
+
+    external fun nativeAhbNnapiHandoffGpuToNpu(
+        handle: Long,
+        slotIndex: Int,
+        generation: Long,
+        tokenId: Long,
+        outN2gSyncFd: IntArray?,
+    ): Int
+
+    external fun nativeAhbNnapiCancelSlot(
+        handle: Long,
+        slotIndex: Int,
+        generation: Long,
+        tokenId: Long,
+    ): Int
+
+    external fun nativeAhbNnapiCompleteSlot(
+        handle: Long,
+        slotIndex: Int,
+        generation: Long,
+        tokenId: Long,
+        timeoutMs: Int,
+        completionStatus: Int,
+    ): Int
+
+    external fun nativeAhbNnapiGetStats(handle: Long): LongArray?
 }
