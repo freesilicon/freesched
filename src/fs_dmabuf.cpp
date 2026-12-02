@@ -752,7 +752,25 @@ fs_status_t fs_buffer_alloc(fs_context_t* ctx,
   }
 
   const size_t pg         = fs_page_size();
-  const size_t alloc_size = fs_align_up(size_bytes, pg);
+  /*
+   * Reserve one trailing guard page when size_bytes lands on or within 256 B of
+   * a page boundary so Vulkan drivers that append buffer overfetch padding
+   * (e.g. PowerVR Volcanic PVR_BUFFER_MEMORY_PADDING_SIZE) can import the
+   * DMA-BUF zero-copy via VK_EXT_external_memory_dma_buf without
+   * aligned_alloc_size exceeding the backing DMA-BUF size.
+   */
+  size_t min_backing = size_bytes;
+#ifdef __linux__
+  if (!ctx->mock_mode) {
+    const size_t page_rem = size_bytes % pg;
+    if (page_rem == 0u || page_rem > (pg > 256u ? pg - 256u : 0u)) {
+      if (size_bytes <= static_cast<size_t>(-1) - pg) {
+        min_backing = size_bytes + pg;
+      }
+    }
+  }
+#endif
+  const size_t alloc_size = fs_align_up(min_backing, pg);
   if (alloc_size < size_bytes || alloc_size == 0u) {
     return FS_ERR_OVERFLOW;
   }

@@ -1,0 +1,40 @@
+#version 450
+/*
+ * Clean-room PowerVR Volcanic Vulkan 1.1+ Post-Decode Scale & Residual Shader.
+ * Copyright 2026 FreeSilicon Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Consumes raw FP32 EdgeTPU W8A16 output directly from a shared DMA-BUF SSBO,
+ * applies per-channel scale + optional residual add, and writes Z[0..N-1].
+ */
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufYTpu {
+  float Y_tpu[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer BufScale {
+  float Scale[];
+};
+layout(std430, set = 0, binding = 2) readonly buffer BufResidual {
+  float Residual[];
+};
+layout(std430, set = 0, binding = 3) writeonly buffer BufZ {
+  float Z[];
+};
+
+layout(push_constant) uniform PushConsts {
+  uint N;
+  uint add_residual;
+} pc;
+
+void main() {
+  uint n = gl_GlobalInvocationID.x;
+  if (n >= pc.N) {
+    return;
+  }
+  float v = Y_tpu[n] * Scale[n];
+  if (pc.add_residual != 0u) {
+    v += Residual[n];
+  }
+  Z[n] = v;
+}
