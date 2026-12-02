@@ -209,6 +209,8 @@ constexpr uint32_t kAhbFormatBlob          = 0x21u;
 constexpr int32_t  kNnNoError              = 0;
 constexpr int32_t  kNnInt32                = 1;
 constexpr int32_t  kNnTensorFloat32        = 3;
+constexpr int32_t  kNnTensorInt32          = 4;
+constexpr int32_t  kNnTensorQuant8Asymm    = 5;
 constexpr int32_t  kNnConv2d               = 3;
 constexpr int32_t  kNnFullyConnected       = 9;
 constexpr int32_t  kNnFusedNone            = 0;
@@ -410,12 +412,13 @@ AndroidNdkRuntime& android_ndk_rt() {
 }
 
 struct AndroidCompiledFfn {
-  void*                  model       = nullptr;
-  void*                  compilation = nullptr;
-  void*                  weight_mem  = nullptr;
-  size_t                 in_bytes    = 0u;
-  size_t                 out_bytes   = 0u;
-  fs_nnapi_op_lowering_t lowering    = FS_NNAPI_LOWERING_CONV1X1;
+  void*                  model              = nullptr;
+  void*                  compilation        = nullptr;
+  void*                  weight_mem         = nullptr;
+  int                    owned_weight_memfd = -1;
+  size_t                 in_bytes           = 0u;
+  size_t                 out_bytes          = 0u;
+  fs_nnapi_op_lowering_t lowering           = FS_NNAPI_LOWERING_CONV1X1;
 };
 
 struct AndroidExecEvent {
@@ -540,6 +543,176 @@ fs_status_t android_ahb_unlock(void* /*ud*/, void* ahb) {
   return (rt.ahb_unlock(ahb, nullptr) == 0) ? FS_OK : FS_ERR_IO;
 }
 
+fs_status_t android_compile_conv1x1_quant8(const fs_nnapi_ffn_conv1x1_spec_t* spec,
+                                           const fs_nnapi_conv1x1_packed_t*   packed,
+                                           void*                              target_dev,
+                                           void**                             out_compiled) {
+  if (!spec || !packed || !packed->host_blob || !target_dev || !out_compiled) {
+    return FS_ERR_INVALID_ARG;
+  }
+  AndroidNdkRuntime& rt = android_ndk_rt();
+  if (!rt.nn_comp_create_for_devs) return FS_ERR_UNSUPPORTED;
+
+  const size_t w1_elems = static_cast<size_t>(spec->d_mid) * static_cast<size_t>(spec->d_in);
+  const size_t b1_elems = static_cast<size_t>(spec->d_mid);
+  const size_t w2_elems = static_cast<size_t>(spec->d_out) * static_cast<size_t>(spec->d_mid);
+  const size_t b2_elems = static_cast<size_t>(spec->d_out);
+
+  const uint8_t* base = reinterpret_cast<const uint8_t*>(packed->host_blob);
+  const float*   w1_f = reinterpret_cast<const float*>(base + packed->w1_offset_bytes);
+  const float*   b1_f = reinterpret_cast<const float*>(base + packed->b1_offset_bytes);
+  const float*   w2_f = reinterpret_cast<const float*>(base + packed->w2_offset_bytes);
+  const float*   b2_f = reinterpret_cast<const float*>(base + packed->b2_offset_bytes);
+
+  auto max_abs = [](const float* p, size_t n) -> float {
+    float m = 0.0f;
+    for (size_t i = 0u; i < n; ++i) {
+      const float a = std::fabs(p[i]);
+      if (a > m) m = a;
+    }
+    return m;
+  };
+
+  const float in_scale  = 1.0f / 127.0f;
+  const float w1_scale  = std::fmax(1e-4f, max_abs(w1_f, w1_elems) / 127.0f);
+  const float b1_scale  = in_scale * w1_scale;
+  const float mid_scale = std::fmax(1.0f / 64.0f, b1_scale * 4.0f);
+  const float w2_scale  = std::fmax(1e-4f, max_abs(w2_f, w2_elems) / 127.0f);
+  const float b2_scale  = mid_scale * w2_scale;
+  const float out_scale = std::fmax(1.0f / 64.0f, b2_scale * 4.0f);
+
+  const size_t w1_q_off   = 0u;
+  const size_t w1_q_bytes = w1_elems;
+  const size_t b1_q_off   = align_up_size(w1_q_off + w1_q_bytes, kWeightAlignBytes);
+  const size_t b1_q_bytes = b1_elems * sizeof(int32_t);
+  const size_t w2_q_off   = align_up_size(b1_q_off + b1_q_bytes, kWeightAlignBytes);
+  const size_t w2_q_bytes = w2_elems;
+  const size_t b2_q_off   = align_up_size(w2_q_off + w2_q_bytes, kWeightAlignBytes);
+  const size_t b2_q_bytes = b2_elems * sizeof(int32_t);
+  const size_t total_q    = align_up_size(b2_q_off + b2_q_bytes, kWeightAlignBytes);
+
+  std::vector<uint8_t> qblob(total_q, 0u);
+  auto quant_u8 = [](const float* src, uint8_t* dst, size_t n, float scale) {
+    for (size_t i = 0u; i < n; ++i) {
+      const long q = std::lround(src[i] / scale) + 128L;
+      dst[i]       = static_cast<uint8_t>(q < 0L ? 0L : (q > 255L ? 255L : q));
+    }
+  };
+  auto quant_i32 = [](const float* src, int32_t* dst, size_t n, float scale) {
+    for (size_t i = 0u; i < n; ++i) {
+      const double v = static_cast<double>(src[i]) / static_cast<double>(scale);
+      if (v > 2147483000.0) {
+        dst[i] = 2147483000;
+      } else if (v < -2147483000.0) {
+        dst[i] = -2147483000;
+      } else {
+        dst[i] = static_cast<int32_t>(std::llround(v));
+      }
+    }
+  };
+  quant_u8(w1_f, qblob.data() + w1_q_off, w1_elems, w1_scale);
+  quant_i32(b1_f, reinterpret_cast<int32_t*>(qblob.data() + b1_q_off), b1_elems, b1_scale);
+  quant_u8(w2_f, qblob.data() + w2_q_off, w2_elems, w2_scale);
+  quant_i32(b2_f, reinterpret_cast<int32_t*>(qblob.data() + b2_q_off), b2_elems, b2_scale);
+
+  auto* c = new (std::nothrow) AndroidCompiledFfn();
+  if (!c) return FS_ERR_NO_MEMORY;
+  c->in_bytes  = static_cast<size_t>(spec->seq_len) * static_cast<size_t>(spec->d_in);
+  c->out_bytes = static_cast<size_t>(spec->seq_len) * static_cast<size_t>(spec->d_out);
+  c->lowering  = FS_NNAPI_LOWERING_CONV1X1;
+
+  auto cleanup_fail = [&](fs_status_t err) -> fs_status_t {
+    if (c->compilation && rt.nn_comp_free) rt.nn_comp_free(c->compilation);
+    if (c->model && rt.nn_model_free) rt.nn_model_free(c->model);
+    if (c->weight_mem && rt.nn_mem_free) rt.nn_mem_free(c->weight_mem);
+    if (c->owned_weight_memfd >= 0) close(c->owned_weight_memfd);
+    delete c;
+    return err;
+  };
+
+  c->owned_weight_memfd = create_weight_memfd(qblob.data(), qblob.size());
+  if (c->owned_weight_memfd < 0) return cleanup_fail(FS_ERR_IO);
+  if (rt.nn_mem_create_from_fd(qblob.size(), PROT_READ, c->owned_weight_memfd, 0u,
+                               &c->weight_mem) != kNnNoError) {
+    return cleanup_fail(FS_ERR_IO);
+  }
+  if (rt.nn_model_create(&c->model) != kNnNoError) {
+    return cleanup_fail(FS_ERR_NO_MEMORY);
+  }
+
+  const int32_t             act1       = (spec->mid_activation == FS_AHB_ACT_RELU) ? kNnFusedRelu : kNnFusedNone;
+  const int32_t             act2       = (spec->out_activation == FS_AHB_ACT_RELU) ? kNnFusedRelu : kNnFusedNone;
+  const fs_nn_operand_type  scalar_i32 = {kNnInt32, 0u, nullptr, 0.0f, 0};
+  const uint32_t            d_in_dims[4]  = {1u, spec->nhwc_h, spec->nhwc_w, spec->d_in};
+  const uint32_t            w1_dims[4]    = {spec->d_mid, 1u, 1u, spec->d_in};
+  const uint32_t            b1_dims[1]    = {spec->d_mid};
+  const uint32_t            mid_dims[4]   = {1u, spec->nhwc_h, spec->nhwc_w, spec->d_mid};
+  const uint32_t            w2_dims[4]    = {spec->d_out, 1u, 1u, spec->d_mid};
+  const uint32_t            b2_dims[1]    = {spec->d_out};
+  const uint32_t            d_out_dims[4] = {1u, spec->nhwc_h, spec->nhwc_w, spec->d_out};
+
+  const fs_nn_operand_type ops_desc[11] = {
+      {kNnTensorQuant8Asymm, 4u, d_in_dims, in_scale, 128},
+      {kNnTensorQuant8Asymm, 4u, w1_dims, w1_scale, 128},
+      {kNnTensorInt32, 1u, b1_dims, b1_scale, 0},
+      scalar_i32,
+      scalar_i32,
+      scalar_i32,
+      {kNnTensorQuant8Asymm, 4u, mid_dims, mid_scale, 128},
+      {kNnTensorQuant8Asymm, 4u, w2_dims, w2_scale, 128},
+      {kNnTensorInt32, 1u, b2_dims, b2_scale, 0},
+      scalar_i32,
+      {kNnTensorQuant8Asymm, 4u, d_out_dims, out_scale, 128},
+  };
+  for (int i = 0; i < 11; ++i) {
+    if (rt.nn_model_add_operand(c->model, &ops_desc[i]) != kNnNoError) {
+      return cleanup_fail(FS_ERR_INVALID_ARG);
+    }
+  }
+
+  const int32_t pad_valid = kNnPaddingValid;
+  const int32_t stride_1  = 1;
+  if (rt.nn_model_set_val_mem(c->model, 1, c->weight_mem, w1_q_off, w1_q_bytes) != kNnNoError ||
+      rt.nn_model_set_val_mem(c->model, 2, c->weight_mem, b1_q_off, b1_q_bytes) != kNnNoError ||
+      rt.nn_model_set_val(c->model, 3, &pad_valid, sizeof(pad_valid)) != kNnNoError ||
+      rt.nn_model_set_val(c->model, 4, &stride_1, sizeof(stride_1)) != kNnNoError ||
+      rt.nn_model_set_val(c->model, 5, &act1, sizeof(act1)) != kNnNoError ||
+      rt.nn_model_set_val_mem(c->model, 7, c->weight_mem, w2_q_off, w2_q_bytes) != kNnNoError ||
+      rt.nn_model_set_val_mem(c->model, 8, c->weight_mem, b2_q_off, b2_q_bytes) != kNnNoError ||
+      rt.nn_model_set_val(c->model, 9, &act2, sizeof(act2)) != kNnNoError) {
+    return cleanup_fail(FS_ERR_IO);
+  }
+
+  const uint32_t conv1_in[7]  = {0u, 1u, 2u, 3u, 4u, 4u, 5u};
+  const uint32_t conv1_out[1] = {6u};
+  const uint32_t conv2_in[7]  = {6u, 7u, 8u, 3u, 4u, 4u, 9u};
+  const uint32_t conv2_out[1] = {10u};
+  const uint32_t model_in[1]  = {0u};
+  const uint32_t model_out[1] = {10u};
+
+  if (rt.nn_model_add_op(c->model, kNnConv2d, 7u, conv1_in, 1u, conv1_out) != kNnNoError ||
+      rt.nn_model_add_op(c->model, kNnConv2d, 7u, conv2_in, 1u, conv2_out) != kNnNoError ||
+      rt.nn_model_id_io(c->model, 1u, model_in, 1u, model_out) != kNnNoError ||
+      rt.nn_model_finish(c->model) != kNnNoError) {
+    return cleanup_fail(FS_ERR_INVALID_ARG);
+  }
+
+  const void* devs[1] = {target_dev};
+  if (rt.nn_comp_create_for_devs(c->model, devs, 1u, &c->compilation) != kNnNoError ||
+      !c->compilation) {
+    return cleanup_fail(FS_ERR_UNSUPPORTED);
+  }
+  if (rt.nn_comp_set_pref) {
+    (void)rt.nn_comp_set_pref(c->compilation, kNnPreferSustainedSpeed);
+  }
+  if (rt.nn_comp_finish(c->compilation) != kNnNoError) {
+    return cleanup_fail(FS_ERR_UNSUPPORTED);
+  }
+
+  *out_compiled = c;
+  return FS_OK;
+}
+
 fs_status_t android_compile_ffn_ex(void*                              /*ud*/,
                                    const fs_nnapi_ffn_conv1x1_spec_t* spec,
                                    const fs_nnapi_conv1x1_packed_t*   packed,
@@ -555,6 +728,16 @@ fs_status_t android_compile_ffn_ex(void*                              /*ud*/,
     return FS_ERR_UNSUPPORTED;
   }
   if (packed->weight_memfd < 0) return FS_ERR_INVALID_ARG;
+
+  /* On NPU accelerators (Google EdgeTPU, Qualcomm HTP, MediaTek APU), prefer QUANT8_ASYMM
+   * 1x1 CONV_2D first since EdgeTPU HALs reject TENSOR_FLOAT32 graphs. */
+  if (use_npu_accelerator && lowering != FS_NNAPI_LOWERING_FULLY_CONNECTED && packed->host_blob) {
+    void* target_dev = rt.find_device_handle(target_device_name);
+    if (target_dev &&
+        android_compile_conv1x1_quant8(spec, packed, target_dev, out_compiled) == FS_OK) {
+      return FS_OK;
+    }
+  }
 
   auto* c = new (std::nothrow) AndroidCompiledFfn();
   if (!c) return FS_ERR_NO_MEMORY;
@@ -736,6 +919,7 @@ void android_free_compiled(void* /*ud*/, void* compiled) {
   if (c->compilation && rt.nn_comp_free) rt.nn_comp_free(c->compilation);
   if (c->model && rt.nn_model_free) rt.nn_model_free(c->model);
   if (c->weight_mem && rt.nn_mem_free) rt.nn_mem_free(c->weight_mem);
+  if (c->owned_weight_memfd >= 0) close(c->owned_weight_memfd);
   delete c;
 }
 
@@ -789,26 +973,36 @@ fs_status_t android_start_compute_with_deps(void*  /*ud*/,
       rt.nn_event_get_sync_fd) {
     const void* deps[1]   = {nullptr};
     uint32_t    dep_count = 0u;
+    bool        dep_ok    = true;
     if (wait_sync_fd >= 0) {
       if (rt.nn_event_create_from_sync_fd(wait_sync_fd, &ev->dep_event) != kNnNoError) {
-        android_free_event(nullptr, ev);
-        return FS_ERR_IO;
+        dep_ok = false;
+      } else {
+        deps[0]   = ev->dep_event;
+        dep_count = 1u;
       }
-      deps[0]   = ev->dep_event;
-      dep_count = 1u;
     }
-    if (rt.nn_exec_start_with_deps(ev->execution, dep_count > 0u ? deps : nullptr, dep_count, 0u,
-                                   &ev->out_event) != kNnNoError) {
-      android_free_event(nullptr, ev);
-      return FS_ERR_IO;
+    if (dep_ok &&
+        rt.nn_exec_start_with_deps(ev->execution, dep_count > 0u ? deps : nullptr, dep_count, 0u,
+                                   &ev->out_event) == kNnNoError) {
+      int done_fd = -1;
+      if (ev->out_event && rt.nn_event_get_sync_fd(ev->out_event, &done_fd) == kNnNoError &&
+          done_fd >= 0) {
+        *out_done_sync_fd = done_fd;
+      }
+      *out_event_handle = ev;
+      return FS_OK;
     }
-    int done_fd = -1;
-    if (ev->out_event && rt.nn_event_get_sync_fd(ev->out_event, &done_fd) == kNnNoError &&
-        done_fd >= 0) {
-      *out_done_sync_fd = done_fd;
+    /* If startComputeWithDependencies is rejected by the driver, release dep_event and
+     * fall through cleanly to synchronous compute on the already-compiled accelerator. */
+    if (ev->out_event && rt.nn_event_free) {
+      rt.nn_event_free(ev->out_event);
+      ev->out_event = nullptr;
     }
-    *out_event_handle = ev;
-    return FS_OK;
+    if (ev->dep_event && rt.nn_event_free) {
+      rt.nn_event_free(ev->dep_event);
+      ev->dep_event = nullptr;
+    }
   }
 
   /* Serial fallback: wait on wait_sync_fd if present, then synchronous compute. */
