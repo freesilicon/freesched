@@ -41,8 +41,8 @@
  *   r_iif          : zero-copy. NNAPI backend: the whole token is one kernel fence
  *                    chain (vkGetSemaphoreFdKHR -> ANeuralNetworksEvent_createFromSyncFenceFd
  *                    -> startComputeWithDependencies -> ANeuralNetworksEvent_getSyncFenceFd
- *                    -> vkImportSemaphoreFdKHR), gated by an AP-signaled /dev/iif
- *                    dma_iif_fence imported into the GPU queue, with zero userspace
+ *                    -> vkImportSemaphoreFdKHR), gated by an AP-signaled /dev/iif fence
+ *                    (bridged to a sync_file) imported into the GPU queue, with zero userspace
  *                    poll() between layers. Other backends: CPU-proxied IIF handoffs.
  *
  * --mock runs every stage on the CPU over the same pinned pool slots (and a
@@ -1330,6 +1330,7 @@ class LiveExecutor : public Executor {
   const char* nn_device() const { return nn_.device_name(); }
   const std::string& nn_mem_mode() const { return nn_mem_mode_; }
   const std::string& nn_mem_fallback() const { return mem_fallback_reason_; }
+  const std::string& staged_mem_mode() const { return staged_mem_mode_; }
   bool nn_reusable() const { return nn_.reusable(); }
   bool nn_fenced() const { return nn_.fenced_api(); }
   bool iif_gate() const { return tpu_ == TPU_NNAPI && iif_->kind() == FS_IIF_BACKEND_KERNEL; }
@@ -1384,6 +1385,19 @@ class LiveExecutor : public Executor {
           return false;
         }
       }
+      if (staged_isolated()) {
+        hq_sets_.resize(L);
+        hdeq_sets_.resize(L);
+        for (uint32_t l = 0u; l < L; ++l) {
+          const uint32_t pp = l & 1u;
+          const VkDmaBuffer* q[4] = {&vsmall_[p_->mid_slot(l)], &hmid_[pp].vk, &vsmall_[SLOT_H], &vsmall_[SLOT_H]};
+          const VkDmaBuffer* dq[4] = {&hout_[pp].vk, &vsmall_[p_->out_slot(l)], &vsmall_[SLOT_H], &vsmall_[SLOT_H]};
+          if (!vk_.alloc_set(q, &hq_sets_[l]) || !vk_.alloc_set(dq, &hdeq_sets_[l])) {
+            *err = "vkAllocateDescriptorSets(host-staged quant8 bridge) failed";
+            return false;
+          }
+        }
+      }
     }
     cmds_.resize(L + 1u);
     VkCommandBufferAllocateInfo cai{};
@@ -1394,6 +1408,23 @@ class LiveExecutor : public Executor {
     if (vk_.vkAllocateCommandBuffers(vk_.device, &cai, cmds_.data()) != VK_SUCCESS) {
       *err = "vkAllocateCommandBuffers failed";
       return false;
+    }
+    if (quant() && staged_isolated()) {
+      hcmds_.resize(L + 1u);
+      if (vk_.vkAllocateCommandBuffers(vk_.device, &cai, hcmds_.data()) != VK_SUCCESS) {
+        *err = "vkAllocateCommandBuffers(host-staged) failed";
+        return false;
+      }
+      for (uint32_t l = 0u; l <= L; ++l) {
+        const VkDescriptorSet ns = (l > 0u) ? norm_sets_[l - 1u] : VK_NULL_HANDLE;
+        const VkDescriptorSet gs = (l < L) ? gemv_sets_[l] : VK_NULL_HANDLE;
+        if (!vk_.record_q(hcmds_[l], (l > 0u) ? hdeq_sets_[l - 1u] : VK_NULL_HANDLE, ns, gs,
+                          (l < L) ? hq_sets_[l] : VK_NULL_HANDLE, m_.d, m_.eps, (l > 0u) ? &qc_.y[l - 1u] : nullptr,
+                          (l < L) ? &qc_.a[l] : nullptr)) {
+          *err = "Vulkan command buffer recording (host-staged) failed";
+          return false;
+        }
+      }
     }
     for (uint32_t l = 0u; l <= L; ++l) {
       const VkDescriptorSet ns = (l > 0u) ? norm_sets_[l - 1u] : VK_NULL_HANDLE;
@@ -1689,6 +1720,21 @@ class LiveExecutor : public Executor {
       }
       nn_mem_mode_ = "dmabuf_fd";
     }
+    /*
+     * Live-silicon rule (Tensor G6): the zero-copy GPU<->EdgeTPU tensors must
+     * never be CPU-accessed. A CPU lock+read/write of a shared tensor (even
+     * correctly bracketed by AHardwareBuffer_lock/unlock) leaves cache state
+     * that a later device-only GPU->EdgeTPU->GPU handoff observes as stale data
+     * (cos 0.16..0.88 instead of 0.9998). The host_staged arm therefore copies
+     * through its own CPU-visible bridge tensors.
+     */
+    if (!setup_staged_qbufs(qbytes)) {
+      for (uint32_t i = 0u; i < 2u; ++i) {
+        hmid_[i] = QBuf{};
+        hout_[i] = QBuf{};
+      }
+      staged_mem_mode_ = "aliased_zero_copy";
+    }
     std::vector<void*> in(L), out(L);
     for (uint32_t l = 0u; l < L; ++l) {
       in[l] = qmid_[l & 1u].nn_mem;
@@ -1713,17 +1759,54 @@ class LiveExecutor : public Executor {
     return true;
   }
 
-  void release_qbufs() {
-    for (uint32_t i = 0u; i < 4u; ++i) {
-      QBuf& q = (i < 2u) ? qmid_[i] : qout_[i - 2u];
-      if (q.nn_mem) nn_.free_mem(q.nn_mem);
-      vk_.destroy_buffer(&q.vk);
+  /* Allocates the host_staged-only QUANT8 bridge tensors (CPU-visible AHB BLOBs). */
+  bool setup_staged_qbufs(size_t qbytes) {
 #if defined(__ANDROID__)
-      if (q.ahb && ahb_.release) ahb_.release(q.ahb);
+    if (!ahb_.ok && !ahb_.load()) return false;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+      QBuf& q = (i < 2u) ? hmid_[i] : hout_[i - 2u];
+      q.bytes = qbytes;
+      std::string e;
+      if (!ahb_.alloc_blob(qbytes, FS_AHB_USAGE_GPU_DATA_BUFFER | FS_AHB_USAGE_CPU_READ_OFTEN |
+                                       FS_AHB_USAGE_CPU_WRITE_OFTEN,
+                           &q.ahb, &q.fd) ||
+          !vk_.import_fd(q.fd, qbytes, &q.vk, &e)) {
+        release_staged_qbufs();
+        return false;
+      }
+    }
+    staged_mem_mode_ = "isolated_ahb_blob";
+    return true;
+#else
+    (void)qbytes;
+    return false;
 #endif
-      q = QBuf{};
+  }
+
+  void release_one(QBuf* q) {
+    if (q->nn_mem) nn_.free_mem(q->nn_mem);
+    vk_.destroy_buffer(&q->vk);
+#if defined(__ANDROID__)
+    if (q->ahb && ahb_.release) ahb_.release(q->ahb);
+#endif
+    *q = QBuf{};
+  }
+
+  void release_staged_qbufs() {
+    for (uint32_t i = 0u; i < 2u; ++i) {
+      release_one(&hmid_[i]);
+      release_one(&hout_[i]);
     }
   }
+
+  void release_qbufs() {
+    for (uint32_t i = 0u; i < 4u; ++i) release_one((i < 2u) ? &qmid_[i] : &qout_[i - 2u]);
+    release_staged_qbufs();
+  }
+
+  bool staged_isolated() const { return hmid_[0].vk.buffer != VK_NULL_HANDLE; }
+  QBuf& staged_mid(uint32_t pp) { return staged_isolated() ? hmid_[pp] : qmid_[pp]; }
+  QBuf& staged_out(uint32_t pp) { return staged_isolated() ? hout_[pp] : qout_[pp]; }
 
   bool q_read(QBuf& q, void* dst, size_t n, TokenCounters* c) {
 #if defined(__ANDROID__)
@@ -1767,10 +1850,10 @@ class LiveExecutor : public Executor {
         uint64_t t0 = 0u;
         bool ok = true;
         if (arm == ARM_HOST_STAGED) {
-          ok = vk_.submit(cmds_[l], -1, nullptr, true, c);
+          ok = vk_.submit(hcmds_.empty() ? cmds_[l] : hcmds_[l], -1, nullptr, true, c);
           t0 = now_ns();
           ok = ok && vk_.wait_fence() && slot_end(p_->small, &sm, -1) &&
-               q_read(qmid_[pp], stage_in_u8_.data(), d, c);
+               q_read(staged_mid(pp), stage_in_u8_.data(), d, c);
           c->inter_ip_host_copies += 1u;
         } else {
           int g2t = -1;
@@ -1800,7 +1883,7 @@ class LiveExecutor : public Executor {
           ok = nn_.compute_host(l, stage_in_u8_.data(), stage_out_u8_.data(), err);
           c->tpu_hw_us += static_cast<double>(now_ns() - tt) / 1e3;
           t0 = now_ns();
-          ok = ok && q_write(qout_[pp], stage_out_u8_.data(), d, c) && slot_end(p_->small, &so, -1);
+          ok = ok && q_write(staged_out(pp), stage_out_u8_.data(), d, c) && slot_end(p_->small, &so, -1);
           c->inter_ip_host_copies += 1u;
         } else {
           int n2g = -1;
@@ -1834,7 +1917,9 @@ class LiveExecutor : public Executor {
         }
       }
       /* Final dequant + residual + RMSNorm of layer L-1. */
-      if (!vk_.submit(cmds_[m_.layers], -1, nullptr, true, c) || !vk_.wait_fence()) {
+      const VkCommandBuffer fin =
+          (arm == ARM_HOST_STAGED && !hcmds_.empty()) ? hcmds_[m_.layers] : cmds_[m_.layers];
+      if (!vk_.submit(fin, -1, nullptr, true, c) || !vk_.wait_fence()) {
         *err = "final GPU norm submit failed";
         return false;
       }
@@ -1856,7 +1941,8 @@ class LiveExecutor : public Executor {
    * dependency of ANeuralNetworksExecution_startComputeWithDependencies.
    * TPU -> GPU: ANeuralNetworksEvent_getSyncFenceFd -> vkImportSemaphoreFdKHR.
    * When /dev/iif is usable, layer 0's GPU submission additionally waits on an
-   * FS_IIF_CREATE_FENCE(AP, 1) fence imported as a SYNC_FD semaphore; the AP
+   * FS_IIF_CREATE_FENCE(AP, 1) fence, bridged to a sync_file with
+   * FS_IIF_FENCE_BRIDGE_DMA and imported as a SYNC_FD semaphore; the AP
    * signals it right after the submit, and the fence fd is closed only after
    * the queue drained (vkQueueWaitIdle).
    */
@@ -1888,12 +1974,14 @@ class LiveExecutor : public Executor {
       } else if (iif_->submit_signaler(gate_fd) != IIF_OK) {
         *err = "IIF gate submit_signaler failed (" + std::string(iif_errno_reason(iif_->last_errno())) + ")";
         ok = false;
-      } else {
-        wait_fd = dup_cloexec(gate_fd);
-        if (wait_fd < 0) {
-          *err = "dup(IIF gate fd) failed";
-          ok = false;
-        }
+      } else if (iif_->bridge_sync_file(gate_fd, &wait_fd) != IIF_OK) {
+        /*
+         * The raw IIF fd is anon_inode:iif_file, not a sync_file, so Vulkan
+         * SYNC_FD import rejects it; the GPU waits on the bridged sync_file.
+         */
+        *err = "IIF gate FS_IIF_FENCE_BRIDGE_DMA sync_file bridge failed (" +
+               std::string(iif_errno_reason(iif_->last_errno())) + ")";
+        ok = false;
       }
       if (!ok) {
         /* The gate was never imported into the GPU queue: signal (best effort) and close. */
@@ -2020,14 +2108,16 @@ class LiveExecutor : public Executor {
   std::string                  fallback_reason_, nn_mem_mode_ = "none", mem_fallback_reason_;
   VkRunner                     vk_;
   std::vector<VkDmaBuffer>     vsmall_, vw_;
-  std::vector<VkDescriptorSet> gemv_sets_, norm_sets_, q_sets_, deq_sets_;
-  std::vector<VkCommandBuffer> cmds_;
+  std::vector<VkDescriptorSet> gemv_sets_, norm_sets_, q_sets_, deq_sets_, hq_sets_, hdeq_sets_;
+  std::vector<VkCommandBuffer> cmds_, hcmds_; /* hcmds_: host_staged arm (QUANT8 path) */
   std::vector<VkSemaphore>     sem_in_, sem_out_;
   std::vector<float>           stage_in_, stage_out_, ones_, scratch_;
   std::vector<uint8_t>         stage_in_u8_, stage_out_u8_;
   NnEdgeTpu                    nn_;
   AhbApi                       ahb_;
   QBuf                         qmid_[2], qout_[2];
+  QBuf                         hmid_[2], hout_[2]; /* host_staged-only bridge tensors */
+  std::string                  staged_mem_mode_ = "none";
   FdWaiter                     waiter_;
   uint64_t                     ob_upfront_maps_ = 0u;
 #ifdef FREESCHED_HAVE_LIBOPENBUENOS
@@ -2160,13 +2250,16 @@ void print_iif_probe_json(const char* dev, const IifProbe& p, const IifAbi& abi)
   std::printf(
       "{\"dev\":\"%s\",\"node_present\":%s,\"opened\":%s,\"create_ok\":%s,\"submit_ok\":%s,\"signal_ok\":%s,"
       "\"wait_ok\":%s,\"usable\":%s,\"open_errno\":%d,\"create_errno\":%d,\"submit_errno\":%d,\"signal_errno\":%d,"
-      "\"wait_errno\":%d,\"remaining_after_signal\":%u,\"reason\":\"%s\",\"abi\":\"google-iif-uapi\","
+      "\"wait_errno\":%d,\"remaining_after_signal\":%u,\"fence_is_sync_file\":%s,\"bridge_sync_file_ok\":%s,"
+      "\"bridge_signaled\":%s,\"bridge_errno\":%d,\"reason\":\"%s\",\"abi\":\"google-iif-uapi\","
       "\"ioctl_create\":\"0x%lx\",\"ioctl_submit_signaler\":\"0x%lx\",\"ioctl_signal\":\"0x%lx\","
       "\"ioctl_bridge_dma\":\"0x%lx\",\"ioctl_signaler_done\":\"0x%lx\"}",
       dev ? dev : "", p.node_present ? "true" : "false", p.opened ? "true" : "false",
       p.create_ok ? "true" : "false", p.submit_ok ? "true" : "false", p.signal_ok ? "true" : "false",
       p.wait_ok ? "true" : "false", p.usable ? "true" : "false", p.open_errno, p.create_errno, p.submit_errno,
-      p.signal_errno, p.wait_errno, p.remaining_after_signal, p.reason ? p.reason : "", abi.create_req,
+      p.signal_errno, p.wait_errno, p.remaining_after_signal, p.fence_is_sync_file ? "true" : "false",
+      p.bridge_ok ? "true" : "false", p.bridge_signaled ? "true" : "false", p.bridge_errno,
+      p.reason ? p.reason : "", abi.create_req,
       abi.submit_signaler_req, abi.signal_req, abi.bridge_dma_req, abi.signaler_done_req);
 }
 
@@ -2399,7 +2492,7 @@ int main(int argc, char** argv) {
   const char* gpu_name = "cpu_emulated";
   uint64_t ob_upfront_maps = 0u;
   std::string tpu_selected = mock_quant ? "nnapi_quant8_emulated" : "cpu_emulated";
-  std::string tpu_fallback, nn_dev_name, nn_mem_mode = "none", nn_mem_fallback;
+  std::string tpu_fallback, nn_dev_name, nn_mem_mode = "none", nn_mem_fallback, staged_mem_mode = "none";
   bool quant = mock_quant, nn_reusable = false, nn_fenced = false, iif_gate = false;
 #if FS_TL_HAVE_VULKAN
   LiveExecutor* live_ex = nullptr;
@@ -2425,6 +2518,7 @@ int main(int argc, char** argv) {
     if (quant) {
       nn_dev_name = live_ex->nn_device();
       nn_mem_mode = live_ex->nn_mem_mode();
+      staged_mem_mode = live_ex->staged_mem_mode();
       nn_mem_fallback = live_ex->nn_mem_fallback();
       nn_reusable = live_ex->nn_reusable();
       nn_fenced = live_ex->nn_fenced();
@@ -2513,8 +2607,8 @@ int main(int argc, char** argv) {
     json_escape_print(nn_dev_name);
     std::printf(",\"shared_mem\":\"%s\",\"shared_mem_fallback\":", nn_mem_mode.c_str());
     json_escape_print(nn_mem_fallback);
-    std::printf(",\"reusable_executions\":%s,\"fenced_api\":%s},", nn_reusable ? "true" : "false",
-                nn_fenced ? "true" : "false");
+    std::printf(",\"host_staged_mem\":\"%s\",\"reusable_executions\":%s,\"fenced_api\":%s},",
+                staged_mem_mode.c_str(), nn_reusable ? "true" : "false", nn_fenced ? "true" : "false");
     std::printf("\"layers\":%u,\"tokens\":%u,\"warmup\":%u,\"d_model\":%u,"
                 "\"min_cos\":%.6f,\"handoffs_per_tok\":%u,",
                 layers, rc.tokens, rc.warmup, d, rc.min_cos, 2u * layers);

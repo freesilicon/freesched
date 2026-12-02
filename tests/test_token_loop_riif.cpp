@@ -114,6 +114,34 @@ static void test_sw_iif_submit_signaler() {
   CHECK(f.live_count() == 0u);
 }
 
+/*
+ * The raw IIF fence fd is not a sync_file; GPU queues import the sync_file
+ * returned by FS_IIF_FENCE_BRIDGE_DMA. Software fences have no fd form.
+ */
+static void test_iif_sync_file_bridge() {
+  IifFences none;
+  int fd = 123;
+  CHECK(none.bridge_sync_file(0, &fd) == IIF_ERR_STATE && fd == -1);
+  CHECK(none.bridge_sync_file(0, nullptr) == IIF_ERR_ARG);
+  IifFences f;
+  f.init_sw();
+  int h = -1;
+  CHECK(f.create(FS_IIF_IP_AP, 1u, &h) == IIF_OK);
+  fd = 123;
+  CHECK(f.bridge_sync_file(h, &fd) == IIF_ERR_STATE && fd == -1);
+  CHECK(f.signal(h, 0) == IIF_OK);
+  f.destroy(h);
+  CHECK(!IifFences::fd_is_sync_file(-1));
+#if defined(__linux__)
+  int pfd[2] = {-1, -1};
+  if (pipe(pfd) == 0) {
+    CHECK(!IifFences::fd_is_sync_file(pfd[0])); /* SYNC_IOC_FILE_INFO -> ENOTTY on a pipe */
+    close(pfd[0]);
+    close(pfd[1]);
+  }
+#endif
+}
+
 static void test_quant8_helpers() {
   const Quant8 q = quant8_from_absmax(127.0, 1.0);
   CHECK(std::fabs(q.scale - 1.0f) < 1e-6f && q.zero_point == 128);
@@ -161,7 +189,8 @@ static void test_iif_probe_graceful() {
     CHECK(q.opened);
     CHECK(!q.create_ok);
     CHECK(!q.usable);
-    CHECK(q.create_errno == ENOTTY || q.create_errno == EINVAL);
+    /* Android SELinux ioctl allowlisting rejects unknown ioctls on tmpfs files with EACCES. */
+    CHECK(q.create_errno == ENOTTY || q.create_errno == EINVAL || q.create_errno == EACCES);
     CHECK(keep.kind() == FS_IIF_BACKEND_NONE);
     unlink(tmpl);
   }
@@ -283,6 +312,7 @@ int main() {
   test_sw_iif_semantics();
   test_iif_uapi_constants();
   test_sw_iif_submit_signaler();
+  test_iif_sync_file_bridge();
   test_quant8_helpers();
   test_iif_probe_graceful();
   test_proc_status_parse();

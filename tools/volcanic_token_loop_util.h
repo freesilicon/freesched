@@ -17,8 +17,12 @@
  *         (multi-signaler counting, error propagation, never blocks).
  *       * FS_IIF_BACKEND_KERNEL: /dev/iif character device driven through
  *         FS_IIF_CREATE_FENCE (on the node) and FS_IIF_FENCE_SUBMIT_SIGNALER /
- *         FS_IIF_FENCE_SIGNAL (on the returned sync_file-compatible fence fd),
- *         with per-request runtime overrides.
+ *         FS_IIF_FENCE_SIGNAL (on the returned IIF fence fd), with per-request
+ *         runtime overrides. The IIF fence fd (anon_inode:iif_file) is
+ *         pollable but is NOT a sync_file: SYNC_IOC_FILE_INFO fails with
+ *         ENOTTY and Vulkan SYNC_FD import rejects it. FS_IIF_FENCE_BRIDGE_DMA
+ *         returns a new, owned sync_file fd whose dma_fence tracks the IIF
+ *         fence; that bridged fd is what GPU queues import.
  *       * FS_IIF_BACKEND_NONE: graceful runtime detection failure
  *         (missing node, EACCES, ENOTTY/EINVAL ABI mismatch) -> arm degrades.
  *   - NNAPI TENSOR_QUANT8_ASYMM calibration / quantize / 1x1 CONV_2D reference
@@ -337,7 +341,7 @@ struct fs_iif_create_fence_ioctl {
   uint8_t  signaler_ip;     /* in: FS_IIF_IP_* of the signaling IP */
   uint8_t  pad;             /* in: must be 0 */
   uint16_t total_signalers; /* in: number of signals required to retire */
-  int32_t  fence_fd;        /* out: sync_file-compatible IIF fence fd */
+  int32_t  fence_fd;        /* out: IIF fence fd (pollable, not a sync_file) */
 };
 
 /* FS_IIF_FENCE_SIGNAL argument (issued on the returned fence fd). */
@@ -455,7 +459,7 @@ class IifFences {
     return n;
   }
 
-  /* FS_IIF_CREATE_FENCE: returns a sync_file-compatible fence fd (kernel) or table index (sw). */
+  /* FS_IIF_CREATE_FENCE: returns a pollable IIF fence fd (kernel) or table index (sw). */
   int create(uint32_t signaler_ip, uint32_t total_signalers, int* out_handle) {
     if (!out_handle || total_signalers == 0u || total_signalers > 0xFFFFu || signaler_ip > 0xFFu) {
       return IIF_ERR_ARG;
@@ -558,7 +562,7 @@ class IifFences {
   }
 
   /*
-   * Waits for all signalers. Kernel fences are sync_file-compatible, so this is
+   * Waits for all signalers. Kernel IIF fence fds are pollable, so this is
    * a plain poll(POLLIN) (used by the probe and CPU-proxy arms only; the r_iif
    * GPU<->TPU chain never calls it). The software backend never blocks.
    */
@@ -594,7 +598,11 @@ class IifFences {
     return IIF_ERR_STATE;
   }
 
-  /* FS_IIF_FENCE_BRIDGE_DMA (_IOR 4 bytes) on a fence fd; informational. */
+  /*
+   * FS_IIF_FENCE_BRIDGE_DMA (_IOR 4 bytes) on a fence fd. On the kernel backend
+   * the returned value is a new, caller-owned sync_file fd bridging the IIF
+   * fence to a dma_fence (see bridge_sync_file()).
+   */
   int bridge_dma(int handle, uint32_t* out_val) {
     if (!out_val) return IIF_ERR_ARG;
     *out_val = 0u;
@@ -613,6 +621,55 @@ class IifFences {
     }
 #endif
     return IIF_ERR_STATE;
+  }
+
+  /*
+   * Bridges a kernel IIF fence to an owned sync_file fd (Vulkan SYNC_FD /
+   * NNAPI importable). The result is validated with SYNC_IOC_FILE_INFO; a
+   * non-sync_file result is closed and reported as ENOTTY. Software fences
+   * have no fd representation (IIF_ERR_STATE).
+   */
+  int bridge_sync_file(int handle, int* out_fd) {
+    if (!out_fd) return IIF_ERR_ARG;
+    *out_fd = -1;
+#if defined(__linux__)
+    if (kind_ == FS_IIF_BACKEND_KERNEL) {
+      uint32_t v = 0u;
+      const int rc = bridge_dma(handle, &v);
+      if (rc != IIF_OK) return rc;
+      const int fd = static_cast<int>(v);
+      if (fd < 0 || !fd_is_sync_file(fd)) {
+        if (fd >= 0) close(fd);
+        last_errno_ = ENOTTY;
+        return IIF_ERR_SYS;
+      }
+      *out_fd = fd;
+      return IIF_OK;
+    }
+#endif
+    (void)handle;
+    return IIF_ERR_STATE;
+  }
+
+  /* True if fd answers SYNC_IOC_FILE_INFO (i.e. it is a sync_file). */
+  static bool fd_is_sync_file(int fd) {
+#if defined(__linux__)
+    struct {
+      char     name[32];
+      int32_t  status;
+      uint32_t flags;
+      uint32_t num_fences;
+      uint32_t pad;
+      uint64_t sync_fence_info;
+    } info{};
+    static_assert(sizeof(info) == 56u, "sync_file_info layout");
+    /* SYNC_IOC_FILE_INFO = _IOWR('>', 4, struct sync_file_info) */
+    const unsigned long req = (3UL << 30) | (sizeof(info) << 16) | (static_cast<unsigned long>('>') << 8) | 4UL;
+    return fd >= 0 && ioctl(fd, req, &info) == 0;
+#else
+    (void)fd;
+    return false;
+#endif
   }
 
   /* FS_IIF_FENCE_SIGNALER_DONE (_IO) on a fence fd. */
@@ -696,6 +753,10 @@ struct IifProbe {
   int         signal_errno;
   int         wait_errno;
   uint32_t    remaining_after_signal;
+  bool        fence_is_sync_file;   /* the raw IIF fence fd answers SYNC_IOC_FILE_INFO */
+  bool        bridge_ok;            /* FS_IIF_FENCE_BRIDGE_DMA returned a sync_file fd */
+  bool        bridge_signaled;      /* bridged sync_file became readable after the IIF signal */
+  int         bridge_errno;
   const char* reason;       /* short machine-readable reason */
 };
 
@@ -752,11 +813,26 @@ inline IifProbe iif_probe(const char* dev_path, const IifAbi& abi, uint32_t sign
     return p;
   }
   p.submit_ok = true;
+  p.fence_is_sync_file = IifFences::fd_is_sync_file(h);
+  int bfd = -1;
+  if (f.bridge_sync_file(h, &bfd) == IIF_OK) {
+    p.bridge_ok = true;
+  } else {
+    p.bridge_errno = f.last_errno();
+  }
   if (f.signal(h, 0) != IIF_OK) {
     p.signal_errno = f.last_errno();
     p.reason = iif_errno_reason(p.signal_errno);
+    if (bfd >= 0) close(bfd);
     f.destroy(h);
     return p;
+  }
+  if (bfd >= 0) {
+    struct pollfd bp{};
+    bp.fd = bfd;
+    bp.events = POLLIN;
+    p.bridge_signaled = poll(&bp, 1, 1000) == 1 && (bp.revents & POLLIN) != 0;
+    close(bfd);
   }
   p.signal_ok = true;
   p.remaining_after_signal = f.last_remaining();

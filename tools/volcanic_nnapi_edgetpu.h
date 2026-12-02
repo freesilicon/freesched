@@ -359,7 +359,13 @@ class NnEdgeTpu {
 
   void shutdown() {
     free_layers();
-    if (lib_) dlclose(lib_);
+    /*
+     * libneuralnetworks.so is intentionally never dlclose()d: the NNAPI runtime
+     * keeps detached worker threads (fenced/async execution callbacks) parked in
+     * pthread_cond_clockwait after every object is freed. Unloading the library
+     * unmaps their code and they SIGSEGV during process exit (seen live on
+     * Tensor G6 with google-edgetpu). The handle is simply dropped.
+     */
     lib_ = nullptr;
     ready_ = false;
   }
