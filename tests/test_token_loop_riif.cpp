@@ -9,6 +9,9 @@
  */
 #include "volcanic_token_loop_util.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -70,6 +73,70 @@ static void test_sw_iif_semantics() {
   CHECK(f.live_count() == 0u);
   CHECK(f.created() == 1002u);
   CHECK(f.signaled() == 1004u);
+}
+
+static void test_iif_uapi_constants() {
+  CHECK(FS_IIF_IP_AP == 3);
+  CHECK(FS_IIF_CREATE_FENCE == 0xc0086900UL);
+  CHECK(FS_IIF_FENCE_SUBMIT_SIGNALER == 0x00006981UL);
+  CHECK(FS_IIF_FENCE_SIGNAL == 0xc0086982UL);
+  CHECK(FS_IIF_FENCE_BRIDGE_DMA == 0x80046985UL);
+  CHECK(FS_IIF_FENCE_SIGNALER_DONE == 0x00006986UL);
+  /* _IOC layout: dir[31:30] size[29:16] type[15:8] nr[7:0]. */
+  CHECK(((FS_IIF_CREATE_FENCE >> 8) & 0xFFu) == static_cast<unsigned long>('i'));
+  CHECK(((FS_IIF_CREATE_FENCE >> 16) & 0x3FFFu) == sizeof(fs_iif_create_fence_ioctl));
+  CHECK(((FS_IIF_FENCE_SIGNAL >> 16) & 0x3FFFu) == sizeof(fs_iif_fence_signal_ioctl));
+  CHECK((FS_IIF_FENCE_SIGNAL & 0xFFu) == 0x82u && (FS_IIF_CREATE_FENCE >> 30) == 3u);
+  CHECK(((FS_IIF_FENCE_BRIDGE_DMA >> 16) & 0x3FFFu) == 4u && (FS_IIF_FENCE_BRIDGE_DMA >> 30) == 2u);
+  CHECK(sizeof(fs_iif_create_fence_ioctl) == 8u && offsetof(fs_iif_create_fence_ioctl, total_signalers) == 2u &&
+        offsetof(fs_iif_create_fence_ioctl, fence_fd) == 4u);
+  CHECK(sizeof(fs_iif_fence_signal_ioctl) == 8u && offsetof(fs_iif_fence_signal_ioctl, remaining_signalers) == 4u);
+  const IifAbi abi = iif_default_abi();
+  CHECK(abi.create_req == FS_IIF_CREATE_FENCE && abi.submit_signaler_req == FS_IIF_FENCE_SUBMIT_SIGNALER &&
+        abi.signal_req == FS_IIF_FENCE_SIGNAL && abi.bridge_dma_req == FS_IIF_FENCE_BRIDGE_DMA &&
+        abi.signaler_done_req == FS_IIF_FENCE_SIGNALER_DONE);
+}
+
+static void test_sw_iif_submit_signaler() {
+  IifFences f;
+  f.init_sw();
+  int h = -1;
+  CHECK(f.create(FS_IIF_IP_AP, 2u, &h) == IIF_OK);
+  CHECK(f.create(0x100u, 1u, &h) == IIF_ERR_ARG); /* signaler_ip is a u8 in the UAPI */
+  CHECK(f.submit_signaler(h) == IIF_OK);
+  CHECK(f.submit_signaler(h) == IIF_OK);
+  CHECK(f.submit_signaler(h) == IIF_ERR_STATE); /* more submitters than signalers */
+  CHECK(f.signal(h, 0) == IIF_OK && f.last_remaining() == 1u);
+  CHECK(f.signal(h, 0) == IIF_OK && f.last_remaining() == 0u);
+  CHECK(f.wait(h, 0u) == IIF_OK);
+  CHECK(f.submitted() == 2u);
+  f.destroy(h);
+  CHECK(f.live_count() == 0u);
+}
+
+static void test_quant8_helpers() {
+  const Quant8 q = quant8_from_absmax(127.0, 1.0);
+  CHECK(std::fabs(q.scale - 1.0f) < 1e-6f && q.zero_point == 128);
+  CHECK(quant8_quantize(0.0f, 1.0f, 128) == 128u);
+  CHECK(quant8_quantize(1000.0f, 1.0f, 128) == 255u && quant8_quantize(-1000.0f, 1.0f, 128) == 0u);
+  CHECK(quant8_quantize(2.5f, 1.0f, 128) == 130u); /* round-half-even like GLSL roundEven */
+  CHECK(quant8_dequantize(130u, 0.5f, 128) == 1.0f);
+  /* 1x1 CONV_2D reference == exact int dot product when scales are 1. */
+  const uint32_t d = 8u;
+  int8_t w[d * d];
+  uint8_t in[d], out[d];
+  for (uint32_t i = 0u; i < d * d; ++i) w[i] = static_cast<int8_t>(static_cast<int>(i % 7u) - 3);
+  for (uint32_t k = 0u; k < d; ++k) in[k] = static_cast<uint8_t>(128 + static_cast<int>(k) - 4);
+  Quant8 unit;
+  unit.scale = 1.0f;
+  unit.zero_point = 128;
+  quant8_conv1x1_ref(in, unit, w, d, unit, out);
+  for (uint32_t n = 0u; n < d; ++n) {
+    int acc = 0;
+    for (uint32_t k = 0u; k < d; ++k) acc += w[n * d + k] * (static_cast<int>(k) - 4);
+    const int ex = std::min(255, std::max(0, acc + 128));
+    CHECK(out[n] == static_cast<uint8_t>(ex));
+  }
 }
 
 static void test_iif_probe_graceful() {
@@ -214,6 +281,9 @@ static void test_stats() {
 
 int main() {
   test_sw_iif_semantics();
+  test_iif_uapi_constants();
+  test_sw_iif_submit_signaler();
+  test_quant8_helpers();
   test_iif_probe_graceful();
   test_proc_status_parse();
   test_odpm();

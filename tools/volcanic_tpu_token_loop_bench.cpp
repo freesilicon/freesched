@@ -1,7 +1,7 @@
 /*
  * volcanic_tpu_token_loop_bench - Multi-Layer Pipelined Transformer Token Decode
- * Loop over Zero-Copy DMA-BUFs: PowerVR Volcanic GPU <-> EdgeTPU with a 3-arm
- * inter-IP synchronization comparison (host_staged vs sync_file vs r_iif).
+ * Loop over Zero-Copy shared buffers: PowerVR Volcanic GPU <-> EdgeTPU with a
+ * 3-arm inter-IP synchronization comparison (host_staged vs sync_file_poll vs r_iif).
  *
  * Copyright 2026 FreeSilicon Contributors
  * SPDX-License-Identifier: Apache-2.0
@@ -10,9 +10,20 @@
  *
  *   Volcanic GPU   : A[l]  = W_attn[l] @ x                (attention output projection GEMV)
  *        -- fence (GPU -> TPU) --
- *   EdgeTPU W8A16  : Y[l]  = W_ffn_int8[l] @ FP16(A[l])    (INT8 FFN projection, raw accum)
+ *   EdgeTPU        : Y[l]  = W_ffn_int8[l] @ A[l]          (INT8 FFN projection, raw accum)
  *        -- fence (TPU -> GPU) --
  *   Volcanic GPU   : x     = RMSNorm(Y[l] * Scale[l] + x) * Gamma[l]   (dequant + residual + norm)
+ *
+ * EdgeTPU stage backends (--tpu-backend, default auto):
+ *   openbuenos : libopenbuenos W8A16 over pinned DMA-BUF IOVAs (Tensor G5 node).
+ *   nnapi      : selected automatically when no Tensor G5 node opens (e.g. Tensor
+ *                G6): one NNAPI TENSOR_QUANT8_ASYMM NHWC 1x1 CONV_2D per layer
+ *                compiled for the google-edgetpu ACCELERATOR (same lowering as
+ *                src/fs_android_ahb_nnapi.cpp). The GPU writes A[l] as uint8 and
+ *                reads Y[l] as uint8 through FP32<->QUANT8 bridge shaders, so the
+ *                GPU and the EdgeTPU share the exact same zero-copy tensors
+ *                (AHardwareBuffer BLOB GPU_DATA_BUFFER, or the pinned DMA-BUF).
+ *   cpu        : CPU emulation of the TPU stage (FP32 W8A16).
  *
  * All activations, weights and norm parameters live in fs_iova_pool slots that
  * are allocated, uploaded and pinned (GPU + TPU) BEFORE the hot loop; the hot
@@ -20,24 +31,24 @@
  * closed (hot_loop_map_count == 0 && hot_loop_unmap_count == 0 is asserted).
  *
  * Synchronization arms for each of the 2*L inter-IP handoffs per token:
- *   host_staged : CPU blocks on the producer (vkWaitForFences), bounces the tensor
- *                 through host staging memory (DMA_BUF_IOCTL_SYNC brackets + memcpy)
- *                 and runs the TPU stage on host pointers.
- *   sync_file   : zero-copy. GPU completion is exported as a SYNC_FD semaphore
- *                 payload and retired through fs_iova_pool_signal_fence(); TPU
- *                 completion is exported with DMA_BUF_IOCTL_EXPORT_SYNC_FILE and
- *                 imported as the next Vulkan submission's wait semaphore.
- *   r_iif       : zero-copy. Each handoff is an inter-IP fence (IIF) created on
- *                 the IIF device node (clean-room candidate ABI, see
- *                 volcanic_token_loop_util.h); when the producing IP cannot signal
- *                 the IIF natively, the CPU proxies the signal (reported as
- *                 iif_signal_path=cpu_proxy). Unavailable IIF -> arm skipped.
+ *   host_staged    : CPU blocks on the producer (vkWaitForFences / synchronous
+ *                    NNAPI compute) and bounces every tensor through host memory
+ *                    (2L host copies per token).
+ *   sync_file_poll : zero-copy. Each hop exports a sync_file (Vulkan SYNC_FD
+ *                    semaphore / NNAPI output sync fence) that a waiter thread
+ *                    poll()s before waking the submitting thread (2L userspace
+ *                    polls + wakeups per token).
+ *   r_iif          : zero-copy. NNAPI backend: the whole token is one kernel fence
+ *                    chain (vkGetSemaphoreFdKHR -> ANeuralNetworksEvent_createFromSyncFenceFd
+ *                    -> startComputeWithDependencies -> ANeuralNetworksEvent_getSyncFenceFd
+ *                    -> vkImportSemaphoreFdKHR), gated by an AP-signaled /dev/iif
+ *                    dma_iif_fence imported into the GPU queue, with zero userspace
+ *                    poll() between layers. Other backends: CPU-proxied IIF handoffs.
  *
  * --mock runs every stage on the CPU over the same pinned pool slots (and a
  * software IIF emulator) so host CI verifies the full control/data path,
- * numerics (cos >= 0.9999 vs an FP64 reference) and the JSON schema.
- * --live drives Vulkan (dlopen libvulkan) + libopenbuenos EdgeTPU zero-copy
- * IOVAs (or --tpu-backend cpu) on ARM64 Android/Linux.
+ * numerics (cos vs an FP64 reference) and the JSON schema; --mock
+ * --tpu-backend nnapi emulates the QUANT8 bridge + 1x1 CONV_2D bit-for-bit.
  *
  * Attention scores/softmax over a KV cache are intentionally NOT modelled; each
  * token is teacher-forced from a deterministic embedding table so arms are
@@ -46,6 +57,7 @@
 #include "freesched.h"
 #include "fs_iova_pool.h"
 #include "volcanic_token_loop_util.h"
+#include "volcanic_nnapi_edgetpu.h"
 
 #include <algorithm>
 #include <chrono>
@@ -64,6 +76,10 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
+
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #endif
 
 #if defined(__linux__) && __has_include(<vulkan/vulkan.h>)
@@ -72,6 +88,7 @@
 #define FS_TL_HAVE_VULKAN 1
 #include "volcanic_tpu_spirv.h"
 #include "volcanic_token_loop_spirv.h"
+#include "volcanic_quant8_spirv.h"
 #else
 #define FS_TL_HAVE_VULKAN 0
 #endif
@@ -85,7 +102,7 @@ namespace {
 using namespace fs_tokloop;
 
 enum Arm { ARM_HOST_STAGED = 0, ARM_SYNC_FILE = 1, ARM_R_IIF = 2, ARM_COUNT = 3 };
-const char* const kArmNames[ARM_COUNT] = {"host_staged", "sync_file", "r_iif"};
+const char* const kArmNames[ARM_COUNT] = {"host_staged", "sync_file_poll", "r_iif"};
 
 uint64_t now_ns() {
   const auto t = std::chrono::steady_clock::now().time_since_epoch();
@@ -131,7 +148,9 @@ void build_model(Model* m, uint32_t d, uint32_t layers, uint64_t seed) {
 
 uint32_t token_id(uint32_t t, uint32_t vocab) { return (t * 7919u + 13u) % vocab; }
 
-void reference_token(const Model& m, uint32_t tok, double* out) {
+/* FP64 reference; optionally accumulates per-layer max|A[l]| / max|Y[l]| (QUANT8 calibration). */
+void reference_token(const Model& m, uint32_t tok, double* out, double* amax_a = nullptr,
+                     double* amax_y = nullptr) {
   const uint32_t d = m.d;
   std::vector<double> x(d), a(d), y(d);
   const float* e = m.embed.data() + static_cast<size_t>(tok) * d;
@@ -144,12 +163,14 @@ void reference_token(const Model& m, uint32_t tok, double* out) {
       const float* row = wa + static_cast<size_t>(n) * d;
       for (uint32_t k = 0u; k < d; ++k) acc += static_cast<double>(row[k]) * x[k];
       a[n] = acc;
+      if (amax_a && std::fabs(acc) > amax_a[l]) amax_a[l] = std::fabs(acc);
     }
     for (uint32_t n = 0u; n < d; ++n) {
       double acc = 0.0;
       const int8_t* row = wf + static_cast<size_t>(n) * d;
       for (uint32_t k = 0u; k < d; ++k) acc += static_cast<double>(row[k]) * a[k];
       y[n] = acc;
+      if (amax_y && std::fabs(acc) > amax_y[l]) amax_y[l] = std::fabs(acc);
     }
     double ss = 0.0;
     const float* sc = m.scale.data() + static_cast<size_t>(l) * d;
@@ -212,7 +233,11 @@ enum SmallSlot : uint32_t {
   SLOT_OUT0 = 3u,
   SLOT_OUT1 = 4u,
   SLOT_H = 5u,
-  SLOT_PARAM_BASE = 6u /* scale[l] = BASE + l, gamma[l] = BASE + L + l */
+  SLOT_QMID0 = 6u, /* uint8 QUANT8 A[l] (NNAPI EdgeTPU input, dmabuf_fd mode) */
+  SLOT_QMID1 = 7u,
+  SLOT_QOUT0 = 8u, /* uint8 QUANT8 Y[l] (NNAPI EdgeTPU output, dmabuf_fd mode) */
+  SLOT_QOUT1 = 9u,
+  SLOT_PARAM_BASE = 10u /* scale[l] = BASE + l, gamma[l] = BASE + L + l */
 };
 
 struct Pools {
@@ -225,11 +250,14 @@ struct Pools {
 
   uint32_t mid_slot(uint32_t p) const { return SLOT_MID0 + (p & 1u); }
   uint32_t out_slot(uint32_t p) const { return SLOT_OUT0 + (p & 1u); }
+  uint32_t qmid_slot(uint32_t p) const { return SLOT_QMID0 + (p & 1u); }
+  uint32_t qout_slot(uint32_t p) const { return SLOT_QOUT0 + (p & 1u); }
   uint32_t scale_slot(uint32_t l) const { return SLOT_PARAM_BASE + l; }
   uint32_t gamma_slot(uint32_t l) const { return SLOT_PARAM_BASE + layers + l; }
   fs_dmabuf_t* sbuf(uint32_t slot) const { return fs_iova_pool_slot_buffer(small, slot); }
   fs_dmabuf_t* wbuf(uint32_t l) const { return fs_iova_pool_slot_buffer(weights, l); }
   float* host(fs_dmabuf_t* b) const { return static_cast<float*>(b->host_ptr); }
+  uint8_t* host_u8(fs_dmabuf_t* b) const { return static_cast<uint8_t*>(b->host_ptr); }
 };
 
 size_t round_up(size_t v, size_t a) { return (v + a - 1u) / a * a; }
@@ -368,13 +396,32 @@ struct TokenCounters {
   uint64_t iif_fences = 0u;
   double   tpu_hw_us = 0.0;
   double   sync_us = 0.0; /* time spent in fence waits / exports / imports / staging */
+  uint64_t userspace_fence_polls = 0u; /* poll()/CPU waits on an inter-IP fence */
+  uint64_t userspace_wakeups = 0u;     /* cross-thread wakeups to resume the pipeline */
+  uint64_t nnapi_unfenced_hops = 0u;   /* NNAPI ran synchronously (driver lacks fenced exec) */
+  double   nnapi_start_block_us = 0.0; /* wall time inside startComputeWithDependencies */
 };
 
 struct IifConfig {
   uint32_t gpu_ip = FS_IIF_IP_GPU;
   uint32_t tpu_ip = FS_IIF_IP_TPU;
+  uint32_t ap_ip = FS_IIF_IP_AP; /* signaler id used for fences the CPU signals */
   uint32_t timeout_ms = 5000u;
 };
+
+/* Per-layer QUANT8_ASYMM parameters of the EdgeTPU NNAPI stage (A[l] in, Y[l] out). */
+struct QuantCal {
+  std::vector<Quant8> a, y;
+};
+
+void quantize_buf(const float* src, uint8_t* dst, const Quant8& q, uint32_t d) {
+  const float inv = 1.0f / q.scale;
+  for (uint32_t i = 0u; i < d; ++i) dst[i] = quant8_quantize(src[i], inv, q.zero_point);
+}
+
+void dequantize_buf(const uint8_t* src, float* dst, const Quant8& q, uint32_t d) {
+  for (uint32_t i = 0u; i < d; ++i) dst[i] = quant8_dequantize(src[i], q.scale, q.zero_point);
+}
 
 class Executor {
  public:
@@ -385,7 +432,11 @@ class Executor {
   virtual bool run_token(Arm arm, uint32_t tok, float* out_hidden, TokenCounters* c, std::string* err) = 0;
 };
 
-/* IIF handoff helper: producer completion already observed -> create/signal/wait/destroy. */
+/*
+ * IIF CPU-proxy handoff: producer completion already observed -> create ->
+ * submit_signaler -> signal -> wait -> destroy. Kernel fences are created with
+ * the AP signaler id because the CPU is the IP that signals them.
+ */
 bool iif_handoff(IifFences* iif, uint32_t signaler_ip, uint32_t timeout_ms, TokenCounters* c,
                  std::string* err) {
   int h = -1;
@@ -394,13 +445,18 @@ bool iif_handoff(IifFences* iif, uint32_t signaler_ip, uint32_t timeout_ms, Toke
     *err = "IIF create failed (" + std::string(iif_errno_reason(iif->last_errno())) + ")";
     return false;
   }
-  rc = iif->signal(h, 0);
+  rc = iif->submit_signaler(h);
+  if (rc == IIF_OK) rc = iif->signal(h, 0);
   if (rc == IIF_OK) rc = iif->wait(h, timeout_ms);
-  iif->destroy(h);
+  iif->destroy(h); /* never imported into another queue */
   if (rc != IIF_OK) {
-    *err = "IIF signal/wait failed rc=" + std::to_string(rc) + " (" +
+    *err = "IIF submit/signal/wait failed rc=" + std::to_string(rc) + " (" +
            std::string(iif_errno_reason(iif->last_errno())) + ")";
     return false;
+  }
+  if (iif->kind() == FS_IIF_BACKEND_KERNEL) {
+    c->userspace_fence_polls += 1u;
+    c->userspace_wakeups += 1u;
   }
   c->iif_fences += 1u;
   c->fence_handoffs += 1u;
@@ -413,9 +469,10 @@ bool iif_handoff(IifFences* iif, uint32_t signaler_ip, uint32_t timeout_ms, Toke
 
 class MockExecutor : public Executor {
  public:
-  MockExecutor(const Model& m, Pools* p, IifFences* iif, const IifConfig& ic)
-      : m_(m), p_(p), iif_(iif), ic_(ic), stage_in_(m.d), stage_out_(m.d) {}
-  const char* name() const override { return "mock_cpu"; }
+  MockExecutor(const Model& m, Pools* p, IifFences* iif, const IifConfig& ic, const QuantCal* qc)
+      : m_(m), p_(p), iif_(iif), ic_(ic), qc_(qc), stage_in_(m.d), stage_out_(m.d), stage_in_u8_(m.d),
+        stage_out_u8_(m.d) {}
+  const char* name() const override { return qc_ ? "mock_cpu_nnapi_quant8" : "mock_cpu"; }
   const char* arm_unavailable(Arm arm) const override {
     if (arm == ARM_R_IIF && iif_->kind() == FS_IIF_BACKEND_NONE) return "iif_unavailable";
     return nullptr;
@@ -434,7 +491,10 @@ class MockExecutor : public Executor {
     for (uint32_t l = 0u; l < m_.layers; ++l) {
       fs_dmabuf_t* mid = p_->sbuf(p_->mid_slot(l));
       fs_dmabuf_t* out = p_->sbuf(p_->out_slot(l));
+      fs_dmabuf_t* qmid = p_->sbuf(p_->qmid_slot(l));
+      fs_dmabuf_t* qout = p_->sbuf(p_->qout_slot(l));
       const int8_t* wf = m_.w_ffn.data() + static_cast<size_t>(l) * d * d;
+      const bool staged = (arm == ARM_HOST_STAGED);
       fs_iova_submission_t sm{}, so{};
       /* GPU stage A (emulated) writes straight into the pinned mid slot. */
       if (!slot_begin(p_->small, p_->mid_slot(l), FS_DEV_GPU_VK, &sm)) {
@@ -442,11 +502,13 @@ class MockExecutor : public Executor {
         return false;
       }
       cpu_gemv_f32(p_->host(p_->wbuf(l)), x, p_->host(mid), d);
+      if (qc_) quantize_buf(p_->host(mid), p_->host_u8(qmid), qc_->a[l], d); /* GPU FP32->QUANT8 bridge */
       uint64_t t0 = now_ns();
       bool ok = true;
-      if (arm == ARM_HOST_STAGED) {
+      if (staged) {
         ok = slot_end(p_->small, &sm, -1) &&
-             cpu_read(ctx, mid, stage_in_.data(), d * sizeof(float), &c->cpu_dma_syncs);
+             (qc_ ? cpu_read(ctx, qmid, stage_in_u8_.data(), d, &c->cpu_dma_syncs)
+                  : cpu_read(ctx, mid, stage_in_.data(), d * sizeof(float), &c->cpu_dma_syncs));
         c->inter_ip_host_copies += 1u;
       } else if (arm == ARM_SYNC_FILE) {
         ok = fence_roundtrip(FS_DEV_GPU_VK, &sm, c);
@@ -458,19 +520,23 @@ class MockExecutor : public Executor {
         if (err->empty()) *err = "GPU->TPU handoff failed";
         return false;
       }
-      /* EdgeTPU stage (emulated W8A16). */
+      /* EdgeTPU stage (emulated W8A16, or the NNAPI QUANT8_ASYMM 1x1 CONV_2D reference). */
       if (!slot_begin(p_->small, p_->out_slot(l), FS_DEV_TPU, &so)) {
         *err = "pool submit(out, TPU) rejected";
         return false;
       }
-      if (arm == ARM_HOST_STAGED) {
+      if (qc_) {
+        quant8_conv1x1_ref(staged ? stage_in_u8_.data() : p_->host_u8(qmid), qc_->a[l], wf, d, qc_->y[l],
+                           staged ? stage_out_u8_.data() : p_->host_u8(qout));
+      } else if (staged) {
         cpu_tpu_w8a16(wf, stage_in_.data(), stage_out_.data(), d, &scratch_);
       } else {
         cpu_tpu_w8a16(wf, p_->host(mid), p_->host(out), d, &scratch_);
       }
       t0 = now_ns();
-      if (arm == ARM_HOST_STAGED) {
-        ok = cpu_write(ctx, out, stage_out_.data(), d * sizeof(float), &c->cpu_dma_syncs) &&
+      if (staged) {
+        ok = (qc_ ? cpu_write(ctx, qout, stage_out_u8_.data(), d, &c->cpu_dma_syncs)
+                  : cpu_write(ctx, out, stage_out_.data(), d * sizeof(float), &c->cpu_dma_syncs)) &&
              slot_end(p_->small, &so, -1);
         c->inter_ip_host_copies += 1u;
       } else if (arm == ARM_SYNC_FILE) {
@@ -483,7 +549,8 @@ class MockExecutor : public Executor {
         if (err->empty()) *err = "TPU->GPU handoff failed";
         return false;
       }
-      /* GPU stage C (emulated): dequant + residual + RMSNorm in place. */
+      /* GPU stage C (emulated): [QUANT8->FP32 bridge] + dequant + residual + RMSNorm in place. */
+      if (qc_) dequantize_buf(p_->host_u8(qout), p_->host(out), qc_->y[l], d);
       cpu_residual_rmsnorm(p_->host(out), p_->host(p_->sbuf(p_->scale_slot(l))), x,
                            p_->host(p_->sbuf(p_->gamma_slot(l))), d, m_.eps);
     }
@@ -501,18 +568,22 @@ class MockExecutor : public Executor {
               slot_end(p_->small, sub, -1);
     fs_fence_close(&f);
     c->fence_handoffs += 1u;
+    c->userspace_fence_polls += 1u;
+    c->userspace_wakeups += 1u;
     return ok;
   }
 
-  const Model&       m_;
-  Pools*             p_;
-  IifFences*         iif_;
-  IifConfig          ic_;
-  std::vector<float> stage_in_, stage_out_, scratch_;
+  const Model&         m_;
+  Pools*               p_;
+  IifFences*           iif_;
+  IifConfig            ic_;
+  const QuantCal*      qc_;
+  std::vector<float>   stage_in_, stage_out_, scratch_;
+  std::vector<uint8_t> stage_in_u8_, stage_out_u8_;
 };
 
 /* -------------------------------------------------------------------------
- * Live executor: Volcanic Vulkan + EdgeTPU (libopenbuenos or CPU fallback)
+ * Live executor: Volcanic Vulkan + EdgeTPU (libopenbuenos | NNAPI accelerator | CPU)
  * ------------------------------------------------------------------------- */
 #if FS_TL_HAVE_VULKAN
 
@@ -530,6 +601,81 @@ bool poll_sync_fd(int fd, int timeout_ms) {
   const int rc = poll(&pfd, 1, timeout_ms);
   return rc > 0 && (pfd.revents & (POLLERR | POLLNVAL)) == 0;
 }
+
+/*
+ * sync_file_poll arm helper: a dedicated waiter thread poll()s each fence fd
+ * and wakes the submitting thread through a condition variable, modelling the
+ * classic userspace runtime handoff (one poll + one cross-thread wakeup/hop).
+ */
+class FdWaiter {
+ public:
+  ~FdWaiter() { stop(); }
+  void start() {
+    if (started_) return;
+    quit_ = false;
+    worker_ = std::thread([this]() { loop(); });
+    started_ = true;
+  }
+  void stop() {
+    if (!started_) return;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      quit_ = true;
+    }
+    cv_.notify_all();
+    worker_.join();
+    started_ = false;
+  }
+  bool started() const { return started_; }
+  /* Borrowed fd; returns once the waiter thread observed it signaled (or timed out). */
+  bool wait(int fd, int timeout_ms) {
+    std::unique_lock<std::mutex> lk(mu_);
+    fd_ = fd;
+    timeout_ms_ = timeout_ms;
+    done_ = false;
+    has_job_ = true;
+    cv_.notify_all();
+    cv_.wait(lk, [this]() { return done_; });
+    return ok_;
+  }
+
+ private:
+  void loop() {
+    std::unique_lock<std::mutex> lk(mu_);
+    for (;;) {
+      cv_.wait(lk, [this]() { return quit_ || has_job_; });
+      if (quit_) return;
+      const int fd = fd_;
+      const int to = timeout_ms_;
+      has_job_ = false;
+      lk.unlock();
+      int rc = 0;
+      struct pollfd pfd;
+      std::memset(&pfd, 0, sizeof(pfd));
+      pfd.fd = fd;
+      pfd.events = POLLIN;
+      do {
+        rc = poll(&pfd, 1, to);
+      } while (rc < 0 && errno == EINTR);
+      const bool ok = rc > 0 && (pfd.revents & (POLLERR | POLLNVAL)) == 0;
+      lk.lock();
+      ok_ = ok;
+      done_ = true;
+      cv_.notify_all();
+    }
+  }
+
+  std::thread             worker_;
+  std::mutex              mu_;
+  std::condition_variable cv_;
+  bool                    started_ = false;
+  bool                    quit_ = false;
+  bool                    has_job_ = false;
+  bool                    done_ = false;
+  bool                    ok_ = false;
+  int                     fd_ = -1;
+  int                     timeout_ms_ = 0;
+};
 
 struct VkDmaBuffer {
   VkBuffer       buffer = VK_NULL_HANDLE;
@@ -607,6 +753,8 @@ struct VkRunner {
   VkDescriptorPool      dpool = VK_NULL_HANDLE;
   VkPipelineLayout      gemv_layout = VK_NULL_HANDLE, norm_layout = VK_NULL_HANDLE;
   VkPipeline            gemv_pipe = VK_NULL_HANDLE, norm_pipe = VK_NULL_HANDLE;
+  VkPipelineLayout      quant_layout = VK_NULL_HANDLE, dequant_layout = VK_NULL_HANDLE;
+  VkPipeline            quant_pipe = VK_NULL_HANDLE, dequant_pipe = VK_NULL_HANDLE;
   VkFence               fence = VK_NULL_HANDLE;
   VkSemaphore           sem_export = VK_NULL_HANDLE;
   VkSemaphore           sem_import = VK_NULL_HANDLE;
@@ -834,6 +982,11 @@ struct VkRunner {
   }
 
   bool import_dmabuf(const fs_dmabuf_t* b, VkDmaBuffer* out, std::string* err) {
+    return import_fd(b->dmabuf_fd, b->size, out, err);
+  }
+
+  /* Imports any DMA-BUF fd (borrowed; dup()ed for Vulkan) as a storage buffer. */
+  bool import_fd(int src_fd, size_t size, VkDmaBuffer* out, std::string* err) {
     *out = VkDmaBuffer{};
     VkExternalMemoryBufferCreateInfo embci{};
     embci.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
@@ -841,7 +994,7 @@ struct VkRunner {
     VkBufferCreateInfo bci{};
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.pNext = &embci;
-    bci.size = static_cast<VkDeviceSize>(b->size);
+    bci.size = static_cast<VkDeviceSize>(size);
     bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     if (vkCreateBuffer(device, &bci, nullptr, &out->buffer) != VK_SUCCESS) {
@@ -852,7 +1005,7 @@ struct VkRunner {
     vkGetBufferMemoryRequirements(device, out->buffer, &reqs);
     VkMemoryFdPropertiesKHR fdp{};
     fdp.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR;
-    if (vkGetMemoryFdPropertiesKHR(device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, b->dmabuf_fd, &fdp) !=
+    if (vkGetMemoryFdPropertiesKHR(device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, src_fd, &fdp) !=
         VK_SUCCESS) {
       *err = "vkGetMemoryFdPropertiesKHR(DMA_BUF) failed";
       return false;
@@ -872,7 +1025,7 @@ struct VkRunner {
       *err = "no Vulkan memory type compatible with DMA-BUF";
       return false;
     }
-    const int fd = dup_cloexec(b->dmabuf_fd);
+    const int fd = dup_cloexec(src_fd);
     if (fd < 0) {
       *err = "dup(dmabuf_fd) failed";
       return false;
@@ -884,7 +1037,7 @@ struct VkRunner {
     VkMemoryAllocateInfo mai{};
     mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     mai.pNext = &imp;
-    mai.allocationSize = std::max<VkDeviceSize>(reqs.size, static_cast<VkDeviceSize>(b->size));
+    mai.allocationSize = std::max<VkDeviceSize>(reqs.size, static_cast<VkDeviceSize>(size));
     mai.memoryTypeIndex = idx;
     if (vkAllocateMemory(device, &mai, nullptr, &out->memory) != VK_SUCCESS) {
       close(fd);
@@ -895,7 +1048,7 @@ struct VkRunner {
       *err = "vkBindBufferMemory failed";
       return false;
     }
-    out->size = static_cast<VkDeviceSize>(b->size);
+    out->size = static_cast<VkDeviceSize>(size);
     return true;
   }
 
@@ -969,33 +1122,121 @@ struct VkRunner {
     return vkEndCommandBuffer(cb) == VK_SUCCESS;
   }
 
+  /* FP32 <-> QUANT8_ASYMM bridge pipelines (EdgeTPU NNAPI stage). */
+  bool init_quant(std::string* err) {
+    if (quant_pipe != VK_NULL_HANDLE) return true;
+    return create_pipeline(g_volcanic_quant_f32_u8_spv, sizeof(g_volcanic_quant_f32_u8_spv), 16u, &quant_layout,
+                           &quant_pipe, err) &&
+           create_pipeline(g_volcanic_dequant_u8_f32_spv, sizeof(g_volcanic_dequant_u8_f32_spv), 16u,
+                           &dequant_layout, &dequant_pipe, err);
+  }
+
+  bool make_semaphore(bool exportable, VkSemaphore* out) {
+    *out = VK_NULL_HANDLE;
+    VkExportSemaphoreCreateInfo esci{};
+    esci.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
+    esci.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    VkSemaphoreCreateInfo sci{};
+    sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    sci.pNext = exportable ? &esci : nullptr;
+    return vkCreateSemaphore(device, &sci, nullptr, out) == VK_SUCCESS;
+  }
+  void destroy_semaphore(VkSemaphore* s) {
+    if (device && *s) vkDestroySemaphore(device, *s, nullptr);
+    *s = VK_NULL_HANDLE;
+  }
+
+  void wait_idle() {
+    if (device && queue) vkQueueWaitIdle(queue);
+  }
+
+  void dispatch_bridge(VkCommandBuffer cb, bool quantize, VkDescriptorSet set, uint32_t d, const Quant8& q) {
+    const VkPipeline pipe = quantize ? quant_pipe : dequant_pipe;
+    const VkPipelineLayout lay = quantize ? quant_layout : dequant_layout;
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, lay, 0u, 1u, &set, 0u, nullptr);
+    const float s = quantize ? 1.0f / q.scale : q.scale;
+    uint32_t pc[4] = {d, 0u, static_cast<uint32_t>(q.zero_point), 0u};
+    std::memcpy(&pc[1], &s, sizeof(float));
+    vkCmdPushConstants(cb, lay, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), pc);
+    vkCmdDispatch(cb, (d / 4u + 63u) / 64u, 1u, 1u);
+  }
+
+  /*
+   * EdgeTPU NNAPI flavour of record(): [dequant Y[l-1] (u8) -> FP32] ->
+   * [residual + RMSNorm of l-1] -> [GEMV of l] -> [quant A[l] FP32 -> u8].
+   */
+  bool record_q(VkCommandBuffer cb, VkDescriptorSet deq_set, VkDescriptorSet norm_set, VkDescriptorSet gemv_set,
+                VkDescriptorSet q_set, uint32_t d, float eps, const Quant8* yq, const Quant8* aq) {
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    if (vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) return false;
+    const VkPipelineStageFlags cs = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    const VkAccessFlags rw = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    barrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+            VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, cs, rw);
+    if (deq_set != VK_NULL_HANDLE && yq) {
+      dispatch_bridge(cb, false, deq_set, d, *yq);
+      barrier(cb, cs, VK_ACCESS_SHADER_WRITE_BIT, cs, rw);
+    }
+    if (norm_set != VK_NULL_HANDLE) {
+      vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, norm_pipe);
+      vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, norm_layout, 0u, 1u, &norm_set, 0u, nullptr);
+      uint32_t pc[2] = {d, 0u};
+      std::memcpy(&pc[1], &eps, sizeof(float));
+      vkCmdPushConstants(cb, norm_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), pc);
+      vkCmdDispatch(cb, 1u, 1u, 1u);
+      barrier(cb, cs, VK_ACCESS_SHADER_WRITE_BIT, cs, rw);
+    }
+    if (gemv_set != VK_NULL_HANDLE) {
+      vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, gemv_pipe);
+      vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, gemv_layout, 0u, 1u, &gemv_set, 0u, nullptr);
+      const uint32_t pc[4] = {1u, d, d, 0u};
+      vkCmdPushConstants(cb, gemv_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), pc);
+      vkCmdDispatch(cb, (d + 15u) / 16u, 1u, 1u);
+      if (q_set != VK_NULL_HANDLE && aq) {
+        barrier(cb, cs, VK_ACCESS_SHADER_WRITE_BIT, cs, rw);
+        dispatch_bridge(cb, true, q_set, d, *aq);
+      }
+    }
+    barrier(cb, cs, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_HOST_READ_BIT);
+    return vkEndCommandBuffer(cb) == VK_SUCCESS;
+  }
+
   /*
    * Submits `cb`. wait_fd (owned, may be -1) is imported as a temporary SYNC_FD
-   * wait-semaphore payload (or CPU-polled if import is unavailable). If
-   * export_fd != nullptr the completion is exported as a SYNC_FD.
+   * payload of `imp` (or, if allow_poll, CPU-polled when import is unavailable;
+   * otherwise closed and the submit fails). If export_fd != nullptr the
+   * completion is signaled on `exp` and exported as a SYNC_FD.
    */
-  bool submit(VkCommandBuffer cb, int wait_fd, int* export_fd, bool use_fence, TokenCounters* c) {
+  bool submit_ex(VkCommandBuffer cb, int wait_fd, VkSemaphore imp, VkSemaphore exp, int* export_fd, bool use_fence,
+                 bool allow_poll, TokenCounters* c) {
     if (export_fd) *export_fd = -1;
     VkSemaphore wait_sem = VK_NULL_HANDLE;
     const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     if (wait_fd >= 0) {
       bool imported = false;
-      if (has_sem_fd) {
+      if (has_sem_fd && imp != VK_NULL_HANDLE) {
         VkImportSemaphoreFdInfoKHR ii{};
         ii.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
-        ii.semaphore = sem_import;
+        ii.semaphore = imp;
         ii.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
         ii.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
         ii.fd = wait_fd;
         imported = vkImportSemaphoreFdKHR(device, &ii) == VK_SUCCESS; /* fd owned by driver on success */
       }
       if (imported) {
-        wait_sem = sem_import;
+        wait_sem = imp;
         c->sync_files_imported += 1u;
-      } else {
+      } else if (allow_poll) {
         const bool ok = poll_sync_fd(wait_fd, 5000);
         close(wait_fd);
+        c->userspace_fence_polls += 1u;
         if (!ok) return false;
+      } else {
+        close(wait_fd);
+        return false;
       }
     }
     VkSubmitInfo si{};
@@ -1007,16 +1248,17 @@ struct VkRunner {
       si.pWaitSemaphores = &wait_sem;
       si.pWaitDstStageMask = &wait_stage;
     }
-    if (export_fd && has_sem_fd) {
+    const bool do_export = export_fd && has_sem_fd && exp != VK_NULL_HANDLE;
+    if (do_export) {
       si.signalSemaphoreCount = 1u;
-      si.pSignalSemaphores = &sem_export;
+      si.pSignalSemaphores = &exp;
     }
     if (use_fence) vkResetFences(device, 1u, &fence);
     if (vkQueueSubmit(queue, 1u, &si, use_fence ? fence : VK_NULL_HANDLE) != VK_SUCCESS) return false;
-    if (export_fd && has_sem_fd) {
+    if (do_export) {
       VkSemaphoreGetFdInfoKHR gi{};
       gi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
-      gi.semaphore = sem_export;
+      gi.semaphore = exp;
       gi.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
       int fd = -1;
       if (vkGetSemaphoreFdKHR(device, &gi, &fd) != VK_SUCCESS) return false;
@@ -1024,6 +1266,10 @@ struct VkRunner {
       c->sync_files_exported += 1u;
     }
     return true;
+  }
+
+  bool submit(VkCommandBuffer cb, int wait_fd, int* export_fd, bool use_fence, TokenCounters* c) {
+    return submit_ex(cb, wait_fd, sem_import, sem_export, export_fd, use_fence, true, c);
   }
 
   bool wait_fence() { return vkWaitForFences(device, 1u, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS; }
@@ -1036,6 +1282,10 @@ struct VkRunner {
       if (fence) vkDestroyFence(device, fence, nullptr);
       if (gemv_pipe) vkDestroyPipeline(device, gemv_pipe, nullptr);
       if (norm_pipe) vkDestroyPipeline(device, norm_pipe, nullptr);
+      if (quant_pipe) vkDestroyPipeline(device, quant_pipe, nullptr);
+      if (dequant_pipe) vkDestroyPipeline(device, dequant_pipe, nullptr);
+      if (quant_layout) vkDestroyPipelineLayout(device, quant_layout, nullptr);
+      if (dequant_layout) vkDestroyPipelineLayout(device, dequant_layout, nullptr);
       if (gemv_layout) vkDestroyPipelineLayout(device, gemv_layout, nullptr);
       if (norm_layout) vkDestroyPipelineLayout(device, norm_layout, nullptr);
       if (dpool) vkDestroyDescriptorPool(device, dpool, nullptr);
@@ -1051,14 +1301,47 @@ struct VkRunner {
   }
 };
 
+enum TpuKind { TPU_CPU = 0, TPU_OB = 1, TPU_NNAPI = 2 };
+
+/* One GPU<->TPU shared QUANT8 tensor: AHB BLOB (preferred) or a pinned pool DMA-BUF. */
+struct QBuf {
+  void*        ahb = nullptr;  /* owned AHardwareBuffer (ahb mode) */
+  fs_dmabuf_t* pool = nullptr; /* borrowed pool slot (dmabuf_fd mode) */
+  int          fd = -1;        /* borrowed DMA-BUF fd backing the tensor */
+  size_t       bytes = 0u;
+  VkDmaBuffer  vk;
+  void*        nn_mem = nullptr;
+};
+
 class LiveExecutor : public Executor {
  public:
-  LiveExecutor(const Model& m, Pools* p, IifFences* iif, const IifConfig& ic, bool tpu_ob)
-      : m_(m), p_(p), iif_(iif), ic_(ic), tpu_ob_(tpu_ob), stage_in_(m.d), stage_out_(m.d), ones_(m.d, 1.0f) {}
+  LiveExecutor(const Model& m, Pools* p, IifFences* iif, const IifConfig& ic, const QuantCal& qc,
+               const char* req_backend, const char* nn_device, const char* nn_mem)
+      : m_(m), p_(p), iif_(iif), ic_(ic), qc_(qc), req_(req_backend), nn_device_(nn_device), nn_mem_req_(nn_mem),
+        stage_in_(m.d), stage_out_(m.d), ones_(m.d, 1.0f), stage_in_u8_(m.d), stage_out_u8_(m.d) {}
   ~LiveExecutor() override { shutdown(); }
 
-  const char* name() const override { return tpu_ob_ ? "live_vulkan_openbuenos" : "live_vulkan_cpu_tpu"; }
+  const char* name() const override {
+    return tpu_ == TPU_NNAPI ? "live_vulkan_nnapi" : (tpu_ == TPU_OB ? "live_vulkan_openbuenos" : "live_vulkan_cpu_tpu");
+  }
+  const char* tpu_name() const { return tpu_ == TPU_NNAPI ? "nnapi" : (tpu_ == TPU_OB ? "openbuenos" : "cpu"); }
+  bool quant() const { return tpu_ == TPU_NNAPI; }
+  const std::string& fallback_reason() const { return fallback_reason_; }
+  const char* nn_device() const { return nn_.device_name(); }
+  const std::string& nn_mem_mode() const { return nn_mem_mode_; }
+  const std::string& nn_mem_fallback() const { return mem_fallback_reason_; }
+  bool nn_reusable() const { return nn_.reusable(); }
+  bool nn_fenced() const { return nn_.fenced_api(); }
+  bool iif_gate() const { return tpu_ == TPU_NNAPI && iif_->kind() == FS_IIF_BACKEND_KERNEL; }
+
   const char* arm_unavailable(Arm arm) const override {
+    if (tpu_ == TPU_NNAPI) {
+      if (arm == ARM_HOST_STAGED) return nullptr;
+      if (!vk_.has_sem_fd) return "vk_external_semaphore_sync_fd_unavailable";
+      if (!nn_.fenced_api()) return "nnapi_fenced_execution_unavailable";
+      if (arm == ARM_R_IIF && sem_in_.size() != m_.layers + 1u) return "vk_chain_semaphores_unavailable";
+      return nullptr;
+    }
     if (arm == ARM_SYNC_FILE && !vk_.has_sem_fd) return "vk_external_semaphore_sync_fd_unavailable";
     if (arm == ARM_R_IIF && iif_->kind() == FS_IIF_BACKEND_NONE) return "iif_unavailable";
     return nullptr;
@@ -1067,7 +1350,7 @@ class LiveExecutor : public Executor {
 
   bool init(const char* preferred, const char* heap, const char* dive, std::string* err) {
     const uint32_t L = m_.layers;
-    if (!vk_.init(preferred, 2u * L, err)) return false;
+    if (!vk_.init(preferred, 4u * L, err)) return false;
     const uint32_t n_small = SLOT_PARAM_BASE + 2u * L;
     vsmall_.resize(n_small);
     vw_.resize(L);
@@ -1077,6 +1360,7 @@ class LiveExecutor : public Executor {
     for (uint32_t l = 0u; l < L; ++l) {
       if (!vk_.import_dmabuf(p_->wbuf(l), &vw_[l], err)) return false;
     }
+    if (!select_tpu(heap, dive, err)) return false;
     gemv_sets_.resize(L);
     norm_sets_.resize(L);
     for (uint32_t l = 0u; l < L; ++l) {
@@ -1086,6 +1370,19 @@ class LiveExecutor : public Executor {
       if (!vk_.alloc_set(g, &gemv_sets_[l]) || !vk_.alloc_set(n, &norm_sets_[l])) {
         *err = "vkAllocateDescriptorSets failed";
         return false;
+      }
+    }
+    if (quant()) {
+      q_sets_.resize(L);
+      deq_sets_.resize(L);
+      for (uint32_t l = 0u; l < L; ++l) {
+        const uint32_t pp = l & 1u;
+        const VkDmaBuffer* q[4] = {&vsmall_[p_->mid_slot(l)], &qmid_[pp].vk, &vsmall_[SLOT_H], &vsmall_[SLOT_H]};
+        const VkDmaBuffer* dq[4] = {&qout_[pp].vk, &vsmall_[p_->out_slot(l)], &vsmall_[SLOT_H], &vsmall_[SLOT_H]};
+        if (!vk_.alloc_set(q, &q_sets_[l]) || !vk_.alloc_set(dq, &deq_sets_[l])) {
+          *err = "vkAllocateDescriptorSets(quant8 bridge) failed";
+          return false;
+        }
       }
     }
     cmds_.resize(L + 1u);
@@ -1101,45 +1398,24 @@ class LiveExecutor : public Executor {
     for (uint32_t l = 0u; l <= L; ++l) {
       const VkDescriptorSet ns = (l > 0u) ? norm_sets_[l - 1u] : VK_NULL_HANDLE;
       const VkDescriptorSet gs = (l < L) ? gemv_sets_[l] : VK_NULL_HANDLE;
-      if (!vk_.record(cmds_[l], ns, gs, m_.d, m_.eps)) {
+      bool rok;
+      if (quant()) {
+        rok = vk_.record_q(cmds_[l], (l > 0u) ? deq_sets_[l - 1u] : VK_NULL_HANDLE, ns, gs,
+                           (l < L) ? q_sets_[l] : VK_NULL_HANDLE, m_.d, m_.eps, (l > 0u) ? &qc_.y[l - 1u] : nullptr,
+                           (l < L) ? &qc_.a[l] : nullptr);
+      } else {
+        rok = vk_.record(cmds_[l], ns, gs, m_.d, m_.eps);
+      }
+      if (!rok) {
         *err = "Vulkan command buffer recording failed";
         return false;
       }
     }
-#ifdef FREESCHED_HAVE_LIBOPENBUENOS
-    if (tpu_ob_) {
-      ob_config_t cfg = ob_config_default();
-      cfg.mock_mode = 0;
-      cfg.dma_heap_path = heap;
-      cfg.perf_mode = 5u;
-      if (ob_context_create(&cfg, &ob_) != OB_OK || !ob_) {
-        *err = "ob_context_create failed (EdgeTPU node unavailable? try --tpu-backend cpu)";
-        ob_ = nullptr;
-        return false;
-      }
-      if (ob_gemm_register_builtin_emitter(ob_, dive) != OB_OK) {
-        *err = std::string("ob_gemm_register_builtin_emitter failed: ") + ob_context_last_error(ob_);
-        return false;
-      }
-      for (uint32_t pp = 0u; pp < 2u; ++pp) {
-        if (!ob_map(p_->sbuf(p_->mid_slot(pp)), &mid_iova_[pp]) || !ob_map(p_->sbuf(p_->out_slot(pp)), &out_iova_[pp])) {
-          *err = std::string("ob_dmabuf_map failed: ") + ob_context_last_error(ob_);
-          return false;
-        }
-      }
-    }
-#else
-    (void)heap;
-    (void)dive;
-    if (tpu_ob_) {
-      *err = "built without FREESCHED_HAVE_LIBOPENBUENOS; use --tpu-backend cpu";
-      return false;
-    }
-#endif
     return true;
   }
 
   bool run_token(Arm arm, uint32_t tok, float* out_hidden, TokenCounters* c, std::string* err) override {
+    if (tpu_ == TPU_NNAPI) return run_token_nnapi(arm, tok, out_hidden, c, err);
     const uint32_t d = m_.d;
     fs_context_t* ctx = p_->ctx;
     fs_dmabuf_t* xb = p_->sbuf(SLOT_X);
@@ -1147,6 +1423,8 @@ class LiveExecutor : public Executor {
       *err = "embedding upload failed";
       return false;
     }
+    const uint32_t proxy_ip_gpu = (iif_->kind() == FS_IIF_BACKEND_KERNEL) ? ic_.ap_ip : ic_.gpu_ip;
+    const uint32_t proxy_ip_tpu = (iif_->kind() == FS_IIF_BACKEND_KERNEL) ? ic_.ap_ip : ic_.tpu_ip;
     int pending_t2g = -1; /* sync_file arm: TPU completion -> next GPU wait */
     for (uint32_t l = 0u; l < m_.layers; ++l) {
       const uint32_t pp = l & 1u;
@@ -1171,9 +1449,12 @@ class LiveExecutor : public Executor {
         ok = vk_.submit(cmds_[l], pending_t2g, &g2t, false, c);
         pending_t2g = -1;
         t0 = now_ns();
-        /* fs_iova_pool retires the slot only after the exported sync_file signals. */
+        /* fs_iova_pool retires the slot only after the exported sync_file signals (userspace wait). */
         ok = ok && slot_end(p_->small, &sm, g2t);
-        if (g2t >= 0) close(g2t);
+        if (g2t >= 0) {
+          close(g2t);
+          c->userspace_fence_polls += 1u;
+        }
         c->fence_handoffs += 1u;
       } else {
         int g2t = -1;
@@ -1181,8 +1462,11 @@ class LiveExecutor : public Executor {
         t0 = now_ns();
         /* CPU proxy: observe GPU completion, then signal the IIF the TPU side waits on. */
         ok = ok && (vk_.has_sem_fd ? poll_sync_fd(g2t, 5000) : vk_.wait_fence());
-        if (g2t >= 0) close(g2t);
-        ok = ok && iif_handoff(iif_, ic_.gpu_ip, ic_.timeout_ms, c, err) && slot_end(p_->small, &sm, -1);
+        if (g2t >= 0) {
+          close(g2t);
+          c->userspace_fence_polls += 1u;
+        }
+        ok = ok && iif_handoff(iif_, proxy_ip_gpu, ic_.timeout_ms, c, err) && slot_end(p_->small, &sm, -1);
       }
       c->sync_us += static_cast<double>(now_ns() - t0) / 1e3;
       if (!ok) {
@@ -1212,7 +1496,7 @@ class LiveExecutor : public Executor {
         ok = slot_end(p_->small, &so, -1);
         c->fence_handoffs += 1u;
       } else {
-        ok = iif_handoff(iif_, ic_.tpu_ip, ic_.timeout_ms, c, err) && slot_end(p_->small, &so, -1);
+        ok = iif_handoff(iif_, proxy_ip_tpu, ic_.timeout_ms, c, err) && slot_end(p_->small, &so, -1);
       }
       c->sync_us += static_cast<double>(now_ns() - t0) / 1e3;
       if (!ok) {
@@ -1234,18 +1518,19 @@ class LiveExecutor : public Executor {
   }
 
   void shutdown() {
+    waiter_.stop();
+    vk_.wait_idle();
 #ifdef FREESCHED_HAVE_LIBOPENBUENOS
-    if (ob_) {
-      for (uint32_t pp = 0u; pp < 2u; ++pp) {
-        if (mid_iova_[pp]) (void)ob_dmabuf_unmap(ob_, mid_iova_[pp]);
-        if (out_iova_[pp]) (void)ob_dmabuf_unmap(ob_, out_iova_[pp]);
-        mid_iova_[pp] = out_iova_[pp] = 0u;
-      }
-      ob_context_destroy(ob_);
-      ob_ = nullptr;
-    }
+    shutdown_ob();
 #endif
     (void)ones_.size(); /* host-staged EdgeTPU tile scale vector (libopenbuenos builds) */
+    nn_.free_layers();
+    release_qbufs();
+    nn_.shutdown();
+    for (VkSemaphore& s : sem_in_) vk_.destroy_semaphore(&s);
+    for (VkSemaphore& s : sem_out_) vk_.destroy_semaphore(&s);
+    sem_in_.clear();
+    sem_out_.clear();
     for (VkDmaBuffer& b : vsmall_) vk_.destroy_buffer(&b);
     for (VkDmaBuffer& b : vw_) vk_.destroy_buffer(&b);
     vsmall_.clear();
@@ -1256,7 +1541,81 @@ class LiveExecutor : public Executor {
   uint64_t ob_upfront_maps() const { return ob_upfront_maps_; }
 
  private:
+  /* ---- TPU backend auto-selection: openbuenos (Tensor G5 node) -> NNAPI accelerator -> error ---- */
+  bool select_tpu(const char* heap, const char* dive, std::string* err) {
+    if (req_ == "cpu") {
+      tpu_ = TPU_CPU;
+      return true;
+    }
+    if (req_ == "openbuenos" || req_ == "auto") {
+      std::string ob_err;
 #ifdef FREESCHED_HAVE_LIBOPENBUENOS
+      if (init_ob(heap, dive, &ob_err)) {
+        tpu_ = TPU_OB;
+        return true;
+      }
+      shutdown_ob();
+#else
+      (void)heap;
+      (void)dive;
+      ob_err = "built without FREESCHED_HAVE_LIBOPENBUENOS";
+#endif
+      if (req_ == "openbuenos") {
+        *err = ob_err + " (try --tpu-backend nnapi or cpu)";
+        return false;
+      }
+      fallback_reason_ = "openbuenos: " + ob_err;
+    } else {
+      (void)heap;
+      (void)dive;
+    }
+    std::string nn_err;
+    if (setup_nnapi(&nn_err)) {
+      tpu_ = TPU_NNAPI;
+      return true;
+    }
+    *err = (fallback_reason_.empty() ? std::string() : fallback_reason_ + "; ") + "nnapi: " + nn_err +
+           " (try --tpu-backend cpu)";
+    return false;
+  }
+
+#ifdef FREESCHED_HAVE_LIBOPENBUENOS
+  bool init_ob(const char* heap, const char* dive, std::string* err) {
+    ob_config_t cfg = ob_config_default();
+    cfg.mock_mode = 0;
+    cfg.dma_heap_path = heap;
+    cfg.perf_mode = 5u;
+    if (ob_context_create(&cfg, &ob_) != OB_OK || !ob_) {
+      *err = "ob_context_create failed (no Tensor G5 EdgeTPU node)";
+      ob_ = nullptr;
+      return false;
+    }
+    if (ob_gemm_register_builtin_emitter(ob_, dive) != OB_OK) {
+      *err = std::string("ob_gemm_register_builtin_emitter failed: ") + ob_context_last_error(ob_);
+      return false;
+    }
+    for (uint32_t pp = 0u; pp < 2u; ++pp) {
+      if (!ob_map(p_->sbuf(p_->mid_slot(pp)), &mid_iova_[pp]) || !ob_map(p_->sbuf(p_->out_slot(pp)), &out_iova_[pp])) {
+        *err = std::string("ob_dmabuf_map failed: ") + ob_context_last_error(ob_);
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void shutdown_ob() {
+    if (ob_) {
+      for (uint32_t pp = 0u; pp < 2u; ++pp) {
+        if (mid_iova_[pp]) (void)ob_dmabuf_unmap(ob_, mid_iova_[pp]);
+        if (out_iova_[pp]) (void)ob_dmabuf_unmap(ob_, out_iova_[pp]);
+        mid_iova_[pp] = out_iova_[pp] = 0u;
+      }
+      ob_context_destroy(ob_);
+      ob_ = nullptr;
+    }
+    ob_upfront_maps_ = 0u;
+  }
+
   bool ob_map(fs_dmabuf_t* b, uint64_t* out_iova) {
     const off_t len = lseek(b->dmabuf_fd, 0, SEEK_END);
     const uint64_t sz = (len > 0 && static_cast<size_t>(len) >= b->size) ? static_cast<uint64_t>(len)
@@ -1267,11 +1626,356 @@ class LiveExecutor : public Executor {
   }
 #endif
 
+  /* ---- NNAPI accelerator stage (Tensor G6 google-edgetpu and other NNAPI NPUs) ---- */
+  bool setup_nnapi(std::string* err) {
+    const uint32_t L = m_.layers, d = m_.d;
+    if (!nn_.init(nn_device_.c_str(), err)) return false;
+    for (uint32_t l = 0u; l < L; ++l) {
+      if (!nn_.compile_layer(m_.w_ffn.data() + static_cast<size_t>(l) * d * d, d, qc_.a[l], qc_.y[l], err)) {
+        return false;
+      }
+    }
+    const size_t qbytes = round_up(static_cast<size_t>(d), 4096u);
+    bool ahb_ok = false;
+    if (nn_mem_req_ != "dmabuf") {
+      std::string ahb_err;
+#if defined(__ANDROID__)
+      if (!ahb_.load()) {
+        ahb_err = "AHardwareBuffer entry points unavailable";
+      } else {
+        ahb_ok = true;
+        for (uint32_t i = 0u; i < 4u && ahb_ok; ++i) {
+          QBuf& q = (i < 2u) ? qmid_[i] : qout_[i - 2u];
+          q.bytes = qbytes;
+          if (!ahb_.alloc_blob(qbytes, FS_AHB_USAGE_GPU_DATA_BUFFER | FS_AHB_USAGE_CPU_READ_OFTEN |
+                                           FS_AHB_USAGE_CPU_WRITE_OFTEN,
+                               &q.ahb, &q.fd)) {
+            ahb_err = "AHardwareBuffer_allocate(BLOB, GPU_DATA_BUFFER) failed";
+            ahb_ok = false;
+          } else if (!vk_.import_fd(q.fd, qbytes, &q.vk, &ahb_err)) {
+            ahb_err = "Vulkan import of AHB DMA-BUF: " + ahb_err;
+            ahb_ok = false;
+          } else if (!nn_.import_ahb(q.ahb, &q.nn_mem)) {
+            ahb_err = "ANeuralNetworksMemory_createFromAHardwareBuffer failed";
+            ahb_ok = false;
+          }
+        }
+      }
+#else
+      ahb_err = "AHardwareBuffer requires Android";
+#endif
+      if (!ahb_ok) {
+        release_qbufs();
+        if (nn_mem_req_ == "ahb") {
+          *err = ahb_err;
+          return false;
+        }
+        mem_fallback_reason_ = ahb_err;
+      }
+    }
+    if (ahb_ok) {
+      nn_mem_mode_ = "ahb_blob_gpu_data_buffer";
+    } else {
+      for (uint32_t i = 0u; i < 4u; ++i) {
+        QBuf& q = (i < 2u) ? qmid_[i] : qout_[i - 2u];
+        q.pool = p_->sbuf((i < 2u) ? p_->qmid_slot(i) : p_->qout_slot(i - 2u));
+        q.fd = q.pool->dmabuf_fd;
+        q.bytes = q.pool->size;
+        if (!vk_.import_dmabuf(q.pool, &q.vk, err)) return false;
+        if (!nn_.import_fd(q.fd, q.bytes, &q.nn_mem)) {
+          *err = "ANeuralNetworksMemory_createFromFd(DMA-BUF) failed";
+          return false;
+        }
+      }
+      nn_mem_mode_ = "dmabuf_fd";
+    }
+    std::vector<void*> in(L), out(L);
+    for (uint32_t l = 0u; l < L; ++l) {
+      in[l] = qmid_[l & 1u].nn_mem;
+      out[l] = qout_[l & 1u].nn_mem;
+    }
+    if (!nn_.bind_zero_copy(in, out, err)) return false;
+    if (!vk_.init_quant(err)) return false;
+    if (vk_.has_sem_fd) {
+      sem_in_.assign(L + 1u, VK_NULL_HANDLE);
+      sem_out_.assign(L, VK_NULL_HANDLE);
+      bool sok = true;
+      for (VkSemaphore& s : sem_in_) sok = sok && vk_.make_semaphore(false, &s);
+      for (VkSemaphore& s : sem_out_) sok = sok && vk_.make_semaphore(true, &s);
+      if (!sok) {
+        for (VkSemaphore& s : sem_in_) vk_.destroy_semaphore(&s);
+        for (VkSemaphore& s : sem_out_) vk_.destroy_semaphore(&s);
+        sem_in_.clear();
+        sem_out_.clear();
+      }
+    }
+    waiter_.start();
+    return true;
+  }
+
+  void release_qbufs() {
+    for (uint32_t i = 0u; i < 4u; ++i) {
+      QBuf& q = (i < 2u) ? qmid_[i] : qout_[i - 2u];
+      if (q.nn_mem) nn_.free_mem(q.nn_mem);
+      vk_.destroy_buffer(&q.vk);
+#if defined(__ANDROID__)
+      if (q.ahb && ahb_.release) ahb_.release(q.ahb);
+#endif
+      q = QBuf{};
+    }
+  }
+
+  bool q_read(QBuf& q, void* dst, size_t n, TokenCounters* c) {
+#if defined(__ANDROID__)
+    if (q.ahb) {
+      c->cpu_dma_syncs += 2u;
+      return ahb_.read(q.ahb, dst, n);
+    }
+#endif
+    return cpu_read(p_->ctx, q.pool, dst, n, &c->cpu_dma_syncs);
+  }
+
+  bool q_write(QBuf& q, const void* src, size_t n, TokenCounters* c) {
+#if defined(__ANDROID__)
+    if (q.ahb) {
+      c->cpu_dma_syncs += 2u;
+      return ahb_.write(q.ahb, src, n);
+    }
+#endif
+    return cpu_write(p_->ctx, q.pool, src, n, &c->cpu_dma_syncs);
+  }
+
+  bool run_token_nnapi(Arm arm, uint32_t tok, float* out_hidden, TokenCounters* c, std::string* err) {
+    const uint32_t d = m_.d;
+    fs_context_t* ctx = p_->ctx;
+    fs_dmabuf_t* xb = p_->sbuf(SLOT_X);
+    if (!cpu_write(ctx, xb, m_.embed.data() + static_cast<size_t>(tok) * d, d * sizeof(float), &c->cpu_dma_syncs)) {
+      *err = "embedding upload failed";
+      return false;
+    }
+    if (arm == ARM_R_IIF) {
+      if (!run_chain_riif(c, err)) return false;
+    } else {
+      for (uint32_t l = 0u; l < m_.layers; ++l) {
+        const uint32_t pp = l & 1u;
+        fs_iova_submission_t sm{}, so{};
+        if (!slot_begin(p_->small, p_->mid_slot(l), FS_DEV_GPU_VK, &sm)) {
+          *err = "pool submit(mid, GPU) rejected";
+          return false;
+        }
+        /* ---- GPU: [dequant+norm of l-1] + GEMV of l + quant A[l] -> GPU -> TPU handoff ---- */
+        uint64_t t0 = 0u;
+        bool ok = true;
+        if (arm == ARM_HOST_STAGED) {
+          ok = vk_.submit(cmds_[l], -1, nullptr, true, c);
+          t0 = now_ns();
+          ok = ok && vk_.wait_fence() && slot_end(p_->small, &sm, -1) &&
+               q_read(qmid_[pp], stage_in_u8_.data(), d, c);
+          c->inter_ip_host_copies += 1u;
+        } else {
+          int g2t = -1;
+          ok = vk_.submit_ex(cmds_[l], -1, VK_NULL_HANDLE, vk_.sem_export, &g2t, false, false, c);
+          t0 = now_ns();
+          if (ok && g2t >= 0) {
+            ok = waiter_.wait(g2t, 5000); /* userspace poll + cross-thread wakeup */
+            c->userspace_fence_polls += 1u;
+            c->userspace_wakeups += 1u;
+          }
+          if (g2t >= 0) close(g2t);
+          ok = ok && slot_end(p_->small, &sm, -1);
+          c->fence_handoffs += 1u;
+        }
+        c->sync_us += static_cast<double>(now_ns() - t0) / 1e3;
+        if (!ok) {
+          if (err->empty()) *err = "GPU stage / GPU->TPU handoff failed at layer " + std::to_string(l);
+          return false;
+        }
+        /* ---- EdgeTPU QUANT8_ASYMM 1x1 CONV_2D (NNAPI) ---- */
+        if (!slot_begin(p_->small, p_->out_slot(l), FS_DEV_TPU, &so)) {
+          *err = "pool submit(out, TPU) rejected";
+          return false;
+        }
+        if (arm == ARM_HOST_STAGED) {
+          const uint64_t tt = now_ns();
+          ok = nn_.compute_host(l, stage_in_u8_.data(), stage_out_u8_.data(), err);
+          c->tpu_hw_us += static_cast<double>(now_ns() - tt) / 1e3;
+          t0 = now_ns();
+          ok = ok && q_write(qout_[pp], stage_out_u8_.data(), d, c) && slot_end(p_->small, &so, -1);
+          c->inter_ip_host_copies += 1u;
+        } else {
+          int n2g = -1;
+          NnInflight inf;
+          double bus = 0.0;
+          bool unf = false;
+          ok = nn_.start(l, -1, &n2g, &inf, &bus, &unf, err);
+          c->nnapi_start_block_us += bus;
+          if (unf) c->nnapi_unfenced_hops += 1u;
+          t0 = now_ns();
+          if (ok && n2g >= 0) {
+            c->sync_files_exported += 1u;
+            ok = waiter_.wait(n2g, 5000);
+            c->userspace_fence_polls += 1u;
+            c->userspace_wakeups += 1u;
+          }
+          if (n2g >= 0) close(n2g);
+          if (ok) {
+            nn_.release(&inf); /* completion observed */
+          } else {
+            nn_.wait_done(&inf);
+            nn_.release(&inf);
+          }
+          ok = ok && slot_end(p_->small, &so, -1);
+          c->fence_handoffs += 1u;
+        }
+        c->sync_us += static_cast<double>(now_ns() - t0) / 1e3;
+        if (!ok) {
+          if (err->empty()) *err = "TPU stage / TPU->GPU handoff failed at layer " + std::to_string(l);
+          return false;
+        }
+      }
+      /* Final dequant + residual + RMSNorm of layer L-1. */
+      if (!vk_.submit(cmds_[m_.layers], -1, nullptr, true, c) || !vk_.wait_fence()) {
+        *err = "final GPU norm submit failed";
+        return false;
+      }
+    }
+    if (!cpu_read(ctx, xb, out_hidden, d * sizeof(float), &c->cpu_dma_syncs)) {
+      *err = "hidden-state readback failed";
+      return false;
+    }
+    return true;
+  }
+
+  /*
+   * r_iif: the whole token is enqueued as one kernel-resolved fence chain with
+   * zero userspace poll() between layers:
+   *   [AP-signaled dma_iif_fence gate] -> GPU(l) --SYNC_FD--> NNAPI(l)
+   *   --sync fence fd--> GPU(l+1) ... -> GPU(final norm) -> one VkFence at the
+   *   token boundary.
+   * GPU -> TPU: vkGetSemaphoreFdKHR(SYNC_FD) -> ANeuralNetworksEvent_createFromSyncFenceFd
+   * dependency of ANeuralNetworksExecution_startComputeWithDependencies.
+   * TPU -> GPU: ANeuralNetworksEvent_getSyncFenceFd -> vkImportSemaphoreFdKHR.
+   * When /dev/iif is usable, layer 0's GPU submission additionally waits on an
+   * FS_IIF_CREATE_FENCE(AP, 1) fence imported as a SYNC_FD semaphore; the AP
+   * signals it right after the submit, and the fence fd is closed only after
+   * the queue drained (vkQueueWaitIdle).
+   */
+  bool run_chain_riif(TokenCounters* c, std::string* err) {
+    const uint32_t L = m_.layers;
+    fs_iova_submission_t subs[4]{};
+    uint32_t nsubs = 0u;
+    const uint32_t used_pp = (L > 1u) ? 2u : 1u;
+    bool ok = true;
+    for (uint32_t pp = 0u; pp < used_pp && ok; ++pp) {
+      ok = slot_begin(p_->small, p_->mid_slot(pp), FS_DEV_GPU_VK, &subs[nsubs]);
+      if (ok) ++nsubs;
+      ok = ok && slot_begin(p_->small, p_->out_slot(pp), FS_DEV_TPU, &subs[nsubs]);
+      if (ok) ++nsubs;
+    }
+    if (!ok) {
+      for (uint32_t i = 0u; i < nsubs; ++i) (void)slot_end(p_->small, &subs[i], -1);
+      *err = "pool submit(chain) rejected";
+      return false;
+    }
+    const bool use_gate = iif_->kind() == FS_IIF_BACKEND_KERNEL;
+    int gate_fd = -1;
+    bool gate_signaled = false;
+    int wait_fd = -1;
+    if (use_gate) {
+      if (iif_->create(ic_.ap_ip, 1u, &gate_fd) != IIF_OK) {
+        *err = "IIF gate create failed (" + std::string(iif_errno_reason(iif_->last_errno())) + ")";
+        ok = false;
+      } else if (iif_->submit_signaler(gate_fd) != IIF_OK) {
+        *err = "IIF gate submit_signaler failed (" + std::string(iif_errno_reason(iif_->last_errno())) + ")";
+        ok = false;
+      } else {
+        wait_fd = dup_cloexec(gate_fd);
+        if (wait_fd < 0) {
+          *err = "dup(IIF gate fd) failed";
+          ok = false;
+        }
+      }
+      if (!ok) {
+        /* The gate was never imported into the GPU queue: signal (best effort) and close. */
+        if (gate_fd >= 0) {
+          (void)iif_->signal(gate_fd, -ECANCELED);
+          iif_->destroy(gate_fd);
+        }
+        for (uint32_t i = 0u; i < nsubs; ++i) (void)slot_end(p_->small, &subs[i], -1);
+        return false;
+      }
+    }
+    std::vector<NnInflight> infl(L);
+    const uint64_t t0 = now_ns();
+    for (uint32_t l = 0u; l < L && ok; ++l) {
+      int g2t = -1;
+      ok = vk_.submit_ex(cmds_[l], wait_fd, sem_in_[l], sem_out_[l], &g2t, false, false, c);
+      wait_fd = -1; /* imported (driver-owned) or closed by submit_ex */
+      if (l == 0u && use_gate) {
+        /* GPU layer 0 now waits on the dma_iif_fence; the AP releases it. */
+        if (iif_->signal(gate_fd, ok ? 0 : -ECANCELED) == IIF_OK) {
+          gate_signaled = true;
+          c->iif_fences += 1u;
+        } else if (ok) {
+          *err = "IIF gate signal failed (" + std::string(iif_errno_reason(iif_->last_errno())) + ")";
+          ok = false;
+        }
+      }
+      if (!ok) {
+        if (g2t >= 0) close(g2t);
+        if (err->empty()) *err = "GPU submit (chain) failed at layer " + std::to_string(l);
+        break;
+      }
+      int n2g = -1;
+      double bus = 0.0;
+      bool unf = false;
+      ok = nn_.start(l, g2t, &n2g, &infl[l], &bus, &unf, err);
+      if (g2t >= 0) close(g2t); /* NNAPI dup'd the dependency fd */
+      c->nnapi_start_block_us += bus;
+      if (unf) c->nnapi_unfenced_hops += 1u;
+      if (n2g >= 0) c->sync_files_exported += 1u;
+      c->fence_handoffs += 2u;
+      wait_fd = n2g;
+    }
+    if (ok) {
+      ok = vk_.submit_ex(cmds_[L], wait_fd, sem_in_[L], VK_NULL_HANDLE, nullptr, true, false, c);
+      wait_fd = -1;
+      ok = ok && vk_.wait_fence(); /* the single CPU wait of the token */
+      if (!ok && err->empty()) *err = "final GPU norm (chain) failed";
+    } else if (wait_fd >= 0) {
+      close(wait_fd); /* an NNAPI completion fence, never imported */
+      wait_fd = -1;
+    }
+    c->sync_us += static_cast<double>(now_ns() - t0) / 1e3;
+    if (use_gate && !gate_signaled && gate_fd >= 0) {
+      /* Fail-safe: release a GPU wait on the imported dma_iif_fence before teardown. */
+      if (iif_->signal(gate_fd, -ECANCELED) == IIF_OK) gate_signaled = true;
+    }
+    /* pvrsrvkm retires imported IIF fences asynchronously: drain before closing the gate fd. */
+    if (use_gate || !ok) vk_.wait_idle();
+    for (NnInflight& inf : infl) {
+      if (!ok) nn_.wait_done(&inf);
+      nn_.release(&inf);
+    }
+    if (use_gate && gate_fd >= 0) {
+      if (gate_signaled) {
+        iif_->destroy(gate_fd);
+      } else {
+        /* Never close an unsignaled imported dma_iif_fence: leak the fd and fail. */
+        if (err->empty()) *err = "IIF gate could not be signaled; fence fd intentionally leaked";
+        ok = false;
+      }
+    }
+    for (uint32_t i = 0u; i < nsubs; ++i) ok = slot_end(p_->small, &subs[i], -1) && ok;
+    if (!ok && err->empty()) *err = "r_iif chain failed";
+    return ok;
+  }
+
   bool run_tpu(bool staged, const int8_t* wf, uint32_t pp, fs_dmabuf_t* mid, fs_dmabuf_t* out, TokenCounters* c,
                std::string* err) {
     const uint32_t d = m_.d;
 #ifdef FREESCHED_HAVE_LIBOPENBUENOS
-    if (tpu_ob_) {
+    if (tpu_ == TPU_OB) {
       ob_invoke_stats_t st{};
       ob_status_t rc;
       if (staged) {
@@ -1310,12 +2014,21 @@ class LiveExecutor : public Executor {
   Pools*                       p_;
   IifFences*                   iif_;
   IifConfig                    ic_;
-  bool                         tpu_ob_;
+  const QuantCal&              qc_;
+  std::string                  req_, nn_device_, nn_mem_req_;
+  TpuKind                      tpu_ = TPU_CPU;
+  std::string                  fallback_reason_, nn_mem_mode_ = "none", mem_fallback_reason_;
   VkRunner                     vk_;
   std::vector<VkDmaBuffer>     vsmall_, vw_;
-  std::vector<VkDescriptorSet> gemv_sets_, norm_sets_;
+  std::vector<VkDescriptorSet> gemv_sets_, norm_sets_, q_sets_, deq_sets_;
   std::vector<VkCommandBuffer> cmds_;
+  std::vector<VkSemaphore>     sem_in_, sem_out_;
   std::vector<float>           stage_in_, stage_out_, ones_, scratch_;
+  std::vector<uint8_t>         stage_in_u8_, stage_out_u8_;
+  NnEdgeTpu                    nn_;
+  AhbApi                       ahb_;
+  QBuf                         qmid_[2], qout_[2];
+  FdWaiter                     waiter_;
   uint64_t                     ob_upfront_maps_ = 0u;
 #ifdef FREESCHED_HAVE_LIBOPENBUENOS
   ob_context_t* ob_ = nullptr;
@@ -1445,14 +2158,16 @@ void json_escape_print(const std::string& s) {
 
 void print_iif_probe_json(const char* dev, const IifProbe& p, const IifAbi& abi) {
   std::printf(
-      "{\"dev\":\"%s\",\"node_present\":%s,\"opened\":%s,\"create_ok\":%s,\"signal_ok\":%s,\"wait_ok\":%s,"
-      "\"usable\":%s,\"open_errno\":%d,\"create_errno\":%d,\"signal_errno\":%d,\"wait_errno\":%d,"
-      "\"reason\":\"%s\",\"abi\":\"cleanroom-candidate-v1\",\"ioctl_create\":\"0x%lx\","
-      "\"ioctl_signal\":\"0x%lx\",\"ioctl_wait\":\"0x%lx\"}",
+      "{\"dev\":\"%s\",\"node_present\":%s,\"opened\":%s,\"create_ok\":%s,\"submit_ok\":%s,\"signal_ok\":%s,"
+      "\"wait_ok\":%s,\"usable\":%s,\"open_errno\":%d,\"create_errno\":%d,\"submit_errno\":%d,\"signal_errno\":%d,"
+      "\"wait_errno\":%d,\"remaining_after_signal\":%u,\"reason\":\"%s\",\"abi\":\"google-iif-uapi\","
+      "\"ioctl_create\":\"0x%lx\",\"ioctl_submit_signaler\":\"0x%lx\",\"ioctl_signal\":\"0x%lx\","
+      "\"ioctl_bridge_dma\":\"0x%lx\",\"ioctl_signaler_done\":\"0x%lx\"}",
       dev ? dev : "", p.node_present ? "true" : "false", p.opened ? "true" : "false",
-      p.create_ok ? "true" : "false", p.signal_ok ? "true" : "false", p.wait_ok ? "true" : "false",
-      p.usable ? "true" : "false", p.open_errno, p.create_errno, p.signal_errno, p.wait_errno,
-      p.reason ? p.reason : "", abi.create_req, abi.signal_req, abi.wait_req);
+      p.create_ok ? "true" : "false", p.submit_ok ? "true" : "false", p.signal_ok ? "true" : "false",
+      p.wait_ok ? "true" : "false", p.usable ? "true" : "false", p.open_errno, p.create_errno, p.submit_errno,
+      p.signal_errno, p.wait_errno, p.remaining_after_signal, p.reason ? p.reason : "", abi.create_req,
+      abi.submit_signaler_req, abi.signal_req, abi.bridge_dma_req, abi.signaler_done_req);
 }
 
 void print_usage(const char* argv0) {
@@ -1462,21 +2177,29 @@ void print_usage(const char* argv0) {
                "  --tokens <T>              Measured decode tokens (1..4096, default 64)\n"
                "  --d <n>                   Hidden size in {512,1024,1536,2048} (default 512)\n"
                "  --warmup <n>              Warmup tokens per arm (default 2)\n"
-               "  --arms <list>             Comma list of host_staged,sync_file,r_iif (default all)\n"
-               "  --min-cos <x>             Parity gate vs FP64 reference (default 0.9999)\n"
+               "  --arms <list>             Comma list of host_staged,sync_file_poll,r_iif (default all;\n"
+               "                            'sync_file' is accepted as an alias of sync_file_poll)\n"
+               "  --min-cos <x>             Parity gate vs FP64 reference (default 0.9999; 0.995 for\n"
+               "                            the QUANT8_ASYMM NNAPI stage)\n"
                "  --seed <n>                Model PRNG seed (default 20261202)\n"
                "  --iif-dev <path>          IIF device node (default /dev/iif)\n"
-               "  --iif-gpu-ip <n> / --iif-tpu-ip <n>  Signaler IP ids (default 2 / 1)\n"
-               "  --iif-ioctl-create|--iif-ioctl-signal|--iif-ioctl-wait <hex>  ABI overrides\n"
-               "  --iif-sw-fallback         Live: run r_iif on the software IIF emulator if /dev/iif is unusable\n"
-               "  --require-iif             Fail unless the r_iif arm ran\n"
+               "  --iif-signaler-ip <n>     Signaler IP of CPU-signaled IIF fences (default 3 = AP)\n"
+               "  --iif-gpu-ip <n> / --iif-tpu-ip <n>  Software-emulator producer ids (default 2 / 1)\n"
+               "  --iif-ioctl-create|--iif-ioctl-submit|--iif-ioctl-signal <hex>  UAPI request overrides\n"
+               "  --iif-sw-fallback         Live: run CPU-proxy r_iif on the software IIF emulator\n"
+               "  --require-iif             Fail unless r_iif ran with a usable IIF backend\n"
                "  --iif-probe-only          Probe the IIF node, print JSON and exit\n"
                "  --odpm-root <dir>         IIO root (default /sys/bus/iio/devices)\n"
                "  --odpm-unit-j <x>         Joules per energy_value unit (default 1e-6)\n"
                "  --heap <path>             DMA-BUF heap (default /dev/dma_heap/system)\n"
                "  --dive <path>             Optional RV64 DIVE interpreter for libopenbuenos\n"
                "  --preferred-driver <str>  Vulkan device name filter (default PowerVR)\n"
-               "  --tpu-backend <openbuenos|cpu>  Live EdgeTPU stage backend (default openbuenos)\n"
+               "  --tpu-backend <auto|openbuenos|nnapi|cpu>  EdgeTPU stage backend (default auto:\n"
+               "                            libopenbuenos if a Tensor G5 node opens, else the NNAPI\n"
+               "                            accelerator; mock: nnapi selects the QUANT8 emulation)\n"
+               "  --nnapi-device <auto|str> NNAPI accelerator name substring (default auto, google-edgetpu first)\n"
+               "  --nnapi-mem <auto|ahb|dmabuf>  Shared QUANT8 tensor memory (default auto: AHB BLOB\n"
+               "                            GPU_DATA_BUFFER, falling back to the pinned DMA-BUF fd)\n"
                "  --json                    Emit JSON\n",
                argv0);
 }
@@ -1509,6 +2232,7 @@ int main(int argc, char** argv) {
   bool        probe_only = false;
   bool        require_iif = false;
   bool        iif_sw_fallback = false;
+  bool        min_cos_set = false;
   uint32_t    layers = 12u, d = 512u;
   uint32_t    seed = 20261202u;
   bool        arm_on[ARM_COUNT] = {true, true, true};
@@ -1516,7 +2240,9 @@ int main(int argc, char** argv) {
   const char* heap = "/dev/dma_heap/system";
   const char* dive = nullptr;
   const char* preferred = "PowerVR";
-  const char* tpu_backend = "openbuenos";
+  const char* tpu_backend = "auto";
+  const char* nn_device = "auto";
+  const char* nn_mem = "auto";
   RunConfig   rc;
   IifConfig   ic;
   IifAbi      abi = iif_default_abi();
@@ -1549,19 +2275,25 @@ int main(int argc, char** argv) {
       else if (!std::strcmp(a, "--d")) ok = parse_u32(v, &d);
       else if (!std::strcmp(a, "--warmup")) ok = parse_u32(v, &rc.warmup);
       else if (!std::strcmp(a, "--seed")) ok = parse_u32(v, &seed);
-      else if (!std::strcmp(a, "--min-cos")) rc.min_cos = std::atof(v);
+      else if (!std::strcmp(a, "--min-cos")) {
+        rc.min_cos = std::atof(v);
+        min_cos_set = true;
+      }
       else if (!std::strcmp(a, "--iif-dev")) iif_dev = v;
+      else if (!std::strcmp(a, "--iif-signaler-ip")) ok = parse_u32(v, &ic.ap_ip) && ic.ap_ip <= 0xFFu;
       else if (!std::strcmp(a, "--iif-gpu-ip")) ok = parse_u32(v, &ic.gpu_ip);
       else if (!std::strcmp(a, "--iif-tpu-ip")) ok = parse_u32(v, &ic.tpu_ip);
       else if (!std::strcmp(a, "--iif-ioctl-create")) ok = parse_ulong(v, &abi.create_req);
+      else if (!std::strcmp(a, "--iif-ioctl-submit")) ok = parse_ulong(v, &abi.submit_signaler_req);
       else if (!std::strcmp(a, "--iif-ioctl-signal")) ok = parse_ulong(v, &abi.signal_req);
-      else if (!std::strcmp(a, "--iif-ioctl-wait")) ok = parse_ulong(v, &abi.wait_req);
       else if (!std::strcmp(a, "--odpm-root")) rc.odpm_root = v;
       else if (!std::strcmp(a, "--odpm-unit-j")) rc.odpm_unit_j = std::atof(v);
       else if (!std::strcmp(a, "--heap")) heap = v;
       else if (!std::strcmp(a, "--dive")) dive = v;
       else if (!std::strcmp(a, "--preferred-driver")) preferred = v;
       else if (!std::strcmp(a, "--tpu-backend")) tpu_backend = v;
+      else if (!std::strcmp(a, "--nnapi-device")) nn_device = v;
+      else if (!std::strcmp(a, "--nnapi-mem")) nn_mem = v;
       else if (!std::strcmp(a, "--arms")) {
         for (bool& on : arm_on) on = false;
         std::string list(v);
@@ -1571,7 +2303,7 @@ int main(int argc, char** argv) {
           const std::string tok = list.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
           bool matched = false;
           for (int k = 0; k < ARM_COUNT; ++k) {
-            if (tok == kArmNames[k]) {
+            if (tok == kArmNames[k] || (k == ARM_SYNC_FILE && tok == "sync_file")) {
               arm_on[k] = true;
               matched = true;
             }
@@ -1592,42 +2324,52 @@ int main(int argc, char** argv) {
   }
 
   if (probe_only) {
-    const IifProbe p = iif_probe(iif_dev, abi, ic.gpu_ip, nullptr);
+    const IifProbe p = iif_probe(iif_dev, abi, ic.ap_ip, nullptr);
     print_iif_probe_json(iif_dev, p, abi);
     std::printf("\n");
     return 0;
   }
 
   const bool d_ok = (d == 512u || d == 1024u || d == 1536u || d == 2048u);
-  const bool tpu_ob = (std::strcmp(tpu_backend, "openbuenos") == 0);
+  const std::string req(tpu_backend);
+  const bool backend_ok = (req == "auto" || req == "openbuenos" || req == "nnapi" || req == "cpu");
+  const std::string mem_req(nn_mem);
+  const bool mem_ok = (mem_req == "auto" || mem_req == "ahb" || mem_req == "dmabuf");
   if (!d_ok || layers == 0u || layers > 64u || rc.tokens == 0u || rc.tokens > 4096u || rc.warmup > 64u ||
-      !(rc.min_cos > 0.0 && rc.min_cos <= 1.0) ||
-      (!tpu_ob && std::strcmp(tpu_backend, "cpu") != 0)) {
+      !(rc.min_cos > 0.0 && rc.min_cos <= 1.0) || !backend_ok || !mem_ok) {
     std::fprintf(stderr,
                  "Invalid config: d=%u (EdgeTPU W8A16 needs 512/1024/1536/2048) layers=%u (1..64) "
-                 "tokens=%u (1..4096) warmup=%u (<=64) min_cos=%g tpu_backend=%s\n",
-                 d, layers, rc.tokens, rc.warmup, rc.min_cos, tpu_backend);
+                 "tokens=%u (1..4096) warmup=%u (<=64) min_cos=%g tpu_backend=%s nnapi_mem=%s\n",
+                 d, layers, rc.tokens, rc.warmup, rc.min_cos, tpu_backend, nn_mem);
     return 2;
   }
 
   Model model;
   build_model(&model, d, layers, seed);
 
-  /* FP64 reference for every measured token. */
+  /* FP64 reference for every measured token + per-layer QUANT8 calibration ranges. */
   std::vector<double> ref(static_cast<size_t>(rc.tokens) * d);
+  std::vector<double> amax_a(layers, 0.0), amax_y(layers, 0.0);
   for (uint32_t t = 0u; t < rc.tokens; ++t) {
-    reference_token(model, token_id(t, model.vocab), ref.data() + static_cast<size_t>(t) * d);
+    reference_token(model, token_id(t, model.vocab), ref.data() + static_cast<size_t>(t) * d, amax_a.data(),
+                    amax_y.data());
   }
+  QuantCal qcal;
+  for (uint32_t l = 0u; l < layers; ++l) {
+    qcal.a.push_back(quant8_from_absmax(amax_a[l]));
+    qcal.y.push_back(quant8_from_absmax(amax_y[l]));
+  }
+  const bool mock_quant = !live && req == "nnapi";
 
-  /* IIF runtime detection. */
+  /* IIF runtime detection (probe fences are AP-signaled). */
   IifFences iif;
-  const IifProbe probe = iif_probe(iif_dev, abi, ic.gpu_ip, live ? &iif : nullptr);
+  const IifProbe probe = iif_probe(iif_dev, abi, ic.ap_ip, live ? &iif : nullptr);
   const char* iif_signal_path = "none";
   if (!live) {
     iif.init_sw();
     iif_signal_path = "sw_emulated";
   } else if (iif.kind() == FS_IIF_BACKEND_KERNEL) {
-    iif_signal_path = "cpu_proxy"; /* producer IPs cannot natively signal from this userspace path */
+    iif_signal_path = "cpu_proxy";
   } else if (iif_sw_fallback) {
     iif.init_sw();
     iif_signal_path = "sw_emulated";
@@ -1656,15 +2398,18 @@ int main(int argc, char** argv) {
   MockExecutor* mock_ex = nullptr;
   const char* gpu_name = "cpu_emulated";
   uint64_t ob_upfront_maps = 0u;
+  std::string tpu_selected = mock_quant ? "nnapi_quant8_emulated" : "cpu_emulated";
+  std::string tpu_fallback, nn_dev_name, nn_mem_mode = "none", nn_mem_fallback;
+  bool quant = mock_quant, nn_reusable = false, nn_fenced = false, iif_gate = false;
 #if FS_TL_HAVE_VULKAN
   LiveExecutor* live_ex = nullptr;
 #endif
   if (!live) {
-    mock_ex = new MockExecutor(model, &pools, &iif, ic);
+    mock_ex = new MockExecutor(model, &pools, &iif, ic, mock_quant ? &qcal : nullptr);
     ex = mock_ex;
   } else {
 #if FS_TL_HAVE_VULKAN
-    live_ex = new LiveExecutor(model, &pools, &iif, ic, tpu_ob);
+    live_ex = new LiveExecutor(model, &pools, &iif, ic, qcal, tpu_backend, nn_device, nn_mem);
     if (!live_ex->init(preferred, heap, dive, &err)) {
       std::fprintf(stderr, "ERROR: live init failed: %s\n", err.c_str());
       delete live_ex;
@@ -1674,16 +2419,31 @@ int main(int argc, char** argv) {
     }
     gpu_name = live_ex->vk().device_name;
     ob_upfront_maps = live_ex->ob_upfront_maps();
+    tpu_selected = live_ex->tpu_name();
+    tpu_fallback = live_ex->fallback_reason();
+    quant = live_ex->quant();
+    if (quant) {
+      nn_dev_name = live_ex->nn_device();
+      nn_mem_mode = live_ex->nn_mem_mode();
+      nn_mem_fallback = live_ex->nn_mem_fallback();
+      nn_reusable = live_ex->nn_reusable();
+      nn_fenced = live_ex->nn_fenced();
+      iif_gate = live_ex->iif_gate();
+      if (iif_gate) iif_signal_path = "ap_signaled_gate_imported_into_gpu_queue";
+    }
     ex = live_ex;
 #else
     (void)preferred;
     (void)dive;
+    (void)nn_device;
     std::fprintf(stderr, "ERROR: --live requires Linux/Android Vulkan headers\n");
     pools_destroy(&pools);
     fs_context_destroy(fctx);
     return 1;
 #endif
   }
+  /* 8-bit A[l]/Y[l] activations compound over L layers (cos ~0.9987 at d=2048, L=24). */
+  if (quant && !min_cos_set) rc.min_cos = 0.995;
 
   /* Everything is allocated, uploaded, imported and IOVA-mapped: enter the hot loop. */
   if (!pools_enter_hot(&pools)) {
@@ -1738,16 +2498,26 @@ int main(int argc, char** argv) {
   const uint64_t hot_unmaps = ps_small.hot_loop_unmap_count + ps_w.hot_loop_unmap_count;
   bool pass = any_ran && all_pass && hot_maps == 0u && hot_unmaps == 0u;
   if (!live) pass = pass && arms_max_abs_diff == 0.0;
-  if (require_iif && !results[ARM_R_IIF].ran) pass = false;
+  if (require_iif && (!results[ARM_R_IIF].ran || iif.kind() == FS_IIF_BACKEND_NONE)) pass = false;
 
   const double L2 = 2.0 * static_cast<double>(layers);
   if (json) {
     std::printf("{\"pass\":%s,\"mode\":\"%s\",\"executor\":\"%s\",\"gpu\":", pass ? "true" : "false",
                 live ? "live" : "mock", ex->name());
     json_escape_print(gpu_name);
-    std::printf(",\"tpu_backend\":\"%s\",\"layers\":%u,\"tokens\":%u,\"warmup\":%u,\"d_model\":%u,"
+    std::printf(",\"tpu_backend\":\"%s\",\"tpu_backend_requested\":\"%s\",\"tpu_numerics\":\"%s\","
+                "\"tpu_backend_fallback\":",
+                tpu_selected.c_str(), tpu_backend, quant ? "quant8_asymm_conv1x1" : "w8a16_f32");
+    json_escape_print(tpu_fallback);
+    std::printf(",\"nnapi\":{\"device\":");
+    json_escape_print(nn_dev_name);
+    std::printf(",\"shared_mem\":\"%s\",\"shared_mem_fallback\":", nn_mem_mode.c_str());
+    json_escape_print(nn_mem_fallback);
+    std::printf(",\"reusable_executions\":%s,\"fenced_api\":%s},", nn_reusable ? "true" : "false",
+                nn_fenced ? "true" : "false");
+    std::printf("\"layers\":%u,\"tokens\":%u,\"warmup\":%u,\"d_model\":%u,"
                 "\"min_cos\":%.6f,\"handoffs_per_tok\":%u,",
-                live ? tpu_backend : "cpu_emulated", layers, rc.tokens, rc.warmup, d, rc.min_cos, 2u * layers);
+                layers, rc.tokens, rc.warmup, d, rc.min_cos, 2u * layers);
     std::printf("\"iova_pool\":{\"slots\":%u,\"weight_slots\":%u,\"cacheability\":\"%s\",\"coherency\":\"%s\","
                 "\"upfront_pin_count\":%llu,\"hot_loop_map_count\":%llu,\"hot_loop_unmap_count\":%llu,"
                 "\"total_submissions\":%llu,\"completed_drains\":%llu,\"ob_upfront_iova_maps\":%llu},",
@@ -1758,8 +2528,8 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(ps_small.total_submissions + ps_w.total_submissions),
                 static_cast<unsigned long long>(ps_small.completed_drains + ps_w.completed_drains),
                 static_cast<unsigned long long>(ob_upfront_maps));
-    std::printf("\"iif\":{\"backend\":\"%s\",\"signal_path\":\"%s\",\"probe\":", iif_backend_name(iif.kind()),
-                iif_signal_path);
+    std::printf("\"iif\":{\"backend\":\"%s\",\"signal_path\":\"%s\",\"gpu_gate\":%s,\"signaler_ip\":%u,\"probe\":",
+                iif_backend_name(iif.kind()), iif_signal_path, iif_gate ? "true" : "false", ic.ap_ip);
     print_iif_probe_json(iif_dev, probe, abi);
     std::printf("},\"arms\":[");
     bool first_out = true;
@@ -1802,28 +2572,39 @@ int main(int argc, char** argv) {
                   r.cos, r.cos_min_tok, r.max_abs_err);
       std::printf("\"inter_ip_host_copies_per_tok\":%.3f,\"fence_handoffs_per_tok\":%.3f,"
                   "\"iif_fences_per_tok\":%.3f,\"sync_files_exported_per_tok\":%.3f,"
-                  "\"sync_files_imported_per_tok\":%.3f,\"cpu_dma_syncs_per_tok\":%.3f,"
+                  "\"sync_files_imported_per_tok\":%.3f,\"userspace_fence_polls_per_tok\":%.3f,"
+                  "\"userspace_wakeups_per_tok\":%.3f,\"cpu_dma_syncs_per_tok\":%.3f,"
+                  "\"nnapi_start_block_us_per_tok\":%.3f,\"nnapi_unfenced_hops_per_tok\":%.3f,"
                   "\"sync_us_per_tok\":%.3f,\"tpu_hw_us_per_tok\":%.3f,\"expected_handoffs_per_tok\":%.0f}",
                   static_cast<double>(r.totals.inter_ip_host_copies) / T,
                   static_cast<double>(r.totals.fence_handoffs) / T, static_cast<double>(r.totals.iif_fences) / T,
                   static_cast<double>(r.totals.sync_files_exported) / T,
                   static_cast<double>(r.totals.sync_files_imported) / T,
-                  static_cast<double>(r.totals.cpu_dma_syncs) / T, r.totals.sync_us / T, r.totals.tpu_hw_us / T, L2);
+                  static_cast<double>(r.totals.userspace_fence_polls) / T,
+                  static_cast<double>(r.totals.userspace_wakeups) / T,
+                  static_cast<double>(r.totals.cpu_dma_syncs) / T, r.totals.nnapi_start_block_us / T,
+                  static_cast<double>(r.totals.nnapi_unfenced_hops) / T, r.totals.sync_us / T,
+                  r.totals.tpu_hw_us / T, L2);
     }
     std::printf("],\"arms_max_abs_diff\":%.6g}\n", arms_max_abs_diff);
   } else {
-    std::printf("[%s] volcanic_tpu_token_loop_bench (%s) L=%u T=%u d=%u gpu=%s iif=%s(%s)\n",
-                pass ? "PASS" : "FAIL", live ? "live" : "mock", layers, rc.tokens, d, gpu_name,
-                iif_backend_name(iif.kind()), probe.reason ? probe.reason : "");
+    std::printf("[%s] volcanic_tpu_token_loop_bench (%s) L=%u T=%u d=%u gpu=%s tpu=%s%s%s iif=%s(%s)\n",
+                pass ? "PASS" : "FAIL", live ? "live" : "mock", layers, rc.tokens, d, gpu_name, tpu_selected.c_str(),
+                nn_dev_name.empty() ? "" : ":", nn_dev_name.c_str(), iif_backend_name(iif.kind()),
+                probe.reason ? probe.reason : "");
     for (int k = 0; k < ARM_COUNT; ++k) {
       const ArmResult& r = results[k];
       if (!r.ran) {
-        std::printf("  %-11s skipped: %s %s\n", kArmNames[k], r.skip_reason.c_str(), r.error.c_str());
+        std::printf("  %-14s skipped: %s %s\n", kArmNames[k], r.skip_reason.c_str(), r.error.c_str());
         continue;
       }
-      std::printf("  %-11s %s tok/s=%.2f p50=%.3fms p99=%.3fms ctxsw/tok=%.2f cos=%.8f maps=%llu\n", kArmNames[k],
-                  r.pass ? "ok " : "BAD", r.tok_per_s, percentile(r.ms_per_tok, 50.0),
-                  percentile(r.ms_per_tok, 99.0), r.ctx_vol_per_tok + r.ctx_nonvol_per_tok, r.cos,
+      const double T = static_cast<double>(rc.tokens);
+      std::printf("  %-14s %s tok/s=%.2f p50=%.3fms p99=%.3fms ctxsw/tok=%.2f polls/tok=%.1f copies/tok=%.1f "
+                  "cos=%.8f maps=%llu\n",
+                  kArmNames[k], r.pass ? "ok " : "BAD", r.tok_per_s, percentile(r.ms_per_tok, 50.0),
+                  percentile(r.ms_per_tok, 99.0), r.ctx_vol_per_tok + r.ctx_nonvol_per_tok,
+                  static_cast<double>(r.totals.userspace_fence_polls) / T,
+                  static_cast<double>(r.totals.inter_ip_host_copies) / T, r.cos,
                   static_cast<unsigned long long>(r.hot.maps));
     }
   }

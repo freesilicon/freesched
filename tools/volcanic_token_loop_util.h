@@ -11,20 +11,25 @@
  *     getrusage(RUSAGE_SELF) all-threads companion (and fallback off Linux).
  *   - On-device power monitor (ODPM) IIO energy_value parsing, rail
  *     classification (GPU / TPU / all-rails VSYS proxy) and before/after deltas.
- *   - Inter-IP fence (IIF) abstraction with three runtime backends:
+ *   - Inter-IP fence (IIF) abstraction over the google,iif /dev/iif UAPI with
+ *     three runtime backends:
  *       * FS_IIF_BACKEND_SW_EMULATED: deterministic in-process fence table
  *         (multi-signaler counting, error propagation, never blocks).
- *       * FS_IIF_BACKEND_KERNEL: /dev/iif character device driven through the
- *         clean-room candidate ioctl ABI below, with per-request overrides.
+ *       * FS_IIF_BACKEND_KERNEL: /dev/iif character device driven through
+ *         FS_IIF_CREATE_FENCE (on the node) and FS_IIF_FENCE_SUBMIT_SIGNALER /
+ *         FS_IIF_FENCE_SIGNAL (on the returned sync_file-compatible fence fd),
+ *         with per-request runtime overrides.
  *       * FS_IIF_BACKEND_NONE: graceful runtime detection failure
- *         (missing node, EACCES, ENOTTY/EINVAL ABI mismatch) -> arm skipped.
+ *         (missing node, EACCES, ENOTTY/EINVAL ABI mismatch) -> arm degrades.
+ *   - NNAPI TENSOR_QUANT8_ASYMM calibration / quantize / 1x1 CONV_2D reference
+ *     helpers shared by the EdgeTPU NNAPI stage, the GPU bridge shaders and
+ *     the host mock.
  *
- * Clean-room IIF ABI note: the request structs and ioctl numbers below are an
- * independently-authored candidate interface (create fence on the device node,
- * signal / wait on the returned fence fd). They have NOT been validated against
- * a shipping kernel. iif_probe() reports the errno of every step so on-device
- * runs can confirm or reject the candidate without crashing, and each request
- * number can be overridden at runtime (--iif-ioctl-{create,signal,wait}).
+ * IIF UAPI note: request numbers and argument layouts follow the google,iif
+ * kernel UAPI (ioctl type 'i'); their _IO/_IOR/_IOWR encodings are checked
+ * with static_asserts on Linux. iif_probe() reports the errno of every step so
+ * on-device runs confirm the live kernel accepts them before r_iif chains a
+ * dma_iif_fence into the GPU queue.
  */
 #ifndef FREESCHED_VOLCANIC_TOKEN_LOOP_UTIL_H_
 #define FREESCHED_VOLCANIC_TOKEN_LOOP_UTIL_H_
@@ -314,54 +319,72 @@ inline OdpmDelta odpm_delta(const std::vector<OdpmRail>& before, const std::vect
 }
 
 /* =========================================================================
- * Inter-IP fence (IIF): clean-room candidate ABI + runtime backends
+ * Inter-IP fence (IIF): google,iif /dev/iif UAPI + runtime backends
  * ========================================================================= */
 
-/* Candidate IP identifiers for signaler roles (runtime-overridable). */
-enum fs_iif_ip {
-  FS_IIF_IP_DSP = 0,
-  FS_IIF_IP_TPU = 1,
-  FS_IIF_IP_GPU = 2,
-  FS_IIF_IP_AP  = 3
+/*
+ * Signaler IP identifiers (iif_ip_type order: DSP, TPU, GPU, AP). The AP (CPU)
+ * id is the one this userspace benchmark signals from; the others label the
+ * producing IP in the software emulator and remain runtime-overridable.
+ */
+#define FS_IIF_IP_DSP 0
+#define FS_IIF_IP_TPU 1
+#define FS_IIF_IP_GPU 2
+#define FS_IIF_IP_AP  3
+
+/* FS_IIF_CREATE_FENCE argument (issued on the /dev/iif node). */
+struct fs_iif_create_fence_ioctl {
+  uint8_t  signaler_ip;     /* in: FS_IIF_IP_* of the signaling IP */
+  uint8_t  pad;             /* in: must be 0 */
+  uint16_t total_signalers; /* in: number of signals required to retire */
+  int32_t  fence_fd;        /* out: sync_file-compatible IIF fence fd */
 };
 
-struct fs_iif_create_fence_req {
-  uint32_t signaler_ip;     /* in: producing IP */
-  uint32_t total_signalers; /* in: number of signals required to retire */
-  int32_t  fence_fd;        /* out: fence file descriptor */
-  uint32_t flags;           /* in: reserved, 0 */
+/* FS_IIF_FENCE_SIGNAL argument (issued on the returned fence fd). */
+struct fs_iif_fence_signal_ioctl {
+  int32_t  error;               /* in: 0 = success, negative errno propagates to waiters */
+  uint16_t remaining_signalers; /* out: signals still outstanding after this one */
+  uint16_t pad;
 };
 
-struct fs_iif_fence_signal_req {
-  int32_t  error;           /* in: 0 = success, negative errno propagates to waiters */
-  uint32_t flags;           /* in: reserved, 0 */
-};
+static_assert(sizeof(struct fs_iif_create_fence_ioctl) == 8u, "IIF create ioctl arg must be 8 bytes");
+static_assert(sizeof(struct fs_iif_fence_signal_ioctl) == 8u, "IIF signal ioctl arg must be 8 bytes");
 
-struct fs_iif_fence_wait_req {
-  uint32_t timeout_ms;      /* in */
-  int32_t  status;          /* out: 0 signaled OK, negative errno on error */
-};
+/* google,iif UAPI request numbers (ioctl type 'i'). */
+#define FS_IIF_CREATE_FENCE          0xc0086900UL /* _IOWR('i', 0x00, 8) on /dev/iif */
+#define FS_IIF_FENCE_SUBMIT_SIGNALER 0x00006981UL /* _IO('i', 0x81) on fence_fd */
+#define FS_IIF_FENCE_SIGNAL          0xc0086982UL /* _IOWR('i', 0x82, 8) on fence_fd */
+#define FS_IIF_FENCE_BRIDGE_DMA      0x80046985UL /* _IOR('i', 0x85, 4) on fence_fd / bridge fd */
+#define FS_IIF_FENCE_SIGNALER_DONE   0x00006986UL /* _IO('i', 0x86) on fence_fd */
 
 #if defined(__linux__)
-#define FS_IIF_IOC_MAGIC 'I'
-#define FS_IIF_IOCTL_CREATE_FENCE _IOWR(FS_IIF_IOC_MAGIC, 0x00, struct fs_iif_create_fence_req)
-#define FS_IIF_IOCTL_SIGNAL       _IOWR(FS_IIF_IOC_MAGIC, 0x01, struct fs_iif_fence_signal_req)
-#define FS_IIF_IOCTL_WAIT         _IOWR(FS_IIF_IOC_MAGIC, 0x02, struct fs_iif_fence_wait_req)
+static_assert(FS_IIF_CREATE_FENCE == static_cast<unsigned long>(_IOWR('i', 0x00, struct fs_iif_create_fence_ioctl)),
+              "FS_IIF_CREATE_FENCE encoding");
+static_assert(FS_IIF_FENCE_SUBMIT_SIGNALER == static_cast<unsigned long>(_IO('i', 0x81)),
+              "FS_IIF_FENCE_SUBMIT_SIGNALER encoding");
+static_assert(FS_IIF_FENCE_SIGNAL == static_cast<unsigned long>(_IOWR('i', 0x82, struct fs_iif_fence_signal_ioctl)),
+              "FS_IIF_FENCE_SIGNAL encoding");
+static_assert(FS_IIF_FENCE_BRIDGE_DMA == static_cast<unsigned long>(_IOR('i', 0x85, uint32_t)),
+              "FS_IIF_FENCE_BRIDGE_DMA encoding");
+static_assert(FS_IIF_FENCE_SIGNALER_DONE == static_cast<unsigned long>(_IO('i', 0x86)),
+              "FS_IIF_FENCE_SIGNALER_DONE encoding");
 #endif
 
 struct IifAbi {
   unsigned long create_req;
+  unsigned long submit_signaler_req;
   unsigned long signal_req;
-  unsigned long wait_req;
+  unsigned long bridge_dma_req;
+  unsigned long signaler_done_req;
 };
 
 inline IifAbi iif_default_abi() {
   IifAbi a{};
-#if defined(__linux__)
-  a.create_req = static_cast<unsigned long>(FS_IIF_IOCTL_CREATE_FENCE);
-  a.signal_req = static_cast<unsigned long>(FS_IIF_IOCTL_SIGNAL);
-  a.wait_req = static_cast<unsigned long>(FS_IIF_IOCTL_WAIT);
-#endif
+  a.create_req = FS_IIF_CREATE_FENCE;
+  a.submit_signaler_req = FS_IIF_FENCE_SUBMIT_SIGNALER;
+  a.signal_req = FS_IIF_FENCE_SIGNAL;
+  a.bridge_dma_req = FS_IIF_FENCE_BRIDGE_DMA;
+  a.signaler_done_req = FS_IIF_FENCE_SIGNALER_DONE;
   return a;
 }
 
@@ -389,6 +412,13 @@ enum IifRc {
   IIF_ERR_SYS     = -5  /* kernel call failed (see last_errno) */
 };
 
+/*
+ * Fence lifetime rule (kernel backend): an IIF fence fd that was imported into
+ * a GPU queue (e.g. as a Vulkan SYNC_FD wait semaphore, which the PowerVR
+ * kernel driver resolves to a firmware IIF handle) must be signaled and the
+ * GPU queue drained before destroy() closes it. Callers own that ordering;
+ * destroy() never signals implicitly.
+ */
 class IifFences {
  public:
   IifFences() = default;
@@ -415,16 +445,21 @@ class IifFences {
   const IifAbi& abi() const { return abi_; }
   int last_errno() const { return last_errno_; }
   uint64_t created() const { return created_; }
+  uint64_t submitted() const { return submitted_; }
   uint64_t signaled() const { return signaled_; }
   uint64_t waited() const { return waited_; }
+  uint32_t last_remaining() const { return last_remaining_; }
   size_t live_count() const {
     size_t n = 0u;
     for (const SwFence& f : sw_) n += f.live ? 1u : 0u;
     return n;
   }
 
+  /* FS_IIF_CREATE_FENCE: returns a sync_file-compatible fence fd (kernel) or table index (sw). */
   int create(uint32_t signaler_ip, uint32_t total_signalers, int* out_handle) {
-    if (!out_handle || total_signalers == 0u || total_signalers > 0xFFFFu) return IIF_ERR_ARG;
+    if (!out_handle || total_signalers == 0u || total_signalers > 0xFFFFu || signaler_ip > 0xFFu) {
+      return IIF_ERR_ARG;
+    }
     *out_handle = -1;
     if (kind_ == FS_IIF_BACKEND_SW_EMULATED) {
       size_t idx = sw_.size();
@@ -439,6 +474,7 @@ class IifFences {
       f.live = true;
       f.signaler_ip = signaler_ip;
       f.total = total_signalers;
+      f.submitted = 0u;
       f.done = 0u;
       f.error = 0;
       *out_handle = static_cast<int>(idx);
@@ -447,10 +483,10 @@ class IifFences {
     }
 #if defined(__linux__)
     if (kind_ == FS_IIF_BACKEND_KERNEL) {
-      fs_iif_create_fence_req req;
+      fs_iif_create_fence_ioctl req;
       std::memset(&req, 0, sizeof(req));
-      req.signaler_ip = signaler_ip;
-      req.total_signalers = total_signalers;
+      req.signaler_ip = static_cast<uint8_t>(signaler_ip);
+      req.total_signalers = static_cast<uint16_t>(total_signalers);
       req.fence_fd = -1;
       errno = 0;
       if (ioctl(dev_fd_, abi_.create_req, &req) != 0 || req.fence_fd < 0) {
@@ -465,6 +501,32 @@ class IifFences {
     return IIF_ERR_STATE;
   }
 
+  /* FS_IIF_FENCE_SUBMIT_SIGNALER: the signaler commits to signaling this fence. */
+  int submit_signaler(int handle) {
+    if (kind_ == FS_IIF_BACKEND_SW_EMULATED) {
+      SwFence* f = sw_get(handle);
+      if (!f) return IIF_ERR_ARG;
+      if (f->submitted >= f->total) return IIF_ERR_STATE;
+      f->submitted += 1u;
+      ++submitted_;
+      return IIF_OK;
+    }
+#if defined(__linux__)
+    if (kind_ == FS_IIF_BACKEND_KERNEL) {
+      if (handle < 0) return IIF_ERR_ARG;
+      errno = 0;
+      if (ioctl(handle, abi_.submit_signaler_req) != 0) {
+        last_errno_ = errno ? errno : EIO;
+        return IIF_ERR_SYS;
+      }
+      ++submitted_;
+      return IIF_OK;
+    }
+#endif
+    return IIF_ERR_STATE;
+  }
+
+  /* FS_IIF_FENCE_SIGNAL: one signaler completes (error != 0 propagates to waiters). */
   int signal(int handle, int32_t error = 0) {
     if (kind_ == FS_IIF_BACKEND_SW_EMULATED) {
       SwFence* f = sw_get(handle);
@@ -472,13 +534,14 @@ class IifFences {
       if (f->done >= f->total) return IIF_ERR_STATE;
       f->done += 1u;
       if (error != 0 && f->error == 0) f->error = error;
+      last_remaining_ = f->total - f->done;
       ++signaled_;
       return IIF_OK;
     }
 #if defined(__linux__)
     if (kind_ == FS_IIF_BACKEND_KERNEL) {
       if (handle < 0) return IIF_ERR_ARG;
-      fs_iif_fence_signal_req req;
+      fs_iif_fence_signal_ioctl req;
       std::memset(&req, 0, sizeof(req));
       req.error = error;
       errno = 0;
@@ -486,6 +549,7 @@ class IifFences {
         last_errno_ = errno ? errno : EIO;
         return IIF_ERR_SYS;
       }
+      last_remaining_ = req.remaining_signalers;
       ++signaled_;
       return IIF_OK;
     }
@@ -493,7 +557,11 @@ class IifFences {
     return IIF_ERR_STATE;
   }
 
-  /* Waits for all signalers. The software backend never blocks (single-threaded). */
+  /*
+   * Waits for all signalers. Kernel fences are sync_file-compatible, so this is
+   * a plain poll(POLLIN) (used by the probe and CPU-proxy arms only; the r_iif
+   * GPU<->TPU chain never calls it). The software backend never blocks.
+   */
   int wait(int handle, uint32_t timeout_ms) {
     if (kind_ == FS_IIF_BACKEND_SW_EMULATED) {
       (void)timeout_ms;
@@ -510,28 +578,61 @@ class IifFences {
       std::memset(&pfd, 0, sizeof(pfd));
       pfd.fd = handle;
       pfd.events = POLLIN;
-      const int prc = poll(&pfd, 1, static_cast<int>(timeout_ms));
-      if (prc > 0 && (pfd.revents & POLLIN) != 0 && (pfd.revents & (POLLERR | POLLNVAL)) == 0) {
-        ++waited_;
-        return IIF_OK;
-      }
+      int prc = 0;
+      do {
+        prc = poll(&pfd, 1, static_cast<int>(timeout_ms));
+      } while (prc < 0 && errno == EINTR);
       if (prc == 0) return IIF_ERR_TIMEOUT;
-      /* Not pollable: fall back to the explicit wait request. */
-      fs_iif_fence_wait_req req;
-      std::memset(&req, 0, sizeof(req));
-      req.timeout_ms = timeout_ms;
-      errno = 0;
-      if (ioctl(handle, abi_.wait_req, &req) != 0) {
-        last_errno_ = errno ? errno : EIO;
-        return (last_errno_ == ETIMEDOUT) ? IIF_ERR_TIMEOUT : IIF_ERR_SYS;
+      if (prc < 0 || (pfd.revents & POLLNVAL) != 0) {
+        last_errno_ = (prc < 0 && errno) ? errno : EBADF;
+        return IIF_ERR_SYS;
       }
       ++waited_;
-      return (req.status != 0) ? IIF_ERR_FENCE : IIF_OK;
+      return ((pfd.revents & POLLERR) != 0) ? IIF_ERR_FENCE : IIF_OK;
     }
 #endif
     return IIF_ERR_STATE;
   }
 
+  /* FS_IIF_FENCE_BRIDGE_DMA (_IOR 4 bytes) on a fence fd; informational. */
+  int bridge_dma(int handle, uint32_t* out_val) {
+    if (!out_val) return IIF_ERR_ARG;
+    *out_val = 0u;
+    if (kind_ == FS_IIF_BACKEND_SW_EMULATED) return sw_get(handle) ? IIF_OK : IIF_ERR_ARG;
+#if defined(__linux__)
+    if (kind_ == FS_IIF_BACKEND_KERNEL) {
+      if (handle < 0) return IIF_ERR_ARG;
+      uint32_t v = 0u;
+      errno = 0;
+      if (ioctl(handle, abi_.bridge_dma_req, &v) != 0) {
+        last_errno_ = errno ? errno : EIO;
+        return IIF_ERR_SYS;
+      }
+      *out_val = v;
+      return IIF_OK;
+    }
+#endif
+    return IIF_ERR_STATE;
+  }
+
+  /* FS_IIF_FENCE_SIGNALER_DONE (_IO) on a fence fd. */
+  int signaler_done(int handle) {
+    if (kind_ == FS_IIF_BACKEND_SW_EMULATED) return sw_get(handle) ? IIF_OK : IIF_ERR_ARG;
+#if defined(__linux__)
+    if (kind_ == FS_IIF_BACKEND_KERNEL) {
+      if (handle < 0) return IIF_ERR_ARG;
+      errno = 0;
+      if (ioctl(handle, abi_.signaler_done_req) != 0) {
+        last_errno_ = errno ? errno : EIO;
+        return IIF_ERR_SYS;
+      }
+      return IIF_OK;
+    }
+#endif
+    return IIF_ERR_STATE;
+  }
+
+  /* Closes the fence handle. See the fence lifetime rule above. */
   void destroy(int handle) {
     if (kind_ == FS_IIF_BACKEND_SW_EMULATED) {
       SwFence* f = sw_get(handle);
@@ -557,6 +658,7 @@ class IifFences {
     bool     live = false;
     uint32_t signaler_ip = 0u;
     uint32_t total = 0u;
+    uint32_t submitted = 0u;
     uint32_t done = 0u;
     int32_t  error = 0;
   };
@@ -570,10 +672,12 @@ class IifFences {
 
   IifBackendKind       kind_ = FS_IIF_BACKEND_NONE;
   int                  dev_fd_ = -1;
-  IifAbi               abi_{};
+  IifAbi               abi_ = iif_default_abi();
   std::vector<SwFence> sw_;
   int                  last_errno_ = 0;
+  uint32_t             last_remaining_ = 0u;
   uint64_t             created_ = 0u;
+  uint64_t             submitted_ = 0u;
   uint64_t             signaled_ = 0u;
   uint64_t             waited_ = 0u;
 };
@@ -582,13 +686,16 @@ struct IifProbe {
   bool        node_present; /* open reached the node (any errno other than ENOENT/ENOTDIR) */
   bool        opened;       /* open(O_RDWR) succeeded */
   bool        create_ok;
+  bool        submit_ok;
   bool        signal_ok;
   bool        wait_ok;
-  bool        usable;       /* full create -> signal -> wait round trip succeeded */
+  bool        usable;       /* full create -> submit -> signal -> poll round trip succeeded */
   int         open_errno;
   int         create_errno;
+  int         submit_errno;
   int         signal_errno;
   int         wait_errno;
+  uint32_t    remaining_after_signal;
   const char* reason;       /* short machine-readable reason */
 };
 
@@ -610,9 +717,11 @@ inline const char* iif_errno_reason(int e) {
 }
 
 /*
- * Probes the IIF node with a full create -> signal -> wait -> destroy round trip.
- * If `keep` is non-null and the probe succeeds, a fresh device fd is handed to
- * `keep` (kernel backend); otherwise everything is closed.
+ * Probes the IIF node with a full FS_IIF_CREATE_FENCE(signaler_ip, 1) ->
+ * FS_IIF_FENCE_SUBMIT_SIGNALER -> FS_IIF_FENCE_SIGNAL -> poll(POLLIN) -> close
+ * round trip. The probe fence is never imported anywhere, so closing it after
+ * the signal is always safe. If `keep` is non-null and the probe succeeds, a
+ * fresh device fd is handed to `keep` (kernel backend).
  */
 inline IifProbe iif_probe(const char* dev_path, const IifAbi& abi, uint32_t signaler_ip, IifFences* keep) {
   IifProbe p{};
@@ -636,6 +745,13 @@ inline IifProbe iif_probe(const char* dev_path, const IifAbi& abi, uint32_t sign
     return p; /* f closes fd */
   }
   p.create_ok = true;
+  if (f.submit_signaler(h) != IIF_OK) {
+    p.submit_errno = f.last_errno();
+    p.reason = iif_errno_reason(p.submit_errno);
+    f.destroy(h); /* never imported: safe to close unsignaled */
+    return p;
+  }
+  p.submit_ok = true;
   if (f.signal(h, 0) != IIF_OK) {
     p.signal_errno = f.last_errno();
     p.reason = iif_errno_reason(p.signal_errno);
@@ -643,10 +759,11 @@ inline IifProbe iif_probe(const char* dev_path, const IifAbi& abi, uint32_t sign
     return p;
   }
   p.signal_ok = true;
+  p.remaining_after_signal = f.last_remaining();
   const int wrc = f.wait(h, 1000u);
   f.destroy(h);
   if (wrc != IIF_OK) {
-    p.wait_errno = (wrc == IIF_ERR_TIMEOUT) ? ETIMEDOUT : f.last_errno();
+    p.wait_errno = (wrc == IIF_ERR_TIMEOUT) ? ETIMEDOUT : (wrc == IIF_ERR_FENCE ? EIO : f.last_errno());
     p.reason = iif_errno_reason(p.wait_errno);
     return p;
   }
@@ -669,6 +786,56 @@ inline IifProbe iif_probe(const char* dev_path, const IifAbi& abi, uint32_t sign
   (void)keep;
 #endif
   return p;
+}
+
+/* =========================================================================
+ * NNAPI TENSOR_QUANT8_ASYMM helpers (EdgeTPU 1x1 CONV_2D FFN stage)
+ * ========================================================================= */
+
+/* Asymmetric uint8 quantization parameters (real = (q - zero_point) * scale). */
+struct Quant8 {
+  float   scale = 1.0f;
+  int32_t zero_point = 128;
+};
+
+/* Symmetric-range calibration: |x| <= absmax maps onto [1, 255] around zp 128. */
+inline Quant8 quant8_from_absmax(double absmax, double margin = 1.05) {
+  Quant8 q;
+  const double a = (absmax > 1e-12 ? absmax : 1e-12) * margin;
+  q.scale = static_cast<float>(a / 127.0);
+  q.zero_point = 128;
+  return q;
+}
+
+/* Matches the GPU bridge shader: clamp(roundEven(v * inv_scale) + zp, 0, 255). */
+inline uint8_t quant8_quantize(float v, float inv_scale, int32_t zp) {
+  const float q = std::nearbyint(v * inv_scale) + static_cast<float>(zp);
+  const float c = q < 0.0f ? 0.0f : (q > 255.0f ? 255.0f : q);
+  return static_cast<uint8_t>(c);
+}
+
+inline float quant8_dequantize(uint8_t q, float scale, int32_t zp) {
+  return (static_cast<float>(q) - static_cast<float>(zp)) * scale;
+}
+
+/*
+ * Reference for the NNAPI QUANT8_ASYMM 1x1 CONV_2D used on the EdgeTPU:
+ * input [1,1,1,d] (in), filter [d,1,1,d] = int8 weight + 128 with scale 1 and
+ * zero point 128 (so the real filter value is exactly the int8 weight), zero
+ * int32 bias, output [1,1,1,d] (out). Accumulates in int32 like the hardware.
+ */
+inline void quant8_conv1x1_ref(const uint8_t* qin, const Quant8& in, const int8_t* w, uint32_t d,
+                               const Quant8& out, uint8_t* qout) {
+  const double mult = static_cast<double>(in.scale) / static_cast<double>(out.scale);
+  for (uint32_t n = 0u; n < d; ++n) {
+    int64_t acc = 0;
+    const int8_t* row = w + static_cast<size_t>(n) * d;
+    for (uint32_t k = 0u; k < d; ++k) {
+      acc += static_cast<int64_t>(row[k]) * (static_cast<int64_t>(qin[k]) - in.zero_point);
+    }
+    const double r = std::nearbyint(static_cast<double>(acc) * mult) + static_cast<double>(out.zero_point);
+    qout[n] = static_cast<uint8_t>(r < 0.0 ? 0.0 : (r > 255.0 ? 255.0 : r));
+  }
 }
 
 }  // namespace fs_tokloop

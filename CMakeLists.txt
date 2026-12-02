@@ -231,7 +231,19 @@ if (FREESCHED_BUILD_TESTS)
   add_test(NAME volcanic_tpu_token_loop_iif_probe_absent
     COMMAND volcanic_tpu_token_loop_bench --iif-probe-only --iif-dev /nonexistent-freesched-iif-node)
   set_tests_properties(volcanic_tpu_token_loop_iif_probe_absent PROPERTIES
-    PASS_REGULAR_EXPRESSION "\"usable\":false")
+    PASS_REGULAR_EXPRESSION "\"usable\":false.*\"abi\":\"google-iif-uapi\",\"ioctl_create\":\"0xc0086900\",\"ioctl_submit_signaler\":\"0x6981\",\"ioctl_signal\":\"0xc0086982\"")
+  add_test(NAME volcanic_tpu_token_loop_bench_mock_nnapi_quant8
+    COMMAND volcanic_tpu_token_loop_bench --mock --tpu-backend nnapi --layers 12 --tokens 32 --d 512 --json)
+  set_tests_properties(volcanic_tpu_token_loop_bench_mock_nnapi_quant8 PROPERTIES
+    PASS_REGULAR_EXPRESSION "\"pass\":true,\"mode\":\"mock\",\"executor\":\"mock_cpu_nnapi_quant8\".*\"tpu_numerics\":\"quant8_asymm_conv1x1\"")
+  add_test(NAME volcanic_tpu_token_loop_bench_mock_nnapi_quant8_d2048
+    COMMAND volcanic_tpu_token_loop_bench --mock --tpu-backend nnapi --layers 8 --tokens 4 --d 2048
+            --arms host_staged,sync_file_poll,r_iif --require-iif --json)
+  set_tests_properties(volcanic_tpu_token_loop_bench_mock_nnapi_quant8_d2048 PROPERTIES
+    PASS_REGULAR_EXPRESSION "\"pass\":true")
+  add_test(NAME volcanic_tpu_token_loop_bench_rejects_bad_backend
+    COMMAND volcanic_tpu_token_loop_bench --mock --tpu-backend bogus --json)
+  set_tests_properties(volcanic_tpu_token_loop_bench_rejects_bad_backend PROPERTIES WILL_FAIL TRUE)
   add_test(NAME volcanic_tpu_token_loop_bench_rejects_bad_dims
     COMMAND volcanic_tpu_token_loop_bench --mock --d 500 --json)
   set_tests_properties(volcanic_tpu_token_loop_bench_rejects_bad_dims PROPERTIES WILL_FAIL TRUE)
