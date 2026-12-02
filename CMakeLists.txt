@@ -115,6 +115,19 @@ if (_FREESCHED_OB_INCLUDE AND _FREESCHED_OB_LIB)
   target_include_directories(volcanic_tpu_dmabuf_bench PRIVATE "${_FREESCHED_OB_INCLUDE}")
 endif()
 
+add_executable(volcanic_tpu_token_loop_bench tools/volcanic_tpu_token_loop_bench.cpp)
+target_link_libraries(volcanic_tpu_token_loop_bench PRIVATE freesched)
+target_include_directories(volcanic_tpu_token_loop_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+target_compile_features(volcanic_tpu_token_loop_bench PRIVATE cxx_std_17)
+target_compile_options(volcanic_tpu_token_loop_bench PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+if (_FREESCHED_OB_INCLUDE AND _FREESCHED_OB_LIB)
+  target_compile_definitions(volcanic_tpu_token_loop_bench PRIVATE FREESCHED_HAVE_LIBOPENBUENOS=1)
+  target_include_directories(volcanic_tpu_token_loop_bench PRIVATE "${_FREESCHED_OB_INCLUDE}")
+endif()
+if (ANDROID)
+  target_link_options(volcanic_tpu_token_loop_bench PRIVATE -static-libstdc++ -Wl,-z,max-page-size=16384)
+endif()
+
 add_executable(adreno663_vk_dmabuf_probe
   tools/adreno663_vk_dmabuf_probe.c
   src/fs_vk_adreno_caps.c
@@ -209,6 +222,24 @@ if (FREESCHED_BUILD_TESTS)
   enable_testing()
   add_test(NAME freesched_dmabuf_smoke COMMAND freesched_dmabuf_smoke --profile laguna --mock --json)
   add_test(NAME volcanic_tpu_dmabuf_bench_mock COMMAND volcanic_tpu_dmabuf_bench --mock --m-pre 4 --k 512 --n 512 --json)
+  add_test(NAME volcanic_tpu_token_loop_bench_mock
+    COMMAND volcanic_tpu_token_loop_bench --mock --layers 12 --tokens 64 --d 512 --json)
+  set_tests_properties(volcanic_tpu_token_loop_bench_mock PROPERTIES
+    PASS_REGULAR_EXPRESSION "\"pass\":true,\"mode\":\"mock\"")
+  add_test(NAME volcanic_tpu_token_loop_bench_mock_riif_d1024
+    COMMAND volcanic_tpu_token_loop_bench --mock --layers 4 --tokens 8 --d 1024 --arms sync_file,r_iif --require-iif --json)
+  add_test(NAME volcanic_tpu_token_loop_iif_probe_absent
+    COMMAND volcanic_tpu_token_loop_bench --iif-probe-only --iif-dev /nonexistent-freesched-iif-node)
+  set_tests_properties(volcanic_tpu_token_loop_iif_probe_absent PROPERTIES
+    PASS_REGULAR_EXPRESSION "\"usable\":false")
+  add_test(NAME volcanic_tpu_token_loop_bench_rejects_bad_dims
+    COMMAND volcanic_tpu_token_loop_bench --mock --d 500 --json)
+  set_tests_properties(volcanic_tpu_token_loop_bench_rejects_bad_dims PROPERTIES WILL_FAIL TRUE)
+  add_executable(test_token_loop_riif tests/test_token_loop_riif.cpp)
+  target_include_directories(test_token_loop_riif PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+  target_compile_features(test_token_loop_riif PRIVATE cxx_std_17)
+  target_compile_options(test_token_loop_riif PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+  add_test(NAME test_token_loop_riif COMMAND test_token_loop_riif)
   add_test(NAME freesched_dmabuf_smoke_iq9075 COMMAND freesched_dmabuf_smoke --profile iq9075 --mock --json)
   add_test(NAME adreno663_vk_dmabuf_probe_mock COMMAND adreno663_vk_dmabuf_probe --mock --json)
   add_test(NAME pocketcoder_run_bench_synthetic COMMAND pocketcoder-run --bench-synthetic --iters 20)
