@@ -1,0 +1,49 @@
+#version 450
+/*
+ * Clean-room PowerVR Volcanic Vulkan 1.1+ FP32 Prefill GEMM Compute Shader.
+ * Copyright 2026 FreeSilicon Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Computes H[M, N] = X[M, K] @ W[N, K]^T directly into a shared DMA-BUF SSBO
+ * and writes row `decode_row` (typically M - 1, the last prompt token hidden
+ * state) directly into the zero-copy EdgeTPU decode input DMA-BUF `DecodeIn`.
+ */
+layout(local_size_x = 16, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufX {
+  float X[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer BufW {
+  float W[];
+};
+layout(std430, set = 0, binding = 2) writeonly buffer BufH {
+  float H[];
+};
+layout(std430, set = 0, binding = 3) writeonly buffer BufDecodeIn {
+  float DecodeIn[];
+};
+
+layout(push_constant) uniform PushConsts {
+  uint M;
+  uint K;
+  uint N;
+  uint decode_row;
+} pc;
+
+void main() {
+  uint col = gl_GlobalInvocationID.x;
+  uint row = gl_GlobalInvocationID.y;
+  if (row >= pc.M || col >= pc.N) {
+    return;
+  }
+  float acc = 0.0;
+  uint x_base = row * pc.K;
+  uint w_base = col * pc.K;
+  for (uint k = 0u; k < pc.K; ++k) {
+    acc += X[x_base + k] * W[w_base + k];
+  }
+  H[row * pc.N + col] = acc;
+  if (row == pc.decode_row) {
+    DecodeIn[col] = acc;
+  }
+}

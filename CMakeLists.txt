@@ -76,12 +76,20 @@ if (FREESCHED_OPENBUENOS_DIR)
   find_path(_FREESCHED_OB_INCLUDE openbuenos.h
     PATHS "${FREESCHED_OPENBUENOS_DIR}/include"
     NO_DEFAULT_PATH)
-  find_library(_FREESCHED_OB_LIB openbuenos
-    PATHS
+  if (APPLE)
+    set(_FREESCHED_OB_LIB_PATHS
+      "${FREESCHED_OPENBUENOS_DIR}/build/host"
+      "${FREESCHED_OPENBUENOS_DIR}/build"
+      "${FREESCHED_OPENBUENOS_DIR}")
+  else()
+    set(_FREESCHED_OB_LIB_PATHS
       "${FREESCHED_OPENBUENOS_DIR}/build/linux-arm64"
       "${FREESCHED_OPENBUENOS_DIR}/build/host"
       "${FREESCHED_OPENBUENOS_DIR}/build"
-      "${FREESCHED_OPENBUENOS_DIR}"
+      "${FREESCHED_OPENBUENOS_DIR}")
+  endif()
+  find_library(_FREESCHED_OB_LIB openbuenos
+    PATHS ${_FREESCHED_OB_LIB_PATHS}
     NO_DEFAULT_PATH)
   if (_FREESCHED_OB_INCLUDE AND _FREESCHED_OB_LIB)
     message(STATUS "freesched: linking static libopenbuenos (${_FREESCHED_OB_LIB})")
@@ -97,6 +105,15 @@ add_executable(freesched_dmabuf_smoke tools/freesched_dmabuf_smoke.cpp)
 target_link_libraries(freesched_dmabuf_smoke PRIVATE freesched)
 target_compile_features(freesched_dmabuf_smoke PRIVATE cxx_std_17)
 target_compile_options(freesched_dmabuf_smoke PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+
+add_executable(volcanic_tpu_dmabuf_bench tools/volcanic_tpu_dmabuf_bench.cpp)
+target_link_libraries(volcanic_tpu_dmabuf_bench PRIVATE freesched)
+target_compile_features(volcanic_tpu_dmabuf_bench PRIVATE cxx_std_17)
+target_compile_options(volcanic_tpu_dmabuf_bench PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+if (_FREESCHED_OB_INCLUDE AND _FREESCHED_OB_LIB)
+  target_compile_definitions(volcanic_tpu_dmabuf_bench PRIVATE FREESCHED_HAVE_LIBOPENBUENOS=1)
+  target_include_directories(volcanic_tpu_dmabuf_bench PRIVATE "${_FREESCHED_OB_INCLUDE}")
+endif()
 
 add_executable(adreno663_vk_dmabuf_probe
   tools/adreno663_vk_dmabuf_probe.c
@@ -191,6 +208,7 @@ endif()
 if (FREESCHED_BUILD_TESTS)
   enable_testing()
   add_test(NAME freesched_dmabuf_smoke COMMAND freesched_dmabuf_smoke --profile laguna --mock --json)
+  add_test(NAME volcanic_tpu_dmabuf_bench_mock COMMAND volcanic_tpu_dmabuf_bench --mock --m-pre 4 --k 512 --n 512 --json)
   add_test(NAME freesched_dmabuf_smoke_iq9075 COMMAND freesched_dmabuf_smoke --profile iq9075 --mock --json)
   add_test(NAME adreno663_vk_dmabuf_probe_mock COMMAND adreno663_vk_dmabuf_probe --mock --json)
   add_test(NAME pocketcoder_run_bench_synthetic COMMAND pocketcoder-run --bench-synthetic --iters 20)

@@ -847,7 +847,7 @@ static fs_status_t fs_vulkan_dmabuf_import(void* user_data, fs_dmabuf_t* buf) {
     std::memset(&bci, 0, sizeof(bci));
     bci.sType       = FS_VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.pNext       = &ext_bci;
-    bci.size        = static_cast<fs_vk_device_size_t>(backing_sz);
+    bci.size        = static_cast<fs_vk_device_size_t>(buf->size > 0u ? buf->size : backing_sz);
     bci.usage       = FS_VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | FS_VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                       FS_VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (st->has_buffer_device_address) {
@@ -888,7 +888,8 @@ static fs_status_t fs_vulkan_dmabuf_import(void* user_data, fs_dmabuf_t* buf) {
             std::memset(&mai, 0, sizeof(mai));
             mai.sType           = FS_VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
             mai.pNext           = &imp_info;
-            mai.allocationSize  = std::max<fs_vk_device_size_t>(mem_reqs.size, backing_sz);
+            mai.allocationSize  = std::max<fs_vk_device_size_t>(
+                mem_reqs.size, static_cast<fs_vk_device_size_t>(buf->size > 0u ? buf->size : backing_sz));
             mai.memoryTypeIndex = mem_idx;
 
             fs_vk_device_memory_t vk_mem = 0u;
