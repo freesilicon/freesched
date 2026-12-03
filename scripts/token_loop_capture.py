@@ -386,7 +386,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"set -e; mkdir -m 0755 -- {qshell}; chown 0:0 {qshell}; "
                 f"cp -- {qroot}/{BENCH} {qshell}/{BENCH}; cp -- {qroot}/{UNIT} {qshell}/{UNIT}; "
                 f"chown 0:0 {qshell}/{BENCH} {qshell}/{UNIT}; chmod 0555 {qshell}/{BENCH} {qshell}/{UNIT}; "
-                f"mkdir -m 0700 -- {qshell_tmp}; chown shell:shell {qshell_tmp}",
+                f"mkdir -m 0700 -- {qshell_tmp}; chown shell:shell {qshell_tmp}; "
+                f"chcon -R u:object_r:shell_data_file:s0 {qshell} {qshell_tmp}",
                 "root",
                 check=True,
             )

@@ -480,6 +480,10 @@ def _check_scripts(proof_dir: str) -> int:
                 self.assertIn(shell_exec, c)
                 self.assertNotIn(root_exec, c)
             self.assertTrue(any(f"TMPDIR={shell_tmp} " in c for c in shell_execs), shell_execs)
+            self.assertTrue(
+                any(f"chcon -R u:object_r:shell_data_file:s0 {shell_exec} {shell_tmp}" in c for c in flat),
+                flat,
+            )
             # 4c. The root unit-test invocation MUST explicitly set TMPDIR=<root_exec>.
             root_unit_execs = [c for c in flat if "su -c" in c and f"./{cap.UNIT}" in c]
             self.assertEqual(len(root_unit_execs), 1, root_unit_execs)
