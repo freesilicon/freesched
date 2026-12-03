@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -308,7 +309,7 @@ class Packet:
         return g
 
     # ------------------------------------------------------------------ PROOF.md blocks
-    def blocks(self):
+    def blocks(self, *, include_host: bool = True):
         s, g = self.session, self.generated()
         out = {}
         bn = g["binary"]
@@ -439,11 +440,12 @@ class Packet:
         ut = [f"- {x['title']}: exit {x['exit_code']}, all checks passed = {j(x['all_checks_passed'])}"
               for x in g["on_device_unit_test"]["sections"]]
         out["unit"] = "\n".join(ut) + "\n"
-        hv = self.host
-        hr = ["| Check | Result |", "| --- | --- |"]
-        for item in hv["checks"]:
-            hr.append(f"| {item['check']} | {item['result']} |")
-        out["host"] = "\n".join(hr) + "\n"
+        if include_host:
+            hv = self.host
+            hr = ["| Check | Result |", "| --- | --- |"]
+            for item in hv["checks"]:
+                hr.append(f"| {item['check']} | {item['result']} |")
+            out["host"] = "\n".join(hr) + "\n"
         fl = []
         for f in g["observed_failures"]:
             same = "same " if f["binary_sha256"] == bn["sha256"] else "archived "
@@ -527,6 +529,10 @@ def session_health_gate(session: dict) -> dict:
 
 def _arm_doc(doc: dict, name: str) -> dict:
     return next(a for a in doc["arms"] if a["arm"] == name)
+
+
+def _is_finite_number(v: object) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
 def negative_run_errors(fname: str, doc: dict) -> list[str]:
@@ -735,6 +741,48 @@ def validate_capture(p: Packet, d: str, *, check_overall_ok: bool = True) -> lis
     for f in os.listdir(d):
         if f.endswith(".json") and f not in listed | {"receipt.json", "session.json", "host-verification.json"}:
             errors.append(f"{f}: raw file not produced by the capture session")
+    if not missing_runs:
+        for d_ in SWEEP:
+            fname = f"bench-L12-T64-d{d_}.json"
+            doc = p.bench[d_]
+            arms = doc.get("arms") if isinstance(doc, dict) else None
+            if not isinstance(arms, list):
+                errors.append(f"{fname}: missing arms array")
+                continue
+            by_arm = {a.get("arm"): a for a in arms if isinstance(a, dict)}
+            for name in ARMS:
+                a = by_arm.get(name)
+                if a is None:
+                    errors.append(f"{fname}: missing required arm {name!r}")
+                    continue
+                if a.get("ran") is not True or a.get("pass") is not True:
+                    errors.append(f"{fname}: arm {name!r} did not run and pass "
+                                  f"(ran={a.get('ran')!r}, pass={a.get('pass')!r}, "
+                                  f"skip_reason={a.get('skip_reason')!r})")
+                    continue
+                tps = a.get("tok_per_s")
+                if not _is_finite_number(tps) or tps <= 0:
+                    errors.append(f"{fname}: arm {name!r} invalid tok_per_s={tps!r}")
+                if name == "host_staged":
+                    vsys = a.get("j_per_tok_vsys")
+                    if not _is_finite_number(vsys) or vsys <= 0:
+                        errors.append(f"{fname}: arm 'host_staged' invalid j_per_tok_vsys={vsys!r}")
+                elif name == "r_iif":
+                    vsys = a.get("j_per_tok_vsys")
+                    if not _is_finite_number(vsys):
+                        errors.append(f"{fname}: arm 'r_iif' invalid j_per_tok_vsys={vsys!r}")
+                if name in ("sync_file_poll", "r_iif"):
+                    hw = a.get("host_wait_us_per_tok")
+                    if not _is_finite_number(hw):
+                        errors.append(f"{fname}: arm {name!r} invalid host_wait_us_per_tok={hw!r}")
+        try:
+            gen = p.generated()
+            json.dumps(gen, allow_nan=False)
+            blks = p.blocks(include_host=p.host is not None)
+            tpl = "".join(f"<!-- GENERATED:{k} -->\n<!-- /GENERATED:{k} -->\n" for k in blks)
+            render_proof(tpl, blks)
+        except (KeyError, StopIteration, TypeError, ValueError, ZeroDivisionError) as exc:
+            errors.append(f"receipt/proof render failed: {exc}")
     return errors
 
 
@@ -783,7 +831,7 @@ def cmd_write(d):
         receipt = _load(rp)
         with open(pp, encoding="utf-8") as f:
             rendered = render_proof(f.read(), blks)
-    except (OSError, ValueError, KeyError) as exc:
+    except (OSError, ValueError, KeyError, StopIteration, TypeError, ZeroDivisionError) as exc:
         print("ERROR:", exc, file=sys.stderr)
         return 1
     receipt.update(gen)
@@ -806,23 +854,29 @@ def cmd_check(d):
     shas = {r["binary_sha256"] for r in s["runs"]} | {s["binary"][k] for k in (
         "bench_sha256_host", "bench_sha256_device", "bench_sha256_device_at_end")}
     receipt = _load(os.path.join(d, "receipt.json"))
-    gen = p.generated()
-    for k in GEN_KEYS:
-        if receipt.get(k) != gen[k]:
-            errors.append(f"receipt.json[{k}] is not the value generated from the raw files")
-    for path, sval in narrative_strings({k: v for k, v in receipt.items() if k not in GEN_KEYS}):
-        for ln, tok, _ in prose_violations(sval):
-            errors.append(f"receipt.json{path}: hand-written measured value {tok!r}")
-    with open(os.path.join(d, "PROOF.md"), encoding="utf-8") as f:
-        text = f.read()
-    names = [m.group(1) for m in GEN_RE.finditer(text)]
-    missing = set(p.blocks()) - set(names)
-    if missing:
-        errors.append(f"PROOF.md lacks generated blocks {sorted(missing)}")
-    if render_proof(text, p.blocks()) != text:
-        errors.append("PROOF.md generated blocks are stale (run token_loop_receipt.py write)")
-    for ln, tok, line in prose_violations(GEN_RE.sub("", text)):
-        errors.append(f"PROOF.md prose (outside generated blocks): measured value {tok!r} in: {line}")
+    names: list[str] = []
+    try:
+        gen = p.generated()
+        blks = p.blocks()
+        for k in GEN_KEYS:
+            if receipt.get(k) != gen[k]:
+                errors.append(f"receipt.json[{k}] is not the value generated from the raw files")
+        for path, sval in narrative_strings({k: v for k, v in receipt.items() if k not in GEN_KEYS}):
+            for ln, tok, _ in prose_violations(sval):
+                errors.append(f"receipt.json{path}: hand-written measured value {tok!r}")
+        with open(os.path.join(d, "PROOF.md"), encoding="utf-8") as f:
+            text = f.read()
+        names = [m.group(1) for m in GEN_RE.finditer(text)]
+        missing = set(blks) - set(names)
+        if missing:
+            errors.append(f"PROOF.md lacks generated blocks {sorted(missing)}")
+        if render_proof(text, blks) != text:
+            errors.append("PROOF.md generated blocks are stale (run token_loop_receipt.py write)")
+        for ln, tok, line in prose_violations(GEN_RE.sub("", text)):
+            errors.append(f"PROOF.md prose (outside generated blocks): measured value {tok!r} in: {line}")
+    except (OSError, KeyError, StopIteration, TypeError, ValueError, ZeroDivisionError) as exc:
+        if not any("receipt/proof render failed:" in e for e in errors):
+            errors.append(f"receipt/proof render failed: {exc}")
     for e in errors:
         print("ERROR:", e, file=sys.stderr)
     if errors:

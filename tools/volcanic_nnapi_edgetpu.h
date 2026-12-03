@@ -86,9 +86,20 @@ inline const char* nnapi_fenced_dmabuf_policy(const char* device, bool dmabuf_me
 class NnEdgeTpu {
  public:
   NnEdgeTpu() = default;
-  ~NnEdgeTpu() { shutdown(); }
+  ~NnEdgeTpu() {
+    if (!abandoned_) shutdown();
+  }
   NnEdgeTpu(const NnEdgeTpu&) = delete;
   NnEdgeTpu& operator=(const NnEdgeTpu&) = delete;
+
+  /*
+   * Marks in-flight NNAPI work as unproven (fence timeout or unreleased queue
+   * gate). Preserves every execution, compilation, model, memory, and event
+   * through process exit so freeing a compilation cannot race an in-flight
+   * reusable execution.
+   */
+  void abandon_in_flight() { abandoned_ = true; }
+  bool abandoned() const { return abandoned_; }
 
   bool        ready() const { return ready_; }
   const char* device_name() const { return dev_name_.c_str(); }
@@ -128,6 +139,10 @@ class NnEdgeTpu {
     *unfenced = false;
     *block_us = 0.0;
     *inf = NnInflight{};
+    if (abandoned_) {
+      *err = "NNAPI abandoned after unproven in-flight work";
+      return false;
+    }
     /* Refused before ANY NNAPI call (no execution, no event, no dispatch). */
     if (const char* why = fenced_block_reason()) {
       ++fenced_refusals_;
@@ -194,6 +209,10 @@ class NnEdgeTpu {
 
   /* Frees hop objects; only call once the hop's completion has been observed. */
   void release(NnInflight* inf) {
+    if (abandoned_) {
+      *inf = NnInflight{};
+      return;
+    }
     if (inf->out_event && event_free_) event_free_(inf->out_event);
     if (inf->dep_event && event_free_) event_free_(inf->dep_event);
     if (inf->execution && exec_free_) exec_free_(inf->execution);
@@ -395,6 +414,7 @@ class NnEdgeTpu {
     return mem_from_fd_(size, PROT_READ | PROT_WRITE, fd, 0u, out_mem) == kNoError && *out_mem;
   }
   void free_mem(void* mem) {
+    if (abandoned_) return;
     if (mem && mem_free_) mem_free_(mem);
   }
 
@@ -447,11 +467,16 @@ class NnEdgeTpu {
 
   /* Frees executions/compilations/models (memories must be freed before shutdown()). */
   void free_layers() {
+    if (abandoned_) return;
     for (Layer& ly : layers_) free_layer(&ly);
     layers_.clear();
   }
 
   void shutdown() {
+    if (abandoned_) {
+      ready_ = false;
+      return;
+    }
     free_layers();
     /*
      * libneuralnetworks.so is intentionally never dlclose()d: the NNAPI runtime
@@ -585,7 +610,13 @@ class NnEdgeTpu {
     return false;
   }
   void free_layers() {}
-  void shutdown() { ready_ = false; }
+  void shutdown() {
+    if (abandoned_) {
+      ready_ = false;
+      return;
+    }
+    ready_ = false;
+  }
 
   /*
    * Host-only test seam: drives the shared start()/check_done()/release() path
@@ -638,6 +669,7 @@ class NnEdgeTpu {
   bool        ready_ = false;
   bool        reusable_ = false;
   bool        fenced_api_ = false;
+  bool        abandoned_ = false;
   std::string dev_name_;
 };
 

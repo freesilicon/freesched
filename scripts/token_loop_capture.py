@@ -106,7 +106,7 @@ RUNS = [
 ]
 UNIT_RUNS = [("uid shell (adb shell), TMPDIR unset", "shell", ""),
              ("uid shell, TMPDIR=<session dir>", "shell", "TMPDIR={TMP} "),
-             ("uid 0 (su)", "root", "")]
+             ("uid 0 (su)", "root", "unset LD_LIBRARY_PATH && TMPDIR={TMP} ")]
 
 
 def parse_hal_pids(raw: object) -> tuple[int, ...] | None:

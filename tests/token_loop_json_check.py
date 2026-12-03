@@ -480,6 +480,11 @@ def _check_scripts(proof_dir: str) -> int:
             for c in su_execs:
                 self.assertIn(root_exec, c)
                 self.assertNotIn(test_dir, c)
+            # 3b. The root unit-test invocation MUST explicitly set TMPDIR=<root_exec> (never fall back to shared tmp).
+            root_unit_execs = [c for c in flat if "su -c" in c and f"./{cap.UNIT}" in c]
+            self.assertEqual(len(root_unit_execs), 1, root_unit_execs)
+            self.assertIn(f"TMPDIR={root_exec} ", root_unit_execs[0])
+            self.assertIn("unset LD_LIBRARY_PATH", root_unit_execs[0])
             # 4. Both root_exec and test_dir cleaned up, and session.json contains zero forbidden device-tmp prefix.
             self.assertTrue(any(f"rm -rf -- {root_exec}" in c for c in flat), flat)
             with open(os.path.join(out_dir, "session.json"), encoding="utf-8") as f:
@@ -535,6 +540,45 @@ def _check_scripts(proof_dir: str) -> int:
             for fn, expected_bytes in prev.items():
                 with open(os.path.join(out_dir3, fn), "rb") as f:
                     self.assertEqual(f.read(), expected_bytes, fn)
+            # 4. Sweep passes with iif.requirement_met=true, but host_staged was skipped (isolated staging unavailable)
+            #    -> validate_staged_capture() must reject BEFORE publishing and preserve previous --out!
+            with open(os.path.join(proof_dir, "bench-L12-T64-d512.json"), encoding="utf-8") as f:
+                orig_sweep = json.load(f)
+            skipped_sweep = json.loads(json.dumps(orig_sweep))
+            skipped_sweep["arms"][0] = {
+                "arm": "host_staged",
+                "ran": False,
+                "pass": True,
+                "skip_reason": "isolated_staging_unavailable",
+            }
+            rc4, out_dir4, _, summary4 = self._run_capture_mocked(
+                prepopulate_out=prev,
+                run_stdout_overrides={"bench-L12-T64-d512.json": (json.dumps(skipped_sweep) + "\n").encode()},
+            )
+            self.assertEqual(rc4, 1, summary4)
+            self.assertFalse(summary4["published"])
+            self.assertTrue(summary4.get("validation_errors"), summary4)
+            self.assertTrue(rec.validate_staged_capture(summary4["staging_dir"]), summary4)
+            for fn, expected_bytes in prev.items():
+                with open(os.path.join(out_dir4, fn), "rb") as f:
+                    self.assertEqual(f.read(), expected_bytes, fn)
+            # 5. Sweep passes with all arms ran, but host_staged VSYS energy is null or 0 (ODPM unavailable)
+            #    -> validate_staged_capture() must reject BEFORE publishing and preserve previous --out!
+            for bad_vsys in (None, 0.0):
+                null_vsys_sweep = json.loads(json.dumps(orig_sweep))
+                null_vsys_sweep["arms"][0]["j_per_tok_vsys"] = bad_vsys
+                rc5, out_dir5, _, summary5 = self._run_capture_mocked(
+                    prepopulate_out=prev,
+                    run_stdout_overrides={"bench-L12-T64-d512.json": (json.dumps(null_vsys_sweep) + "\n").encode()},
+                )
+                self.assertEqual(rc5, 1, (bad_vsys, summary5))
+                self.assertFalse(summary5["published"])
+                self.assertTrue(any("j_per_tok_vsys" in e or "render failed" in e
+                                    for e in summary5.get("validation_errors", [])), summary5)
+                self.assertTrue(rec.validate_staged_capture(summary5["staging_dir"]), summary5)
+                for fn, expected_bytes in prev.items():
+                    with open(os.path.join(out_dir5, fn), "rb") as f:
+                        self.assertEqual(f.read(), expected_bytes, fn)
 
         def test_device_log_failures_fail_health_capture(self) -> None:
             test_dir = posixpath.join(cap.DEVICE_TMP_ROOT, "fs59test")

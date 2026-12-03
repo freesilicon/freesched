@@ -560,9 +560,11 @@ class Executor {
  protected:
   /* Proves every engine idle (no queued device work, no live NNAPI/IIF object). */
   virtual bool quiesce(std::string* why) = 0;
+  virtual void on_taint() {}
   void taint(const std::string& why) {
     tainted_ = true;
     taint_reason_ = why;
+    on_taint();
   }
   void mark_fence_timeout(const std::string& why) {
     last_failure_timed_out_ = true;
@@ -2018,10 +2020,17 @@ class LiveExecutor : public Executor {
     return true;
   }
 
+  void on_taint() override { nn_.abandon_in_flight(); }
+
   void shutdown() {
     waiter_.stop();
-    if (gpu_queue_blocked_ || iif_gate_blocks_queue_ || last_failure_timed_out()) {
-      /* Do not vkQueueWaitIdle/vkDeviceWaitIdle while a fence timed out or an IIF gate is unreleased. */
+    if (tainted() || gpu_queue_blocked_ || iif_gate_blocks_queue_ || last_failure_timed_out()) {
+      /*
+       * Do not vkQueueWaitIdle/vkDeviceWaitIdle or destroy Vulkan/NNAPI/DMA-BUF
+       * objects while completion is unproven; preserve the NNAPI object graph
+       * through process exit.
+       */
+      nn_.abandon_in_flight();
       return;
     }
     vk_.wait_idle();
@@ -3673,8 +3682,17 @@ int main(int argc, char** argv) {
     }
   }
 
-  delete ex;
-  pools_destroy(&pools);
-  fs_context_destroy(fctx);
+  if (live && ex->tainted()) {
+    /*
+     * Intentionally preserve the tainted live executor (and its in-flight
+     * Vulkan/NNAPI/libopenbuenos/DMA-BUF objects) through process exit so no
+     * member destructor tears down live hardware resources whose completion
+     * could not be proved.
+     */
+  } else {
+    delete ex;
+    pools_destroy(&pools);
+    fs_context_destroy(fctx);
+  }
   return pass ? 0 : 1;
 }

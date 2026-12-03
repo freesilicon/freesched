@@ -583,8 +583,9 @@ static int mock_event_wait(void*) {
   ++g_nn_wait_calls;
   return 0;
 }
+static int g_nn_exec_free_calls = 0;
 static void mock_event_free(void*) { ++g_nn_free_calls; }
-static void mock_exec_free(void*) {}
+static void mock_exec_free(void*) { ++g_nn_exec_free_calls; }
 
 static void install_mock(NnEdgeTpu* nn, const char* dev) {
   NnEdgeTpu::TestHooks h;
@@ -679,6 +680,33 @@ static void test_nnapi_edgetpu_dmabuf_fenced_guard() {
                 inf.dep_event_create_us, bus);
     nn.release(&inf);
     CHECK(g_nn_free_calls == 2); /* out_event + dep_event */
+  }
+  {
+    /*
+     * Abandoning in-flight NNAPI work after a fence timeout preserves every
+     * event/execution/compilation through shutdown() and ~NnEdgeTpu().
+     */
+    g_nn_start_calls = g_nn_dep_calls = g_nn_free_calls = g_nn_exec_free_calls = 0;
+    {
+      NnEdgeTpu nn;
+      install_mock(&nn, "google-edgetpu");
+      nn.set_fenced_memory(false, false);
+      int out_fd = -1;
+      NnInflight inf;
+      double bus = 0.0;
+      bool unf = false;
+      std::string err;
+      CHECK(nn.start(0u, 0, &out_fd, &inf, &bus, &unf, &err));
+      inf.execution = &g_nn_exec_tag;
+      nn.abandon_in_flight();
+      CHECK(nn.abandoned());
+      nn.release(&inf);
+      CHECK(inf.out_event == nullptr && inf.dep_event == nullptr && inf.execution == nullptr);
+      CHECK(!nn.start(0u, -1, &out_fd, &inf, &bus, &unf, &err));
+      CHECK(err.find("abandoned") != std::string::npos);
+      nn.shutdown();
+    }
+    CHECK(g_nn_free_calls == 0 && g_nn_exec_free_calls == 0);
   }
 #endif
 }
