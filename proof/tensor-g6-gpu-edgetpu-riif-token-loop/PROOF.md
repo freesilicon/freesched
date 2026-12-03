@@ -579,6 +579,27 @@ Completed QUANT8 slot drains in `dmabuf_fd` mode remain unverified on silicon.
     `--warmup` is zero), records `ob_prewarmed_layers`, and reports
     `iova_observation_scope = "vulkan_pool_only_openbuenos_weights_external"`.
 
+## Review Repairs (Generation 12 autoreview)
+
+55. **[P2] Keep privileged file operations out of shell-writable directories.** `scripts/token_loop_capture.py`
+    creates an exclusive root-owned session directory under `/data/local/freesched-root-capture/<run-id>` (traversal-only
+    for `shell`) with a private root execution subdirectory, a root-owned read-execute `shell-exec` subdirectory and a
+    `shell`-owned `shell-tmp` subdirectory. Binaries are streamed from the host over stdin (`base64 -d`) directly into
+    the root directory and verified by SHA-256; `su` never reads, writes, `chmod`s or `chown`s inside
+    `/data/local/tmp`.
+56. **[P2] Require the GPU-NNAPI EdgeTPU path in the proof sweep.** The live smoke and L=12 proof sweep explicitly
+    pin `--tpu-backend nnapi`, and `validate_capture()` / `validate_staged_capture()` enforce
+    `tpu_backend = "nnapi"`, `tpu_backend_requested = "nnapi"`, an EdgeTPU NNAPI device at feature level >= 30,
+    zero-copy AHB memory, kernel `r_iif` IIF bridge gating and zero unfenced hops.
+57. **[P3] Verify sanitizer flags on compilation before recording a pass.** `verify_asan_ubsan_build_dir()` inspects
+    only CMake CXX compilation flags (plus `flags.make` / `compile_commands.json` when present), rejects linker-only
+    or negated flags, and requires actual compiler-inserted `__asan_report_` and `__ubsan_handle_` call symbols in
+    the compiled test binaries rather than linked runtime library names.
+58. **[P2] Prevent NNAPI fallback from bypassing the `r_iif` fence timeout.** `NnEdgeTpu::init()` queries
+    `ANeuralNetworksDevice_getFeatureLevel` and requires an accelerator device at feature level >= 30
+    (`ANEURALNETWORKS_FEATURE_LEVEL_4`) before enabling fenced execution, recording `nnapi.device_feature_level` in
+    JSON and refusing fenced dispatch before any NNAPI call when the feature level is below 30 or unavailable.
+
 ## Health Gate
 
 <!-- GENERATED:health -->

@@ -1726,6 +1726,7 @@ class LiveExecutor : public Executor {
   bool quant() const { return tpu_ == TPU_NNAPI; }
   const std::string& fallback_reason() const { return fallback_reason_; }
   const char* nn_device() const { return nn_.device_name(); }
+  int64_t nn_feature_level() const { return nn_.device_feature_level(); }
   const std::string& nn_mem_mode() const { return nn_mem_mode_; }
   const std::string& nn_mem_fallback() const { return mem_fallback_reason_; }
   const std::string& staged_mem_mode() const { return staged_mem_mode_; }
@@ -1754,6 +1755,7 @@ class LiveExecutor : public Executor {
       /* EdgeTPU x dmabuf_fd x fenced execution: skipped before any dispatch (shared HAL crash). */
       if (const char* why = nn_.fenced_block_reason()) return why;
       if (!vk_.has_sem_fd) return "vk_external_semaphore_sync_fd_unavailable";
+      if (const char* why = nn_.fenced_feature_level_block_reason()) return why;
       if (!nn_.fenced_api()) return "nnapi_fenced_execution_unavailable";
       if (arm == ARM_R_IIF && sem_in_.size() != m_.layers + 1u) return "vk_chain_semaphores_unavailable";
       return nullptr;
@@ -3386,6 +3388,7 @@ int main(int argc, char** argv) {
   std::string staged_mem_fallback, vk_qf_transfer = "none";
   uint64_t vk_ownership_barriers = 0u;
   bool quant = mock_quant, nn_reusable = false, nn_fenced = false, iif_gate = false;
+  int64_t nn_dev_feature_level = -1;
   const char* nn_fenced_policy = "not_applicable";
 #if FS_TL_HAVE_VULKAN
   LiveExecutor* live_ex = nullptr;
@@ -3415,6 +3418,7 @@ int main(int argc, char** argv) {
     quant = live_ex->quant();
     if (quant) {
       nn_dev_name = live_ex->nn_device();
+      nn_dev_feature_level = live_ex->nn_feature_level();
       nn_mem_mode = live_ex->nn_mem_mode();
       staged_mem_mode = live_ex->staged_mem_mode();
       staged_mem_fallback = live_ex->staged_mem_fallback();
@@ -3543,11 +3547,12 @@ int main(int argc, char** argv) {
     std::printf(",\"tpu_backend\":%s,\"tpu_backend_requested\":%s,\"tpu_numerics\":%s,\"tpu_backend_fallback\":%s",
                 JSTR(tpu_selected), JSTR(tpu_backend), JSTR(quant ? "quant8_asymm_conv1x1" : "w8a16_f32"),
                 JSTR(tpu_fallback));
-    std::printf(",\"nnapi\":{\"device\":%s,\"shared_mem\":%s,\"shared_mem_fallback\":%s,\"host_staged_mem\":%s,"
+    const std::string nn_fl_json = (nn_dev_feature_level >= 0) ? std::to_string(nn_dev_feature_level) : "null";
+    std::printf(",\"nnapi\":{\"device\":%s,\"device_feature_level\":%s,\"shared_mem\":%s,\"shared_mem_fallback\":%s,\"host_staged_mem\":%s,"
                 "\"host_staged_mem_fallback\":%s,\"reusable_executions\":%s,\"fenced_api\":%s,"
                 "\"fenced_dmabuf_policy\":%s,\"allow_edgetpu_dmabuf_fenced_probe\":%s,"
                 "\"fenced_dmabuf_refusals\":%llu,\"exec_start_calls\":%llu},",
-                JSTR(nn_dev_name), JSTR(nn_mem_mode), JSTR(nn_mem_fallback), JSTR(staged_mem_mode),
+                JSTR(nn_dev_name), nn_fl_json.c_str(), JSTR(nn_mem_mode), JSTR(nn_mem_fallback), JSTR(staged_mem_mode),
                 JSTR(staged_mem_fallback), nn_reusable ? "true" : "false", nn_fenced ? "true" : "false",
                 JSTR(nn_fenced_policy), allow_edgetpu_dmabuf_probe ? "true" : "false",
                 static_cast<unsigned long long>(nn_refusals), static_cast<unsigned long long>(nn_exec_starts));

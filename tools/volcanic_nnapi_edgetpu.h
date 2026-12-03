@@ -69,6 +69,31 @@ inline bool nnapi_device_is_edgetpu(const char* name) {
 }
 
 #define FS_NN_FENCED_DMABUF_BLOCKED "nnapi_fenced_dmabuf_unavailable_on_edgetpu"
+#define FS_NN_FENCED_FEATURE_LEVEL_TOO_LOW "nnapi_fenced_feature_level_below_30"
+#define FS_NN_FENCED_NON_ACCELERATOR "nnapi_fenced_non_accelerator_device"
+
+/*
+ * Android NNAPI native fenced execution (IDevice::executeFenced) requires
+ * ANEURALNETWORKS_FEATURE_LEVEL_4 (30, Android 11 / NNAPI HAL 1.3+) on a
+ * non-CPU accelerator. On devices below feature level 30,
+ * ANeuralNetworksExecution_startComputeWithDependencies() falls back to an
+ * unbounded synchronous sync_wait() on incoming dependency fences, which would
+ * bypass our bounded r_iif timeout. Refuse fenced dispatch whenever feature
+ * level is unavailable (< 0) or < 30, or when the device is not an accelerator.
+ */
+static constexpr int64_t kNnapiFeatureLevel4 = 30;
+static constexpr int32_t kNnapiDeviceTypeCpu = 2;
+static constexpr int32_t kNnapiDeviceTypeAccelerator = 4;
+
+inline bool nnapi_device_supports_native_fenced(int32_t device_type, int64_t feature_level) {
+  return device_type == kNnapiDeviceTypeAccelerator && feature_level >= kNnapiFeatureLevel4;
+}
+
+inline const char* nnapi_fenced_feature_level_block_reason(int32_t device_type, int64_t feature_level) {
+  if (device_type != kNnapiDeviceTypeAccelerator) return FS_NN_FENCED_NON_ACCELERATOR;
+  if (feature_level < kNnapiFeatureLevel4) return FS_NN_FENCED_FEATURE_LEVEL_TOO_LOW;
+  return nullptr;
+}
 
 /* nullptr when fenced execution may be dispatched; otherwise the stable skip/refusal reason. */
 inline const char* nnapi_fenced_dmabuf_block_reason(const char* device, bool dmabuf_mem, bool allow_edgetpu_probe) {
@@ -103,8 +128,13 @@ class NnEdgeTpu {
 
   bool        ready() const { return ready_; }
   const char* device_name() const { return dev_name_.c_str(); }
+  int32_t     device_type() const { return dev_type_; }
+  int64_t     device_feature_level() const { return dev_feature_level_; }
   bool        reusable() const { return reusable_; }
   bool        fenced_api() const { return fenced_api_; }
+  const char* fenced_feature_level_block_reason() const {
+    return nnapi_fenced_feature_level_block_reason(dev_type_, dev_feature_level_);
+  }
   /*
    * Records the shared-tensor memory kind before any fenced dispatch. With
    * dmabuf_fd memory on an EdgeTPU device, start() refuses every hop before
@@ -149,6 +179,12 @@ class NnEdgeTpu {
       *err = std::string(why) + ": fenced execution with dmabuf_fd memory on " + dev_name_ +
              " is refused before dispatch (it crashed the shared EdgeTPU HAL); use AHB memory or "
              "--allow-edgetpu-dmabuf-fenced-probe";
+      return false;
+    }
+    if (const char* why = fenced_feature_level_block_reason()) {
+      *err = std::string(why) + ": NNAPI device " + dev_name_ + " (type=" + std::to_string(dev_type_) +
+             ", feature_level=" + std::to_string(dev_feature_level_) +
+             ") lacks native fenced execution (requires ACCELERATOR and feature_level >= 30)";
       return false;
     }
     if (!fenced_api_) {
@@ -262,6 +298,7 @@ class NnEdgeTpu {
     FS_NN_SYM(get_device_, "ANeuralNetworks_getDevice");
     FS_NN_SYM(device_get_name_, "ANeuralNetworksDevice_getName");
     FS_NN_SYM(device_get_type_, "ANeuralNetworksDevice_getType");
+    FS_NN_SYM(device_get_feature_level_, "ANeuralNetworksDevice_getFeatureLevel");
     FS_NN_SYM(mem_from_fd_, "ANeuralNetworksMemory_createFromFd");
     FS_NN_SYM(mem_from_ahb_, "ANeuralNetworksMemory_createFromAHardwareBuffer");
     FS_NN_SYM(mem_free_, "ANeuralNetworksMemory_free");
@@ -297,7 +334,7 @@ class NnEdgeTpu {
       *err = "libneuralnetworks.so lacks required API-29 entry points";
       return false;
     }
-    fenced_api_ = exec_start_deps_ && event_from_fd_ && event_get_fd_ && event_free_;
+    const bool fenced_syms = exec_start_deps_ && event_from_fd_ && event_get_fd_ && event_free_;
     uint32_t n = 0u;
     if (get_device_count_(&n) != kNoError || n == 0u) {
       *err = "NNAPI reports no devices";
@@ -328,12 +365,19 @@ class NnEdgeTpu {
         best_rank = rank;
         dev_ = dev;
         dev_name_ = name;
+        dev_type_ = type;
       }
     }
     if (!dev_) {
       *err = "no matching NNAPI ACCELERATOR device (seen: " + seen + ")";
       return false;
     }
+    dev_feature_level_ = -1;
+    if (device_get_feature_level_) {
+      int64_t fl = -1;
+      if (device_get_feature_level_(dev_, &fl) == kNoError) dev_feature_level_ = fl;
+    }
+    fenced_api_ = fenced_syms && nnapi_device_supports_native_fenced(dev_type_, dev_feature_level_);
     ready_ = true;
     return true;
   }
@@ -562,6 +606,7 @@ class NnEdgeTpu {
   int (*get_device_)(uint32_t, void**) = nullptr;
   int (*device_get_name_)(const void*, const char**) = nullptr;
   int (*device_get_type_)(const void*, int32_t*) = nullptr;
+  int (*device_get_feature_level_)(const void*, int64_t*) = nullptr;
   int (*mem_from_fd_)(size_t, int, int, size_t, void**) = nullptr;
   int (*mem_from_ahb_)(const void*, void**) = nullptr;
   void (*mem_free_)(void*) = nullptr;
@@ -631,9 +676,13 @@ class NnEdgeTpu {
     void (*event_free)(void*) = nullptr;
     void (*exec_free)(void*) = nullptr;
     void* exec = nullptr; /* reusable zero-copy execution handle returned for every layer */
+    int32_t device_type = kNnapiDeviceTypeAccelerator;
+    int64_t feature_level = kNnapiFeatureLevel4;
   };
   void install_test_hooks(const char* device_name, const TestHooks& h) {
     dev_name_ = device_name ? device_name : "";
+    dev_type_ = h.device_type;
+    dev_feature_level_ = h.feature_level;
     exec_start_deps_ = h.exec_start_deps;
     event_from_fd_ = h.event_from_fd;
     event_get_fd_ = h.event_get_fd;
@@ -641,7 +690,8 @@ class NnEdgeTpu {
     event_free_ = h.event_free;
     exec_free_ = h.exec_free;
     test_exec_ = h.exec;
-    fenced_api_ = exec_start_deps_ && event_from_fd_ && event_get_fd_ && event_free_;
+    const bool fenced_syms = exec_start_deps_ && event_from_fd_ && event_get_fd_ && event_free_;
+    fenced_api_ = fenced_syms && nnapi_device_supports_native_fenced(dev_type_, dev_feature_level_);
     reusable_ = true;
     ready_ = true;
   }
@@ -666,6 +716,8 @@ class NnEdgeTpu {
   bool        allow_edgetpu_dmabuf_probe_ = false;
   uint64_t    exec_start_calls_ = 0u;
   uint64_t    fenced_refusals_ = 0u;
+  int32_t     dev_type_ = 0;
+  int64_t     dev_feature_level_ = -1;
   bool        ready_ = false;
   bool        reusable_ = false;
   bool        fenced_api_ = false;

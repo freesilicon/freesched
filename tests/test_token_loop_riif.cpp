@@ -587,7 +587,9 @@ static int g_nn_exec_free_calls = 0;
 static void mock_event_free(void*) { ++g_nn_free_calls; }
 static void mock_exec_free(void*) { ++g_nn_exec_free_calls; }
 
-static void install_mock(NnEdgeTpu* nn, const char* dev) {
+static void install_mock(NnEdgeTpu* nn, const char* dev,
+                         int64_t feature_level = kNnapiFeatureLevel4,
+                         int32_t device_type = kNnapiDeviceTypeAccelerator) {
   NnEdgeTpu::TestHooks h;
   h.exec_start_deps = mock_exec_start;
   h.event_from_fd = mock_event_from_fd;
@@ -596,6 +598,8 @@ static void install_mock(NnEdgeTpu* nn, const char* dev) {
   h.event_free = mock_event_free;
   h.exec_free = mock_exec_free;
   h.exec = &g_nn_exec_tag;
+  h.feature_level = feature_level;
+  h.device_type = device_type;
   nn->install_test_hooks(dev, h);
 }
 #endif
@@ -707,6 +711,89 @@ static void test_nnapi_edgetpu_dmabuf_fenced_guard() {
       nn.shutdown();
     }
     CHECK(g_nn_free_calls == 0 && g_nn_exec_free_calls == 0);
+  }
+#endif
+}
+
+/*
+ * NNAPI feature-level guard: native fenced execution requires an ACCELERATOR
+ * device at feature level >= 30 (ANEURALNETWORKS_FEATURE_LEVEL_4 / HAL 1.3+).
+ * Below 30 (or when getFeatureLevel is unavailable / device is CPU),
+ * fenced_api() is false and start() refuses BEFORE calling into NNAPI so the
+ * runtime cannot take its unbounded synchronous sync_wait() fallback.
+ */
+static void test_nnapi_feature_level_fenced_guard() {
+  CHECK(nnapi_device_supports_native_fenced(kNnapiDeviceTypeAccelerator, 30));
+  CHECK(nnapi_device_supports_native_fenced(kNnapiDeviceTypeAccelerator, 31));
+  CHECK(nnapi_device_supports_native_fenced(kNnapiDeviceTypeAccelerator, 1000008));
+  CHECK(!nnapi_device_supports_native_fenced(kNnapiDeviceTypeAccelerator, 29));
+  CHECK(!nnapi_device_supports_native_fenced(kNnapiDeviceTypeAccelerator, 0));
+  CHECK(!nnapi_device_supports_native_fenced(kNnapiDeviceTypeAccelerator, -1));
+  CHECK(!nnapi_device_supports_native_fenced(kNnapiDeviceTypeCpu, 30));
+  CHECK(nnapi_fenced_feature_level_block_reason(kNnapiDeviceTypeAccelerator, 30) == nullptr);
+  CHECK(std::strcmp(nnapi_fenced_feature_level_block_reason(kNnapiDeviceTypeAccelerator, 29),
+                    FS_NN_FENCED_FEATURE_LEVEL_TOO_LOW) == 0);
+  CHECK(std::strcmp(nnapi_fenced_feature_level_block_reason(kNnapiDeviceTypeAccelerator, -1),
+                    FS_NN_FENCED_FEATURE_LEVEL_TOO_LOW) == 0);
+  CHECK(std::strcmp(nnapi_fenced_feature_level_block_reason(kNnapiDeviceTypeCpu, 30),
+                    FS_NN_FENCED_NON_ACCELERATOR) == 0);
+#if !defined(__ANDROID__)
+  /* Feature level 29 (< 30): fenced_api() disabled, start() refused before any NNAPI call. */
+  for (int64_t bad_fl : {static_cast<int64_t>(29), static_cast<int64_t>(-1)}) {
+    NnEdgeTpu nn;
+    install_mock(&nn, "google-edgetpu", bad_fl, kNnapiDeviceTypeAccelerator);
+    nn.set_fenced_memory(false, false);
+    CHECK(nn.ready());
+    CHECK(nn.device_feature_level() == bad_fl);
+    CHECK(!nn.fenced_api());
+    CHECK(nn.fenced_feature_level_block_reason() != nullptr);
+    CHECK(std::strcmp(nn.fenced_feature_level_block_reason(), FS_NN_FENCED_FEATURE_LEVEL_TOO_LOW) == 0);
+    g_nn_start_calls = g_nn_dep_calls = 0;
+    int out_fd = 9;
+    NnInflight inf;
+    double bus = -1.0;
+    bool unf = true;
+    std::string err;
+    CHECK(!nn.start(0u, 0, &out_fd, &inf, &bus, &unf, &err));
+    CHECK(err.find(FS_NN_FENCED_FEATURE_LEVEL_TOO_LOW) != std::string::npos);
+    CHECK(out_fd == -1 && bus == 0.0 && !unf && inf.out_event == nullptr && inf.dep_event == nullptr);
+    CHECK(g_nn_start_calls == 0 && g_nn_dep_calls == 0 && nn.exec_start_calls() == 0u);
+  }
+  /* Non-accelerator (CPU) device even at feature level 30+: refused before dispatch. */
+  {
+    NnEdgeTpu nn;
+    install_mock(&nn, "nnapi-reference", 31, kNnapiDeviceTypeCpu);
+    nn.set_fenced_memory(false, false);
+    CHECK(!nn.fenced_api());
+    CHECK(std::strcmp(nn.fenced_feature_level_block_reason(), FS_NN_FENCED_NON_ACCELERATOR) == 0);
+    g_nn_start_calls = g_nn_dep_calls = 0;
+    int out_fd = 9;
+    NnInflight inf;
+    double bus = -1.0;
+    bool unf = true;
+    std::string err;
+    CHECK(!nn.start(0u, 0, &out_fd, &inf, &bus, &unf, &err));
+    CHECK(err.find(FS_NN_FENCED_NON_ACCELERATOR) != std::string::npos);
+    CHECK(g_nn_start_calls == 0 && g_nn_dep_calls == 0);
+  }
+  /* Feature level >= 30 on ACCELERATOR: fenced_api() enabled and dispatches cleanly. */
+  {
+    NnEdgeTpu nn;
+    install_mock(&nn, "google-edgetpu", 1000008, kNnapiDeviceTypeAccelerator);
+    nn.set_fenced_memory(false, false);
+    CHECK(nn.fenced_api());
+    CHECK(nn.device_feature_level() == 1000008);
+    CHECK(nn.fenced_feature_level_block_reason() == nullptr);
+    g_nn_start_calls = g_nn_dep_calls = g_nn_free_calls = 0;
+    int out_fd = -1;
+    NnInflight inf;
+    double bus = 0.0;
+    bool unf = false;
+    std::string err;
+    CHECK(nn.start(0u, 0, &out_fd, &inf, &bus, &unf, &err));
+    CHECK(g_nn_start_calls == 1 && g_nn_dep_calls == 1);
+    nn.release(&inf);
+    CHECK(g_nn_free_calls == 2);
   }
 #endif
 }
@@ -870,6 +957,7 @@ int main(int argc, char** argv) {
   test_sync_handoff_verdict();
   test_iif_errored_bridge_rejected();
   test_nnapi_edgetpu_dmabuf_fenced_guard();
+  test_nnapi_feature_level_fenced_guard();
   test_nnapi_timeout_recovery_bounded();
   test_strict_cli_parsing();
   test_iif_probe_not_run();

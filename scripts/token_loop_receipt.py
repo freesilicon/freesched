@@ -314,7 +314,7 @@ class Packet:
         out = {}
         bn = g["binary"]
         out["binary"] = (
-            f"- Bench binary SHA-256 `{bn['sha256']}` (host build tree, after `adb push`, before every one of the "
+            f"- Bench binary SHA-256 `{bn['sha256']}` (host build tree, after streaming to device, before every one of the "
             f"{len(s['runs'])} runs and at the end of the session: {len(bn['distinct_bench_sha256_across_runs'])} "
             f"distinct value). Unit test SHA-256 `{bn['unit_test_sha256']}`.\n"
             f"- Device: {s['device']['model']} (`{s['device']['product']}`, {s['device']['soc_model']}), Android "
@@ -535,6 +535,69 @@ def _is_finite_number(v: object) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
+def _has_cli_flag_value(args: object, flag: str, value: str) -> bool:
+    if not isinstance(args, list):
+        return False
+    for i in range(len(args) - 1):
+        if args[i] == flag and args[i + 1] == value:
+            return True
+    return False
+
+
+def _validate_nnapi_edgetpu_proof_run(fname: str, run: dict, doc: dict) -> list[str]:
+    """Require GPU-NNAPI EdgeTPU zero-copy AHB + kernel IIF gate on the main proof sweep and smoke."""
+    errors: list[str] = []
+    if not _has_cli_flag_value(run.get("args"), "--tpu-backend", "nnapi"):
+        errors.append(f"{fname}: args must explicitly pin '--tpu-backend nnapi' (got {run.get('args')!r})")
+    if not isinstance(doc, dict):
+        return [*errors, f"{fname}: expected JSON object"]
+    if doc.get("tpu_backend") != "nnapi":
+        errors.append(f"{fname}: expected tpu_backend='nnapi', got {doc.get('tpu_backend')!r}")
+    if doc.get("tpu_backend_requested") != "nnapi":
+        errors.append(f"{fname}: expected tpu_backend_requested='nnapi', got {doc.get('tpu_backend_requested')!r}")
+    if doc.get("executor") != "live_vulkan_nnapi":
+        errors.append(f"{fname}: expected executor='live_vulkan_nnapi', got {doc.get('executor')!r}")
+    nn = doc.get("nnapi")
+    if not isinstance(nn, dict):
+        errors.append(f"{fname}: missing nnapi metadata object")
+    else:
+        dev_name = nn.get("device")
+        if not isinstance(dev_name, str) or "google-edgetpu" not in dev_name.lower():
+            errors.append(f"{fname}: expected nnapi.device matching 'google-edgetpu', got {dev_name!r}")
+        fl = nn.get("device_feature_level")
+        if not isinstance(fl, int) or isinstance(fl, bool) or fl < 30:
+            errors.append(f"{fname}: expected nnapi.device_feature_level >= 30, got {fl!r}")
+        if nn.get("shared_mem") != "ahb_blob_gpu_data_buffer":
+            errors.append(f"{fname}: expected nnapi.shared_mem='ahb_blob_gpu_data_buffer', got {nn.get('shared_mem')!r}")
+        if nn.get("fenced_api") is not True:
+            errors.append(f"{fname}: expected nnapi.fenced_api=true, got {nn.get('fenced_api')!r}")
+    iif = doc.get("iif")
+    if not isinstance(iif, dict):
+        errors.append(f"{fname}: missing iif metadata object")
+    else:
+        if iif.get("backend") != "kernel":
+            errors.append(f"{fname}: expected iif.backend='kernel', got {iif.get('backend')!r}")
+        if iif.get("gpu_gate") is not True:
+            errors.append(f"{fname}: expected iif.gpu_gate=true, got {iif.get('gpu_gate')!r}")
+        if iif.get("bridge_dma_ok") is not True:
+            errors.append(f"{fname}: expected iif.bridge_dma_ok=true, got {iif.get('bridge_dma_ok')!r}")
+        if iif.get("requirement_met") is not True:
+            errors.append(f"{fname}: expected iif.requirement_met=true, got {iif.get('requirement_met')!r}")
+    arms = doc.get("arms")
+    if isinstance(arms, list):
+        ri = next((a for a in arms if isinstance(a, dict) and a.get("arm") == "r_iif"), None)
+        if ri is None:
+            errors.append(f"{fname}: missing r_iif arm")
+        else:
+            fences = ri.get("iif_fences_per_tok")
+            if not _is_finite_number(fences) or fences <= 0:
+                errors.append(f"{fname}: r_iif expected iif_fences_per_tok > 0, got {fences!r}")
+            unf = ri.get("nnapi_unfenced_hops_per_tok")
+            if not _is_finite_number(unf) or unf != 0:
+                errors.append(f"{fname}: r_iif expected nnapi_unfenced_hops_per_tok == 0, got {unf!r}")
+    return errors
+
+
 def negative_run_errors(fname: str, doc: dict) -> list[str]:
     """Structured reason for each negative / guard proof, not just the process exit code."""
     errors = []
@@ -667,6 +730,8 @@ def validate_capture(p: Packet, d: str, *, check_overall_ok: bool = True) -> lis
                 iif_obj = doc.get("iif") if isinstance(doc, dict) else None
                 if not isinstance(iif_obj, dict) or iif_obj.get("requirement_met") is not True:
                     errors.append(f"{fname}: --require-iif run did not report iif.requirement_met=true")
+            if fname == "smoke-L4-T8-d512.json" or fname in {f"bench-L12-T64-d{d_}.json" for d_ in SWEEP}:
+                errors.extend(_validate_nnapi_edgetpu_proof_run(fname, r, doc))
         if fname.startswith("mock-root-"):
             iif_obj = doc.get("iif") if isinstance(doc, dict) else None
             probe_obj = iif_obj.get("probe") if isinstance(iif_obj, dict) else None
@@ -1019,42 +1084,80 @@ def verify_arm64_matrix(a64_ob: str, a64_noob: str, ndk: str, repo: str) -> list
     return [("with", res_ob), ("without", res_no)]
 
 
-ASAN_SYM_RE = re.compile(r"(?:__asan_init|__asan_report_|libclang_rt\.asan|libasan\b)")
-UBSAN_SYM_RE = re.compile(r"(?:__ubsan_handle_|libclang_rt\.ubsan|libubsan\b)")
+# Compiler-inserted instrumentation call symbols (never linked runtime library names or bare __asan_init).
+ASAN_SYM_RE = re.compile(r"__asan_report_")
+UBSAN_SYM_RE = re.compile(r"__ubsan_handle_")
+SANITIZER_TARGETS = ("volcanic_tpu_token_loop_bench", "test_token_loop_riif")
+
+
+def _parse_sanitizer_flags(text: str) -> set[str]:
+    enabled: set[str] = set()
+    for m in re.finditer(r"-f(no-)?sanitize=([A-Za-z0-9_,+-]+)", text):
+        neg = bool(m.group(1))
+        for tok in m.group(2).split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            if neg:
+                enabled.discard(tok)
+            else:
+                enabled.add(tok)
+    return enabled
 
 
 def _extract_sanitizers_from_cache(cache: dict[str, str]) -> set[str]:
+    """Extract active compilation sanitizers from CMake CXX compile flags only (never linker-only flags)."""
     build_type = cache.get("CMAKE_BUILD_TYPE", "").upper()
-    keys = ["CMAKE_CXX_FLAGS", "CMAKE_C_FLAGS", "CMAKE_EXE_LINKER_FLAGS"]
+    keys = ["CMAKE_CXX_FLAGS"]
     if build_type:
-        keys.extend([f"CMAKE_CXX_FLAGS_{build_type}", f"CMAKE_C_FLAGS_{build_type}",
-                     f"CMAKE_EXE_LINKER_FLAGS_{build_type}"])
-    sans: set[str] = set()
-    for k in keys:
-        val = cache.get(k, "")
-        for m in re.finditer(r"-fsanitize=([A-Za-z0-9_,+-]+)", val):
-            for tok in m.group(1).split(","):
-                tok = tok.strip()
-                if tok:
-                    sans.add(tok)
-    return sans
+        keys.append(f"CMAKE_CXX_FLAGS_{build_type}")
+    combined = " ".join(cache.get(k, "") for k in keys)
+    return _parse_sanitizer_flags(combined)
+
+
+def _verify_target_compile_flags(asan_build: str, target: str) -> tuple[bool, str]:
+    """If flags.make or compile_commands.json is present, verify compilation flags for target carry ASan+UBSan."""
+    flags_make = os.path.join(asan_build, "CMakeFiles", f"{target}.dir", "flags.make")
+    if os.path.isfile(flags_make):
+        cxx_lines: list[str] = []
+        with open(flags_make, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.lstrip().startswith("CXX_FLAGS"):
+                    cxx_lines.append(line)
+        sans = _parse_sanitizer_flags(" ".join(cxx_lines))
+        missing = [s for s in ("address", "undefined") if s not in sans]
+        if missing:
+            return False, f"FAIL: {flags_make} missing compile -fsanitize for {missing} (found {sorted(sans)})"
+    cc_path = os.path.join(asan_build, "compile_commands.json")
+    if os.path.isfile(cc_path):
+        try:
+            entries = _load(cc_path)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            return False, f"FAIL: invalid compile_commands.json in {asan_build}: {exc}"
+        src_suffix = "volcanic_tpu_token_loop_bench.cpp" if target == "volcanic_tpu_token_loop_bench" else "test_token_loop_riif.cpp"
+        matched = [e for e in entries if isinstance(e, dict) and str(e.get("file", "")).endswith(src_suffix)]
+        if matched:
+            for e in matched:
+                cmd_str = e.get("command") if isinstance(e.get("command"), str) else " ".join(e.get("arguments") or [])
+                sans = _parse_sanitizer_flags(cmd_str)
+                missing = [s for s in ("address", "undefined") if s not in sans]
+                if missing:
+                    return False, f"FAIL: compile_commands.json for {src_suffix} missing -fsanitize for {missing}"
+    return True, "ok"
 
 
 def inspect_binary_sanitizers(bin_path: str) -> tuple[bool, bool, str]:
-    """Inspect compiled binary symbols / linked libs for both ASan and UBSan instrumentation."""
+    """Inspect compiled binary symbol tables for actual compiler-inserted ASan and UBSan instrumentation calls."""
     if not os.path.isfile(bin_path):
         return False, False, f"missing binary {bin_path}"
     probes: list[list[str]] = []
     if shutil.which("nm"):
         probes.append(["nm", "-u", bin_path])
         probes.append(["nm", bin_path])
-    if shutil.which("otool"):
-        probes.append(["otool", "-L", bin_path])
     if shutil.which("readelf"):
         probes.append(["readelf", "-Ws", bin_path])
-        probes.append(["readelf", "-d", bin_path])
     if not probes:
-        return False, False, "no binary symbol inspector (nm/otool/readelf) available"
+        return False, False, "no binary symbol inspector (nm/readelf) available"
     combined: list[str] = []
     ran_ok = False
     for cmd in probes:
@@ -1071,7 +1174,7 @@ def inspect_binary_sanitizers(bin_path: str) -> tuple[bool, bool, str]:
 
 
 def verify_asan_ubsan_build_dir(asan_build: str, host_build: str, repo: str) -> tuple[bool, str]:
-    """Verify --asan-build is distinct from --host-build and compiled with both ASan and UBSan."""
+    """Verify --asan-build is distinct from --host-build and compiled (not merely linked) with ASan and UBSan."""
     if os.path.realpath(asan_build) == os.path.realpath(host_build):
         return False, "FAIL: --asan-build resolves to the same directory as --host-build"
     cache_p = os.path.join(asan_build, "CMakeCache.txt")
@@ -1084,15 +1187,18 @@ def verify_asan_ubsan_build_dir(asan_build: str, host_build: str, repo: str) -> 
     sans = _extract_sanitizers_from_cache(cache)
     missing_flags = [s for s in ("address", "undefined") if s not in sans]
     if missing_flags:
-        return False, f"FAIL: {cache_p} missing -fsanitize flags for {missing_flags} (found {sorted(sans)})"
-    for target in ("volcanic_tpu_token_loop_bench", "test_token_loop_riif"):
+        return False, f"FAIL: {cache_p} missing CXX compile -fsanitize flags for {missing_flags} (found {sorted(sans)})"
+    for target in SANITIZER_TARGETS:
+        ok_cf, err_cf = _verify_target_compile_flags(asan_build, target)
+        if not ok_cf:
+            return False, err_cf
         bp = os.path.join(asan_build, target)
         has_asan, has_ubsan, err = inspect_binary_sanitizers(bp)
         if err:
             return False, f"FAIL: {target}: {err}"
         if not has_asan or not has_ubsan:
-            return False, (f"FAIL: {target} lacks sanitizer instrumentation "
-                           f"(asan={has_asan}, ubsan={has_ubsan})")
+            return False, (f"FAIL: {target} lacks sanitizer instrumentation calls "
+                           f"(asan_report={has_asan}, ubsan_handle={has_ubsan})")
     return True, "ok"
 
 

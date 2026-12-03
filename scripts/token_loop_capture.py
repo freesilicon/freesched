@@ -4,20 +4,22 @@
   token_loop_capture.py --serial <adb serial> --build <arm64 build dir> --out <proof dir>
                         [--lock /tmp/kodiak-pixel11-adb.lock] [--device-dir <device-dir>]
 
-Holds an exclusive flock on the adb lock for the whole session, pushes
-volcanic_tpu_token_loop_bench + test_token_loop_riif into an exclusive shell
-staging directory, copies them into an exclusive root-owned 0700 execution
-directory under /data/local/freesched-root-capture/<run-id>, deletes the shell
-push-staging directory immediately, verifies SHA-256 before EVERY run, writes
-each run's raw stdout to a host staging directory and validates the staged
-packet with scripts/token_loop_receipt.py before atomically publishing into
-<out>. receipt.json and the PROOF.md tables are then generated from these files
-only (scripts/token_loop_receipt.py write|check); nothing is hand-copied.
+Holds an exclusive flock on the adb lock for the whole session, creates an
+exclusive root-owned session directory under /data/local/freesched-root-capture/<run-id>
+(mode 0711 root:root) with root-exec (0700 root:root) for privileged su runs
+and shell-exec (0755 root:root, 0555 root:root binaries) + shell-tmp (0700
+shell:shell) for unprivileged shell runs. Binaries are streamed directly from
+the host over stdin (base64 -d) into root-exec so no shell-writable directory is
+ever written to, copied from, chmod'd, or chown'd by su. SHA-256 is verified
+before EVERY run. Each run's raw stdout is written to a host staging directory
+and validated with scripts/token_loop_receipt.py before atomically publishing
+into <out>. receipt.json and the PROOF.md tables are then generated from these
+files only (scripts/token_loop_receipt.py write|check); nothing is hand-copied.
 
-Only the session directory under /data/local/tmp and the root-owned execution
-directory under /data/local/freesched-root-capture are created and removed;
-pre-existing /data/local/tmp entries are never touched (session.json keeps
-only their count and a SHA-256 of the sorted listing, before and after).
+Only the exclusive session directory under /data/local/freesched-root-capture is
+created and removed; pre-existing /data/local/tmp entries are never touched
+(session.json keeps only their count and a SHA-256 of the sorted listing,
+before and after, read unprivileged as shell).
 
 Copyright 2026 FreeSilicon Contributors
 SPDX-License-Identifier: Apache-2.0
@@ -26,6 +28,7 @@ SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
 import argparse
+import base64
 import fcntl
 import hashlib
 import importlib.util
@@ -45,7 +48,8 @@ UNIT = "test_token_loop_riif"
 HAL = "android.hardware.neuralnetworks@service-darwinn-aidl"
 DEVICE_TMP_ROOT = posixpath.join("/data", "local", "tmp")
 ROOT_EXEC_PARENT = "/data/local/freesched-root-capture"
-LIVE_L4 = ["--live", "--layers", "4", "--tokens", "8", "--warmup", "2", "--d", "512", "--min-cos", "0.995"]
+LIVE_L4 = ["--live", "--tpu-backend", "nnapi", "--layers", "4", "--tokens", "8", "--warmup", "2", "--d", "512",
+           "--min-cos", "0.995"]
 HOSTILE_DEV = '/tmp/iif"\\test'
 SUBSYS_RE = re.compile(r"pvr|powervr|rogue|volcanic|edgetpu|darwinn|\biif\b|gxp|mali|kgsl|dma.?buf|dma_heap",
                        re.IGNORECASE)
@@ -78,8 +82,8 @@ def classify_kernel_log(new: list[str]) -> dict:
 RUNS = [
     ("smoke-L4-T8-d512.json", "root", [*LIVE_L4, "--require-iif", "--json"], 0, None),
     *[(f"bench-L12-T64-d{d}.json", "root",
-       ["--live", "--layers", "12", "--tokens", "64", "--warmup", "4", "--d", str(d), "--min-cos", "0.995",
-        "--require-iif", "--json"], 0, None) for d in (512, 1024, 2048)],
+       ["--live", "--tpu-backend", "nnapi", "--layers", "12", "--tokens", "64", "--warmup", "4", "--d", str(d),
+        "--min-cos", "0.995", "--require-iif", "--json"], 0, None) for d in (512, 1024, 2048)],
     ("w8a16-cpu-tpu-L12-T16-d512.json", "root",
      ["--live", "--tpu-backend", "cpu", "--layers", "12", "--tokens", "16", "--warmup", "2", "--d", "512",
       "--require-iif", "--json"], 0, None),
@@ -241,29 +245,34 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def sanitize_device_tmp(text: str) -> str:
-    """Redact Android device-tmp prefixes so checked-in manifests carry no forbidden tmp paths."""
-    return text.replace(DEVICE_TMP_ROOT + "/", "<device-tmp>/")
-
-
 def validate_device_dir(raw: str) -> str:
-    """Require an exclusive single-level session directory directly under DEVICE_TMP_ROOT."""
+    """Require an exclusive single-level session directory directly under ROOT_EXEC_PARENT."""
     if not isinstance(raw, str) or not raw.startswith("/") or re.search(r"\s", raw):
         raise ValueError(f"invalid --device-dir {raw!r}: must be an absolute path without whitespace")
     if ".." in raw.split("/"):
         raise ValueError(f"invalid --device-dir {raw!r}: '..' path segments are forbidden")
     norm = posixpath.normpath(raw)
     base = posixpath.basename(norm)
-    if (posixpath.dirname(norm) != DEVICE_TMP_ROOT or not base or base.startswith((".", "-"))
+    if (posixpath.dirname(norm) != ROOT_EXEC_PARENT or not base or base.startswith((".", "-"))
             or not re.fullmatch(r"[A-Za-z0-9._-]+", base)):
         raise ValueError(
-            f"invalid --device-dir {raw!r}: must name a direct child of {DEVICE_TMP_ROOT} ([A-Za-z0-9._-]+)")
+            f"invalid --device-dir {raw!r}: must name a direct child of {ROOT_EXEC_PARENT} ([A-Za-z0-9._-]+)")
     return norm
 
 
-def root_exec_dir_for(device_dir: str) -> str:
-    """Exclusive root-owned 0700 execution directory matching a validated device session dir."""
-    return posixpath.join(ROOT_EXEC_PARENT, posixpath.basename(device_dir))
+def root_exec_dir_for(session_dir: str) -> str:
+    """Root-only 0700 execution directory inside the validated root-owned session dir."""
+    return posixpath.join(session_dir, "root-exec")
+
+
+def shell_exec_dir_for(session_dir: str) -> str:
+    """Root-owned 0755 execution directory for unprivileged shell runs inside session dir."""
+    return posixpath.join(session_dir, "shell-exec")
+
+
+def shell_tmp_dir_for(session_dir: str) -> str:
+    """Shell-owned 0700 TMPDIR inside the root-owned session dir (never written/chmod'd inside by su)."""
+    return posixpath.join(session_dir, "shell-tmp")
 
 
 def _load_receipt_module():
@@ -277,29 +286,46 @@ def _load_receipt_module():
 
 
 class Device:
-    def __init__(self, serial: str, d: str):
+    def __init__(self, serial: str, session_dir: str):
         self.serial = serial
-        self.d = d
-        self.qd = shlex.quote(d)
-        self.root_d = root_exec_dir_for(d)
+        self.session_dir = session_dir
+        self.qsession = shlex.quote(session_dir)
+        self.root_d = root_exec_dir_for(session_dir)
         self.qroot_d = shlex.quote(self.root_d)
+        self.shell_d = shell_exec_dir_for(session_dir)
+        self.qshell_d = shlex.quote(self.shell_d)
+        self.shell_tmp_d = shell_tmp_dir_for(session_dir)
+        self.qshell_tmp_d = shlex.quote(self.shell_tmp_d)
 
-    def adb(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-        p = subprocess.run(["adb", "-s", self.serial, *args], capture_output=True, check=False)
+    def adb(self, *args: str, check: bool = True, input_bytes: bytes | None = None) -> subprocess.CompletedProcess:
+        p = subprocess.run(["adb", "-s", self.serial, *args], input=input_bytes, capture_output=True, check=False)
         if check and p.returncode != 0:
             out = (p.stderr or p.stdout).decode(errors="replace").strip()
             raise RuntimeError(f"adb {args}: rc={p.returncode} {out}")
         return p
 
-    def sh(self, cmd: str, uid: str = "shell", check: bool = False) -> subprocess.CompletedProcess:
+    def sh(self, cmd: str, uid: str = "shell", check: bool = False,
+           input_bytes: bytes | None = None) -> subprocess.CompletedProcess:
         remote = cmd if uid == "shell" else "su -c " + shlex.quote(cmd)
-        return self.adb("shell", remote, check=check)
+        return self.adb("shell", remote, check=check, input_bytes=input_bytes)
 
     def text(self, cmd: str, uid: str = "shell", *, check: bool = True) -> str:
         return self.sh(cmd, uid, check=check).stdout.decode(errors="replace").replace("\r", "")
 
+    def push_root_file(self, host_path: str, dst_path: str, mode: str = "0755") -> None:
+        """Stream host file directly into a root-owned directory via base64 stdin (never touches /data/local/tmp)."""
+        with open(host_path, "rb") as f:
+            b64 = base64.b64encode(f.read()) + b"\n"
+        qdst = shlex.quote(dst_path)
+        self.sh(
+            f"set -e; umask 077; tr -d '\\r' | base64 -d > {qdst}; chown 0:0 {qdst}; chmod {mode} {qdst}",
+            "root",
+            check=True,
+            input_bytes=b64,
+        )
+
     def sha(self, name: str, *, directory: str | None = None, uid: str = "root") -> str:
-        target_q = shlex.quote(self.d if directory is None else directory)
+        target_q = shlex.quote(self.root_d if directory is None else directory)
         out = self.text(f"sha256sum {target_q}/{shlex.quote(name)}", uid).split()
         if not out or not re.fullmatch(r"[0-9a-f]{64}", out[0]):
             raise RuntimeError(f"unexpected sha256sum output for {name}: {out!r}")
@@ -319,10 +345,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--staging-dir", default=None)
     ap.add_argument("--lock", default="/tmp/kodiak-pixel11-adb.lock")
-    ap.add_argument("--device-dir", default=posixpath.join(DEVICE_TMP_ROOT, "fs59g10"))
+    ap.add_argument("--device-dir", default=posixpath.join(ROOT_EXEC_PARENT, "fs59g12"))
     a = ap.parse_args(argv[1:] if argv is not None else None)
     try:
-        D = validate_device_dir(a.device_dir)
+        session_dir = validate_device_dir(a.device_dir)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -337,34 +363,37 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
-        dev = Device(a.serial, D)
-        qd = dev.qd
+        dev = Device(a.serial, session_dir)
+        qsession = dev.qsession
         root_dir = dev.root_d
         qroot = dev.qroot_d
+        shell_dir = dev.shell_d
+        qshell = dev.qshell_d
+        shell_tmp = dev.shell_tmp_d
+        qshell_tmp = dev.qshell_tmp_d
         qparent = shlex.quote(ROOT_EXEC_PARENT)
         qtmp_root = shlex.quote(DEVICE_TMP_ROOT)
-        created_shell_dir = False
-        created_root_dir = False
+        created_session_dir = False
         shell_exec_ready = False
 
         def ensure_shell_exec_dir() -> None:
-            nonlocal created_shell_dir, shell_exec_ready
+            nonlocal shell_exec_ready
             if shell_exec_ready:
                 return
-            dev.sh(f"mkdir -m 0755 -- {qd}", "root", check=True)
-            created_shell_dir = True
+            # Both shell-exec and shell-tmp live directly under the root-owned 0711 session_dir;
+            # su never touches any shell-writable parent directory.
             dev.sh(
-                f"set -e; chown 0:0 {qd}; "
-                f"cp -- {qroot}/{BENCH} {qd}/{BENCH}; cp -- {qroot}/{UNIT} {qd}/{UNIT}; "
-                f"chown 0:0 {qd}/{BENCH} {qd}/{UNIT}; chmod 0555 {qd}/{BENCH} {qd}/{UNIT}; "
-                f"mkdir -m 0700 -- {qd}/tmp; chown shell:shell {qd}/tmp",
+                f"set -e; mkdir -m 0755 -- {qshell}; chown 0:0 {qshell}; "
+                f"cp -- {qroot}/{BENCH} {qshell}/{BENCH}; cp -- {qroot}/{UNIT} {qshell}/{UNIT}; "
+                f"chown 0:0 {qshell}/{BENCH} {qshell}/{UNIT}; chmod 0555 {qshell}/{BENCH} {qshell}/{UNIT}; "
+                f"mkdir -m 0700 -- {qshell_tmp}; chown shell:shell {qshell_tmp}",
                 "root",
                 check=True,
             )
-            sh_bsha = dev.sha(BENCH, directory=D, uid="root")
-            sh_usha = dev.sha(UNIT, directory=D, uid="root")
+            sh_bsha = dev.sha(BENCH, directory=shell_dir, uid="root")
+            sh_usha = dev.sha(UNIT, directory=shell_dir, uid="root")
             if sh_bsha != host_bench_sha or sh_usha != host_unit_sha:
-                raise RuntimeError("shell staging binary SHA-256 mismatch before execution")
+                raise RuntimeError("shell execution binary SHA-256 mismatch before execution")
             shell_exec_ready = True
 
         try:
@@ -377,9 +406,8 @@ def main(argv: list[str] | None = None) -> int:
                            "android_release": prop("ro.build.version.release"),
                            "security_patch": prop("ro.build.version.security_patch"),
                            "soc_model": prop("ro.soc.model")}
-            tmp_before = dev.text(f"ls {qtmp_root}", "root").split()
-            if posixpath.basename(D) in tmp_before:
-                raise RuntimeError(f"session dir already exists: {sanitize_device_tmp(D)}")
+            # Read-only listing as unprivileged shell to verify /data/local/tmp is never touched.
+            tmp_before = dev.text(f"ls {qtmp_root}", "shell").split()
             m["tmp_before"] = listing_digest(tmp_before)
             hal: dict[str, str] = {}
             hal_rc: dict[str, int] = {}
@@ -388,29 +416,21 @@ def main(argv: list[str] | None = None) -> int:
             crash_start_ts = normalize_logcat_timestamp(dev.text("date '+%m-%d %H:%M:%S.%N'"))
             crash_before_raw = dev.text(f"logcat -b crash -T {shlex.quote(crash_start_ts)} -d").splitlines()
             crash0 = filter_crash_log_lines(crash_before_raw)
-            # Push into an exclusive shell staging dir, promote into a root-owned 0700 exec dir,
-            # then delete the shell push-staging dir immediately and verify SHA-256 as root.
-            dev.sh(f"mkdir -- {qd}", check=True)
-            created_shell_dir = True
-            dev.adb("push", bench, unit, D + "/")
+            # Prepare root-owned parent (0711 root:root, traversal-only for shell) and exclusive
+            # session directory (no -p), then stream binaries directly into 0700 root-exec.
             dev.sh(
                 f"set -e; test -d /data/local; test ! -L /data/local; "
                 f"if [ -L {qparent} ]; then exit 1; fi; "
-                f"if [ ! -e {qparent} ]; then mkdir -m 0700 -- {qparent}; fi; "
-                f'test -d {qparent}; [ "$(stat -c %u {qparent})" = 0 ]; chmod 0700 {qparent}',
+                f"if [ ! -e {qparent} ]; then mkdir -m 0711 -- {qparent}; fi; "
+                f'test -d {qparent}; [ "$(stat -c %u {qparent})" = 0 ]; chmod 0711 {qparent}',
                 "root",
                 check=True,
             )
-            dev.sh(f"mkdir -m 0700 -- {qroot}", "root", check=True)
-            created_root_dir = True
-            dev.sh(
-                f"set -e; cp -- {qd}/{BENCH} {qroot}/{BENCH}; cp -- {qd}/{UNIT} {qroot}/{UNIT}; "
-                f"chown 0:0 {qroot}/{BENCH} {qroot}/{UNIT}; chmod 0755 {qroot}/{BENCH} {qroot}/{UNIT}",
-                "root",
-                check=True,
-            )
-            dev.sh(f"rm -rf -- {qd}", "root", check=True)
-            created_shell_dir = False
+            dev.sh(f"mkdir -m 0711 -- {qsession}", "root", check=True)
+            created_session_dir = True
+            dev.sh(f"set -e; chown 0:0 {qsession}; mkdir -m 0700 -- {qroot}; chown 0:0 {qroot}", "root", check=True)
+            dev.push_root_file(bench, posixpath.join(root_dir, BENCH), "0755")
+            dev.push_root_file(unit, posixpath.join(root_dir, UNIT), "0755")
             root_bench_sha = dev.sha(BENCH, directory=root_dir, uid="root")
             root_unit_sha = dev.sha(UNIT, directory=root_dir, uid="root")
             if root_bench_sha != host_bench_sha:
@@ -418,9 +438,14 @@ def main(argv: list[str] | None = None) -> int:
             if root_unit_sha != host_unit_sha:
                 raise RuntimeError(f"root unit-test SHA-256 mismatch before execution: {root_unit_sha} != {host_unit_sha}")
             m["execution_dirs"] = {
+                "session_dir": session_dir,
+                "session_dir_mode": "0711",
                 "root_exec_dir": root_dir,
                 "root_exec_mode": "0700",
-                "shell_staging_dir": sanitize_device_tmp(D),
+                "shell_exec_dir": shell_dir,
+                "shell_exec_mode": "0755",
+                "shell_tmp_dir": shell_tmp,
+                "shell_tmp_mode": "0700",
             }
             m["binary"] = {"bench_sha256_host": host_bench_sha, "bench_sha256_device": root_bench_sha,
                            "unit_test_sha256_host": host_unit_sha, "unit_test_sha256_device": root_unit_sha}
@@ -432,7 +457,7 @@ def main(argv: list[str] | None = None) -> int:
                     run_dir, qrun_dir = root_dir, qroot
                 else:
                     ensure_shell_exec_dir()
-                    run_dir, qrun_dir = D, qd
+                    run_dir, qrun_dir = shell_dir, qshell
                 pre_sha = dev.sha(BENCH, directory=run_dir, uid="root")
                 if pre_sha != host_bench_sha:
                     raise RuntimeError(f"{fname}: bench SHA-256 mismatch before run: {pre_sha} != {host_bench_sha}")
@@ -465,8 +490,8 @@ def main(argv: list[str] | None = None) -> int:
                     tmp_q = qroot
                 else:
                     ensure_shell_exec_dir()
-                    run_dir, qrun_dir = D, qd
-                    tmp_q = shlex.quote(posixpath.join(D, "tmp"))
+                    run_dir, qrun_dir = shell_dir, qshell
+                    tmp_q = qshell_tmp
                 pre_unit_sha = dev.sha(UNIT, directory=run_dir, uid="root")
                 if pre_unit_sha != host_unit_sha:
                     raise RuntimeError(f"unit ({title}): SHA-256 mismatch before run: {pre_unit_sha} != {host_unit_sha}")
@@ -497,25 +522,17 @@ def main(argv: list[str] | None = None) -> int:
                                  "new_lines": len(new_crashes), "new_entries_head": new_crashes[:20],
                                  "before_exit_code": 0, "after_exit_code": 0}
             m["leftover_processes"] = dev.text(f"pidof {BENCH} {UNIT}", "root", check=False).strip()
-            if created_shell_dir:
-                dev.sh(f"rm -rf -- {qd}", "root", check=True)
-                created_shell_dir = False
-            p_ls = dev.sh(f"ls -d -- {qd} 2>&1", check=False)
+            if created_session_dir:
+                dev.sh(f"rm -rf -- {qsession}", "root", check=True)
+                created_session_dir = False
+            p_ls = dev.sh(f"ls -d -- {qsession} 2>&1", "root", check=False)
             if p_ls.returncode == 0:
-                raise RuntimeError(f"cleanup failed: {sanitize_device_tmp(D)} still exists after rm -rf")
-            if created_root_dir:
-                dev.sh(f"rm -rf -- {qroot}", "root", check=True)
-                created_root_dir = False
-            p_rls = dev.sh(f"ls -d -- {qroot} 2>&1", "root", check=False)
-            if p_rls.returncode == 0:
-                raise RuntimeError(f"cleanup failed: {root_dir} still exists after rm -rf")
+                raise RuntimeError(f"cleanup failed: {session_dir} still exists after rm -rf")
             m["cleanup"] = {
-                "removed": sanitize_device_tmp(D),
-                "ls_after": sanitize_device_tmp(p_ls.stdout.decode(errors="replace").replace("\r", "").strip()),
-                "root_removed": root_dir,
-                "root_ls_after": p_rls.stdout.decode(errors="replace").replace("\r", "").strip(),
+                "removed": session_dir,
+                "ls_after": p_ls.stdout.decode(errors="replace").replace("\r", "").strip(),
             }
-            m["tmp_after"] = listing_digest(dev.text(f"ls {qtmp_root}", "root").split())
+            m["tmp_after"] = listing_digest(dev.text(f"ls {qtmp_root}", "shell").split())
             m["finished_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             bad = [r["file"] for r in runs if r["exit_code"] != r["expected_exit_code"]]
             bad_unit = [u["title"] for u in unit_runs
@@ -559,10 +576,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: {exc} (failed staging retained at {stage_dir})", file=sys.stderr)
             return 1
         finally:
-            if created_shell_dir:
-                dev.sh(f"rm -rf -- {qd}", "root", check=False)
-            if created_root_dir:
-                dev.sh(f"rm -rf -- {qroot}", "root", check=False)
+            if created_session_dir:
+                dev.sh(f"rm -rf -- {qsession}", "root", check=False)
     finally:
         fcntl.flock(lock, fcntl.LOCK_UN)
         lock.close()
