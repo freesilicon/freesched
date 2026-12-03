@@ -19,18 +19,22 @@ Files in this packet:
 - `bench-L12-T64-d{512,1024,2048}.json`: raw `--json` output of the full sweep.
 - `smoke-L4-T8-d512.json`: raw `--json` output of the smoke run of the same binary.
 - `neg-swfallback-require-iif-L4-T8-d512.json`: negative check; a live `--iif-sw-fallback` run must fail `--require-iif`.
-- `w8a16-cpu-tpu-L12-T16-d512.json`: live W8A16 path (`--tpu-backend cpu`), showing that `sync_file_poll` polls both hops,
-  that every arm counts its 2L host copies per token, and that its inline polls count 0 cross-thread wakeups.
+- `w8a16-cpu-tpu-L12-T16-d512.json`: live W8A16 path (`--tpu-backend cpu`). Only the GPU -> CPU hop has an asynchronous
+  producer fence: both fenced arms report `fence_handoffs_per_tok = 12` and `synchronous_cpu_hops_per_tok = 12`, every arm
+  counts its 2L host copies per token, and its inline polls count 0 cross-thread wakeups.
+- `iif-probe-only.json`: `--iif-probe-only` as root (`/dev/iif` usable, `bridge_dma_ok = true`).
+- `iif-probe-only-hostile-dev.json`: `--iif-probe-only --iif-dev '/data/local/tmp/iif"\test'` as uid shell; strict JSON whose
+  `dev` decodes to exactly the argument.
 - `nobridge-ungated-L4-T8-d512.json`: raw kernel `/dev/iif` with a bridge request the driver does not implement
   (`--iif-ioctl-bridge 0x8004697f`): `bridge_dma_ok = false`, the NNAPI `r_iif` arm runs ungated and passes.
 - `neg-nobridge-require-iif-L4-T8-d512.json`: the same run with `--require-iif` must fail (0 IIF fences).
 
 All files were regenerated in one session (exclusive adb lock) from a single binary built from the head that
-carries the Generation 1, 2 and 3 autoreview repairs (see "Review Repairs" below), and match that source tree.
+carries the Generation 1, 2, 3 and 4 autoreview repairs (see "Review Repairs" below), and match that source tree.
 
 ## Method
 
-- Binary: `volcanic_tpu_token_loop_bench`, `arm64-v8a`, NDK r27, `android-35`, Release, SHA-256 `1cd0a06c33a9b26b76f69102b123f453e96f26c0b0b597d404c3e766dd7e1dcc`.
+- Binary: `volcanic_tpu_token_loop_bench`, `arm64-v8a`, NDK r27, `android-35`, Release, SHA-256 `5e71eae813f79d05e62a947fd98feea0e35e04957c9522e4f159160e90d17486`.
 - Command (per `d`): `unset LD_LIBRARY_PATH; volcanic_tpu_token_loop_bench --live --layers 12 --tokens 64 --warmup 4 --d <d> --min-cos 0.995 --require-iif --json`.
 - Run as root: ODPM `energy_value` rails and `/dev/iif` are both `EACCES` for uid `shell` (the bench then runs `r_iif` without the IIF gate and reports `iif=none(EACCES)`). `LD_LIBRARY_PATH` stays unset so the APEX NNAPI and Vulkan linker namespaces resolve normally. No flash writes; only `/data/local/tmp` was used and cleaned.
 - Energy: ODPM `energy_value` deltas over the measured tokens (32 rails, 1 unit = 1 uJ); GPU, EdgeTPU and VSYS rails reported per token.
@@ -47,18 +51,32 @@ carries the Generation 1, 2 and 3 autoreview repairs (see "Review Repairs" below
 
 | d | arm | tok/s | ms/tok p50 | ms/tok p99 | vol. ctx-sw/tok | userspace polls/tok | cross-thread wakeups/tok | host copies/tok | cos | GPU J/tok | EdgeTPU J/tok | VSYS J/tok |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 512 | `host_staged` | 44.8 | 21.50 | 28.51 | 25.09 | 0 | 0 | 24 | 0.999396 | 1.368 m | 1.044 m | 90.3 m |
-| 512 | `sync_file_poll` | 54.1 | 18.26 | 21.17 | 48.91 | 24 | 24 | 0 | 0.999396 | 1.240 m | 0.878 m | 76.9 m |
-| 512 | `r_iif` | 84.7 | 11.68 | 15.12 | 25.19 | 0 | 0 | 0 | 0.999396 | 1.106 m | 0.740 m | 57.6 m |
-| 1024 | `host_staged` | 32.6 | 30.52 | 37.12 | 25.06 | 0 | 0 | 24 | 0.999312 | 3.223 m | 1.487 m | 130.2 m |
-| 1024 | `sync_file_poll` | 41.8 | 23.62 | 27.10 | 49.20 | 24 | 24 | 0 | 0.999312 | 3.085 m | 1.273 m | 105.8 m |
-| 1024 | `r_iif` | 55.8 | 17.50 | 20.47 | 26.94 | 0 | 0 | 0 | 0.999312 | 2.877 m | 1.065 m | 84.9 m |
-| 2048 | `host_staged` | 10.8 | 92.77 | 103.44 | 26.56 | 0 | 0 | 24 | 0.999264 | 18.441 m | 4.501 m | 416.5 m |
-| 2048 | `sync_file_poll` | 12.2 | 80.99 | 92.77 | 46.89 | 24 | 24 | 0 | 0.999264 | 17.868 m | 4.127 m | 376.5 m |
-| 2048 | `r_iif` | 13.3 | 74.65 | 81.77 | 43.77 | 0 | 0 | 0 | 0.999264 | 17.898 m | 3.865 m | 353.4 m |
+| 512 | `host_staged` | 43.8 | 22.12 | 28.22 | 25.03 | 0 | 0 | 24 | 0.999396 | 1.426 m | 1.107 m | 92.8 m |
+| 512 | `sync_file_poll` | 52.9 | 18.47 | 22.75 | 49.20 | 24 | 24 | 0 | 0.999396 | 1.319 m | 1.004 m | 81.2 m |
+| 512 | `r_iif` | 78.0 | 12.58 | 15.25 | 21.84 | 0 | 0 | 0 | 0.999396 | 1.119 m | 0.776 m | 57.7 m |
+| 1024 | `host_staged` | 31.5 | 31.96 | 36.61 | 25.09 | 0 | 0 | 24 | 0.999312 | 3.408 m | 1.623 m | 136.0 m |
+| 1024 | `sync_file_poll` | 41.4 | 23.50 | 27.80 | 49.84 | 24 | 24 | 0 | 0.999312 | 3.091 m | 1.312 m | 106.6 m |
+| 1024 | `r_iif` | 53.7 | 18.43 | 20.25 | 26.55 | 0 | 0 | 0 | 0.999312 | 3.007 m | 1.133 m | 89.0 m |
+| 2048 | `host_staged` | 10.8 | 93.14 | 106.94 | 26.56 | 0 | 0 | 24 | 0.999264 | 18.064 m | 4.664 m | 425.7 m |
+| 2048 | `sync_file_poll` | 12.2 | 81.42 | 91.35 | 45.33 | 24 | 24 | 0 | 0.999264 | 18.222 m | 4.371 m | 379.6 m |
+| 2048 | `r_iif` | 13.3 | 74.78 | 81.93 | 43.11 | 0 | 0 | 0 | 0.999264 | 17.856 m | 4.085 m | 353.0 m |
+
+Synchronization timing (us/token; the same interval definitions in every arm, see "Timing Fields" below):
+
+| d | arm | `host_wait_us_per_tok` | `dispatch_submit_us_per_tok` | of which `nnapi_start_block_us_per_tok` | `pipelined_chain_us_per_tok` |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 512 | `host_staged` | 8042 | 697 | 0 | null |
+| 512 | `sync_file_poll` | 8247 | 10104 | 9033 | null |
+| 512 | `r_iif` | 2040 | 10171 | 7101 | 12189 |
+| 1024 | `host_staged` | 13033 | 638 | 0 | null |
+| 1024 | `sync_file_poll` | 13265 | 10338 | 9262 | null |
+| 1024 | `r_iif` | 6605 | 11302 | 7847 | 17864 |
+| 2048 | `host_staged` | 63774 | 1187 | 0 | null |
+| 2048 | `sync_file_poll` | 68409 | 13238 | 12163 | null |
+| 2048 | `r_iif` | 60586 | 13769 | 10018 | 74347 |
 
 `m` = millijoules. All 9 arm/size cells PASS the parity gate; `hot_loop_map_count == 0` and
-`hot_loop_unmap_count == 0` for every run; `r_iif` used 1 kernel IIF fence and 13 imported
+`hot_loop_unmap_count == 0` for every run on the `fs_iova_pool` buffers (scope: see "IOVA Observation Scope"); `r_iif` used 1 kernel IIF fence and 13 imported
 `sync_file`s per token (1 bridged IIF gate + 12 EdgeTPU -> GPU fences) with 0 userspace fence polls.
 Both fenced arms checked the NNAPI execution status of all 12 EdgeTPU hops per token
 (`nnapi_event_checks_per_tok = 12`). Every GPU <-> EdgeTPU tensor goes through an explicit
@@ -66,19 +84,71 @@ queue-family release/acquire with `VK_QUEUE_FAMILY_FOREIGN_EXT` (96 buffer barri
 
 Observations:
 
-- `r_iif` is the fastest arm at every size: 1.89x / 1.71x / 1.24x the `host_staged` throughput
-  at d = 512 / 1024 / 2048, and 1.57x / 1.33x / 1.10x `sync_file_poll`. The gain shrinks as the
+- `r_iif` is the fastest arm at every size: 1.78x / 1.70x / 1.23x the `host_staged` throughput
+  at d = 512 / 1024 / 2048, and 1.47x / 1.30x / 1.09x `sync_file_poll`. The gain shrinks as the
   GPU GEMV dominates per-layer time at d = 2048.
-- `r_iif` lowers VSYS energy per token by 36% / 35% / 15% vs. `host_staged`.
+- `r_iif` lowers VSYS energy per token by 38% / 35% / 17% vs. `host_staged`.
 - `sync_file_poll` doubles voluntary context switches per token: its waiter thread polls every hop and wakes the
   decode thread (24 cross-thread wakeups/token).
-- `r_iif` still shows ~25-44 voluntary context switches per token although the bench never
-  polls: `ANeuralNetworksExecution_startComputeWithDependencies` blocks inside the NNAPI runtime
-  for 5.9-9.8 ms per token (`nnapi_start_block_us_per_tok` in the raw JSON). Removing that
-  runtime-side blocking is the remaining headroom for this arm.
-- The numbers are within run-to-run noise of the Generation 2 run (`7a840c0`): with a working bridge
-  the Generation 3 repairs leave the NNAPI hot path unchanged (`gpu_gate = true`, `bridge_dma_ok = true`,
-  1 IIF fence and 13 imported `sync_file`s per token).
+- `r_iif` blocks the decode thread far less in host waits at d = 512 / 1024 (2.0 / 6.6 ms vs. 8.2 / 13.3 ms for
+  `sync_file_poll`); at d = 2048 the GPU dominates and both arms wait ~60-68 ms. Its dispatch time is about the same as
+  `sync_file_poll` (10.2-13.8 ms/token), and most of it is `ANeuralNetworksExecution_startComputeWithDependencies`
+  blocking inside the NNAPI runtime (7.1-10.0 ms/token). That runtime-side blocking also explains why `r_iif` still
+  shows ~22-43 voluntary context switches per token although the bench never polls between layers; removing it is
+  the remaining headroom for this arm.
+- The numbers are within run-to-run noise of the Generation 3 run (`f11274a`): the Generation 4 repairs change only
+  bookkeeping and reporting on the NNAPI hot path (`gpu_gate = true`, `bridge_dma_ok = true`, 1 IIF fence and 13
+  imported `sync_file`s per token).
+
+## IOVA Observation Scope
+
+The live NNAPI path shares the QUANT8 GPU <-> EdgeTPU tensors as `AHardwareBuffer` BLOBs
+(`nnapi.shared_mem = "ahb_blob_gpu_data_buffer"`), so the JSON reports
+`iova_pool.iova_observation_scope = "vulkan_pool_only_nnapi_ahb_external"`:
+
+- `hot_loop_map_count == 0` / `hot_loop_unmap_count == 0` prove zero hot-loop maps/unmaps on the `fs_iova_pool`
+  (Vulkan-imported) buffers only.
+- The four QUANT8 `AHardwareBuffer`s are allocated and registered once with
+  `ANeuralNetworksMemory_createFromAHardwareBuffer` before hot-loop entry
+  (`nnapi_ahb_memories_registered_before_hot_loop = 4`); `ahb_hot_loop_allocs = 0` counts the
+  `AHardwareBuffer_allocate` calls made while the arms ran. Driver-internal gralloc/NNAPI mappings of those buffers
+  are outside userspace pool observation and are not covered by the map counters.
+- Pool submissions/drains are recorded only on slots a device actually touches: the GPU's FP32 `mid(l)` (GEMV) and
+  `out(l)` (dequant of `Y`) writes. No EdgeTPU submission is attributed to an FP32 slot (Generation 3 recorded the
+  EdgeTPU against the FP32 `out` slot, which NNAPI never writes). At L = 12 every run reports
+  `total_submissions == completed_drains == 3536`.
+- In `dmabuf_fd` mode (`iova_observation_scope = "full_pool_dmabuf"`) the QUANT8 tensors are pool slots and the
+  EdgeTPU submissions/drains are recorded on the actual `qmid` / `qout` slots. The `host_staged` bridge tensors are
+  isolated `AHardwareBuffer`s in every mode (`nnapi.host_staged_mem = "isolated_ahb_blob"`) and are never pool slots.
+
+## Timing Fields
+
+`sync_us_per_tok` is gone: it measured different intervals in different arms. Every arm now reports:
+
+- `host_wait_us_per_tok`: decode-thread time blocked in host-side waits only. These are `poll()` of a `sync_file`
+  (inline or handed to the waiter thread), `vkWaitForFences`, `vkQueueWaitIdle` (the IIF-gate drain),
+  `ANeuralNetworksEvent_wait` and the `/dev/iif` wait ioctl. Submission calls are excluded.
+- `dispatch_submit_us_per_tok`: time inside `vkQueueSubmit` and `ANeuralNetworksExecution_startComputeWithDependencies`
+  only (`nnapi_start_block_us_per_tok` is the NNAPI part).
+- `pipelined_chain_us_per_tok`: `r_iif` NNAPI chain only, from the first chain `vkQueueSubmit` through the
+  token-boundary `VkFence` (it spans the two fields above); `null` for arms without a pipelined chain.
+
+The synchronous `host_staged` NNAPI compute is counted in `tpu_hw_us_per_tok`, not in either field.
+
+## DMA-BUF Fallback on Tensor G6 (not a checked-in receipt)
+
+In an earlier Generation 4 session (pre-final candidate binary `ba61746a...`, same exclusive-lock procedure), a
+`--nnapi-mem dmabuf` run (L = 12, T = 16, d = 512) selected `shared_mem = dmabuf_fd` and
+`iova_observation_scope = full_pool_dmabuf`. `host_staged` passed (cos 0.999452). The first fenced EdgeTPU hop then
+crashed the vendor NNAPI HAL (`android.hardware.neuralnetworks@service-darwinn-aidl`, `SIGSEGV`, null read inside the
+vendor HAL library), and `startComputeWithDependencies` returned `OP_FAILED` (rc = 5). `init` restarted the HAL, and HAL
+state was identical before and after that session. Fenced EdgeTPU execution on fd-backed NNAPI memory is therefore
+unavailable on this build, and the run was not repeated with the final binary.
+
+That session did issue the EdgeTPU submissions on the QUANT8 `qmid` / `qout` pool slots: 437 submissions, 435 drains.
+The 2 slots of the crashed hop stayed INFLIGHT and made the next arm fail with `pool submit(chain) rejected`; the final
+code retires them once the failed hop is drained. No fenced `dmabuf_fd` hop completed, so completed QUANT8 slot drains
+in `dmabuf_fd` mode remain unverified on silicon.
 
 ## Live-Silicon Fixes Made During This Run
 
@@ -123,7 +193,8 @@ Observations:
 6. **W8A16 `sync_file_poll` polls both hops.** The TPU -> GPU fence is exported with
    `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` on the pinned slot fd and `poll()`ed before the next GPU submit.
    A failed export fails the hop. Live W8A16 run: 24 polls and 24 `sync_file` exports per token
-   (2L), 0 GPU-side imports.
+   (2L), 0 GPU-side imports. *(Superseded for `--tpu-backend cpu` by Generation 4, item 18: the CPU output hop has no
+   producer fence and is no longer exported or polled.)*
 
 ## Review Repairs (Generation 2 autoreview)
 
@@ -149,7 +220,8 @@ Observations:
     each layer's input into `stage_in_` and its result back from `stage_out_`. Both copies now count
     in `inter_ip_host_copies`. Live W8A16 run (L = 12, T = 16, d = 512): 24 host copies/token (2L)
     for `host_staged`, `sync_file_poll` and `r_iif` (previously reported as 0 for the fenced arms);
-    `sync_file_poll` 24 polls + 24 `sync_file` exports/token; cos 0.999999876 for every arm.
+    `sync_file_poll` 24 polls + 24 `sync_file` exports/token; cos 0.999999876 for every arm. *(Generation 4: 12 polls +
+    12 exports, see item 18.)*
 
 ## Review Repairs (Generation 3 autoreview)
 
@@ -167,7 +239,8 @@ Observations:
     (the NNAPI `sync_file_poll` waiter). Inline `poll()`/waits on the submitting thread, i.e. the CPU-proxy
     IIF handoff, the mock fence round trip and every `--tpu-backend cpu` poll, count only in
     `userspace_fence_polls`. Regenerated W8A16 receipt: 0 wakeups/token for every arm (`sync_file_poll`
-    24 polls, `r_iif` 36 polls); the NNAPI `sync_file_poll` arm still reports 24 wakeups/token.
+    24 polls, `r_iif` 36 polls; 12 and 24 after Generation 4 item 18); the NNAPI `sync_file_poll` arm still reports
+    24 wakeups/token.
 13. **Parity description.** See "Method": the cosine gate is measured against the unquantized FP64
     float-activation baseline and includes the INT8 activation quantization error; `arms_max_abs_diff`
     checks cross-arm agreement of the quantized outputs.
@@ -186,19 +259,46 @@ Observations:
     `null` and `pass` stays false. Covered by `test_json_finite_or_null` and a strict `python3` JSON CTest
     (`parse_constant` rejects `Infinity`/`NaN`) on the diagnostics document and the mock bench output.
 
+## Review Repairs (Generation 4 autoreview)
+
+17. **The IOVA proof tracks the actual NNAPI handoff buffers.** The EdgeTPU is no longer recorded against the FP32
+    `out` slot. Each stage submits the pool slots it actually touches: the GPU's FP32 `mid(l)` / `out(l)` writes and,
+    in `dmabuf_fd` mode, the EdgeTPU's QUANT8 `qmid` / `qout` slots (also in the `r_iif` chain, up to 8 INFLIGHT slots).
+    In AHB mode the JSON scopes the result explicitly (`iova_observation_scope`, `ahb_hot_loop_allocs`,
+    `nnapi_ahb_memories_registered_before_hot_loop`); see "IOVA Observation Scope". A failed NNAPI hop retires its
+    QUANT8 slots once drained, so the next arm reports its own result instead of `pool submit(chain) rejected`.
+18. **The CPU W8A16 output hop is synchronous.** With `--tpu-backend cpu` the CPU writes `Y[l]` inside its
+    `DMA_BUF_IOCTL_SYNC` bracket before the handoff, so no producer fence exists. `sync_file_poll` no longer exports and
+    polls the DMA-BUF reservation fence (which could only be an already-signaled stub), and `r_iif` no longer creates
+    a CPU-proxy IIF for that hop. Both count it in `synchronous_cpu_hops_per_tok` instead of `fence_handoffs_per_tok`.
+    Live W8A16 receipt: `fence_handoffs_per_tok = 12` (GPU -> CPU, Vulkan `SYNC_FD`) and
+    `synchronous_cpu_hops_per_tok = 12` for both fenced arms (previously 24 fenced handoffs). `sync_file_poll`: 12
+    polls + 12 exports/token. `r_iif`: 12 kernel IIF fences + 24 inline polls/token. cos 0.999999876 for every arm.
+    The libopenbuenos branch, which is not exercised on Tensor G6, is unchanged.
+19. **Consistent synchronization timing.** `sync_us_per_tok` is replaced by `host_wait_us_per_tok` and
+    `dispatch_submit_us_per_tok`, which use identical interval definitions in every arm and in the mock executor. The
+    `r_iif` whole-chain duration moves to its own field, `pipelined_chain_us_per_tok`. See "Timing Fields".
+20. **Every JSON string is escaped.** `--iif-dev` (and the probe reason) go through `fs_tokloop::json_escape()` in the
+    new `iif_probe_json()`. So does every other JSON string value the bench prints (including the user-supplied
+    `tpu_backend_requested`); there are no raw `"%s"` string fields left in the JSON emitters. Coverage:
+    - `test_json_escape`, which checks the escaped form of `"/tmp/iif\"\\test"` plus control characters;
+    - a strict `python3` JSON CTest of that probe document;
+    - a bench CTest running `--iif-probe-only --iif-dev '/tmp/iif"\test'` and checking that `dev` round-trips;
+    - the on-device `iif-probe-only-hostile-dev.json` receipt.
+
 ## Health Gate
 
 - Kernel log and logcat scan during the sweep: no GPU, Vulkan or EdgeTPU error, fault, MMU, HWR or lockup lines; crash buffer: empty (0 fatal signals).
 - `/data/local/tmp/volcanic_tpu_*` and `/data/local/tmp/test_token_loop_riif` removed (0 remaining); no bench or test process left running.
-- The whole device session (push, sweep, negatives, W8A16, unit tests, log capture, cleanup) ran under one exclusive adb lock.
+- The whole device session (push, sweep, negatives, W8A16, `--iif-probe-only` runs, unit tests, log capture, cleanup) ran under one exclusive adb lock (`flock(LOCK_EX)` on `/tmp/kodiak-pixel11-adb.lock`).
 - HAL service state identical before and after (EdgeTPU app/logging services, NNAPI EdgeTPU HAL, GPU, graphics allocator running); `android.hardware.neuralnetworks.IDevice/google-edgetpu` found; `sys.boot_completed=1`.
 
 ## Host & Audit Verification
 
 | Check | Result |
 | --- | --- |
-| `ctest --output-on-failure` (host) | PASS, 54/54 (new: d2048 `--require-iif` negative, strict non-finite JSON check, mock bench JSON validity) |
-| ASan + UBSan `ctest` | All 12 token-loop tests clean; 52/54 overall. The 2 failures (`test_c11_abi`, `test_freesched`) are a pre-existing UBSan enum load in `src/fs_topology.cpp:557`, which this PR does not touch |
+| `ctest --output-on-failure` (host) | PASS, 56/56 (Generation 4: strict JSON check of a hostile `--iif-dev` probe document and of `--iif-probe-only --iif-dev '/tmp/iif"\test'`) |
+| ASan + UBSan `ctest` | All 14 token-loop tests clean; 54/56 overall. The 2 failures (`test_c11_abi`, `test_freesched`) are a pre-existing UBSan enum load in `src/fs_topology.cpp:557`, which this PR does not touch |
 | Negative CTest (scratch project) | Old `PASS_REGULAR_EXPRESSION "\"pass\":true"` passed a top-level `pass:false` run; exit-code and `ctest_run_expect` checks fail it |
 | `-Wall -Wextra -Werror` compile matrix | PASS: `arm64-v8a` with / without `libopenbuenos`, non-Android Linux syntax check with / without (bench) plus the unit test, macOS host |
 | `tests/test_token_loop_riif.cpp` cross-compiled for `arm64-v8a`, run on device | PASS as uid 2000 (`adb shell`, with and without `TMPDIR`) and as root (live raw-IIF-without-bridge probe: `usable = 1`, `bridge_dma_ok = 0`, errno 25) |

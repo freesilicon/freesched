@@ -412,7 +412,31 @@ static void test_json_finite_or_null() {
   CHECK(j.find("\"pass\":false") != std::string::npos);
 }
 
+/* Caller-supplied --iif-dev path with a quote, backslashes and control characters. */
+static const std::string kHostileIifDev = std::string("/tmp/iif\"\\test") + "\n\x01\x1f";
+
+static std::string hostile_probe_json() {
+  IifProbe p{};
+  p.reason = "say \"hi\"\\";
+  return iif_probe_json(kHostileIifDev.c_str(), p, iif_default_abi());
+}
+
+static void test_json_escape() {
+  CHECK(json_escape("") == "\"\"");
+  CHECK(json_escape("/dev/iif") == "\"/dev/iif\"");
+  CHECK(json_escape(kHostileIifDev) == "\"/tmp/iif\\\"\\\\test\\u000a\\u0001\\u001f\"");
+  const std::string j = hostile_probe_json();
+  CHECK(j.rfind("{\"dev\":\"/tmp/iif\\\"\\\\test\\u000a\\u0001\\u001f\",\"node_present\":false,", 0) == 0);
+  CHECK(j.find("\"reason\":\"say \\\"hi\\\"\\\\\",\"abi\":\"google-iif-uapi\"") != std::string::npos);
+  CHECK(j.back() == '}');
+  for (char ch : j) CHECK(static_cast<unsigned char>(ch) >= 0x20u);
+}
+
 int main(int argc, char** argv) {
+  if (argc > 1 && std::strcmp(argv[1], "--emit-hostile-probe-json") == 0) {
+    std::printf("%s\n", hostile_probe_json().c_str()); /* strict python3 json check in CTest */
+    return 0;
+  }
   if (argc > 1 && std::strcmp(argv[1], "--emit-nonfinite-json") == 0) {
     std::printf("%s\n", nonfinite_diag_json().c_str()); /* validated by python3 json in CTest */
     return 0;
@@ -429,6 +453,7 @@ int main(int argc, char** argv) {
   test_require_iif_gate();
   test_iif_raw_without_bridge();
   test_json_finite_or_null();
+  test_json_escape();
   if (g_failures != 0) {
     std::fprintf(stderr, "test_token_loop_riif: %d failure(s)\n", g_failures);
     return 1;

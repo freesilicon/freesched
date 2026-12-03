@@ -46,6 +46,7 @@ struct NnInflight {
   void* execution = nullptr; /* owned only when !reusable */
   void* dep_event = nullptr;
   void* out_event = nullptr;
+  double unfenced_wait_us = 0.0; /* ANeuralNetworksEvent_wait inside start() when the driver lacks fenced execution */
 };
 
 class NnEdgeTpu {
@@ -329,7 +330,13 @@ class NnEdgeTpu {
     } else {
       /* Driver without fenced execution: the runtime finished the work synchronously. */
       *unfenced = true;
-      if (event_wait_ && event_wait_(inf->out_event) != kNoError) {
+      const auto tw = std::chrono::steady_clock::now();
+      const int wrc = event_wait_ ? event_wait_(inf->out_event) : kNoError;
+      inf->unfenced_wait_us = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                      std::chrono::steady_clock::now() - tw)
+                                                      .count()) /
+                              1e3;
+      if (wrc != kNoError) {
         *err = "ANeuralNetworksEvent_wait reported an execution error";
         release(inf);
         return false;
@@ -531,6 +538,7 @@ class NnEdgeTpu {
  * ========================================================================= */
 struct AhbApi {
   bool ok = false;
+  uint64_t allocs = 0u; /* successful AHardwareBuffer_allocate calls */
 #if defined(__ANDROID__)
   struct Desc {
     uint32_t width, height, layers, format;
@@ -585,6 +593,7 @@ struct AhbApi {
       return false;
     }
     *out_fd = nh->data[0];
+    ++allocs;
     return true;
   }
   bool read(void* ahb, void* dst, size_t n) {

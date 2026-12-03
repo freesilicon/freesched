@@ -396,7 +396,28 @@ struct TokenCounters {
   uint64_t sync_files_imported = 0u;
   uint64_t iif_fences = 0u;
   double   tpu_hw_us = 0.0;
-  double   sync_us = 0.0; /* time spent in fence waits / exports / imports / staging */
+  /*
+   * Timing fields use the same interval definitions in every arm and executor:
+   *  - host_wait_us: wall time the decode thread is blocked in host-side waits
+   *    only: sync_file poll() (inline, or handed to the waiter thread),
+   *    vkWaitForFences, vkQueueWaitIdle (IIF gate drain), ANeuralNetworksEvent_wait
+   *    and the /dev/iif wait ioctl. Submission calls are excluded.
+   *  - dispatch_submit_us: wall time inside vkQueueSubmit and
+   *    ANeuralNetworksExecution_startComputeWithDependencies only.
+   *  - pipelined_chain_us: r_iif NNAPI chain only: first chain vkQueueSubmit
+   *    through the token-boundary VkFence (it spans both fields above);
+   *    pipelined_chains counts the chains.
+   */
+  double   host_wait_us = 0.0;
+  double   dispatch_submit_us = 0.0;
+  double   pipelined_chain_us = 0.0;
+  uint64_t pipelined_chains = 0u;
+  /*
+   * Hops whose producer finished synchronously on the decode thread before the
+   * handoff (the --tpu-backend cpu W8A16 output write): no producer fence
+   * exists, so they are not counted as fence_handoffs.
+   */
+  uint64_t synchronous_cpu_hops = 0u;
   uint64_t userspace_fence_polls = 0u; /* poll()/CPU waits on an inter-IP fence (any thread) */
   /*
    * Cross-thread wakeups only: a separate waiter thread observed the fence and
@@ -408,6 +429,8 @@ struct TokenCounters {
   double   nnapi_start_block_us = 0.0; /* wall time inside startComputeWithDependencies */
   uint64_t nnapi_event_checks = 0u;    /* ANeuralNetworksEvent_wait status checks of fenced hops */
 };
+
+double us_since(uint64_t t0_ns) { return static_cast<double>(now_ns() - t0_ns) / 1e3; }
 
 struct IifConfig {
   uint32_t gpu_ip = FS_IIF_IP_GPU;
@@ -454,7 +477,11 @@ bool iif_handoff(IifFences* iif, uint32_t signaler_ip, uint32_t timeout_ms, Toke
   }
   rc = iif->submit_signaler(h);
   if (rc == IIF_OK) rc = iif->signal(h, 0);
-  if (rc == IIF_OK) rc = iif->wait(h, timeout_ms);
+  if (rc == IIF_OK) {
+    const uint64_t tw = now_ns();
+    rc = iif->wait(h, timeout_ms);
+    c->host_wait_us += us_since(tw);
+  }
   iif->destroy(h); /* never imported into another queue */
   if (rc != IIF_OK) {
     *err = "IIF submit/signal/wait failed rc=" + std::to_string(rc) + " (" +
@@ -509,7 +536,6 @@ class MockExecutor : public Executor {
       }
       cpu_gemv_f32(p_->host(p_->wbuf(l)), x, p_->host(mid), d);
       if (qc_) quantize_buf(p_->host(mid), p_->host_u8(qmid), qc_->a[l], d); /* GPU FP32->QUANT8 bridge */
-      uint64_t t0 = now_ns();
       bool ok = true;
       if (staged) {
         ok = slot_end(p_->small, &sm, -1) &&
@@ -521,13 +547,16 @@ class MockExecutor : public Executor {
       } else {
         ok = iif_handoff(iif_, ic_.gpu_ip, ic_.timeout_ms, c, err) && slot_end(p_->small, &sm, -1);
       }
-      c->sync_us += static_cast<double>(now_ns() - t0) / 1e3;
       if (!ok) {
         if (err->empty()) *err = "GPU->TPU handoff failed";
         return false;
       }
-      /* EdgeTPU stage (emulated W8A16, or the NNAPI QUANT8_ASYMM 1x1 CONV_2D reference). */
-      if (!slot_begin(p_->small, p_->out_slot(l), FS_DEV_TPU, &so)) {
+      /*
+       * EdgeTPU stage (emulated W8A16, or the NNAPI QUANT8_ASYMM 1x1 CONV_2D
+       * reference). Its submission is recorded on the slot it actually writes:
+       * FP32 out(l) for W8A16, the QUANT8 qout(l) pool slot for the NNAPI path.
+       */
+      if (!slot_begin(p_->small, qc_ ? p_->qout_slot(l) : p_->out_slot(l), FS_DEV_TPU, &so)) {
         *err = "pool submit(out, TPU) rejected";
         return false;
       }
@@ -539,7 +568,6 @@ class MockExecutor : public Executor {
       } else {
         cpu_tpu_w8a16(wf, p_->host(mid), p_->host(out), d, &scratch_);
       }
-      t0 = now_ns();
       if (staged) {
         ok = (qc_ ? cpu_write(ctx, qout, stage_out_u8_.data(), d, &c->cpu_dma_syncs)
                   : cpu_write(ctx, out, stage_out_.data(), d * sizeof(float), &c->cpu_dma_syncs)) &&
@@ -550,7 +578,6 @@ class MockExecutor : public Executor {
       } else {
         ok = iif_handoff(iif_, ic_.tpu_ip, ic_.timeout_ms, c, err) && slot_end(p_->small, &so, -1);
       }
-      c->sync_us += static_cast<double>(now_ns() - t0) / 1e3;
       if (!ok) {
         if (err->empty()) *err = "TPU->GPU handoff failed";
         return false;
@@ -570,8 +597,13 @@ class MockExecutor : public Executor {
  private:
   bool fence_roundtrip(fs_dev_t producer, fs_iova_submission_t* sub, TokenCounters* c) {
     fs_fence_t f = fs_fence_init(producer);
-    bool ok = fs_fence_signal(&f, -1) == FS_OK && fs_fence_wait(&f, 5000u) == FS_OK &&
-              slot_end(p_->small, sub, -1);
+    bool ok = fs_fence_signal(&f, -1) == FS_OK;
+    if (ok) {
+      const uint64_t tw = now_ns();
+      ok = fs_fence_wait(&f, 5000u) == FS_OK;
+      c->host_wait_us += us_since(tw);
+    }
+    ok = ok && slot_end(p_->small, sub, -1);
     fs_fence_close(&f);
     c->fence_handoffs += 1u;
     c->userspace_fence_polls += 1u; /* inline wait on the submitting thread: no cross-thread wakeup */
@@ -608,6 +640,14 @@ bool poll_sync_fd(int fd, int timeout_ms) {
     rc = poll(&pfd, 1, timeout_ms);
   } while (rc < 0 && errno == EINTR);
   return rc > 0 && (pfd.revents & (POLLERR | POLLNVAL)) == 0;
+}
+
+/* poll_sync_fd() on the decode thread, accounted as host_wait_us. */
+bool poll_sync_fd_timed(int fd, int timeout_ms, TokenCounters* c) {
+  const uint64_t tw = now_ns();
+  const bool ok = poll_sync_fd(fd, timeout_ms);
+  c->host_wait_us += us_since(tw);
+  return ok;
 }
 
 /*
@@ -1339,7 +1379,7 @@ struct VkRunner {
         wait_sem = imp;
         c->sync_files_imported += 1u;
       } else if (allow_poll) {
-        const bool ok = poll_sync_fd(wait_fd, 5000);
+        const bool ok = poll_sync_fd_timed(wait_fd, 5000, c);
         close(wait_fd);
         c->userspace_fence_polls += 1u;
         if (!ok) return false;
@@ -1363,7 +1403,10 @@ struct VkRunner {
       si.pSignalSemaphores = &exp;
     }
     if (use_fence) vkResetFences(device, 1u, &fence);
-    if (vkQueueSubmit(queue, 1u, &si, use_fence ? fence : VK_NULL_HANDLE) != VK_SUCCESS) return false;
+    const uint64_t ts = now_ns();
+    const VkResult sr = vkQueueSubmit(queue, 1u, &si, use_fence ? fence : VK_NULL_HANDLE);
+    c->dispatch_submit_us += us_since(ts);
+    if (sr != VK_SUCCESS) return false;
     if (do_export) {
       VkSemaphoreGetFdInfoKHR gi{};
       gi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
@@ -1381,7 +1424,12 @@ struct VkRunner {
     return submit_ex(cb, wait_fd, sem_import, sem_export, export_fd, use_fence, true, c);
   }
 
-  bool wait_fence() { return vkWaitForFences(device, 1u, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS; }
+  bool wait_fence(TokenCounters* c) {
+    const uint64_t tw = now_ns();
+    const bool ok = vkWaitForFences(device, 1u, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS;
+    c->host_wait_us += us_since(tw);
+    return ok;
+  }
 
   void shutdown() {
     if (device) {
@@ -1596,21 +1644,18 @@ class LiveExecutor : public Executor {
         return false;
       }
       /* ---- GPU stage (norm of l-1 + GEMV of l) and GPU -> TPU handoff ---- */
-      uint64_t t0 = 0u;
       bool ok = true;
       if (arm == ARM_HOST_STAGED) {
         ok = vk_.submit(cmds_[l], -1, nullptr, true, c);
-        t0 = now_ns();
-        ok = ok && vk_.wait_fence() && slot_end(p_->small, &sm, -1) &&
+        ok = ok && vk_.wait_fence(c) && slot_end(p_->small, &sm, -1) &&
              cpu_read(ctx, mid, stage_in_.data(), d * sizeof(float), &c->cpu_dma_syncs);
         c->inter_ip_host_copies += 1u;
       } else if (arm == ARM_SYNC_FILE) {
         /* GPU -> TPU: userspace poll() of the exported Vulkan SYNC_FD before the TPU stage. */
         int g2t = -1;
         ok = vk_.submit(cmds_[l], -1, &g2t, false, c); /* fails if the SYNC_FD export fails */
-        t0 = now_ns();
         if (ok && g2t >= 0) {
-          ok = poll_sync_fd(g2t, 5000);
+          ok = poll_sync_fd_timed(g2t, 5000, c);
           c->userspace_fence_polls += 1u;
         }
         if (g2t >= 0) close(g2t);
@@ -1619,16 +1664,14 @@ class LiveExecutor : public Executor {
       } else {
         int g2t = -1;
         ok = vk_.submit(cmds_[l], -1, &g2t, !vk_.has_sem_fd, c);
-        t0 = now_ns();
         /* CPU proxy: observe GPU completion, then signal the IIF the TPU side waits on. */
-        ok = ok && (vk_.has_sem_fd ? poll_sync_fd(g2t, 5000) : vk_.wait_fence());
+        ok = ok && (vk_.has_sem_fd ? poll_sync_fd_timed(g2t, 5000, c) : vk_.wait_fence(c));
         if (g2t >= 0) {
           close(g2t);
           c->userspace_fence_polls += 1u;
         }
         ok = ok && iif_handoff(iif_, proxy_ip_gpu, ic_.timeout_ms, c, err) && slot_end(p_->small, &sm, -1);
       }
-      c->sync_us += static_cast<double>(now_ns() - t0) / 1e3;
       if (!ok) {
         if (err->empty()) *err = "GPU stage / GPU->TPU handoff failed at layer " + std::to_string(l);
         return false;
@@ -1640,22 +1683,32 @@ class LiveExecutor : public Executor {
       }
       const int8_t* wf = m_.w_ffn.data() + static_cast<size_t>(l) * d * d;
       if (!run_tpu(arm == ARM_HOST_STAGED, wf, pp, mid, out, c, err)) return false;
-      t0 = now_ns();
       if (arm == ARM_HOST_STAGED) {
         ok = cpu_write(ctx, out, stage_out_.data(), d * sizeof(float), &c->cpu_dma_syncs) &&
              slot_end(p_->small, &so, -1);
         c->inter_ip_host_copies += 1u;
+      } else if (tpu_ == TPU_CPU) {
+        /*
+         * --tpu-backend cpu: run_tpu() already wrote Y[l] synchronously on this
+         * thread inside its DMA_BUF_IOCTL_SYNC bracket. No producer fence exists,
+         * so exporting the DMA-BUF reservation fence could only return an
+         * already-signaled stub, and a CPU-proxy IIF would gate nothing. Both
+         * fenced arms report the hop as synchronous instead of as a fenced handoff.
+         */
+        ok = slot_end(p_->small, &so, -1);
+        c->synchronous_cpu_hops += 1u;
       } else if (arm == ARM_SYNC_FILE) {
         /*
-         * TPU -> GPU: export the TPU write fence of Y[l] and poll() it in userspace
-         * before the next GPU submission (no GPU-side semaphore wait). A failed
-         * export fails the hop instead of being counted as a fenced handoff.
+         * TPU -> GPU (libopenbuenos backend; not exercised on Tensor G6): export the
+         * TPU write fence of Y[l] and poll() it in userspace before the next GPU
+         * submission. A failed export fails the hop instead of being counted as a
+         * fenced handoff.
          */
         int t2g = -1;
         ok = export_dmabuf_sync_file(out->dmabuf_fd, FS_TL_DMA_BUF_SYNC_READ, &t2g);
         if (ok) {
           c->sync_files_exported += 1u;
-          ok = poll_sync_fd(t2g, 5000);
+          ok = poll_sync_fd_timed(t2g, 5000, c);
           c->userspace_fence_polls += 1u;
           close(t2g);
           if (!ok && err->empty()) *err = "TPU -> GPU sync_file poll failed at layer " + std::to_string(l);
@@ -1668,14 +1721,13 @@ class LiveExecutor : public Executor {
       } else {
         ok = iif_handoff(iif_, proxy_ip_tpu, ic_.timeout_ms, c, err) && slot_end(p_->small, &so, -1);
       }
-      c->sync_us += static_cast<double>(now_ns() - t0) / 1e3;
       if (!ok) {
         if (err->empty()) *err = "TPU->GPU handoff failed at layer " + std::to_string(l);
         return false;
       }
     }
     /* Final residual + RMSNorm of layer L-1, then CPU readback at the token boundary. */
-    if (!vk_.submit(cmds_[m_.layers], -1, nullptr, true, c) || !vk_.wait_fence()) {
+    if (!vk_.submit(cmds_[m_.layers], -1, nullptr, true, c) || !vk_.wait_fence(c)) {
       *err = "final GPU norm submit failed";
       return false;
     }
@@ -1708,6 +1760,8 @@ class LiveExecutor : public Executor {
   }
 
   uint64_t ob_upfront_maps() const { return ob_upfront_maps_; }
+  uint64_t ahb_allocs() const { return ahb_.allocs; }
+  uint32_t nn_ahb_registrations() const { return nn_ahb_registrations_; }
 
  private:
   /* ---- TPU backend auto-selection: openbuenos (Tensor G5 node) -> NNAPI accelerator -> error ---- */
@@ -1856,6 +1910,7 @@ class LiveExecutor : public Executor {
     }
     if (ahb_ok) {
       nn_mem_mode_ = "ahb_blob_gpu_data_buffer";
+      nn_ahb_registrations_ = 4u; /* ANeuralNetworksMemory_createFromAHardwareBuffer, once, before the hot loop */
     } else {
       for (uint32_t i = 0u; i < 4u; ++i) {
         QBuf& q = (i < 2u) ? qmid_[i] : qout_[i - 2u];
@@ -1987,6 +2042,39 @@ class LiveExecutor : public Executor {
     return cpu_write(p_->ctx, q.pool, src, n, &c->cpu_dma_syncs);
   }
 
+  /* fs_iova_pool submissions of one stage, released together once its fence is observed. */
+  struct SlotSubs {
+    fs_iova_submission_t s[2]{};
+    uint32_t             n = 0u;
+  };
+  bool subs_begin(uint32_t slot, fs_dev_t dev, SlotSubs* ss) {
+    if (ss->n >= 2u || !slot_begin(p_->small, slot, dev, &ss->s[ss->n])) return false;
+    ++ss->n;
+    return true;
+  }
+  bool subs_end(SlotSubs* ss) {
+    bool ok = true;
+    for (uint32_t i = 0u; i < ss->n; ++i) ok = slot_end(p_->small, &ss->s[i], -1) && ok;
+    ss->n = 0u;
+    return ok;
+  }
+  /* True when the QUANT8 GPU<->EdgeTPU tensors are fs_iova_pool slots (dmabuf_fd), false for external AHBs. */
+  bool nn_pool_tensors() const { return nn_mem_mode_ == "dmabuf_fd"; }
+  /* GPU command buffer l (0..L) writes FP32 mid(l) (GEMV, l < L) and FP32 out(l-1) (dequant of Y[l-1], l > 0). */
+  bool gpu_quant_slots_begin(uint32_t l, SlotSubs* ss) {
+    bool ok = (l >= m_.layers) || subs_begin(p_->mid_slot(l), FS_DEV_GPU_VK, ss);
+    ok = ok && (l == 0u || subs_begin(p_->out_slot(l - 1u), FS_DEV_GPU_VK, ss));
+    if (!ok) (void)subs_end(ss);
+    return ok;
+  }
+  /* EdgeTPU hop l reads QUANT8 A[l] (qmid) and writes QUANT8 Y[l] (qout): tracked when they are pool slots. */
+  bool tpu_quant_slots_begin(uint32_t l, SlotSubs* ss) {
+    if (!nn_pool_tensors()) return true;
+    const bool ok = subs_begin(p_->qmid_slot(l), FS_DEV_TPU, ss) && subs_begin(p_->qout_slot(l), FS_DEV_TPU, ss);
+    if (!ok) (void)subs_end(ss);
+    return ok;
+  }
+
   bool run_token_nnapi(Arm arm, uint32_t tok, float* out_hidden, TokenCounters* c, std::string* err) {
     const uint32_t d = m_.d;
     fs_context_t* ctx = p_->ctx;
@@ -2004,59 +2092,61 @@ class LiveExecutor : public Executor {
     } else {
       for (uint32_t l = 0u; l < m_.layers; ++l) {
         const uint32_t pp = l & 1u;
-        fs_iova_submission_t sm{}, so{};
-        if (!slot_begin(p_->small, p_->mid_slot(l), FS_DEV_GPU_VK, &sm)) {
-          *err = "pool submit(mid, GPU) rejected";
+        /* ---- GPU: [dequant+norm of l-1] + GEMV of l + quant A[l] -> GPU -> TPU handoff ---- */
+        SlotSubs gsub, tsub;
+        if (!gpu_quant_slots_begin(l, &gsub)) {
+          *err = "pool submit(mid/out, GPU) rejected";
           return false;
         }
-        /* ---- GPU: [dequant+norm of l-1] + GEMV of l + quant A[l] -> GPU -> TPU handoff ---- */
-        uint64_t t0 = 0u;
         bool ok = true;
         if (arm == ARM_HOST_STAGED) {
           ok = vk_.submit(hcmds_[l], -1, nullptr, true, c);
-          t0 = now_ns();
-          ok = ok && vk_.wait_fence() && slot_end(p_->small, &sm, -1) &&
-               q_read(hmid_[pp], stage_in_u8_.data(), d, c);
+          ok = ok && vk_.wait_fence(c) && subs_end(&gsub) && q_read(hmid_[pp], stage_in_u8_.data(), d, c);
           c->inter_ip_host_copies += 1u;
         } else {
           int g2t = -1;
           ok = vk_.submit_ex(cmds_[l], -1, VK_NULL_HANDLE, vk_.sem_export, &g2t, false, false, c);
-          t0 = now_ns();
           if (ok && g2t >= 0) {
+            const uint64_t tw = now_ns();
             ok = waiter_.wait(g2t, 5000); /* userspace poll + cross-thread wakeup */
+            c->host_wait_us += us_since(tw);
             c->userspace_fence_polls += 1u;
             c->userspace_wakeups += 1u;
           }
           if (g2t >= 0) close(g2t);
-          ok = ok && slot_end(p_->small, &sm, -1);
+          ok = ok && subs_end(&gsub);
           c->fence_handoffs += 1u;
         }
-        c->sync_us += static_cast<double>(now_ns() - t0) / 1e3;
         if (!ok) {
           if (err->empty()) *err = "GPU stage / GPU->TPU handoff failed at layer " + std::to_string(l);
           return false;
         }
         /* ---- EdgeTPU QUANT8_ASYMM 1x1 CONV_2D (NNAPI) ---- */
-        if (!slot_begin(p_->small, p_->out_slot(l), FS_DEV_TPU, &so)) {
-          *err = "pool submit(out, TPU) rejected";
-          return false;
-        }
         if (arm == ARM_HOST_STAGED) {
+          /*
+           * Synchronous NNAPI compute on host copies (counted in tpu_hw_us); the
+           * isolated AHB bridge tensors it writes are outside fs_iova_pool.
+           */
           const uint64_t tt = now_ns();
           ok = nn_.compute_host(l, stage_in_u8_.data(), stage_out_u8_.data(), err);
-          c->tpu_hw_us += static_cast<double>(now_ns() - tt) / 1e3;
-          t0 = now_ns();
-          ok = ok && q_write(hout_[pp], stage_out_u8_.data(), d, c) && slot_end(p_->small, &so, -1);
+          c->tpu_hw_us += us_since(tt);
+          ok = ok && q_write(hout_[pp], stage_out_u8_.data(), d, c);
           c->inter_ip_host_copies += 1u;
         } else {
+          if (!tpu_quant_slots_begin(l, &tsub)) {
+            *err = "pool submit(qmid/qout, TPU) rejected";
+            return false;
+          }
           int n2g = -1;
           NnInflight inf;
           double bus = 0.0;
           bool unf = false;
           ok = nn_.start(l, -1, &n2g, &inf, &bus, &unf, err);
           c->nnapi_start_block_us += bus;
+          c->dispatch_submit_us += bus;
+          c->host_wait_us += inf.unfenced_wait_us;
           if (unf) c->nnapi_unfenced_hops += 1u;
-          t0 = now_ns();
+          const uint64_t tw = now_ns();
           if (ok && n2g >= 0) {
             c->sync_files_exported += 1u;
             ok = waiter_.wait(n2g, 5000);
@@ -2073,19 +2163,29 @@ class LiveExecutor : public Executor {
           } else {
             nn_.wait_done(&inf);
           }
+          c->host_wait_us += us_since(tw);
           nn_.release(&inf);
-          ok = ok && slot_end(p_->small, &so, -1);
+          /*
+           * The hop is drained here (never started, check_done() returned, or
+           * wait_done() blocked until it finished), so its QUANT8 slots retire even
+           * on failure: a failed arm must not leave them INFLIGHT for the next arm.
+           */
+          ok = subs_end(&tsub) && ok;
           c->fence_handoffs += 1u;
         }
-        c->sync_us += static_cast<double>(now_ns() - t0) / 1e3;
         if (!ok) {
           if (err->empty()) *err = "TPU stage / TPU->GPU handoff failed at layer " + std::to_string(l);
           return false;
         }
       }
-      /* Final dequant + residual + RMSNorm of layer L-1. */
+      /* Final dequant (writes FP32 out(L-1)) + residual + RMSNorm of layer L-1. */
       const VkCommandBuffer fin = (arm == ARM_HOST_STAGED) ? hcmds_[m_.layers] : cmds_[m_.layers];
-      if (!vk_.submit(fin, -1, nullptr, true, c) || !vk_.wait_fence()) {
+      SlotSubs fsub;
+      if (!gpu_quant_slots_begin(m_.layers, &fsub)) {
+        *err = "pool submit(out, GPU) rejected";
+        return false;
+      }
+      if (!vk_.submit(fin, -1, nullptr, true, c) || !vk_.wait_fence(c) || !subs_end(&fsub)) {
         *err = "final GPU norm submit failed";
         return false;
       }
@@ -2115,15 +2215,26 @@ class LiveExecutor : public Executor {
    */
   bool run_chain_riif(TokenCounters* c, std::string* err) {
     const uint32_t L = m_.layers;
-    fs_iova_submission_t subs[4]{};
+    /*
+     * Pool slots the chain uses, INFLIGHT until the token-boundary drain: the GPU
+     * writes FP32 mid(pp) (GEMV) and FP32 out(pp) (dequant of Y); the EdgeTPU
+     * reads QUANT8 A (qmid) and writes QUANT8 Y (qout). The QUANT8 tensors are
+     * tracked only in dmabuf_fd mode, where they are fs_iova_pool slots. In AHB
+     * mode they are external AHardwareBuffers registered with NNAPI once before
+     * the hot loop and are not attributed to any pool slot.
+     */
+    fs_iova_submission_t subs[8]{};
     uint32_t nsubs = 0u;
     const uint32_t used_pp = (L > 1u) ? 2u : 1u;
     bool ok = true;
     for (uint32_t pp = 0u; pp < used_pp && ok; ++pp) {
-      ok = slot_begin(p_->small, p_->mid_slot(pp), FS_DEV_GPU_VK, &subs[nsubs]);
-      if (ok) ++nsubs;
-      ok = ok && slot_begin(p_->small, p_->out_slot(pp), FS_DEV_TPU, &subs[nsubs]);
-      if (ok) ++nsubs;
+      const uint32_t slots[4] = {p_->mid_slot(pp), p_->out_slot(pp), p_->qmid_slot(pp), p_->qout_slot(pp)};
+      const fs_dev_t devs[4] = {FS_DEV_GPU_VK, FS_DEV_GPU_VK, FS_DEV_TPU, FS_DEV_TPU};
+      const uint32_t n = nn_pool_tensors() ? 4u : 2u;
+      for (uint32_t i = 0u; i < n && ok; ++i) {
+        ok = slot_begin(p_->small, slots[i], devs[i], &subs[nsubs]);
+        if (ok) ++nsubs;
+      }
     }
     if (!ok) {
       for (uint32_t i = 0u; i < nsubs; ++i) (void)slot_end(p_->small, &subs[i], -1);
@@ -2162,7 +2273,7 @@ class LiveExecutor : public Executor {
       }
     }
     std::vector<NnInflight> infl(L);
-    const uint64_t t0 = now_ns();
+    const uint64_t chain_t0 = now_ns();
     for (uint32_t l = 0u; l < L && ok; ++l) {
       int g2t = -1;
       ok = vk_.submit_ex(cmds_[l], wait_fd, sem_in_[l], sem_out_[l], &g2t, false, false, c);
@@ -2188,6 +2299,8 @@ class LiveExecutor : public Executor {
       ok = nn_.start(l, g2t, &n2g, &infl[l], &bus, &unf, err);
       if (g2t >= 0) close(g2t); /* NNAPI dup'd the dependency fd */
       c->nnapi_start_block_us += bus;
+      c->dispatch_submit_us += bus;
+      c->host_wait_us += infl[l].unfenced_wait_us;
       if (unf) c->nnapi_unfenced_hops += 1u;
       if (n2g >= 0) c->sync_files_exported += 1u;
       c->fence_handoffs += 2u;
@@ -2196,19 +2309,24 @@ class LiveExecutor : public Executor {
     if (ok) {
       ok = vk_.submit_ex(cmds_[L], wait_fd, sem_in_[L], VK_NULL_HANDLE, nullptr, true, false, c);
       wait_fd = -1;
-      ok = ok && vk_.wait_fence(); /* the single CPU wait of the token */
+      ok = ok && vk_.wait_fence(c); /* the single CPU wait of the token */
       if (!ok && err->empty()) *err = "final GPU norm (chain) failed";
     } else if (wait_fd >= 0) {
       close(wait_fd); /* an NNAPI completion fence, never imported */
       wait_fd = -1;
     }
-    c->sync_us += static_cast<double>(now_ns() - t0) / 1e3;
+    c->pipelined_chain_us += us_since(chain_t0);
+    c->pipelined_chains += 1u;
     if (use_gate && !gate_signaled && gate_fd >= 0) {
       /* Fail-safe: release a GPU wait on the imported dma_iif_fence before teardown. */
       if (iif_->signal(gate_fd, -ECANCELED) == IIF_OK) gate_signaled = true;
     }
     /* pvrsrvkm retires imported IIF fences asynchronously: drain before closing the gate fd. */
-    if (use_gate || !ok) vk_.wait_idle();
+    if (use_gate || !ok) {
+      const uint64_t tw = now_ns();
+      vk_.wait_idle();
+      c->host_wait_us += us_since(tw);
+    }
     /*
      * Token boundary: the single VkFence wait above implies every NNAPI
      * completion fence signaled; confirm each layer's execution status before
@@ -2217,15 +2335,19 @@ class LiveExecutor : public Executor {
     const bool chain_ok = ok;
     for (uint32_t l = 0u; l < L; ++l) {
       NnInflight& inf = infl[l];
+      const uint64_t tw = now_ns();
       if (chain_ok) {
         std::string e;
         c->nnapi_event_checks += 1u;
-        if (!nn_.check_done(&inf, &e)) {
+        const bool done_ok = nn_.check_done(&inf, &e);
+        c->host_wait_us += us_since(tw);
+        if (!done_ok) {
           if (ok) *err = "EdgeTPU layer " + std::to_string(l) + ": " + e;
           ok = false;
         }
       } else {
         nn_.wait_done(&inf);
+        c->host_wait_us += us_since(tw);
       }
       nn_.release(&inf);
     }
@@ -2313,6 +2435,7 @@ class LiveExecutor : public Executor {
   std::string                  staged_mem_mode_ = "none", staged_fallback_reason_;
   FdWaiter                     waiter_;
   uint64_t                     ob_upfront_maps_ = 0u;
+  uint32_t                     nn_ahb_registrations_ = 0u;
 #ifdef FREESCHED_HAVE_LIBOPENBUENOS
   ob_context_t* ob_ = nullptr;
   uint64_t      mid_iova_[2] = {0u, 0u};
@@ -2427,37 +2550,13 @@ void print_num_or_null(bool avail, double v) {
   }
 }
 
-void json_escape_print(const std::string& s) {
-  std::putchar('"');
-  for (char ch : s) {
-    if (ch == '"' || ch == '\\') {
-      std::putchar('\\');
-      std::putchar(ch);
-    } else if (static_cast<unsigned char>(ch) < 0x20u) {
-      std::printf("\\u%04x", static_cast<unsigned>(static_cast<unsigned char>(ch)));
-    } else {
-      std::putchar(ch);
-    }
-  }
-  std::putchar('"');
-}
+void json_escape_print(const std::string& s) { std::fputs(json_escape(s).c_str(), stdout); }
+
+/* printf("%s") argument for a JSON string value: escaped and quoted (fs_tokloop::json_escape). */
+#define JSTR(s) json_escape(s).c_str()
 
 void print_iif_probe_json(const char* dev, const IifProbe& p, const IifAbi& abi) {
-  std::printf(
-      "{\"dev\":\"%s\",\"node_present\":%s,\"opened\":%s,\"create_ok\":%s,\"submit_ok\":%s,\"signal_ok\":%s,"
-      "\"wait_ok\":%s,\"usable\":%s,\"open_errno\":%d,\"create_errno\":%d,\"submit_errno\":%d,\"signal_errno\":%d,"
-      "\"wait_errno\":%d,\"remaining_after_signal\":%u,\"fence_is_sync_file\":%s,\"bridge_sync_file_ok\":%s,"
-      "\"bridge_signaled\":%s,\"bridge_dma_ok\":%s,\"bridge_errno\":%d,\"reason\":\"%s\",\"abi\":\"google-iif-uapi\","
-      "\"ioctl_create\":\"0x%lx\",\"ioctl_submit_signaler\":\"0x%lx\",\"ioctl_signal\":\"0x%lx\","
-      "\"ioctl_bridge_dma\":\"0x%lx\",\"ioctl_signaler_done\":\"0x%lx\"}",
-      dev ? dev : "", p.node_present ? "true" : "false", p.opened ? "true" : "false",
-      p.create_ok ? "true" : "false", p.submit_ok ? "true" : "false", p.signal_ok ? "true" : "false",
-      p.wait_ok ? "true" : "false", p.usable ? "true" : "false", p.open_errno, p.create_errno, p.submit_errno,
-      p.signal_errno, p.wait_errno, p.remaining_after_signal, p.fence_is_sync_file ? "true" : "false",
-      p.bridge_ok ? "true" : "false", p.bridge_signaled ? "true" : "false", p.bridge_dma_ok ? "true" : "false",
-      p.bridge_errno,
-      p.reason ? p.reason : "", abi.create_req,
-      abi.submit_signaler_req, abi.signal_req, abi.bridge_dma_req, abi.signaler_done_req);
+  std::fputs(iif_probe_json(dev, p, abi).c_str(), stdout);
 }
 
 void print_usage(const char* argv0) {
@@ -2759,6 +2858,9 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+#if FS_TL_HAVE_VULKAN
+  const uint64_t ahb_allocs0 = live_ex ? live_ex->ahb_allocs() : 0u;
+#endif
   ArmResult results[ARM_COUNT];
   for (int k = 0; k < ARM_COUNT; ++k) {
     if (!arm_on[k]) {
@@ -2768,6 +2870,26 @@ int main(int argc, char** argv) {
     run_arm(ex, static_cast<Arm>(k), model, rc, ref, &pools, &results[k]);
   }
 
+  /*
+   * IOVA observation scope. The pool counters cover every fs_iova_pool slot.
+   * In NNAPI AHB mode the QUANT8 GPU<->EdgeTPU tensors are external
+   * AHardwareBuffers (registered once with ANeuralNetworksMemory_createFromAHardwareBuffer
+   * before the hot loop); their driver-internal gralloc/NNAPI mappings are not
+   * observable from userspace, so hot_loop_map_count == 0 covers only the pool
+   * (Vulkan-imported) buffers. ahb_hot_loop_allocs counts AHardwareBuffer_allocate
+   * calls made by this process while the arms ran.
+   */
+  uint64_t ahb_hot_allocs = 0u;
+  uint32_t nn_ahb_regs = 0u;
+#if FS_TL_HAVE_VULKAN
+  if (live_ex) {
+    ahb_hot_allocs = live_ex->ahb_allocs() - ahb_allocs0;
+    nn_ahb_regs = live_ex->nn_ahb_registrations();
+  }
+#endif
+  const char* iova_scope = !live ? "full_pool_mock"
+                           : (quant && nn_mem_mode != "dmabuf_fd") ? "vulkan_pool_only_nnapi_ahb_external"
+                                                                     : "full_pool_dmabuf";
   fs_iova_pool_stats_t ps_small{}, ps_w{};
   (void)fs_iova_pool_get_stats(pools.small, &ps_small);
   (void)fs_iova_pool_get_stats(pools.weights, &ps_w);
@@ -2810,40 +2932,37 @@ int main(int argc, char** argv) {
 
   const double L2 = 2.0 * static_cast<double>(layers);
   if (json) {
-    std::printf("{\"pass\":%s,\"mode\":\"%s\",\"executor\":\"%s\",\"gpu\":", pass ? "true" : "false",
-                live ? "live" : "mock", ex->name());
-    json_escape_print(gpu_name);
-    std::printf(",\"vk_shared_tensor_ownership\":{\"queue_family\":\"%s\","
+    std::printf("{\"pass\":%s,\"mode\":%s,\"executor\":%s,\"gpu\":%s", pass ? "true" : "false",
+                JSTR(live ? "live" : "mock"), JSTR(ex->name()), JSTR(gpu_name));
+    std::printf(",\"vk_shared_tensor_ownership\":{\"queue_family\":%s,"
                 "\"release_acquire_barriers_recorded\":%llu}",
-                vk_qf_transfer.c_str(), static_cast<unsigned long long>(vk_ownership_barriers));
-    std::printf(",\"tpu_backend\":\"%s\",\"tpu_backend_requested\":\"%s\",\"tpu_numerics\":\"%s\","
-                "\"tpu_backend_fallback\":",
-                tpu_selected.c_str(), tpu_backend, quant ? "quant8_asymm_conv1x1" : "w8a16_f32");
-    json_escape_print(tpu_fallback);
-    std::printf(",\"nnapi\":{\"device\":");
-    json_escape_print(nn_dev_name);
-    std::printf(",\"shared_mem\":\"%s\",\"shared_mem_fallback\":", nn_mem_mode.c_str());
-    json_escape_print(nn_mem_fallback);
-    std::printf(",\"host_staged_mem\":\"%s\",\"host_staged_mem_fallback\":", staged_mem_mode.c_str());
-    json_escape_print(staged_mem_fallback);
-    std::printf(",\"reusable_executions\":%s,\"fenced_api\":%s},", nn_reusable ? "true" : "false",
-                nn_fenced ? "true" : "false");
+                JSTR(vk_qf_transfer), static_cast<unsigned long long>(vk_ownership_barriers));
+    std::printf(",\"tpu_backend\":%s,\"tpu_backend_requested\":%s,\"tpu_numerics\":%s,\"tpu_backend_fallback\":%s",
+                JSTR(tpu_selected), JSTR(tpu_backend), JSTR(quant ? "quant8_asymm_conv1x1" : "w8a16_f32"),
+                JSTR(tpu_fallback));
+    std::printf(",\"nnapi\":{\"device\":%s,\"shared_mem\":%s,\"shared_mem_fallback\":%s,\"host_staged_mem\":%s,"
+                "\"host_staged_mem_fallback\":%s,\"reusable_executions\":%s,\"fenced_api\":%s},",
+                JSTR(nn_dev_name), JSTR(nn_mem_mode), JSTR(nn_mem_fallback), JSTR(staged_mem_mode),
+                JSTR(staged_mem_fallback), nn_reusable ? "true" : "false", nn_fenced ? "true" : "false");
     std::printf("\"layers\":%u,\"tokens\":%u,\"warmup\":%u,\"d_model\":%u,"
                 "\"min_cos\":%s,\"handoffs_per_tok\":%u,",
                 layers, rc.tokens, rc.warmup, d, json_finite_or_null(rc.min_cos, "%.6f").c_str(), 2u * layers);
-    std::printf("\"iova_pool\":{\"slots\":%u,\"weight_slots\":%u,\"cacheability\":\"%s\",\"coherency\":\"%s\","
+    std::printf("\"iova_pool\":{\"slots\":%u,\"weight_slots\":%u,\"cacheability\":%s,\"coherency\":%s,"
                 "\"upfront_pin_count\":%llu,\"hot_loop_map_count\":%llu,\"hot_loop_unmap_count\":%llu,"
-                "\"total_submissions\":%llu,\"completed_drains\":%llu,\"ob_upfront_iova_maps\":%llu},",
-                ps_small.slot_count, ps_w.slot_count, fs_cacheability_name(FS_CACHE_CACHED),
-                fs_coherency_policy_name(FS_COHERENCY_POLICY_CACHED_SYNC),
+                "\"total_submissions\":%llu,\"completed_drains\":%llu,\"ob_upfront_iova_maps\":%llu,"
+                "\"iova_observation_scope\":%s,\"ahb_hot_loop_allocs\":%llu,"
+                "\"nnapi_ahb_memories_registered_before_hot_loop\":%u},",
+                ps_small.slot_count, ps_w.slot_count, JSTR(fs_cacheability_name(FS_CACHE_CACHED)),
+                JSTR(fs_coherency_policy_name(FS_COHERENCY_POLICY_CACHED_SYNC)),
                 static_cast<unsigned long long>(ps_small.upfront_pin_count + ps_w.upfront_pin_count),
                 static_cast<unsigned long long>(hot_maps), static_cast<unsigned long long>(hot_unmaps),
                 static_cast<unsigned long long>(ps_small.total_submissions + ps_w.total_submissions),
                 static_cast<unsigned long long>(ps_small.completed_drains + ps_w.completed_drains),
-                static_cast<unsigned long long>(ob_upfront_maps));
-    std::printf("\"iif\":{\"backend\":\"%s\",\"signal_path\":\"%s\",\"gpu_gate\":%s,\"bridge_dma_ok\":%s,"
+                static_cast<unsigned long long>(ob_upfront_maps), JSTR(iova_scope),
+                static_cast<unsigned long long>(ahb_hot_allocs), nn_ahb_regs);
+    std::printf("\"iif\":{\"backend\":%s,\"signal_path\":%s,\"gpu_gate\":%s,\"bridge_dma_ok\":%s,"
                 "\"signaler_ip\":%u,\"require_iif\":%s,\"requirement_met\":%s,\"probe\":",
-                iif_backend_name(iif.kind()), iif_signal_path, iif_gate ? "true" : "false",
+                JSTR(iif_backend_name(iif.kind())), JSTR(iif_signal_path), iif_gate ? "true" : "false",
                 probe.bridge_dma_ok ? "true" : "false", ic.ap_ip, require_iif ? "true" : "false",
                 iif_met ? "true" : "false");
     print_iif_probe_json(iif_dev, probe, abi);
@@ -2853,7 +2972,7 @@ int main(int argc, char** argv) {
       const ArmResult& r = results[k];
       if (!first_out) std::printf(",");
       first_out = false;
-      std::printf("{\"arm\":\"%s\",\"ran\":%s", kArmNames[k], r.ran ? "true" : "false");
+      std::printf("{\"arm\":%s,\"ran\":%s", JSTR(kArmNames[k]), r.ran ? "true" : "false");
       if (!r.ran) {
         std::printf(",\"pass\":false,\"skip_reason\":");
         json_escape_print(r.error.empty() ? r.skip_reason : std::string("error"));
@@ -2879,24 +2998,26 @@ int main(int argc, char** argv) {
       std::printf(",\"odpm_rails\":%d,", r.energy.rails);
       std::printf("\"cpu_ctx_switches_per_tok\":%s,\"voluntary_ctxt_switches_per_tok\":%s,"
                   "\"nonvoluntary_ctxt_switches_per_tok\":%s,\"ctx_switches_all_threads_per_tok\":%s,"
-                  "\"ctx_source\":\"%s\",",
+                  "\"ctx_source\":%s,",
                   JNUM(r.ctx_vol_per_tok + r.ctx_nonvol_per_tok, "%.4f"), JNUM(r.ctx_vol_per_tok, "%.4f"),
                   JNUM(r.ctx_nonvol_per_tok, "%.4f"), JNUM(r.ctx_all_threads_per_tok, "%.4f"),
-                  r.ctx_from_proc ? "proc_self_status" : "getrusage");
+                  JSTR(r.ctx_from_proc ? "proc_self_status" : "getrusage"));
       std::printf("\"hot_loop_map_count\":%llu,\"hot_loop_unmap_count\":%llu,",
                   static_cast<unsigned long long>(r.hot.maps), static_cast<unsigned long long>(r.hot.unmaps));
       /* Failed parity keeps pass=false; non-finite diagnostics (max_abs_err = inf on NaN) become null. */
       std::printf("\"cos\":%s,\"cos_min_tok\":%s,\"max_abs_err\":%s,", JNUM(r.cos, "%.9f"),
                   JNUM(r.cos_min_tok, "%.9f"), JNUM(r.max_abs_err, "%.6g"));
-      std::printf("\"inter_ip_host_copies_per_tok\":%s,\"fence_handoffs_per_tok\":%s,"
+      std::printf("\"inter_ip_host_copies_per_tok\":%s,\"fence_handoffs_per_tok\":%s,\"synchronous_cpu_hops_per_tok\":%s,"
                   "\"iif_fences_per_tok\":%s,\"sync_files_exported_per_tok\":%s,"
                   "\"sync_files_imported_per_tok\":%s,\"userspace_fence_polls_per_tok\":%s,"
                   "\"userspace_wakeups_per_tok\":%s,\"cpu_dma_syncs_per_tok\":%s,"
                   "\"nnapi_start_block_us_per_tok\":%s,\"nnapi_unfenced_hops_per_tok\":%s,"
                   "\"nnapi_event_checks_per_tok\":%s,"
-                  "\"sync_us_per_tok\":%s,\"tpu_hw_us_per_tok\":%s,\"expected_handoffs_per_tok\":%s}",
+                  "\"host_wait_us_per_tok\":%s,\"dispatch_submit_us_per_tok\":%s,\"pipelined_chain_us_per_tok\":%s,"
+                  "\"tpu_hw_us_per_tok\":%s,\"expected_handoffs_per_tok\":%s}",
                   JNUM(static_cast<double>(r.totals.inter_ip_host_copies) / T, "%.3f"),
                   JNUM(static_cast<double>(r.totals.fence_handoffs) / T, "%.3f"),
+                  JNUM(static_cast<double>(r.totals.synchronous_cpu_hops) / T, "%.3f"),
                   JNUM(static_cast<double>(r.totals.iif_fences) / T, "%.3f"),
                   JNUM(static_cast<double>(r.totals.sync_files_exported) / T, "%.3f"),
                   JNUM(static_cast<double>(r.totals.sync_files_imported) / T, "%.3f"),
@@ -2906,7 +3027,9 @@ int main(int argc, char** argv) {
                   JNUM(r.totals.nnapi_start_block_us / T, "%.3f"),
                   JNUM(static_cast<double>(r.totals.nnapi_unfenced_hops) / T, "%.3f"),
                   JNUM(static_cast<double>(r.totals.nnapi_event_checks) / T, "%.3f"),
-                  JNUM(r.totals.sync_us / T, "%.3f"), JNUM(r.totals.tpu_hw_us / T, "%.3f"), JNUM(L2, "%.0f"));
+                  JNUM(r.totals.host_wait_us / T, "%.3f"),
+                  JNUM(r.totals.dispatch_submit_us / T, "%.3f"),
+                  JNUM(r.totals.pipelined_chains ? r.totals.pipelined_chain_us / T : NAN, "%.3f"), JNUM(r.totals.tpu_hw_us / T, "%.3f"), JNUM(L2, "%.0f"));
     }
     std::printf("],\"arms_max_abs_diff\":%s}\n", JNUM(arms_max_abs_diff, "%.6g"));
   } else {

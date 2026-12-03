@@ -974,6 +974,54 @@ inline void quant8_conv1x1_ref(const uint8_t* qin, const Quant8& in, const int8_
   }
 }
 
+/*
+ * JSON string value: quoted, with '"' and '\\' backslash-escaped and every
+ * control character (< 0x20) emitted as \u00XX. Every string the token-loop
+ * bench prints into JSON (including caller-supplied paths) goes through this.
+ */
+inline std::string json_escape(const std::string& s) {
+  std::string o;
+  o.reserve(s.size() + 2u);
+  o.push_back('"');
+  for (char ch : s) {
+    const unsigned char u = static_cast<unsigned char>(ch);
+    if (ch == '"' || ch == '\\') {
+      o.push_back('\\');
+      o.push_back(ch);
+    } else if (u < 0x20u) {
+      char buf[8];
+      std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(u));
+      o += buf;
+    } else {
+      o.push_back(ch);
+    }
+  }
+  o.push_back('"');
+  return o;
+}
+
+/* The --iif-probe-only / "iif.probe" JSON object; dev and reason are escaped. */
+inline std::string iif_probe_json(const char* dev, const IifProbe& p, const IifAbi& abi) {
+  auto tf = [](bool v) { return v ? "true" : "false"; };
+  char mid[1024];
+  std::snprintf(mid, sizeof(mid),
+                ",\"node_present\":%s,\"opened\":%s,\"create_ok\":%s,\"submit_ok\":%s,\"signal_ok\":%s,"
+                "\"wait_ok\":%s,\"usable\":%s,\"open_errno\":%d,\"create_errno\":%d,\"submit_errno\":%d,"
+                "\"signal_errno\":%d,\"wait_errno\":%d,\"remaining_after_signal\":%u,\"fence_is_sync_file\":%s,"
+                "\"bridge_sync_file_ok\":%s,\"bridge_signaled\":%s,\"bridge_dma_ok\":%s,\"bridge_errno\":%d,"
+                "\"reason\":",
+                tf(p.node_present), tf(p.opened), tf(p.create_ok), tf(p.submit_ok), tf(p.signal_ok), tf(p.wait_ok),
+                tf(p.usable), p.open_errno, p.create_errno, p.submit_errno, p.signal_errno, p.wait_errno,
+                static_cast<unsigned>(p.remaining_after_signal), tf(p.fence_is_sync_file), tf(p.bridge_ok),
+                tf(p.bridge_signaled), tf(p.bridge_dma_ok), p.bridge_errno);
+  char tail[512];
+  std::snprintf(tail, sizeof(tail),
+                ",\"abi\":\"google-iif-uapi\",\"ioctl_create\":\"0x%lx\",\"ioctl_submit_signaler\":\"0x%lx\","
+                "\"ioctl_signal\":\"0x%lx\",\"ioctl_bridge_dma\":\"0x%lx\",\"ioctl_signaler_done\":\"0x%lx\"}",
+                abi.create_req, abi.submit_signaler_req, abi.signal_req, abi.bridge_dma_req, abi.signaler_done_req);
+  return "{\"dev\":" + json_escape(dev ? dev : "") + mid + json_escape(p.reason ? p.reason : "") + tail;
+}
+
 }  // namespace fs_tokloop
 
 #endif /* FREESCHED_VOLCANIC_TOKEN_LOOP_UTIL_H_ */

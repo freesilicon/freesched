@@ -276,6 +276,12 @@ if (FREESCHED_BUILD_TESTS)
     add_test(NAME test_token_loop_riif_nonfinite_json
       COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/token_loop_json_check.py nonfinite
               $<TARGET_FILE:test_token_loop_riif>)
+    add_test(NAME test_token_loop_riif_hostile_iif_dev_json
+      COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/token_loop_json_check.py escape
+              $<TARGET_FILE:test_token_loop_riif>)
+    add_test(NAME volcanic_tpu_token_loop_iif_probe_hostile_dev_json
+      COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/token_loop_json_check.py probe
+              $<TARGET_FILE:volcanic_tpu_token_loop_bench>)
     add_test(NAME volcanic_tpu_token_loop_bench_mock_json_valid
       COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/token_loop_json_check.py bench
               $<TARGET_FILE:volcanic_tpu_token_loop_bench> --mock --tpu-backend nnapi --layers 4 --tokens 4 --d 512
