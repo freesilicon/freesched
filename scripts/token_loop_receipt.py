@@ -109,25 +109,59 @@ def arm(doc, name):
     return next(a for a in doc["arms"] if a["arm"] == name)
 
 
+def _check_plain_filename(fname: str, where: str) -> None:
+    if not isinstance(fname, str) or os.path.basename(fname) != fname or fname in ("", ".", "..", "session.json"):
+        raise ValueError(f"{where}: invalid raw filename {fname!r}")
+
+
 class Packet:
     def __init__(self, d):
         self.d = d
         self.session = _load(os.path.join(d, "session.json"))
+        for r in self.session["runs"]:
+            _check_plain_filename(r["file"], "session.json")
         self.raw = {r["file"]: _load(os.path.join(d, r["file"])) for r in self.session["runs"]}
         self.host = _load(os.path.join(d, "host-verification.json"))
         with open(os.path.join(d, "unit-test-device.txt"), encoding="utf-8") as f:
             self.unit = f.read()
         self.bench = {d_: self.raw[f"bench-L12-T64-d{d_}.json"] for d_ in SWEEP}
-        # Failures seen in other sessions of the SAME binary are kept, verified and reported, never dropped.
+        # Failures seen in archived sessions are kept, hash-verified and reported, never dropped.
         self.failures = []
         fdir = os.path.join(d, "observed-failures")
         for sub in sorted(os.listdir(fdir)) if os.path.isdir(fdir) else []:
             sdir = os.path.join(fdir, sub)
-            sess = _load(os.path.join(sdir, "session.json"))
+            if not os.path.isdir(sdir):
+                raise ValueError(f"observed-failures/{sub}: expected an archived session directory")
+            sp = os.path.join(sdir, "session.json")
+            if not os.path.isfile(sp):
+                raise ValueError(f"observed-failures/{sub}: missing session.json")
+            sess = _load(sp)
+            sess_shas = {x["binary_sha256"] for x in sess["runs"]} | {
+                sess["binary"][k] for k in ("bench_sha256_host", "bench_sha256_device", "bench_sha256_device_at_end")
+            }
+            if len(sess_shas) != 1:
+                raise ValueError(f"observed-failures/{sub}: bench binaries differ across runs: {sorted(sess_shas)}")
+            listed_sub = set()
             for r in sess["runs"]:
+                _check_plain_filename(r["file"], f"observed-failures/{sub}/session.json")
+                listed_sub.add(r["file"])
+                unexpected = (r["exit_code"] != r["expected_exit_code"]
+                              or (r["expected_exit_code"] == 0 and r.get("pass") is False))
                 path = os.path.join(sdir, r["file"])
-                if os.path.exists(path):
-                    self.failures.append((sub, sess, r, path, _load(path)))
+                exists = os.path.isfile(path)
+                if unexpected and not exists:
+                    raise ValueError(f"observed-failures/{sub}/{r['file']}: missing raw output for unexpected exit "
+                                     f"({r['exit_code']} != expected {r['expected_exit_code']})")
+                if exists:
+                    if _sha(path) != r["stdout_sha256"]:
+                        raise ValueError(
+                            f"observed-failures/{sub}/{r['file']}: SHA-256 differs from its session manifest")
+                    doc = _load(path)
+                    if unexpected or (r["expected_exit_code"] == 0 and doc.get("pass") is False):
+                        self.failures.append((sub, sess, r, path, doc))
+            for fn in sorted(os.listdir(sdir)):
+                if fn != "session.json" and fn not in listed_sub:
+                    raise ValueError(f"observed-failures/{sub}/{fn}: raw file not listed in archived session.json")
 
     def run(self, fname):
         return next(r for r in self.session["runs"] if r["file"] == fname)
@@ -354,7 +388,8 @@ class Packet:
             arms_s = "; ".join(f"`{k}` pass = {j(v['pass'])}, cos = {j(v.get('cos'))}, cos_min_tok = "
                                f"{j(v.get('cos_min_tok'))}, max_abs_err = {j(v.get('max_abs_err'))}"
                                for k, v in f["arms"].items())
-            fl.append(f"- `{f['dir']}/{f['file']}` (session {f['session_started_utc']}, same bench SHA-256 "
+            same = "same " if f["binary_sha256"] == bn["sha256"] else "archived "
+            fl.append(f"- `{f['dir']}/{f['file']}` (session {f['session_started_utc']}, {same}bench SHA-256 "
                       f"`{f['binary_sha256']}`, exit {f['exit_code']}, expected {f['expected_exit_code']}; unexpected "
                       f"exits in that session: {', '.join(f'`{x}`' for x in f['session_unexpected_exits'])}): "
                       f"{arms_s}; `executor_state` = {j(f['executor_state'])}.")
@@ -392,10 +427,16 @@ def narrative_strings(o, path=""):
 
 
 def cmd_write(d):
-    p = Packet(d)
+    try:
+        p = Packet(d)
+        gen = p.generated()
+        blks = p.blocks()
+    except (OSError, ValueError, KeyError) as exc:
+        print("ERROR:", exc, file=sys.stderr)
+        return 1
     rp = os.path.join(d, "receipt.json")
     receipt = _load(rp)
-    receipt.update(p.generated())
+    receipt.update(gen)
     with open(rp, "w", encoding="utf-8") as f:
         json.dump(receipt, f, indent=2)
         f.write("\n")
@@ -403,14 +444,18 @@ def cmd_write(d):
     with open(pp, encoding="utf-8") as f:
         text = f.read()
     with open(pp, "w", encoding="utf-8") as f:
-        f.write(render_proof(text, p.blocks()))
+        f.write(render_proof(text, blks))
     print("receipt.json and PROOF.md regenerated from raw files")
     return cmd_check(d)
 
 
 def cmd_check(d):
     errors = []
-    p = Packet(d)
+    try:
+        p = Packet(d)
+    except (OSError, ValueError, KeyError) as exc:
+        print("ERROR:", exc, file=sys.stderr)
+        return 1
     s = p.session
     for r in s["runs"]:
         if _sha(os.path.join(d, r["file"])) != r["stdout_sha256"]:
@@ -427,10 +472,30 @@ def cmd_check(d):
         errors.append(f"bench binaries differ across runs: {sorted(shas)}")
     if s["binary"]["unit_test_sha256_host"] != s["binary"]["unit_test_sha256_device"]:
         errors.append("unit test binary hash differs host vs device")
+    kl, cb = s["kernel_log"], s["crash_buffer"]
+    if kl.get("before_exit_code") != 0 or kl.get("after_exit_code") != 0:
+        errors.append(f"kernel_log snapshot read failed: {kl.get('before_exit_code')}/{kl.get('after_exit_code')}")
+    if cb.get("before_exit_code") != 0 or cb.get("after_exit_code") != 0:
+        errors.append(f"crash_buffer snapshot read failed: {cb.get('before_exit_code')}/{cb.get('after_exit_code')}")
+    if s.get("overall_ok") is not True:
+        errors.append(f"session.json overall_ok is {s.get('overall_ok')!r}, expected True")
+    ut_manifest = s.get("unit_test_runs", [])
+    ut_sections = p.generated()["on_device_unit_test"]["sections"]
+    if not ut_manifest or len(ut_manifest) != len(ut_sections):
+        errors.append("unit_test_runs count differs from unit-test-device.txt sections")
+    for ur, sec in zip(ut_manifest, ut_sections):
+        if "exit_code" not in ur or ur["exit_code"] != ur.get("expected_exit_code", 0) or ur["exit_code"] != 0:
+            errors.append(f"unit test {ur.get('title')!r}: manifest exit_code={ur.get('exit_code')!r}")
+        if ur.get("all_checks_passed") is not True:
+            errors.append(f"unit test {ur.get('title')!r}: manifest all_checks_passed is not True")
+        if sec["title"] != ur.get("title") or sec["exit_code"] != ur.get("exit_code") or not sec["all_checks_passed"]:
+            errors.append(f"unit test {sec['title']!r}: transcript disagrees with manifest or failed")
+        if "binary_sha256" in ur and ur["binary_sha256"] != s["binary"]["unit_test_sha256_host"]:
+            errors.append(f"unit test {ur.get('title')!r}: binary SHA-256 differs from host unit test binary")
     for sub, sess, r, path, doc in p.failures:
         if _sha(path) != r["stdout_sha256"]:
             errors.append(f"observed-failures/{sub}/{r['file']}: SHA-256 differs from its session manifest")
-        if r["binary_sha256"] != s["binary"]["bench_sha256_host"]:
+        if r["binary_sha256"] != sess["binary"]["bench_sha256_host"]:
             errors.append(f"observed-failures/{sub}/{r['file']}: produced by a different bench binary")
     listed = {r["file"] for r in s["runs"]}
     for f in os.listdir(d):

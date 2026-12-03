@@ -475,8 +475,8 @@ class Executor {
    * device work still queued and with fs_iova_pool submissions INFLIGHT (e.g.
    * a rejected GPU fence short-circuits the slot retire). Reusing the executor
    * is safe only once every engine is proven idle, so:
-   *   1. quiesce(): vkDeviceWaitIdle (live), and no NNAPI execution/event or
-   *      IIF fence may still be outstanding;
+   *   1. quiesce(): vkDeviceWaitIdle (live), ob_graph_wait_all (libopenbuenos),
+   *      and no NNAPI execution/event or IIF fence may still be outstanding;
    *   2. only if (1) holds, retire every submission still in the ledger
    *      (its device work is proven finished) and require every pool slot to
    *      be IDLE again (no INFLIGHT / CANCELED_DRAINING slot).
@@ -2564,9 +2564,11 @@ class LiveExecutor : public Executor {
 
   /*
    * Failure-recovery drain: vkDeviceWaitIdle must return VK_SUCCESS (a lost or
-   * hung device cannot prove buffer reuse safe), every NNAPI hop must have been
-   * waited and released, and no IIF fence may still be open (an unsignaled gate
-   * is intentionally leaked rather than closed, which also fails here).
+   * hung device cannot prove buffer reuse safe), any active libopenbuenos
+   * context must drain all in-flight jobs (ob_graph_wait_all == OB_OK), every
+   * NNAPI hop must have been waited and released, and no IIF fence may still be
+   * open (an unsignaled gate is intentionally leaked rather than closed, which
+   * also fails here).
    */
   bool quiesce(std::string* why) override {
     bool ok = true;
@@ -2575,6 +2577,18 @@ class LiveExecutor : public Executor {
       *why = "vkDeviceWaitIdle returned " + std::to_string(static_cast<int>(vr));
       ok = false;
     }
+#ifdef FREESCHED_HAVE_LIBOPENBUENOS
+    if (ob_ != nullptr) {
+      const ob_status_t orc = ob_graph_wait_all(ob_, 0u);
+      if (orc != OB_OK) {
+        const char* st = ob_status_string(orc);
+        const char* last = ob_context_last_error(ob_);
+        *why += std::string(why->empty() ? "" : "; ") + "ob_graph_wait_all returned " + (st ? st : "error") +
+                (last && last[0] ? std::string(" (") + last + ")" : std::string());
+        ok = false;
+      }
+    }
+#endif
     if (nn_outstanding_ != 0u) {
       *why += std::string(why->empty() ? "" : "; ") + std::to_string(nn_outstanding_) +
               " NNAPI hop(s) never waited/released";

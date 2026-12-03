@@ -322,6 +322,9 @@ if (FREESCHED_BUILD_TESTS)
     add_test(NAME volcanic_tpu_token_loop_bench_strict_args_exit2
       COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/token_loop_json_check.py ${_FS_EMU_PY} badargs
               $<TARGET_FILE:volcanic_tpu_token_loop_bench>)
+    add_test(NAME token_loop_proof_scripts_unit
+      COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/token_loop_json_check.py scripts
+              ${CMAKE_CURRENT_SOURCE_DIR}/proof/tensor-g6-gpu-edgetpu-riif-token-loop)
     add_test(NAME token_loop_proof_receipt_reconciled
       COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/scripts/token_loop_receipt.py check
               ${CMAKE_CURRENT_SOURCE_DIR}/proof/tensor-g6-gpu-edgetpu-riif-token-loop)

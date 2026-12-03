@@ -28,6 +28,7 @@ import fcntl
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shlex
 import subprocess
@@ -111,122 +112,180 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
+def validate_device_dir(raw: str) -> str:
+    """Require an exclusive single-level session directory directly under /data/local/tmp."""
+    if not isinstance(raw, str) or not raw.startswith("/") or re.search(r"\s", raw):
+        raise ValueError(f"invalid --device-dir {raw!r}: must be an absolute path without whitespace")
+    if ".." in raw.split("/"):
+        raise ValueError(f"invalid --device-dir {raw!r}: '..' path segments are forbidden")
+    norm = posixpath.normpath(raw)
+    base = posixpath.basename(norm)
+    if (posixpath.dirname(norm) != "/data/local/tmp" or not base or base.startswith((".", "-"))
+            or not re.fullmatch(r"[A-Za-z0-9._-]+", base)):
+        raise ValueError(f"invalid --device-dir {raw!r}: must name /data/local/tmp/<dir> ([A-Za-z0-9._-]+)")
+    return norm
+
+
 class Device:
     def __init__(self, serial: str, d: str):
         self.serial = serial
         self.d = d
+        self.qd = shlex.quote(d)
 
     def adb(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
         p = subprocess.run(["adb", "-s", self.serial, *args], capture_output=True, check=False)
         if check and p.returncode != 0:
-            raise RuntimeError(f"adb {args}: rc={p.returncode} {p.stderr.decode(errors='replace')}")
+            out = (p.stderr or p.stdout).decode(errors="replace").strip()
+            raise RuntimeError(f"adb {args}: rc={p.returncode} {out}")
         return p
 
     def sh(self, cmd: str, uid: str = "shell", check: bool = False) -> subprocess.CompletedProcess:
         remote = cmd if uid == "shell" else "su -c " + shlex.quote(cmd)
         return self.adb("shell", remote, check=check)
 
-    def text(self, cmd: str, uid: str = "shell") -> str:
-        return self.sh(cmd, uid).stdout.decode(errors="replace").replace("\r", "")
+    def text(self, cmd: str, uid: str = "shell", *, check: bool = True) -> str:
+        return self.sh(cmd, uid, check=check).stdout.decode(errors="replace").replace("\r", "")
 
     def sha(self, name: str) -> str:
-        return self.text(f"sha256sum {self.d}/{name}").split()[0]
+        out = self.text(f"sha256sum {self.qd}/{shlex.quote(name)}").split()
+        if not out or not re.fullmatch(r"[0-9a-f]{64}", out[0]):
+            raise RuntimeError(f"unexpected sha256sum output for {name}: {out!r}")
+        return out[0]
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--serial", required=True)
     ap.add_argument("--build", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--lock", default="/tmp/kodiak-pixel11-adb.lock")
     ap.add_argument("--device-dir", default="/data/local/tmp/fs59g6")
-    a = ap.parse_args()
+    a = ap.parse_args(argv[1:] if argv is not None else None)
+    try:
+        D = validate_device_dir(a.device_dir)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     bench, unit = os.path.join(a.build, BENCH), os.path.join(a.build, UNIT)
     host_bench_sha, host_unit_sha = sha256_file(bench), sha256_file(unit)
     os.makedirs(a.out, exist_ok=True)
     lock = open(a.lock, "a")
     t_lock = time.time()
     fcntl.flock(lock, fcntl.LOCK_EX)
-    dev = Device(a.serial, a.device_dir)
-    D = a.device_dir
-    m: dict = {"schema": "freesched.proof.token_loop_session/v1",
-               "lock": {"path": a.lock, "mode": "fcntl.flock LOCK_EX", "waited_s": round(time.time() - t_lock, 1)},
-               "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-    prop = lambda k: dev.text(f"getprop {k}").strip()
-    m["device"] = {"model": prop("ro.product.model"), "product": prop("ro.product.device"),
-                   "android_release": prop("ro.build.version.release"),
-                   "security_patch": prop("ro.build.version.security_patch"),
-                   "soc_model": prop("ro.soc.model")}
-    tmp_before = dev.text("ls /data/local/tmp", "root").split()
-    assert os.path.basename(D) not in tmp_before, "session dir already exists"
-    m["tmp_before"] = listing_digest(tmp_before)
-    hal = {"before": dev.text(f"pidof {HAL}").strip()}
-    klog0 = dev.text("dmesg", "root").splitlines()
-    crash0 = dev.text("logcat -b crash -d").splitlines()
-    dev.sh(f"mkdir -p {D}", check=True)
-    dev.adb("push", bench, unit, D + "/")
-    dev.sh(f"chmod 755 {D}/{BENCH} {D}/{UNIT}", check=True)
-    m["binary"] = {"bench_sha256_host": host_bench_sha, "bench_sha256_device": dev.sha(BENCH),
-                   "unit_test_sha256_host": host_unit_sha, "unit_test_sha256_device": dev.sha(UNIT)}
-    runs = []
-    for fname, uid, args, want, watch in RUNS:
-        if fname.startswith("edgetpu-dmabuf"):
-            hal["before_dmabuf_guard"] = dev.text(f"pidof {HAL}").strip()
-        pre_sha = dev.sha(BENCH)
-        cmd = f"cd {D} && unset LD_LIBRARY_PATH && ./{BENCH} " + " ".join(shlex.quote(x) for x in args)
-        if watch:
-            cmd = (f"inotifyd - /dev/iif:r > {D}/iif-watch.txt 2>/dev/null & W=$!; sleep 0.5; ({cmd}); rc=$?; "
-                   f"sleep 0.5; kill $W; exit $rc")
-        t0 = time.time()
-        p = dev.sh(cmd, uid)
-        dt = time.time() - t0
-        with open(os.path.join(a.out, fname), "wb") as f:
-            f.write(p.stdout)
-        run = {"file": fname, "uid": uid, "args": args, "exit_code": p.returncode, "expected_exit_code": want,
-               "binary_sha256": pre_sha, "stdout_sha256": hashlib.sha256(p.stdout).hexdigest(),
-               "wall_s": round(dt, 1)}
-        if watch:
-            ev = [ln for ln in dev.text(f"cat {D}/iif-watch.txt", "root").splitlines() if ln.strip()]
-            run["iif_dev_open_events"] = len(ev)
-            run["iif_dev_open_watch_expect"] = watch
-            dev.sh(f"rm -f {D}/iif-watch.txt", "root")
-        if fname.startswith("edgetpu-dmabuf"):
-            hal["after_dmabuf_guard"] = dev.text(f"pidof {HAL}").strip()
-        print(f"{fname}: rc={p.returncode} (want {want}) {dt:.1f}s", flush=True)
-        runs.append(run)
-    m["runs"] = runs
-    unit_txt = []
-    for title, uid, env in UNIT_RUNS:
-        p = dev.sh(f"cd {D} && {env.format(D=D)}./{UNIT} 2>&1", uid)
-        unit_txt.append(f"## {title}\n" + p.stdout.decode(errors="replace").replace("\r", "") +
-                        f"[exit code {p.returncode}]\n")
-    with open(os.path.join(a.out, "unit-test-device.txt"), "w", encoding="utf-8") as f:
-        f.write("\n".join(unit_txt))
-    m["unit_test_runs"] = [{"title": t, "uid": u} for t, u, _ in UNIT_RUNS]
-    m["binary"]["bench_sha256_device_at_end"] = dev.sha(BENCH)
-    hal["end"] = dev.text(f"pidof {HAL}").strip()
-    m["hal_pids"] = hal
-    klog1 = dev.text("dmesg", "root").splitlines()
-    seen = set(klog0)  # the whole pre-session buffer: only lines logged during the session count as new
-    new = [ln for ln in klog1 if ln not in seen]
-    m["kernel_log"] = classify_kernel_log(new)
-    crash1 = dev.text("logcat -b crash -d").splitlines()
-    m["crash_buffer"] = {"lines_before": len(crash0), "lines_after": len(crash1),
-                         "new_lines": max(0, len(crash1) - len(crash0))}
-    m["leftover_processes"] = dev.text(f"pidof {BENCH} {UNIT}", "root").strip()
-    dev.sh(f"rm -rf {D}", "root")
-    m["cleanup"] = {"removed": D, "ls_after": dev.text(f"ls -d {D} 2>&1").strip()}
-    m["tmp_after"] = listing_digest(dev.text("ls /data/local/tmp", "root").split())
-    m["finished_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    with open(os.path.join(a.out, "session.json"), "w", encoding="utf-8") as f:
-        json.dump(m, f, indent=2, sort_keys=True)
-        f.write("\n")
-    fcntl.flock(lock, fcntl.LOCK_UN)
-    bad = [r["file"] for r in runs if r["exit_code"] != r["expected_exit_code"]]
-    shas = {r["binary_sha256"] for r in runs} | {m["binary"]["bench_sha256_device"],
-                                                 m["binary"]["bench_sha256_device_at_end"], host_bench_sha}
-    print(json.dumps({"unexpected_exit": bad, "distinct_bench_sha256": sorted(shas)}))
-    return 0 if not bad and len(shas) == 1 else 1
+    try:
+        dev = Device(a.serial, D)
+        qd = dev.qd
+        created_device_dir = False
+        try:
+            m: dict = {"schema": "freesched.proof.token_loop_session/v1",
+                       "lock": {"path": a.lock, "mode": "fcntl.flock LOCK_EX",
+                                "waited_s": round(time.time() - t_lock, 1)},
+                       "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+            prop = lambda k: dev.text(f"getprop {k}").strip()
+            m["device"] = {"model": prop("ro.product.model"), "product": prop("ro.product.device"),
+                           "android_release": prop("ro.build.version.release"),
+                           "security_patch": prop("ro.build.version.security_patch"),
+                           "soc_model": prop("ro.soc.model")}
+            tmp_before = dev.text("ls /data/local/tmp", "root").split()
+            if posixpath.basename(D) in tmp_before:
+                raise RuntimeError(f"session dir already exists: {D}")
+            m["tmp_before"] = listing_digest(tmp_before)
+            hal = {"before": dev.text(f"pidof {HAL}", check=False).strip()}
+            klog0 = dev.text("dmesg", "root").splitlines()
+            crash0 = dev.text("logcat -b crash -d").splitlines()
+            dev.sh(f"mkdir -- {qd}", check=True)
+            created_device_dir = True
+            dev.adb("push", bench, unit, D + "/")
+            dev.sh(f"chmod 755 {qd}/{BENCH} {qd}/{UNIT}", check=True)
+            m["binary"] = {"bench_sha256_host": host_bench_sha, "bench_sha256_device": dev.sha(BENCH),
+                           "unit_test_sha256_host": host_unit_sha, "unit_test_sha256_device": dev.sha(UNIT)}
+            runs = []
+            for fname, uid, args, want, watch in RUNS:
+                if fname.startswith("edgetpu-dmabuf"):
+                    hal["before_dmabuf_guard"] = dev.text(f"pidof {HAL}", check=False).strip()
+                pre_sha = dev.sha(BENCH)
+                cmd = f"cd {qd} && unset LD_LIBRARY_PATH && ./{BENCH} " + " ".join(shlex.quote(x) for x in args)
+                if watch:
+                    cmd = (f"inotifyd - /dev/iif:r > {qd}/iif-watch.txt 2>/dev/null & W=$!; sleep 0.5; ({cmd}); rc=$?; "
+                           f"sleep 0.5; kill $W; exit $rc")
+                t0 = time.time()
+                p = dev.sh(cmd, uid)
+                dt = time.time() - t0
+                with open(os.path.join(a.out, fname), "wb") as f:
+                    f.write(p.stdout)
+                run = {"file": fname, "uid": uid, "args": args, "exit_code": p.returncode, "expected_exit_code": want,
+                       "binary_sha256": pre_sha, "stdout_sha256": hashlib.sha256(p.stdout).hexdigest(),
+                       "wall_s": round(dt, 1)}
+                if watch:
+                    ev = [ln for ln in dev.text(f"cat {qd}/iif-watch.txt", "root").splitlines() if ln.strip()]
+                    run["iif_dev_open_events"] = len(ev)
+                    run["iif_dev_open_watch_expect"] = watch
+                    dev.sh(f"rm -f -- {qd}/iif-watch.txt", "root", check=True)
+                if fname.startswith("edgetpu-dmabuf"):
+                    hal["after_dmabuf_guard"] = dev.text(f"pidof {HAL}", check=False).strip()
+                print(f"{fname}: rc={p.returncode} (want {want}) {dt:.1f}s", flush=True)
+                runs.append(run)
+            m["runs"] = runs
+            unit_txt = []
+            unit_runs = []
+            for title, uid, env in UNIT_RUNS:
+                pre_unit_sha = dev.sha(UNIT)
+                p = dev.sh(f"cd {qd} && {env.format(D=qd)}./{UNIT} 2>&1", uid)
+                out_s = p.stdout.decode(errors="replace").replace("\r", "")
+                unit_txt.append(f"## {title}\n{out_s}[exit code {p.returncode}]\n")
+                passed = p.returncode == 0 and "test_token_loop_riif: all checks passed" in out_s
+                unit_runs.append({"title": title, "uid": uid, "exit_code": p.returncode, "expected_exit_code": 0,
+                                  "all_checks_passed": passed, "binary_sha256": pre_unit_sha})
+                print(f"unit ({title}): rc={p.returncode} pass={passed}", flush=True)
+            with open(os.path.join(a.out, "unit-test-device.txt"), "w", encoding="utf-8") as f:
+                f.write("\n".join(unit_txt))
+            m["unit_test_runs"] = unit_runs
+            m["binary"]["bench_sha256_device_at_end"] = dev.sha(BENCH)
+            hal["end"] = dev.text(f"pidof {HAL}", check=False).strip()
+            m["hal_pids"] = hal
+            klog1 = dev.text("dmesg", "root").splitlines()
+            seen = set(klog0)  # the whole pre-session buffer: only lines logged during the session count as new
+            new = [ln for ln in klog1 if ln not in seen]
+            m["kernel_log"] = {**classify_kernel_log(new), "before_exit_code": 0, "after_exit_code": 0}
+            crash1 = dev.text("logcat -b crash -d").splitlines()
+            m["crash_buffer"] = {"lines_before": len(crash0), "lines_after": len(crash1),
+                                 "new_lines": max(0, len(crash1) - len(crash0)),
+                                 "before_exit_code": 0, "after_exit_code": 0}
+            m["leftover_processes"] = dev.text(f"pidof {BENCH} {UNIT}", "root", check=False).strip()
+            if created_device_dir:
+                dev.sh(f"rm -rf -- {qd}", "root", check=True)
+                created_device_dir = False
+            p_ls = dev.sh(f"ls -d -- {qd} 2>&1", check=False)
+            if p_ls.returncode == 0:
+                raise RuntimeError(f"cleanup failed: {D} still exists after rm -rf")
+            m["cleanup"] = {"removed": D, "ls_after": p_ls.stdout.decode(errors="replace").replace("\r", "").strip()}
+            m["tmp_after"] = listing_digest(dev.text("ls /data/local/tmp", "root").split())
+            m["finished_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            bad = [r["file"] for r in runs if r["exit_code"] != r["expected_exit_code"]]
+            bad_unit = [u["title"] for u in unit_runs
+                        if u["exit_code"] != u["expected_exit_code"] or not u["all_checks_passed"]]
+            shas = {r["binary_sha256"] for r in runs} | {m["binary"]["bench_sha256_device"],
+                                                         m["binary"]["bench_sha256_device_at_end"], host_bench_sha}
+            unit_shas = {u["binary_sha256"] for u in unit_runs} | {m["binary"]["unit_test_sha256_device"],
+                                                                   host_unit_sha}
+            overall_ok = (not bad and not bad_unit and len(shas) == 1 and len(unit_shas) == 1
+                          and m["tmp_before"] == m["tmp_after"] and not m["leftover_processes"])
+            m["overall_ok"] = overall_ok
+            with open(os.path.join(a.out, "session.json"), "w", encoding="utf-8") as f:
+                json.dump(m, f, indent=2, sort_keys=True)
+                f.write("\n")
+            print(json.dumps({"unexpected_exit": bad, "failed_unit_tests": bad_unit,
+                              "distinct_bench_sha256": sorted(shas), "overall_ok": overall_ok}))
+            return 0 if overall_ok else 1
+        except RuntimeError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            if created_device_dir:
+                dev.sh(f"rm -rf -- {qd}", "root", check=False)
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
 
 
 if __name__ == "__main__":

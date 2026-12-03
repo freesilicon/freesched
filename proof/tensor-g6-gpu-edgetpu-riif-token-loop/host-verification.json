@@ -3,11 +3,11 @@
   "checks": [
     {
       "check": "`ctest` (host, Release; all tests except this reconciliation test, which checks the file it would be recorded in)",
-      "result": "PASS, 63/63"
+      "result": "PASS, 64/64"
     },
     {
       "check": "ASan + UBSan `ctest -R token_loop` (`halt_on_error=1`)",
-      "result": "PASS, 21/21"
+      "result": "PASS, 22/22"
     },
     {
       "check": "`./scripts/clean-room-audit.sh`",
@@ -15,11 +15,11 @@
     },
     {
       "check": "`arm64-v8a` CMake build with `libopenbuenos` (NDK `27.3.13750724`, `-Wall -Wextra -Werror`)",
-      "result": "PASS: bench `47393eab7f61a72e08dfd0c9fcc7e64694931d3655136525764b60f54b6608ca`, unit test `918b0dffad2296b40e61380355330e7f1bba900448b31f96c7eb02d5ea9a3347`"
+      "result": "PASS: bench `8a03ecd3dd584844027fbcd5e5eebd6dc50285d212f461b8d145fe9b43aceecd`, unit test `918b0dffad2296b40e61380355330e7f1bba900448b31f96c7eb02d5ea9a3347`"
     },
     {
       "check": "`arm64-v8a` CMake build without `libopenbuenos` (NDK `27.3.13750724`, `-Wall -Wextra -Werror`)",
-      "result": "PASS: bench `8bffadbb8f3a595b7ea4d4d3c5ede10c82d5121408f60d832e07759bb6957991`, unit test `c67026dc940445f7c8f1150655011af500de3f4bee89128f6d8a1c9a5c14e20f`"
+      "result": "PASS: bench `632daffb2d3527d99966b752169acb45eb8f17df5dfcb28df0490c4ad24e818d`, unit test `c67026dc940445f7c8f1150655011af500de3f4bee89128f6d8a1c9a5c14e20f`"
     },
     {
       "check": "Non-Android Linux `-fsyntax-only` (bench; NDK clang, `__ANDROID__` undefined)",
