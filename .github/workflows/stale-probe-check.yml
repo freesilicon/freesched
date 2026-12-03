@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Stale Probe Check
+
+on:
+  issues:
+    types: [opened, edited]
+
+permissions:
+  issues: write
+
+jobs:
+  verify-probe-fields:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check required bug-report fingerprint, kernel, and fs_probe JSON
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            if (!issue) return;
+            const body = issue.body || '';
+            const title = (issue.title || '').toLowerCase();
+            const isBug = issue.labels.some(l => l.name.toLowerCase() === 'bug') ||
+                          title.includes('[bug]') ||
+                          body.includes('ro.build.fingerprint');
+            if (!isBug) return;
+
+            function extractSection(text, headingRe) {
+              const m = text.match(headingRe);
+              if (!m) return '';
+              const after = text.slice(m.index + m[0].length);
+              const next = after.search(/\n###\s+/);
+              const section = (next >= 0 ? after.slice(0, next) : after).trim();
+              if (!section || /^_no response_$/i.test(section)) return '';
+              return section;
+            }
+
+            const fpSection = extractSection(body, /###\s+Android Build Fingerprint[^\n]*\n/i);
+            const kernelSection = extractSection(body, /###\s+Kernel Version[^\n]*\n/i);
+            const probeSection = extractSection(body, /###\s+`?fs_probe`?\s+JSON Output[^\n]*\n/i);
+
+            const hasFingerprint = fpSection.length >= 6;
+            const hasKernel = /\b\d+\.\d+\.\d+\b/.test(kernelSection) ||
+                              /\bLinux\s+\S+\s+\d+\.\d+/i.test(kernelSection);
+            const hasProbeJson = /"dmabuf_contpte"/.test(probeSection) &&
+                                 /"selinux_probe"/.test(probeSection) &&
+                                 /"mte"/.test(probeSection);
+
+            if (!hasFingerprint || !hasKernel || !hasProbeJson) {
+              const missing = [];
+              if (!hasFingerprint) missing.push('`ro.build.fingerprint`');
+              if (!hasKernel) missing.push('kernel version (`uname -a`)');
+              if (!hasProbeJson) missing.push('`fs_probe` JSON output');
+
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                labels: ['needs-probe', 'stale']
+              });
+
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                body: `Closing as incomplete bug report. Missing required diagnostics: ${missing.join(', ')}.\n\nPlease re-open or file a new issue using the Bug Report template with \`adb shell getprop ro.build.fingerprint\`, \`adb shell uname -a\`, and \`fs_probe\` JSON output.`
+              });
+
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                state: 'closed',
+                state_reason: 'not_planned'
+              });
+            }

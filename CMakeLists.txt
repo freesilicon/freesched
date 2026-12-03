@@ -1,9 +1,12 @@
-# Copyright 2026 FreeSilicon Contributors
 # SPDX-License-Identifier: Apache-2.0
 cmake_minimum_required(VERSION 3.18)
-project(freesched VERSION 0.1.0 LANGUAGES C CXX)
+project(freesched VERSION 0.2.0 LANGUAGES C CXX)
 
 option(FREESCHED_BUILD_TESTS "Build freesched C11/C++17 tests and benchmark" ON)
+option(FREESCHED_BUILD_TOOLS "Build freesched CLI tools" ON)
+option(FS_GOV_EXPERIMENTAL "Enable experimental ADPF/ARR/LMKD/SVE2 governor modules" OFF)
+option(FS_MTE_OPT_IN_UNSAFE_THREAD_DISABLE
+       "Compile in opt-in unsafe prctl(PR_SET_TAGGED_ADDR_CTRL, 0) helper" OFF)
 set(FREESCHED_OPENBUENOS_DIR "" CACHE PATH "Optional libopenbuenos root for direct EdgeTPU/FreeTile linkage")
 if (NOT FREESCHED_OPENBUENOS_DIR AND DEFINED OPENBUENOS_DIR AND NOT "${OPENBUENOS_DIR}" STREQUAL "")
   set(FREESCHED_OPENBUENOS_DIR "${OPENBUENOS_DIR}")
@@ -31,6 +34,9 @@ add_library(freesched STATIC
   src/fs_android_ahb_nnapi.cpp
   src/fs_thermal_calendar.cpp
   src/fs_iova_pool.cpp
+  src/fs_dmabuf_contpte.cpp
+  src/fs_governor.cpp
+  src/fs_mte.c
   src/freehexagon_session.c
   src/freehexagon_vlut.c
   src/freehexagon_fastrpc.c
@@ -50,7 +56,13 @@ endif()
 target_compile_features(freesched PRIVATE cxx_std_17 c_std_11)
 set_source_files_properties(src/freehexagon_session.c src/freehexagon_vlut.c
   src/freehexagon_fastrpc.c src/fs_vk_adreno_spirv_embed.c
-  PROPERTIES COMPILE_OPTIONS "-pedantic")
+  src/fs_mte.c src/fs_dmabuf_contpte.cpp src/fs_governor.cpp
+  PROPERTIES COMPILE_OPTIONS "-Wpedantic")
+target_compile_definitions(freesched
+  PUBLIC
+    FS_GOV_EXPERIMENTAL=$<IF:$<BOOL:${FS_GOV_EXPERIMENTAL}>,1,0>
+    FS_MTE_OPT_IN_UNSAFE_THREAD_DISABLE=$<IF:$<BOOL:${FS_MTE_OPT_IN_UNSAFE_THREAD_DISABLE}>,1,0>
+)
 target_compile_options(freesched PRIVATE
   -Wall -Wextra -Werror
   $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions;-fno-rtti>
@@ -66,7 +78,8 @@ target_include_directories(freesched
 
 if (UNIX AND NOT APPLE)
   if (ANDROID)
-    target_link_libraries(freesched PUBLIC m ${CMAKE_DL_LIBS})
+    find_library(ANDROID_LIB android REQUIRED)
+    target_link_libraries(freesched PUBLIC m ${CMAKE_DL_LIBS} ${ANDROID_LIB})
   else()
     target_link_libraries(freesched PUBLIC m pthread ${CMAKE_DL_LIBS})
   endif()
@@ -103,6 +116,7 @@ if (FREESCHED_OPENBUENOS_DIR)
   endif()
 endif()
 
+if (FREESCHED_BUILD_TOOLS)
 add_executable(freesched_dmabuf_smoke tools/freesched_dmabuf_smoke.cpp)
 target_link_libraries(freesched_dmabuf_smoke PRIVATE freesched)
 target_compile_features(freesched_dmabuf_smoke PRIVATE cxx_std_17)
@@ -220,8 +234,15 @@ elseif (APPLE)
   target_link_libraries(freehexagon_vlut_live PRIVATE m)
 endif()
 
+add_executable(fs_probe tools/fs_probe.cpp)
+target_link_libraries(fs_probe PRIVATE freesched::freesched)
+target_compile_features(fs_probe PRIVATE cxx_std_17)
+target_compile_options(fs_probe PRIVATE -Wall -Wextra -Werror -Wpedantic -fno-exceptions -fno-rtti)
+endif()
+
 if (FREESCHED_BUILD_TESTS)
   enable_testing()
+  if (FREESCHED_BUILD_TOOLS)
   add_test(NAME freesched_dmabuf_smoke COMMAND freesched_dmabuf_smoke --profile laguna --mock --json)
   add_test(NAME volcanic_tpu_dmabuf_bench_mock COMMAND volcanic_tpu_dmabuf_bench --mock --m-pre 4 --k 512 --n 512 --json)
   # Token-loop bench tests rely on the exit code (0 only when the top-level
@@ -340,6 +361,8 @@ if (FREESCHED_BUILD_TESTS)
   add_test(NAME pocketcoder_run_bench_synthetic COMMAND pocketcoder-run --bench-synthetic --iters 20)
   add_test(NAME freesched_moe_bench_smoke COMMAND freesched_moe_bench --experts 80 --expert-kib 256 --steps 60)
   add_test(NAME ggml_zerocopy_example COMMAND ggml_zerocopy_example --self-test)
+  add_test(NAME fs_probe_smoke COMMAND fs_probe)
+  endif()
 
   add_executable(test_adreno663_probe tests/test_adreno663_probe.c src/fs_vk_adreno_caps.c)
   target_include_directories(test_adreno663_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -652,8 +675,10 @@ if (FREESCHED_BUILD_TESTS)
   target_compile_options(test_android_ahb_nnapi PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
   add_test(NAME test_android_ahb_nnapi COMMAND test_android_ahb_nnapi)
 
-  add_test(NAME fs_coherency_sweep_mock
-    COMMAND fs_coherency_sweep --mock --profile laguna --min-kib 4 --max-kib 1024 --warmup 1 --iters 2 --json)
+  if (FREESCHED_BUILD_TOOLS)
+    add_test(NAME fs_coherency_sweep_mock
+      COMMAND fs_coherency_sweep --mock --profile laguna --min-kib 4 --max-kib 1024 --warmup 1 --iters 2 --json)
+  endif()
 
   add_executable(test_ggml_zerocopy_hardening tests/test_ggml_zerocopy_hardening.cpp)
   target_link_libraries(test_ggml_zerocopy_hardening PRIVATE freesched)
@@ -661,12 +686,14 @@ if (FREESCHED_BUILD_TESTS)
   target_compile_options(test_ggml_zerocopy_hardening PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
   add_test(NAME test_ggml_zerocopy_hardening COMMAND test_ggml_zerocopy_hardening)
 
-  add_executable(test_fsbench tests/test_fsbench.cpp)
-  target_compile_features(test_fsbench PRIVATE cxx_std_17)
-  target_compile_options(test_fsbench PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
-  add_dependencies(test_fsbench fsbench fs_route_replay)
-  add_test(NAME test_fsbench COMMAND test_fsbench)
-  set_tests_properties(test_fsbench PROPERTIES ENVIRONMENT "FSBENCH_BIN=$<TARGET_FILE:fsbench>")
+  if (FREESCHED_BUILD_TOOLS)
+    add_executable(test_fsbench tests/test_fsbench.cpp)
+    target_compile_features(test_fsbench PRIVATE cxx_std_17)
+    target_compile_options(test_fsbench PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+    add_dependencies(test_fsbench fsbench fs_route_replay)
+    add_test(NAME test_fsbench COMMAND test_fsbench)
+    set_tests_properties(test_fsbench PROPERTIES ENVIRONMENT "FSBENCH_BIN=$<TARGET_FILE:fsbench>")
+  endif()
 
   set_tests_properties(test_c11_abi test_freesched test_adreno663_iq9075 test_pocketcoder test_moe_stream test_slot_retirement test_route_replay
     test_android_sdk test_android_ahb_nnapi test_adversarial test_thermal_calendar fuzz_thermal_calendar test_iova_pinning_coherency test_ggml_zerocopy_hardening
@@ -677,12 +704,69 @@ if (FREESCHED_BUILD_TESTS)
   target_compile_features(bench_heterogeneous PRIVATE cxx_std_17)
   target_compile_options(bench_heterogeneous PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
 
-  find_package(Python3 COMPONENTS Interpreter)
-  if (Python3_FOUND)
-    add_test(
-      NAME test_twin
-      COMMAND ${Python3_EXECUTABLE} -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p "test_*.py" -v
-    )
-    set_tests_properties(test_twin PROPERTIES ENVIRONMENT "FS_BUILD_DIR=$<TARGET_FILE_DIR:fsbench>")
+  if (FREESCHED_BUILD_TOOLS)
+    find_package(Python3 COMPONENTS Interpreter)
+    if (Python3_FOUND)
+      add_test(
+        NAME test_twin
+        COMMAND ${Python3_EXECUTABLE} -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p "test_*.py" -v
+      )
+      set_tests_properties(test_twin PROPERTIES ENVIRONMENT "FS_BUILD_DIR=$<TARGET_FILE_DIR:fsbench>")
+    endif()
   endif()
+
+  add_executable(test_freesched_patch tests/test_freesched_patch.cpp)
+  target_link_libraries(test_freesched_patch PRIVATE freesched::freesched)
+  target_compile_features(test_freesched_patch PRIVATE cxx_std_17)
+  target_compile_options(test_freesched_patch PRIVATE -Wall -Wextra -Werror -Wpedantic -fno-exceptions -fno-rtti)
+  add_test(NAME test_freesched_patch COMMAND test_freesched_patch)
+
+  add_executable(test_stb_headers tests/test_stb_headers.c)
+  target_include_directories(test_stb_headers PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/single_include)
+  if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(test_stb_headers PRIVATE _POSIX_C_SOURCE=200809L)
+  endif()
+  set_target_properties(test_stb_headers PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_compile_options(test_stb_headers PRIVATE -Wall -Wextra -Werror -Wpedantic)
+  add_test(NAME test_stb_headers COMMAND test_stb_headers)
 endif()
+
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
+install(TARGETS freesched EXPORT freeschedTargets
+  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+install(FILES include/freesched.h include/ggml_freesilicon.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(DIRECTORY include/freesched DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(DIRECTORY single_include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/freesched/single_include)
+
+configure_package_config_file(
+  ${CMAKE_CURRENT_SOURCE_DIR}/cmake/freeschedConfig.cmake.in
+  ${CMAKE_CURRENT_BINARY_DIR}/freeschedConfig.cmake
+  INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/freesched
+)
+
+write_basic_package_version_file(
+  ${CMAKE_CURRENT_BINARY_DIR}/freeschedConfigVersion.cmake
+  VERSION ${PROJECT_VERSION}
+  COMPATIBILITY SameMajorVersion
+)
+
+install(EXPORT freeschedTargets
+  FILE freeschedTargets.cmake
+  NAMESPACE freesched::
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/freesched
+)
+
+install(FILES
+  ${CMAKE_CURRENT_BINARY_DIR}/freeschedConfig.cmake
+  ${CMAKE_CURRENT_BINARY_DIR}/freeschedConfigVersion.cmake
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/freesched
+)

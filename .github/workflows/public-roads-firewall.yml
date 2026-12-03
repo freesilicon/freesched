@@ -1,0 +1,136 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Clean-Room OSS Firewall
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  firewall-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run clean-room audit
+        run: ./scripts/clean-room-audit.sh
+
+      - name: Structural hygiene, SPDX, and diff denylist scan
+        env:
+          FIREWALL_DENYLIST_REGEX: ${{ secrets.FIREWALL_DENYLIST_REGEX }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          hygiene_rules = [
+              ("local_home_path", re.compile(r"/" r"(Users|home)/[^/\s]+/")),
+              ("device_tmp_path", re.compile(r"/" r"data/local/tmp/")),
+              ("private_key_pem", re.compile(r"BEGIN [A-Z0-9 ]*" r"PRIVATE KEY")),
+              ("aws_access_key", re.compile(r"\bAKIA" r"[0-9A-Z]{16}\b")),
+              ("github_token", re.compile(r"\b(?:ghp|github_pat)_" r"[A-Za-z0-9_]{20,}\b")),
+          ]
+
+          # Exclude existing public profile identifiers already shipped in freesched.
+          public_profile_allowlist = re.compile(
+              r"\b(?:FS_PROFILE_PIXEL10_LAGUNA|FS_PROFILE_PIXEL11_MALIBU|laguna|malibu)\b",
+              re.IGNORECASE,
+          )
+
+          secret_regex = os.environ.get("FIREWALL_DENYLIST_REGEX", "").strip()
+          extra_pat = re.compile(secret_regex, re.IGNORECASE) if secret_regex else None
+
+          spdx_exts = {".c", ".cpp", ".h", ".hpp", ".kts", ".yml", ".yaml"}
+          spdx_names = {"Makefile", "CMakeLists.txt"}
+          hits = []
+          missing_spdx = []
+
+          if not os.path.isfile("LICENSE") or os.path.getsize("LICENSE") < 10000:
+              hits.append(("LICENSE", "file", "missing or incomplete Apache-2.0 LICENSE"))
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          base_ref = os.environ.get("BASE_REF", "")
+          before_sha = os.environ.get("BEFORE_SHA", "")
+          head_sha = os.environ.get("HEAD_SHA", "HEAD")
+
+          diff_range = None
+          if event_name == "pull_request" and base_ref:
+              diff_range = f"origin/{base_ref}...{head_sha}"
+          elif before_sha and before_sha != ("0" * 40):
+              chk = subprocess.run(["git", "cat-file", "-e", f"{before_sha}^{{commit}}"])
+              if chk.returncode == 0:
+                  diff_range = f"{before_sha}..{head_sha}"
+
+          if diff_range:
+              changed_files = subprocess.check_output(
+                  ["git", "diff", "--name-only", "--diff-filter=ACMR", diff_range],
+                  text=True,
+              ).splitlines()
+              diff_text = subprocess.check_output(
+                  ["git", "diff", "-U0", diff_range],
+                  text=True,
+                  errors="ignore",
+              )
+          else:
+              changed_files = subprocess.check_output(
+                  ["git", "diff-tree", "--no-commit-id", "--name-only", "--diff-filter=ACMR", "-r", head_sha],
+                  text=True,
+              ).splitlines()
+              diff_text = subprocess.check_output(
+                  ["git", "show", "--format=", "-U0", head_sha],
+                  text=True,
+                  errors="ignore",
+              )
+
+          for rel in changed_files:
+              if not rel or not os.path.isfile(rel):
+                  continue
+              fn = os.path.basename(rel)
+              ext = os.path.splitext(fn)[1].lower()
+              if ext in spdx_exts or fn in spdx_names:
+                  with open(rel, "r", encoding="utf-8", errors="ignore") as f:
+                      content = f.read()
+                  if "SPDX-License-Identifier: Apache-2.0" not in content:
+                      missing_spdx.append(rel)
+              if extra_pat is not None and extra_pat.search(public_profile_allowlist.sub("", rel)):
+                  hits.append((rel, "filename", "secret_denylist"))
+
+          current_file = "<unknown>"
+          current_line = 0
+          for raw_line in diff_text.splitlines():
+              if raw_line.startswith("+++ b/"):
+                  current_file = raw_line[6:]
+                  continue
+              if raw_line.startswith("@@ "):
+                  m = re.search(r"\+(\d+)", raw_line)
+                  current_line = int(m.group(1)) if m else 0
+                  continue
+              if raw_line.startswith("+") and not raw_line.startswith("+++"):
+                  line = raw_line[1:]
+                  for name, pat in hygiene_rules:
+                      if pat.search(line):
+                          hits.append((current_file, f"line {current_line}", name))
+                  if extra_pat is not None:
+                      scrubbed = public_profile_allowlist.sub("", line)
+                      if extra_pat.search(scrubbed):
+                          hits.append((current_file, f"line {current_line}", "secret_denylist"))
+                  current_line += 1
+
+          for m in missing_spdx:
+              hits.append((m, "header", "missing SPDX-License-Identifier: Apache-2.0"))
+
+          if hits:
+              for rel, loc, reason in hits:
+                  print(f"FIREWALL VIOLATION: {rel} ({loc}) [{reason}]", file=sys.stderr)
+              sys.exit(1)
+          print(f"Clean-room diff firewall scan passed across {len(changed_files)} changed files (0 violations).")
+          PY

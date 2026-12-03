@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Bug Report
+description: Report a bug with required device fingerprint, kernel version, and fs_probe JSON diagnostics
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue in `freesched`. Please include the required
+        runtime diagnostics below so maintainers can reproduce and triage accurately.
+
+  - type: input
+    id: fingerprint
+    attributes:
+      label: Android Build Fingerprint (`ro.build.fingerprint`)
+      description: Output of `adb shell getprop ro.build.fingerprint` (or host OS version if non-Android)
+      placeholder: "vendor/device/device:15/AP3A.000000.000/123456:user/release-keys"
+    validations:
+      required: true
+
+  - type: input
+    id: kernel
+    attributes:
+      label: Kernel Version (`uname -a`)
+      description: Output of `adb shell uname -a` or `uname -a`
+      placeholder: "Linux localhost 6.6.30-android15-8-g000000000000 #1 SMP PREEMPT ..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: fs_probe_json
+    attributes:
+      label: "`fs_probe` JSON Output"
+      description: Paste the complete JSON output emitted by `./build/fs_probe`
+      render: json
+      placeholder: |
+        {
+          "schema_version": 1,
+          "os": "android",
+          "arch": "arm64",
+          "mte": { ... },
+          "dmabuf_contpte": { ... },
+          "selinux_probe": { ... },
+          "governor_experimental": { ... }
+        }
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Steps to Reproduce & Expected vs Actual Behavior
+      description: Concise description of the failure and exact build flags used.
+    validations:
+      required: true

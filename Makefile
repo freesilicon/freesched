@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 HOST_CC  ?= clang
 HOST_CXX ?= clang++
 HOST_AR  ?= ar
@@ -9,8 +10,10 @@ INCS := -I$(THIS_DIR)/include -I$(THIS_DIR)/src
 CFLAGS   := -std=c11 -O2 -Wall -Wextra -Werror -pedantic -I$(THIS_DIR)/include
 CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti $(INCS)
 LDFLAGS  := -lm -lpthread
+STB_POSIX_FLAGS :=
 ifeq ($(shell uname -s),Linux)
 LDFLAGS  += -ldl
+STB_POSIX_FLAGS := -D_POSIX_C_SOURCE=200809L
 endif
 
 OPENBUENOS_DIR ?=
@@ -42,17 +45,23 @@ SRCS := \
 	$(THIS_DIR)/src/fs_android_sdk.cpp \
 	$(THIS_DIR)/src/fs_android_ahb_nnapi.cpp \
 	$(THIS_DIR)/src/fs_thermal_calendar.cpp \
-	$(THIS_DIR)/src/fs_iova_pool.cpp
+	$(THIS_DIR)/src/fs_iova_pool.cpp \
+	$(THIS_DIR)/src/fs_dmabuf_contpte.cpp \
+	$(THIS_DIR)/src/fs_governor.cpp
 
 CSRCS := \
 	$(THIS_DIR)/src/fs_vk_adreno_caps.c \
 	$(THIS_DIR)/src/fs_vk_adreno_spirv_embed.c \
 	$(THIS_DIR)/src/freehexagon_session.c \
 	$(THIS_DIR)/src/freehexagon_vlut.c \
-	$(THIS_DIR)/src/freehexagon_fastrpc.c
+	$(THIS_DIR)/src/freehexagon_fastrpc.c \
+	$(THIS_DIR)/src/fs_mte.c
 
 HDRS := \
 	$(THIS_DIR)/include/freesched.h \
+	$(THIS_DIR)/include/freesched/fs_dmabuf.h \
+	$(THIS_DIR)/include/freesched/fs_mte.h \
+	$(THIS_DIR)/include/freesched/fs_governor.h \
 	$(THIS_DIR)/include/fs_vk_adreno.h \
 	$(THIS_DIR)/include/ggml_freesilicon.h \
 	$(THIS_DIR)/include/pocketcoder_runner.h \
@@ -122,6 +131,15 @@ RR_BIN     := $(BUILD_DIR)/fs_route_replay
 FSB_BIN    := $(BUILD_DIR)/fsbench
 GGML_EX    := $(BUILD_DIR)/ggml_zerocopy_example
 SWEEP_BIN  := $(BUILD_DIR)/fs_coherency_sweep
+TEST_PATCH := $(BUILD_DIR)/test_freesched_patch
+EXP_DIR    := $(BUILD_DIR)/exp
+EXP_LIB    := $(EXP_DIR)/libfreesched_exp.a
+EXP_OBJS   := $(EXP_DIR)/fs_mte.o $(EXP_DIR)/fs_dmabuf_contpte.o $(EXP_DIR)/fs_governor.o
+EXP_PATCH  := $(EXP_DIR)/test_freesched_patch_exp
+PROBE_BIN  := $(BUILD_DIR)/fs_probe
+STB_C_BIN  := $(BUILD_DIR)/test_stb_headers
+STB_CPP_SRC:= $(BUILD_DIR)/test_stb_headers_cpp.cpp
+STB_CPP_BIN:= $(BUILD_DIR)/test_stb_headers_cpp
 
 ANDROID_API      ?= 29
 ANDROID_NDK_ROOT := $(if $(NDK),$(NDK),$(ANDROID_NDK_HOME))
@@ -137,9 +155,9 @@ ANDROID_SRCS     := \
 	$(THIS_DIR)/src/fs_iova_pool.cpp
 ANDROID_OBJS     := $(patsubst $(THIS_DIR)/src/%.cpp,$(ANDROID_BUILD)/obj/%.o,$(ANDROID_SRCS))
 
-.PHONY: all lib test twin-test smoke bench verify-headers audit verify android-arm64 clean
+.PHONY: all lib test twin-test smoke bench verify-headers audit verify sanitize android-arm64 clean
 
-all: lib $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_AHB) $(TEST_ADV) $(TEST_TC) $(FUZZ_TC) $(TEST_IOVA) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) $(SWEEP_BIN)
+all: lib $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_AHB) $(TEST_ADV) $(TEST_TC) $(FUZZ_TC) $(TEST_IOVA) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) $(SWEEP_BIN) $(TEST_PATCH) $(EXP_PATCH) $(PROBE_BIN) $(STB_C_BIN) $(STB_CPP_BIN)
 
 lib: $(LIB)
 
@@ -332,6 +350,46 @@ $(SWEEP_BIN): $(THIS_DIR)/tools/fs_coherency_sweep.cpp $(LIB) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
 
+$(TEST_PATCH): $(THIS_DIR)/tests/test_freesched_patch.cpp $(LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(CXXFLAGS) -Wpedantic $< $(LIB) -o $@ $(LDFLAGS)
+
+$(EXP_DIR)/fs_mte.o: $(THIS_DIR)/src/fs_mte.c $(THIS_DIR)/include/freesched/fs_mte.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(CFLAGS) -DFS_GOV_EXPERIMENTAL=1 -c $< -o $@
+
+$(EXP_DIR)/fs_dmabuf_contpte.o: $(THIS_DIR)/src/fs_dmabuf_contpte.cpp $(THIS_DIR)/include/freesched/fs_dmabuf.h
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(CXXFLAGS) -Wpedantic -DFS_GOV_EXPERIMENTAL=1 -c $< -o $@
+
+$(EXP_DIR)/fs_governor.o: $(THIS_DIR)/src/fs_governor.cpp $(THIS_DIR)/include/freesched/fs_governor.h
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(CXXFLAGS) -Wpedantic -DFS_GOV_EXPERIMENTAL=1 -c $< -o $@
+
+$(EXP_LIB): $(EXP_OBJS)
+	@mkdir -p $(dir $@)
+	$(HOST_AR) rcs $@ $(EXP_OBJS)
+
+$(EXP_PATCH): $(THIS_DIR)/tests/test_freesched_patch.cpp $(EXP_LIB) $(THIS_DIR)/include/freesched/fs_mte.h $(THIS_DIR)/include/freesched/fs_dmabuf.h $(THIS_DIR)/include/freesched/fs_governor.h
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(CXXFLAGS) -Wpedantic -DFS_GOV_EXPERIMENTAL=1 $< $(EXP_LIB) -o $@ $(LDFLAGS)
+
+$(PROBE_BIN): $(THIS_DIR)/tools/fs_probe.cpp $(LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(CXXFLAGS) -Wpedantic $< $(LIB) -o $@ $(LDFLAGS)
+
+$(STB_C_BIN): $(THIS_DIR)/tests/test_stb_headers.c $(THIS_DIR)/single_include/fs_mte.h $(THIS_DIR)/single_include/fs_contpte_heap.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic $(STB_POSIX_FLAGS) -I$(THIS_DIR)/single_include $< -o $@ $(LDFLAGS)
+
+$(STB_CPP_SRC): $(THIS_DIR)/single_include/fs_mte.h $(THIS_DIR)/single_include/fs_contpte_heap.h
+	@mkdir -p $(dir $@)
+	printf '#define FS_MTE_IMPLEMENTATION\n#include "fs_mte.h"\n#define FS_CONTPTE_HEAP_IMPLEMENTATION\n#include "fs_contpte_heap.h"\nint main(void) { return (fs_mte_granule_align_up(1U) == 16U && fs_dmabuf_align_contpte(1U) == FS_DMABUF_PAGE_CONTPTE) ? 0 : 1; }\n' > $@
+
+$(STB_CPP_BIN): $(STB_CPP_SRC) $(THIS_DIR)/single_include/fs_mte.h $(THIS_DIR)/single_include/fs_contpte_heap.h
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) -std=c++17 -O2 -Wall -Wextra -Werror -Wpedantic -fno-exceptions -fno-rtti -I$(THIS_DIR)/single_include $< -o $@ $(LDFLAGS)
+
 verify-headers: $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/fs_vk_adreno.h $(THIS_DIR)/include/ggml_freesilicon.h $(THIS_DIR)/include/pocketcoder_runner.h $(THIS_DIR)/include/fs_moe_stream.h $(THIS_DIR)/include/fs_route_replay.h $(THIS_DIR)/include/fs_android_sdk.h $(THIS_DIR)/include/fs_android_ahb_nnapi.h $(THIS_DIR)/include/fs_thermal_calendar.h $(THIS_DIR)/include/fs_iova_pool.h $(THIS_DIR)/include/freehexagon_dsp_abi.h
 	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freesched.h
 	$(HOST_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freesched.h
@@ -375,9 +433,15 @@ verify-headers: $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/fs_vk_adreno
 	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freehexagon_vla_abi.h
 	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_vk_adreno_spirv.h
 	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/fs_vk_adreno_spirv.h
+	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freesched/fs_mte.h
+	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freesched/fs_mte.h
+	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freesched/fs_dmabuf.h
+	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freesched/fs_dmabuf.h
+	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freesched/fs_governor.h
+	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freesched/fs_governor.h
 	$(THIS_DIR)/scripts/audit-no-async-ring.sh
 
-test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_AHB) $(TEST_ADV) $(TEST_TC) $(FUZZ_TC) $(TEST_IOVA) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) $(SWEEP_BIN) twin-test
+test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_AHB) $(TEST_ADV) $(TEST_TC) $(FUZZ_TC) $(TEST_IOVA) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) $(SWEEP_BIN) $(TEST_PATCH) $(EXP_PATCH) $(PROBE_BIN) $(STB_C_BIN) $(STB_CPP_BIN) twin-test
 	FREESCHED_MOCK=1 $(TEST_C11)
 	FREESCHED_MOCK=1 $(TEST_CXX)
 	FREESCHED_MOCK=1 $(TEST_IQ)
@@ -421,6 +485,28 @@ test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(T
 	$(VKPR_BIN) --mock --json
 	$(TEST_SPIRV)
 	$(SPIRV_BENCH) --mock --warmup 1 --iters 2 --batch-dispatches 4 --json
+	$(TEST_PATCH)
+	$(EXP_PATCH)
+	$(STB_C_BIN)
+	$(STB_CPP_BIN)
+	$(PROBE_BIN) > /dev/null
+
+sanitize:
+	@mkdir -p $(BUILD_DIR)/san
+	$(HOST_CC) -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer -I$(THIS_DIR)/include -c $(THIS_DIR)/src/fs_mte.c -o $(BUILD_DIR)/san/fs_mte.o
+	$(HOST_CXX) $(CXXFLAGS) -O1 -g -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer -c $(THIS_DIR)/src/fs_dmabuf_contpte.cpp -o $(BUILD_DIR)/san/fs_dmabuf_contpte.o
+	$(HOST_CXX) $(CXXFLAGS) -O1 -g -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer -c $(THIS_DIR)/src/fs_governor.cpp -o $(BUILD_DIR)/san/fs_governor.o
+	$(HOST_CXX) $(CXXFLAGS) -O1 -g -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer $(THIS_DIR)/tests/test_freesched_patch.cpp $(BUILD_DIR)/san/fs_mte.o $(BUILD_DIR)/san/fs_dmabuf_contpte.o $(BUILD_DIR)/san/fs_governor.o -o $(BUILD_DIR)/san/test_freesched_patch $(LDFLAGS)
+	$(HOST_CC) -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer -DFS_GOV_EXPERIMENTAL=1 -I$(THIS_DIR)/include -c $(THIS_DIR)/src/fs_mte.c -o $(BUILD_DIR)/san/fs_mte_exp.o
+	$(HOST_CXX) $(CXXFLAGS) -O1 -g -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer -DFS_GOV_EXPERIMENTAL=1 -c $(THIS_DIR)/src/fs_dmabuf_contpte.cpp -o $(BUILD_DIR)/san/fs_dmabuf_contpte_exp.o
+	$(HOST_CXX) $(CXXFLAGS) -O1 -g -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer -DFS_GOV_EXPERIMENTAL=1 -c $(THIS_DIR)/src/fs_governor.cpp -o $(BUILD_DIR)/san/fs_governor_exp.o
+	$(HOST_CXX) $(CXXFLAGS) -O1 -g -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer -DFS_GOV_EXPERIMENTAL=1 $(THIS_DIR)/tests/test_freesched_patch.cpp $(BUILD_DIR)/san/fs_mte_exp.o $(BUILD_DIR)/san/fs_dmabuf_contpte_exp.o $(BUILD_DIR)/san/fs_governor_exp.o -o $(BUILD_DIR)/san/test_freesched_patch_exp $(LDFLAGS)
+	$(HOST_CC) -std=c11 -O1 -g -Wall -Wextra -Werror -Wpedantic $(STB_POSIX_FLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -I$(THIS_DIR)/single_include $(THIS_DIR)/tests/test_stb_headers.c -o $(BUILD_DIR)/san/test_stb_headers $(LDFLAGS)
+	$(HOST_CXX) $(CXXFLAGS) -O1 -g -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer $(THIS_DIR)/tools/fs_probe.cpp $(BUILD_DIR)/san/fs_mte.o $(BUILD_DIR)/san/fs_dmabuf_contpte.o $(BUILD_DIR)/san/fs_governor.o -o $(BUILD_DIR)/san/fs_probe $(LDFLAGS)
+	$(BUILD_DIR)/san/test_freesched_patch
+	$(BUILD_DIR)/san/test_freesched_patch_exp
+	$(BUILD_DIR)/san/test_stb_headers
+	$(BUILD_DIR)/san/fs_probe > /dev/null
 
 smoke: $(SMOKE_BIN)
 	$(SMOKE_BIN) --profile laguna --json
