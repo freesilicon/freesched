@@ -15,11 +15,11 @@
     },
     {
       "check": "`arm64-v8a` CMake build with `libopenbuenos` (NDK `27.3.13750724`, `-Wall -Wextra -Werror`)",
-      "result": "PASS: bench `035bb20a5a87cd609cc887f3e038c24d94e9cfbcec36b2747e9c1c806fd7b750`, unit test `c814692960e37c3fb5520aae474aff15ef4aa9dcad8f9fd673331c77231c4f75`"
+      "result": "PASS: bench `b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026`, unit test `2aee4b6594f23d00442e656396336f495e2905b3cbbfb0bae12c9e11a5ec732e`"
     },
     {
       "check": "`arm64-v8a` CMake build without `libopenbuenos` (NDK `27.3.13750724`, `-Wall -Wextra -Werror`)",
-      "result": "PASS: bench `7e293ccbc39ee129c84aacc5131a59200e39284ec2c6832a22cc6fc1a56f9f7f`, unit test `54c898947bb1b77ea7c9ff9515a0e20350ddf37c660719613fbc16ab6ebc928f`"
+      "result": "PASS: bench `cfca590c23073c1e478c2c295a6c489865d078af925d59ab5167ea78f017b296`, unit test `650d02a4a3b9847253c4a4f209fa2d90d496ac97777ef4e4f5205bbfb3d360a9`"
     },
     {
       "check": "Non-Android Linux `-fsyntax-only` (bench; NDK clang, `__ANDROID__` undefined)",
