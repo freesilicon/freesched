@@ -46,6 +46,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
@@ -114,11 +115,35 @@ def _check_recover(emu: list[str], exe: str) -> int:
     st = doc["executor_state"]
     assert st["tainted"] is True and st["submissions_retired_after_drain"] == 0, st
     assert st["ledger_inflight_at_exit"] == 1 and st["pool_inflight_slots_at_exit"] == 1, st
-    # 3. The seam is mock-only.
-    proc = subprocess.run([*emu, exe, "--live", "--fault-inject-quiesce-fail", "--json"], capture_output=True,
-                          text=True, check=False)
-    assert proc.returncode == 2, proc.returncode
-    print("failure recovery: drained+retired arms continue; tainted executor skips later arms")
+    # 3. Fence wait timeout: bounded recovery returns immediately without calling quiesce(),
+    #    taints the executor, quarantines the in-flight slot, and skips every later arm.
+    for arms, fault in (("sync_file_poll,r_iif", "sync_file_poll:2:1"),
+                        ("host_staged,sync_file_poll,r_iif", "host_staged:0:0"),
+                        ("r_iif", "r_iif:1:0")):
+        t0 = time.monotonic()
+        doc = _run_json(emu, exe, [*base, "--tpu-backend", "nnapi", "--arms", arms,
+                                   "--fault-inject-fence-timeout", fault], 1)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 5.0, f"timeout recovery took too long: {elapsed:.2f}s"
+        failed_name = fault.split(":")[0]
+        failed = _arm(doc, failed_name)
+        assert failed["ran"] is False and "timeout" in failed["error"], failed
+        assert failed["recovery"] == "tainted", failed
+        later = [a for a in arms.split(",") if a != failed_name]
+        for name in later:
+            a = _arm(doc, name)
+            assert a["ran"] is False and a["skip_reason"] == "executor_tainted", a
+        st = doc["executor_state"]
+        assert st["tainted"] is True and "BUG: quiesce()" not in st["taint_reason"], st
+        assert "timeout" in st["taint_reason"], st
+        assert st["failure_recoveries"] == 1 and st["submissions_retired_after_drain"] == 0, st
+        assert st["ledger_inflight_at_exit"] == 1 and st["pool_inflight_slots_at_exit"] == 1, st
+    # 4. The seams are mock-only.
+    for live_flag in (["--fault-inject-quiesce-fail"], ["--fault-inject-fence-timeout", "r_iif:0:0"]):
+        proc = subprocess.run([*emu, exe, "--live", *live_flag, "--json"], capture_output=True,
+                              text=True, check=False)
+        assert proc.returncode == 2, (live_flag, proc.returncode)
+    print("failure recovery: drained+retired arms continue; timeout & tainted executor skip later arms without blocking")
     return 0
 
 
@@ -163,6 +188,7 @@ BAD_ARGS = (
     ["--iif-ioctl-bridge", "0x8004697fz"],
     ["--iif-signaler-ip", "256"],
     ["--fault-inject-gpu-fence", "r_iif:1"],
+    ["--fault-inject-fence-timeout", "r_iif:1"],
 )
 
 
@@ -218,12 +244,23 @@ def _check_scripts(proof_dir: str) -> int:
             ),
             dmesg_after_extra: bytes = b"",
             crash_after_extra: bytes = b"",
+            crash_before_body: bytes = b"--------- beginning of crash\n",
             hal_pids: tuple[str, ...] = (),
-        ) -> tuple[int, str, list[list[str]]]:
+            hal_rcs: tuple[int, ...] = (),
+            date_rc: int = 0,
+            date_out: bytes = b"12-03 18:02:00.123456789\n",
+            prepopulate_out: dict[str, bytes] | None = None,
+            extra_cli: tuple[str, ...] = (),
+        ) -> tuple[int, str, list[list[str]], dict]:
             td = tempfile.mkdtemp()
             self.addCleanup(shutil.rmtree, td, True)
             bdir, bsha, usha = self._make_fake_build(td)
             out_dir = os.path.join(td, "out")
+            if prepopulate_out:
+                os.makedirs(out_dir, exist_ok=True)
+                for fn, data in prepopulate_out.items():
+                    with open(os.path.join(out_dir, fn), "wb") as f:
+                        f.write(data)
             lock_p = os.path.join(td, "adb.lock")
             calls: list[list[str]] = []
             state = {"dmesg": 0, "crash": 0, "unit": 0, "dir_exists": False}
@@ -249,7 +286,10 @@ def _check_scripts(proof_dir: str) -> int:
                     n = state.get("hal_n", 0)
                     state["hal_n"] = n + 1
                     pid = hal_pids[n] if n < len(hal_pids) else "1234"
-                    return subprocess.CompletedProcess(cmd, 0, (pid + "\n").encode(), b"")
+                    hrc = hal_rcs[n] if n < len(hal_rcs) else 0
+                    return subprocess.CompletedProcess(cmd, hrc, (pid + "\n").encode(), b"")
+                if inner.startswith("date "):
+                    return subprocess.CompletedProcess(cmd, date_rc, date_out if date_rc == 0 else b"", b"date err")
                 if inner == "dmesg":
                     idx = state["dmesg"]
                     state["dmesg"] += 1
@@ -258,11 +298,11 @@ def _check_scripts(proof_dir: str) -> int:
                     if idx >= 1 and rc == 0:
                         body += dmesg_after_extra
                     return subprocess.CompletedProcess(cmd, rc, body, b"denied")
-                if inner == "logcat -b crash -d":
+                if inner.startswith("logcat -b crash -T ") and inner.endswith(" -d"):
                     idx = state["crash"]
                     state["crash"] += 1
                     rc = crash_rcs[min(idx, 1)]
-                    body = b"" if rc != 0 else b"--------- beginning of crash\n"
+                    body = b"" if rc != 0 else crash_before_body
                     if idx >= 1 and rc == 0:
                         body += crash_after_extra
                     return subprocess.CompletedProcess(cmd, rc, body, b"err")
@@ -307,8 +347,12 @@ def _check_scripts(proof_dir: str) -> int:
             buf_out, buf_err = io.StringIO(), io.StringIO()
             with mock.patch.object(cap.subprocess, "run", side_effect=fake_run), redirect_stdout(buf_out), redirect_stderr(buf_err):
                 rc = cap.main(["token_loop_capture.py", "--serial", "FAKE123", "--build", bdir,
-                               "--out", out_dir, "--lock", lock_p, "--device-dir", device_dir])
-            return rc, out_dir, calls
+                               "--out", out_dir, "--lock", lock_p, "--device-dir", device_dir, *extra_cli])
+            summary: dict = {}
+            lines = [ln.strip() for ln in buf_out.getvalue().splitlines() if ln.strip()]
+            if lines and lines[-1].startswith("{"):
+                summary = json.loads(lines[-1])
+            return rc, out_dir, calls, summary
 
         def test_device_dir_validation_and_exclusive_cleanup(self) -> None:
             self.assertEqual(cap.validate_device_dir("/data/local/tmp/fs59g7"), "/data/local/tmp/fs59g7")
@@ -335,11 +379,11 @@ def _check_scripts(proof_dir: str) -> int:
                 with self.assertRaises(ValueError, msg=bad):
                     cap.validate_device_dir(bad)
             # Invalid --device-dir exits 2 before touching adb.
-            rc, _, calls = self._run_capture_mocked(device_dir="/data/local/tmp/")
+            rc, _, calls, _ = self._run_capture_mocked(device_dir="/data/local/tmp/")
             self.assertEqual(rc, 2)
             self.assertEqual(calls, [])
             # Trailing slash on an already-existing dir: rejected before mkdir/push, never rm -rf'd.
-            rc, out_dir, calls = self._run_capture_mocked(
+            rc, out_dir, calls, _ = self._run_capture_mocked(
                 device_dir="/data/local/tmp/existing/", existing_tmp=("existing",))
             self.assertEqual(rc, 1)
             self.assertFalse(os.path.exists(os.path.join(out_dir, "session.json")))
@@ -348,7 +392,7 @@ def _check_scripts(proof_dir: str) -> int:
             self.assertFalse(any(" push " in c for c in flat), flat)
             self.assertFalse(any("rm -rf" in c for c in flat), flat)
             # Exclusive mkdir (no -p) failing on race: aborts before push and never runs rm -rf.
-            rc, out_dir, calls = self._run_capture_mocked(device_dir="/data/local/tmp/fs59test/", mkdir_rc=1)
+            rc, out_dir, calls, _ = self._run_capture_mocked(device_dir="/data/local/tmp/fs59test/", mkdir_rc=1)
             self.assertEqual(rc, 1)
             flat = [" ".join(c) for c in calls]
             mkdir_cmds = [c for c in flat if "mkdir" in c]
@@ -357,7 +401,7 @@ def _check_scripts(proof_dir: str) -> int:
             self.assertFalse(any(" push " in c for c in flat), flat)
             self.assertFalse(any("rm -rf" in c for c in flat), flat)
             # Once exclusive mkdir succeeds, a later failure DOES clean up the newly created dir.
-            rc, _, calls = self._run_capture_mocked(device_dir="/data/local/tmp/fs59test/", mkdir_rc=0, push_rc=1)
+            rc, _, calls, _ = self._run_capture_mocked(device_dir="/data/local/tmp/fs59test/", mkdir_rc=0, push_rc=1)
             self.assertEqual(rc, 1)
             flat = [" ".join(c) for c in calls]
             self.assertTrue(any("rm -rf -- /data/local/tmp/fs59test" in c for c in flat), flat)
@@ -369,63 +413,225 @@ def _check_scripts(proof_dir: str) -> int:
                                    return_value=subprocess.CompletedProcess(["adb"], 1, b"", b"permission denied")):
                 with self.assertRaises(RuntimeError):
                     dev.text("dmesg", "root")
-            for dmesg_rcs, crash_rcs, expect_rm in (
-                ((1, 0), (0, 0), False),
-                ((0, 0), (1, 0), False),
-                ((0, 1), (0, 0), True),
-                ((0, 0), (0, 1), True),
+            for dmesg_rcs, crash_rcs, date_rc, expect_rm in (
+                ((1, 0), (0, 0), 0, False),
+                ((0, 0), (1, 0), 0, False),
+                ((0, 0), (0, 0), 1, False),
+                ((0, 1), (0, 0), 0, True),
+                ((0, 0), (0, 1), 0, True),
             ):
-                rc, out_dir, calls = self._run_capture_mocked(dmesg_rcs=dmesg_rcs, crash_rcs=crash_rcs)
-                self.assertEqual(rc, 1, (dmesg_rcs, crash_rcs))
+                rc, out_dir, calls, _ = self._run_capture_mocked(
+                    dmesg_rcs=dmesg_rcs, crash_rcs=crash_rcs, date_rc=date_rc)
+                self.assertEqual(rc, 1, (dmesg_rcs, crash_rcs, date_rc))
                 self.assertFalse(os.path.exists(os.path.join(out_dir, "session.json")))
                 flat = [" ".join(c) for c in calls]
                 self.assertEqual(any("rm -rf -- /data/local/tmp/fs59test" in c for c in flat), expect_rm)
 
+        def test_staged_capture_preserves_previous_outputs_until_overall_ok(self) -> None:
+            prev = {
+                "session.json": b'{"previous": true}\n',
+                "smoke-L4-T8-d512.json": b'{"old_smoke": 1}\n',
+                "unit-test-device.txt": b"old unit transcript\n",
+                "PROOF.md": b"# existing proof\n",
+            }
+            # 1. Failed capture (health gate failure) leaves pre-existing out_dir untouched and retains staging dir.
+            rc, out_dir, _, summary = self._run_capture_mocked(
+                dmesg_after_extra=b"[2.0] edgetpu: fault on dma-buf\n", prepopulate_out=prev)
+            self.assertEqual(rc, 1)
+            self.assertFalse(summary["published"])
+            stage_dir = summary["staging_dir"]
+            self.assertTrue(stage_dir and os.path.isdir(stage_dir))
+            self.assertTrue(os.path.isfile(os.path.join(stage_dir, "session.json")))
+            self.assertTrue(os.path.isfile(os.path.join(stage_dir, "smoke-L4-T8-d512.json")))
+            for fn, expected_bytes in prev.items():
+                with open(os.path.join(out_dir, fn), "rb") as f:
+                    self.assertEqual(f.read(), expected_bytes, fn)
+            # 2. Mid-session RuntimeError (after runs wrote staged outputs) ALSO leaves out_dir untouched.
+            rc, out_dir, _, _ = self._run_capture_mocked(dmesg_rcs=(0, 1), prepopulate_out=prev)
+            self.assertEqual(rc, 1)
+            for fn, expected_bytes in prev.items():
+                with open(os.path.join(out_dir, fn), "rb") as f:
+                    self.assertEqual(f.read(), expected_bytes, fn)
+            # 3. Successful capture atomically publishes into out_dir, preserves PROOF.md, and cleans staging.
+            rc, out_dir, _, summary = self._run_capture_mocked(prepopulate_out=prev)
+            self.assertEqual(rc, 0)
+            self.assertTrue(summary["published"])
+            self.assertIsNone(summary["staging_dir"])
+            with open(os.path.join(out_dir, "PROOF.md"), "rb") as f:
+                self.assertEqual(f.read(), prev["PROOF.md"])
+            with open(os.path.join(out_dir, "session.json"), encoding="utf-8") as f:
+                sess = json.load(f)
+            self.assertTrue(sess["overall_ok"])
+            parent_entries = os.listdir(os.path.dirname(out_dir))
+            self.assertFalse(any(".staging-" in n or ".backup-" in n for n in parent_entries), parent_entries)
+            # 4. --staging-dir inside --out is rejected (exit 2).
+            td = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, td, True)
+            with self.assertRaises(ValueError):
+                cap.create_staging_dir(os.path.join(td, "out"), os.path.join(td, "out", "sub"))
+
         def test_unit_test_exit_codes_checked_in_capture(self) -> None:
             # Positive baseline
-            rc, out_dir, _ = self._run_capture_mocked()
+            rc, out_dir, _, summary = self._run_capture_mocked()
             self.assertEqual(rc, 0)
+            self.assertTrue(summary["published"])
             with open(os.path.join(out_dir, "session.json"), encoding="utf-8") as f:
                 sess = json.load(f)
             self.assertTrue(sess["overall_ok"])
             self.assertEqual([u["exit_code"] for u in sess["unit_test_runs"]], [0, 0, 0])
-            # Any unit test exiting non-zero must fail capture and record the exit code.
-            rc, out_dir, _ = self._run_capture_mocked(unit_outcomes=(
+            # Any unit test exiting non-zero must fail capture and record the exit code in retained staging.
+            rc, out_dir, _, summary = self._run_capture_mocked(unit_outcomes=(
                 (0, "test_token_loop_riif: all checks passed\n"),
                 (1, "test_token_loop_riif: 1 failure(s)\n"),
                 (0, "test_token_loop_riif: all checks passed\n"),
             ))
             self.assertEqual(rc, 1)
-            with open(os.path.join(out_dir, "session.json"), encoding="utf-8") as f:
+            self.assertFalse(os.path.exists(os.path.join(out_dir, "session.json")))
+            with open(os.path.join(summary["staging_dir"], "session.json"), encoding="utf-8") as f:
                 sess = json.load(f)
             self.assertFalse(sess["overall_ok"])
             self.assertEqual([u["exit_code"] for u in sess["unit_test_runs"]], [0, 1, 0])
 
         def test_health_gate_fails_capture_on_faults_crashes_or_hal_restart(self) -> None:
-            rc, out_dir, _ = self._run_capture_mocked()
+            rc, out_dir, calls, _ = self._run_capture_mocked(hal_pids=("9820 9829",) * 4)
             self.assertEqual(rc, 0)
             with open(os.path.join(out_dir, "session.json"), encoding="utf-8") as f:
                 sess = json.load(f)
             self.assertEqual(sess["health_gate"],
                              {"new_kernel_faults": 0, "new_crash_entries": 0, "hal_pids_unchanged": True})
-            rc, out_dir, _ = self._run_capture_mocked(dmesg_after_extra=b"[2.0] edgetpu: fault on dma-buf\n")
+            self.assertEqual(sess["crash_buffer"]["cursor_mode"], "logcat_T")
+            self.assertEqual(sess["crash_buffer"]["start_timestamp"], "12-03 18:02:00.123")
+            self.assertEqual(sess["hal_pid_exit_codes"],
+                             {"before": 0, "before_dmabuf_guard": 0, "after_dmabuf_guard": 0, "end": 0})
+            flat = [" ".join(c) for c in calls]
+            self.assertTrue(any("logcat -b crash -T '12-03 18:02:00.123' -d" in c for c in flat), flat)
+            # Kernel fault fails capture.
+            rc, _, _, summary = self._run_capture_mocked(dmesg_after_extra=b"[2.0] edgetpu: fault on dma-buf\n")
             self.assertEqual(rc, 1)
-            with open(os.path.join(out_dir, "session.json"), encoding="utf-8") as f:
+            with open(os.path.join(summary["staging_dir"], "session.json"), encoding="utf-8") as f:
                 sess = json.load(f)
             self.assertGreater(sess["health_gate"]["new_kernel_faults"], 0)
             self.assertFalse(sess["overall_ok"])
-            rc, out_dir, _ = self._run_capture_mocked(crash_after_extra=b"Fatal signal 11\n")
+            # Crash entry detected even when crash buffer rolled over (cursor-based logcat -T, header stripped).
+            rc, _, _, summary = self._run_capture_mocked(
+                crash_before_body=b"--------- beginning of crash\n",
+                crash_after_extra=b"12-03 18:02:05.456 9999 9999 F DEBUG : Fatal signal 11\n")
             self.assertEqual(rc, 1)
-            with open(os.path.join(out_dir, "session.json"), encoding="utf-8") as f:
+            with open(os.path.join(summary["staging_dir"], "session.json"), encoding="utf-8") as f:
                 sess = json.load(f)
-            self.assertGreater(sess["health_gate"]["new_crash_entries"], 0)
+            self.assertEqual(sess["health_gate"]["new_crash_entries"], 1)
+            self.assertEqual(sess["crash_buffer"]["new_lines"], 1)
             self.assertFalse(sess["overall_ok"])
-            rc, out_dir, _ = self._run_capture_mocked(hal_pids=("111", "111", "111", "222"))
+            # HAL restart fails capture.
+            rc, _, _, summary = self._run_capture_mocked(hal_pids=("111", "111", "111", "222"))
             self.assertEqual(rc, 1)
-            with open(os.path.join(out_dir, "session.json"), encoding="utf-8") as f:
+            with open(os.path.join(summary["staging_dir"], "session.json"), encoding="utf-8") as f:
                 sess = json.load(f)
             self.assertFalse(sess["health_gate"]["hal_pids_unchanged"])
             self.assertFalse(sess["overall_ok"])
+            # Empty HAL PIDs ("" == ""), invalid PIDs ("0", "abc"), or non-zero pidof rc MUST NEVER pass!
+            for bad_pids, bad_rcs in (
+                (("", "", "", ""), (0, 0, 0, 0)),
+                (("", "", "", ""), (1, 1, 1, 1)),
+                (("0", "0", "0", "0"), (0, 0, 0, 0)),
+                (("abc", "abc", "abc", "abc"), (0, 0, 0, 0)),
+                (("1234", "1234", "1234", "1234"), (0, 0, 1, 0)),
+            ):
+                rc, _, _, summary = self._run_capture_mocked(hal_pids=bad_pids, hal_rcs=bad_rcs)
+                self.assertEqual(rc, 1, (bad_pids, bad_rcs))
+                with open(os.path.join(summary["staging_dir"], "session.json"), encoding="utf-8") as f:
+                    sess = json.load(f)
+                self.assertFalse(sess["health_gate"]["hal_pids_unchanged"], (bad_pids, bad_rcs))
+                self.assertFalse(sess["overall_ok"], (bad_pids, bad_rcs))
+
+        def test_receipt_rejects_invalid_hal_pids_and_non_cursor_crash_buffer(self) -> None:
+            td = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, td, True)
+            pdir = os.path.join(td, "proof")
+            shutil.copytree(proof_dir, pdir)
+            sess_p = os.path.join(pdir, "session.json")
+            with open(sess_p, encoding="utf-8") as f:
+                orig = json.load(f)
+            # Ensure empty HAL pids, non-zero HAL exit code, and missing logcat_T cursor are each rejected.
+            for mutate, needle in (
+                (lambda s: s["hal_pids"].update({k: "" for k in rec.HAL_SNAPSHOT_KEYS}), "numeric PID"),
+                (lambda s: s["hal_pid_exit_codes"].update({"end": 1}), "hal_pid_exit_codes"),
+                (lambda s: s["crash_buffer"].update({"cursor_mode": "line_count"}), "logcat_T"),
+                (lambda s: s["crash_buffer"].update({"start_timestamp": "bad-ts"}), "start_timestamp"),
+            ):
+                sdoc = json.loads(json.dumps(orig))
+                sdoc.setdefault("hal_pid_exit_codes", {k: 0 for k in rec.HAL_SNAPSHOT_KEYS})
+                sdoc["crash_buffer"].setdefault("cursor_mode", "logcat_T")
+                sdoc["crash_buffer"].setdefault("start_timestamp", "12-03 18:02:00.123")
+                mutate(sdoc)
+                with open(sess_p, "w", encoding="utf-8") as f:
+                    json.dump(sdoc, f)
+                err = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                    self.assertEqual(rec.cmd_check(pdir), 1, needle)
+                self.assertIn(needle, err.getvalue())
+
+        def test_arm64_matrix_verification_checks_cache_distinct_dirs_and_build(self) -> None:
+            td = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, td, True)
+            repo_dir = os.path.join(td, "repo")
+            ndk_dir = os.path.join(td, "ndk", "27.3.13750724")
+            os.makedirs(repo_dir)
+            os.makedirs(ndk_dir)
+            elf_a64 = b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + (183).to_bytes(2, "little")
+
+            def mk_build(name: str, with_ob: bool, abi: str = "arm64-v8a", bench_tag: bytes = b"A",
+                         elf_hdr: bytes = elf_a64) -> str:
+                bdir = os.path.join(td, name)
+                os.makedirs(bdir, exist_ok=True)
+                lines = [
+                    f"CMAKE_HOME_DIRECTORY:INTERNAL={repo_dir}",
+                    "CMAKE_SYSTEM_NAME:STRING=Android",
+                    f"ANDROID_ABI:STRING={abi}",
+                    f"ANDROID_NDK:PATH={ndk_dir}",
+                    f"CMAKE_TOOLCHAIN_FILE:FILEPATH={ndk_dir}/build/cmake/android.toolchain.cmake",
+                ]
+                if with_ob:
+                    lines.extend([
+                        f"FREESCHED_OPENBUENOS_DIR:PATH={td}/ob",
+                        f"_FREESCHED_OB_INCLUDE:PATH={td}/ob/include",
+                        f"_FREESCHED_OB_LIB:FILEPATH={td}/ob/libopenbuenos.a",
+                    ])
+                with open(os.path.join(bdir, "CMakeCache.txt"), "w", encoding="utf-8") as f:
+                    f.write("\n".join(lines) + "\n")
+                with open(os.path.join(bdir, "volcanic_tpu_token_loop_bench"), "wb") as f:
+                    f.write(elf_hdr + bench_tag)
+                with open(os.path.join(bdir, "test_token_loop_riif"), "wb") as f:
+                    f.write(elf_hdr + b"unit-" + bench_tag)
+                return bdir
+
+            ob_dir = mk_build("a64-ob", True, bench_tag=b"with-ob")
+            noob_dir = mk_build("a64-noob", False, bench_tag=b"without-ob")
+            with mock.patch.object(rec, "_run", return_value=(0, "ok")):
+                # 1. Valid distinct dirs with opposite libopenbuenos settings PASS.
+                rows = rec.verify_arm64_matrix(ob_dir, noob_dir, ndk_dir, repo_dir)
+                self.assertTrue(all(r.startswith("PASS:") for _, r in rows), rows)
+                # 2. Passing the same dir for both MUST FAIL.
+                rows = rec.verify_arm64_matrix(ob_dir, ob_dir, ndk_dir, repo_dir)
+                self.assertTrue(all(r.startswith("FAIL:") for _, r in rows), rows)
+                # 3. Swapped dirs (wrong libopenbuenos config in each) MUST FAIL.
+                rows = rec.verify_arm64_matrix(noob_dir, ob_dir, ndk_dir, repo_dir)
+                self.assertTrue(all(r.startswith("FAIL:") for _, r in rows), rows)
+                # 4. Identical bench SHA-256 across with/without MUST FAIL.
+                same_noob = mk_build("a64-noob-same", False, bench_tag=b"with-ob")
+                rows = rec.verify_arm64_matrix(ob_dir, same_noob, ndk_dir, repo_dir)
+                self.assertTrue(all(r.startswith("FAIL:") for _, r in rows), rows)
+                # 5. Wrong ABI or non-ELF64-AArch64 binary MUST FAIL.
+                bad_abi = mk_build("a64-x86", False, abi="x86_64", bench_tag=b"x86")
+                rows = rec.verify_arm64_matrix(ob_dir, bad_abi, ndk_dir, repo_dir)
+                self.assertTrue(rows[1][1].startswith("FAIL:"), rows)
+                bad_elf = mk_build("a64-badelf", False, bench_tag=b"notelf", elf_hdr=b"not-an-elf-binary-xx")
+                rows = rec.verify_arm64_matrix(ob_dir, bad_elf, ndk_dir, repo_dir)
+                self.assertTrue(rows[1][1].startswith("FAIL:"), rows)
+            # 6. Failing cmake --build MUST FAIL.
+            with mock.patch.object(rec, "_run", return_value=(1, "compile error")):
+                rows = rec.verify_arm64_matrix(ob_dir, noob_dir, ndk_dir, repo_dir)
+                self.assertTrue(all(r.startswith("FAIL:") for _, r in rows), rows)
 
         def test_receipt_archived_unexpected_exit_and_manifest_checks(self) -> None:
             td = tempfile.mkdtemp()

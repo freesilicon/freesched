@@ -243,6 +243,48 @@
       "finding": "[P3] Require raw output for each recorded unexpected exit (scripts/token_loop_receipt.py)",
       "change": "Packet requires every archived observed-failures/ manifest entry with an unexpected exit or failed pass state to have its raw file present on disk matching stdout_sha256 in both write and check; successful runs remain manifest-only",
       "tests": "CTest token_loop_proof_scripts_unit"
+    },
+    {
+      "id": "staged-capture-preserve-previous",
+      "generation": 9,
+      "finding": "[P2] Preserve the previous capture until the new session finishes (scripts/token_loop_capture.py)",
+      "change": "Stage all raw run files, unit transcript and session.json in a fresh sibling staging directory outside --out; publish atomically with backup/rollback only when overall_ok is true, leaving previous --out untouched and retaining the staging directory on failure",
+      "tests": "CTest token_loop_proof_scripts_unit"
+    },
+    {
+      "id": "crash-buffer-logcat-cursor",
+      "generation": 9,
+      "finding": "[P3] Detect new crashes even when the crash buffer rolls over (scripts/token_loop_capture.py)",
+      "change": "Capture the device wall-clock cursor before the session and query logcat -b crash -T <start_ts> -d before and after, filtering header lines; token_loop_receipt.py check enforces cursor_mode=logcat_T, valid start_timestamp and zero exit codes",
+      "tests": "CTest token_loop_proof_scripts_unit"
+    },
+    {
+      "id": "hal-pid-snapshots-validated",
+      "generation": 9,
+      "finding": "[P3] Require valid HAL PID snapshots before passing the health gate (scripts/token_loop_capture.py)",
+      "change": "Record pidof exit codes and require all four snapshots to exit 0 and parse as non-empty positive integer PID lists in both token_loop_capture.py and token_loop_receipt.py check",
+      "tests": "CTest token_loop_proof_scripts_unit"
+    },
+    {
+      "id": "arm64-matrix-verified",
+      "generation": 9,
+      "finding": "[P3] Verify the arm64 configurations before recording build passes (scripts/token_loop_receipt.py)",
+      "change": "host-verify enforces distinct build directories, inspects CMakeCache.txt for repo root, Android arm64-v8a, NDK and opposite libopenbuenos configurations, runs cmake --build on both targets, checks ELF64 AArch64 headers and verifies distinct bench hashes",
+      "tests": "CTest token_loop_proof_scripts_unit"
+    },
+    {
+      "id": "bounded-nnapi-fence-timeout-recovery",
+      "generation": 9,
+      "finding": "[P2] Keep NNAPI fence timeout recovery bounded (tools/volcanic_tpu_token_loop_bench.cpp)",
+      "change": "Track fence wait timeouts from vkWaitForFences, wait_on_waiter and poll_sync_fd_timed; skip unbounded ANeuralNetworksEvent_wait, vkQueueWaitIdle and vkDeviceWaitIdle, taint immediately and keep unproven slots and NNAPI objects quarantined",
+      "tests": "CTest volcanic_tpu_token_loop_bench_failure_recovery and test_token_loop_riif"
+    },
+    {
+      "id": "nnapi-poll-counted-once",
+      "generation": 9,
+      "finding": "[P2] Count NNAPI completion polling once in host wait time (tools/volcanic_tpu_token_loop_bench.cpp)",
+      "change": "Start the check_done/wait_done timer after wait_on_waiter returns in live NNAPI sync_file_poll so host_wait_us counts the completion poll once",
+      "tests": "Live Tensor G6 re-capture and host/ASan ctest"
     }
   ],
   "device": {

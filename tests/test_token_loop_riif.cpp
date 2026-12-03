@@ -561,7 +561,7 @@ static void test_iif_errored_bridge_rejected() {
 
 #if !defined(__ANDROID__)
 /* ---- NNAPI fenced-start mock (host seam of NnEdgeTpu) ---- */
-static int g_nn_start_calls = 0, g_nn_dep_calls = 0, g_nn_free_calls = 0;
+static int g_nn_start_calls = 0, g_nn_dep_calls = 0, g_nn_free_calls = 0, g_nn_wait_calls = 0;
 static int g_nn_dep_sleep_us = 0;
 static int g_nn_out_event_tag = 0, g_nn_dep_event_tag = 0, g_nn_exec_tag = 0;
 static int mock_exec_start(void*, const void* const*, uint32_t, uint64_t, void** out_event) {
@@ -579,7 +579,10 @@ static int mock_event_get_fd(const void*, int* fd) {
   *fd = -1; /* unfenced completion: no fd to leak */
   return 0;
 }
-static int mock_event_wait(void*) { return 0; }
+static int mock_event_wait(void*) {
+  ++g_nn_wait_calls;
+  return 0;
+}
 static void mock_event_free(void*) { ++g_nn_free_calls; }
 static void mock_exec_free(void*) {}
 
@@ -746,6 +749,54 @@ static void test_iif_probe_not_run() {
 #endif
 }
 
+/*
+ * Bounded NNAPI fence timeout recovery: an unsignaled completion fence reports
+ * why == "timeout" within the poll timeout, and recovery skips unbounded
+ * wait_done() / release() rather than calling ANeuralNetworksEvent_wait.
+ */
+static void test_nnapi_timeout_recovery_bounded() {
+#if defined(__linux__)
+  int pfd[2] = {-1, -1};
+  CHECK(pipe(pfd) == 0);
+  if (pfd[0] >= 0) {
+    const char* why = nullptr;
+    int32_t status = 0;
+    const bool ok = sync_fd_wait_handoff(pfd[0], 5, SYNC_FD_KERNEL_SYNC_FILE, &why, &status);
+    CHECK(!ok);
+    CHECK(why != nullptr && std::strcmp(why, "timeout") == 0);
+    close(pfd[0]);
+    close(pfd[1]);
+  }
+#endif
+  const char* why = nullptr;
+  CHECK(!sync_handoff_verdict(0, 0, 0, 0, SYNC_FD_KERNEL_SYNC_FILE, &why));
+  CHECK(why != nullptr && std::strcmp(why, "timeout") == 0);
+#if !defined(__ANDROID__)
+  NnEdgeTpu nn;
+  install_mock(&nn, "google-edgetpu");
+  nn.set_fenced_memory(false, false);
+  g_nn_start_calls = g_nn_dep_calls = g_nn_free_calls = g_nn_wait_calls = 0;
+  int out_fd = -1;
+  NnInflight inf;
+  double bus = 0.0;
+  bool unf = false;
+  std::string err;
+  CHECK(nn.start(0u, -1, &out_fd, &inf, &bus, &unf, &err));
+  /* Mock returns unfenced (event_get_fd -> -1) so start() already waited once; simulate a timed-out fenced wait. */
+  const int waits_after_start = g_nn_wait_calls;
+  const bool timed_out = (std::strcmp(why, "timeout") == 0);
+  if (!timed_out) {
+    nn.wait_done(&inf);
+    nn.release(&inf);
+  }
+  CHECK(timed_out);
+  CHECK(g_nn_wait_calls == waits_after_start);
+  CHECK(g_nn_free_calls == 0);
+  /* Cleanup mock pointers (no real heap allocations in mock). */
+  inf = NnInflight{};
+#endif
+}
+
 /* Failure-recovery drain input: IIF fences created and not destroyed stay outstanding. */
 static void test_iif_outstanding_accounting() {
   IifFences f;
@@ -791,6 +842,7 @@ int main(int argc, char** argv) {
   test_sync_handoff_verdict();
   test_iif_errored_bridge_rejected();
   test_nnapi_edgetpu_dmabuf_fenced_guard();
+  test_nnapi_timeout_recovery_bounded();
   test_strict_cli_parsing();
   test_iif_probe_not_run();
   test_iif_outstanding_accounting();

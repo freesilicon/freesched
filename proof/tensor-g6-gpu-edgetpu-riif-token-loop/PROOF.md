@@ -522,6 +522,31 @@ Completed QUANT8 slot drains in `dmabuf_fd` mode remain unverified on silicon.
 42. **[P3] Host-verify finds the NDK clang for this machine.** `darwin-arm64`, `darwin-x86_64` and `linux-x86_64`
     (and any other prebuilt directory that contains `clang++`) are probed. `--ndk-cxx` overrides the probe.
 
+## Review Repairs (Generation 9 autoreview)
+
+43. **[P2] Staged capture preserves previous outputs until the session passes.** `scripts/token_loop_capture.py`
+    writes every run output, unit transcript and `session.json` into a fresh sibling staging directory (or
+    `--staging-dir` outside `--out`), and publishes into `--out` via backup + `os.replace` (with `session.json`
+    last) only after `overall_ok` is true. Failed captures leave pre-existing `--out` untouched and retain the
+    staging directory for investigation.
+44. **[P3] Timestamped crash-buffer cursor survives ring-buffer rollover.** Capture reads the device wall-clock
+    timestamp before the session and queries `logcat -b crash -T <start_ts> -d` before and after (stripping
+    `--------- beginning of ...` headers), so new crash entries are detected even if the ring buffer rolls over.
+    `token_loop_receipt.py check` requires `cursor_mode = "logcat_T"`, a valid timestamp and exit code 0.
+45. **[P3] HAL PID snapshots require valid non-empty numeric PIDs.** Capture records `pidof` exit codes alongside all
+    four snapshots, and both `token_loop_capture.py` and `token_loop_receipt.py check` require exit code 0 and a
+    non-empty list of positive integer PIDs for every snapshot (empty strings never pass as unchanged).
+46. **[P3] Host-verify validates both arm64 CMake configurations.** `verify_arm64_matrix` requires distinct build
+    directories, parses each `CMakeCache.txt` (repo root, Android `arm64-v8a`, NDK, opposite `libopenbuenos`
+    settings), runs `cmake --build` on both targets, checks ELF64 AArch64 headers and requires distinct bench hashes.
+47. **[P2] NNAPI and Vulkan fence timeout recovery stays bounded.** Timeout verdicts from `vkWaitForFences`
+    (`VK_TIMEOUT`), `wait_on_waiter` and `poll_sync_fd_timed` taint the executor immediately, skip unbounded
+    `ANeuralNetworksEvent_wait`, `vkQueueWaitIdle` and `vkDeviceWaitIdle`, and keep unproven slots and NNAPI
+    objects quarantined. Covered by `--fault-inject-fence-timeout` in CTest and `test_nnapi_timeout_recovery_bounded`.
+48. **[P2] NNAPI completion polling is counted once in `host_wait_us`.** In live NNAPI `sync_file_poll`, the
+    `check_done` / `wait_done` timer now starts after `wait_on_waiter()` returns so the TPU completion poll is not
+    double-counted.
+
 ## Health Gate
 
 <!-- GENERATED:health -->

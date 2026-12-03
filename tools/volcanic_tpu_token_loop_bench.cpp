@@ -497,8 +497,22 @@ class Executor {
    * Any failure taints the executor: buffer reuse cannot be proven safe, and
    * run_arm() skips every later arm before it writes SLOT_X or any buffer.
    */
-  bool recover_after_failure() {
+  bool last_failure_timed_out() const { return last_failure_timed_out_; }
+
+  bool recover_after_failure(bool timed_out = false) {
     ++recoveries_;
+    if (timed_out || last_failure_timed_out_) {
+      /*
+       * Bounded timeout recovery: an unsignaled fence means hardware completion
+       * is unproven, so an unbounded drain (vkQueueWaitIdle / vkDeviceWaitIdle /
+       * ANeuralNetworksEvent_wait) could hang indefinitely. Taint immediately
+       * and leave every in-flight pool slot and NNAPI object quarantined.
+       */
+      if (!tainted_) {
+        taint("fence wait timed out; skipped unbounded device drain (in-flight slots quarantined)");
+      }
+      return false;
+    }
     std::string why;
     if (!quiesce(&why)) {
       taint("engines not proven idle: " + why);
@@ -539,6 +553,10 @@ class Executor {
   void taint(const std::string& why) {
     tainted_ = true;
     taint_reason_ = why;
+  }
+  void mark_fence_timeout(const std::string& why) {
+    last_failure_timed_out_ = true;
+    taint(why);
   }
 
   /* Pool submission bookkeeping: a slot is INFLIGHT on `dev` (and in the ledger) until its fence retires. */
@@ -586,6 +604,7 @@ class Executor {
   Pools*                   pools_;
   std::vector<LedgerEntry> ledger_;
   bool                     tainted_ = false;
+  bool                     last_failure_timed_out_ = false;
   std::string              taint_reason_;
   uint64_t                 recoveries_ = 0u;
   uint64_t                 retired_after_drain_ = 0u;
@@ -601,6 +620,9 @@ struct FaultInject {
   int      arm = -1;
   uint32_t call = 0u;
   uint32_t layer = 0u;
+  int      timeout_arm = -1;
+  uint32_t timeout_call = 0u;
+  uint32_t timeout_layer = 0u;
   bool     quiesce_fail = false;
 };
 
@@ -680,6 +702,14 @@ class MockExecutor : public Executor {
       }
       cpu_gemv_f32(p_->host(p_->wbuf(l)), x, p_->host(mid), d);
       if (qc_) quantize_buf(p_->host(mid), p_->host_u8(qmid), qc_->a[l], d); /* GPU FP32->QUANT8 bridge */
+      if (fault_.timeout_arm == static_cast<int>(arm) && fault_.timeout_call == call && fault_.timeout_layer == l) {
+        /* Same shape as a live unsignaled fence timeout: quarantine slot, taint immediately, skip quiesce(). */
+        const std::string msg = "injected fence wait timeout at layer " + std::to_string(l) +
+                                " (skipped unbounded drain; in-flight slot quarantined)";
+        mark_fence_timeout(msg);
+        *err = msg;
+        return false;
+      }
       if (fault_.arm == static_cast<int>(arm) && fault_.call == call && fault_.layer == l) {
         /* Same shape as a live rejected GPU fence: return before the mid slot retires. */
         *err = "injected GPU fence failure at layer " + std::to_string(l) + " (mid slot left INFLIGHT)";
@@ -761,6 +791,10 @@ class MockExecutor : public Executor {
 
   /* CPU "devices" finish synchronously: idle unless the test seam says otherwise or an IIF fence leaked. */
   bool quiesce(std::string* why) override {
+    if (last_failure_timed_out()) {
+      *why = "BUG: quiesce() called after fence timeout";
+      return false;
+    }
     if (fault_.quiesce_fail) {
       *why = "injected quiesce failure (device idle cannot be proven)";
       return false;
@@ -800,18 +834,22 @@ int dup_cloexec(int fd) {
  * too, so sync_fd_wait_handoff() also requires SYNC_IOC_FILE_INFO.status == 1
  * before the consumer may touch the buffer.
  */
-bool poll_sync_fd(int fd, int timeout_ms) {
+bool poll_sync_fd(int fd, int timeout_ms, bool* timed_out = nullptr) {
+  if (timed_out) *timed_out = false;
   const char* why = nullptr;
   int32_t status = 0;
   const bool ok = sync_fd_wait_handoff(fd, timeout_ms, SYNC_FD_KERNEL_SYNC_FILE, &why, &status);
-  if (!ok) std::fprintf(stderr, "sync_file handoff rejected: %s (status=%d)\n", why ? why : "?", static_cast<int>(status));
+  if (!ok) {
+    if (timed_out && why && std::strcmp(why, "timeout") == 0) *timed_out = true;
+    std::fprintf(stderr, "sync_file handoff rejected: %s (status=%d)\n", why ? why : "?", static_cast<int>(status));
+  }
   return ok;
 }
 
 /* poll_sync_fd() on the decode thread, accounted as host_wait_us. */
-bool poll_sync_fd_timed(int fd, int timeout_ms, TokenCounters* c) {
+bool poll_sync_fd_timed(int fd, int timeout_ms, TokenCounters* c, bool* timed_out = nullptr) {
   const uint64_t tw = now_ns();
-  const bool ok = poll_sync_fd(fd, timeout_ms);
+  const bool ok = poll_sync_fd(fd, timeout_ms, timed_out);
   c->host_wait_us += us_since(tw);
   return ok;
 }
@@ -872,14 +910,17 @@ class FdWaiter {
   }
   bool started() const { return started_; }
   /* Borrowed fd; returns once the waiter thread observed it signaled (or timed out). */
-  bool wait(int fd, int timeout_ms) {
+  bool wait(int fd, int timeout_ms, bool* timed_out = nullptr) {
+    if (timed_out) *timed_out = false;
     std::unique_lock<std::mutex> lk(mu_);
     fd_ = fd;
     timeout_ms_ = timeout_ms;
     done_ = false;
+    timed_out_ = false;
     has_job_ = true;
     cv_.notify_all();
     cv_.wait(lk, [this]() { return done_; });
+    if (timed_out) *timed_out = timed_out_;
     return ok_;
   }
 
@@ -897,12 +938,14 @@ class FdWaiter {
       const char* why = nullptr;
       int32_t status = 0;
       const bool ok = sync_fd_wait_handoff(fd, to, SYNC_FD_KERNEL_SYNC_FILE, &why, &status);
+      const bool to_hit = !ok && why && std::strcmp(why, "timeout") == 0;
       if (!ok) {
         std::fprintf(stderr, "sync_file handoff rejected (waiter): %s (status=%d)\n", why ? why : "?",
                      static_cast<int>(status));
       }
       lk.lock();
       ok_ = ok;
+      timed_out_ = to_hit;
       done_ = true;
       cv_.notify_all();
     }
@@ -916,6 +959,7 @@ class FdWaiter {
   bool                    has_job_ = false;
   bool                    done_ = false;
   bool                    ok_ = false;
+  bool                    timed_out_ = false;
   int                     fd_ = -1;
   int                     timeout_ms_ = 0;
 };
@@ -1636,11 +1680,13 @@ struct VkRunner {
     return submit_ex(cb, wait_fd, sem_import, &sem_export, export_fd, use_fence, true, c);
   }
 
-  bool wait_fence(TokenCounters* c) {
+  bool wait_fence(TokenCounters* c, bool* timed_out = nullptr) {
+    if (timed_out) *timed_out = false;
     const uint64_t tw = now_ns();
-    const bool ok = vkWaitForFences(device, 1u, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS;
+    const VkResult vr = vkWaitForFences(device, 1u, &fence, VK_TRUE, 5000000000ull);
     c->host_wait_us += us_since(tw);
-    return ok;
+    if (vr == VK_TIMEOUT && timed_out) *timed_out = true;
+    return vr == VK_SUCCESS;
   }
 
   void shutdown() {
@@ -1843,10 +1889,15 @@ class LiveExecutor : public Executor {
     return true;
   }
 
+  void mark_live_fence_timeout(const std::string& why) {
+    gpu_queue_blocked_ = true;
+    mark_fence_timeout(why);
+  }
+
   /* Cross-thread poll() of one real sync_file fd (same accounting as the NNAPI sync_file_poll arm). */
-  bool wait_on_waiter(int fd, int timeout_ms, TokenCounters* c) {
+  bool wait_on_waiter(int fd, int timeout_ms, TokenCounters* c, bool* timed_out = nullptr) {
     const uint64_t tw = now_ns();
-    const bool ok = waiter_.wait(fd, timeout_ms);
+    const bool ok = waiter_.wait(fd, timeout_ms, timed_out);
     c->host_wait_us += us_since(tw);
     c->userspace_fence_polls += 1u;
     c->userspace_wakeups += 1u;
@@ -1877,17 +1928,31 @@ class LiveExecutor : public Executor {
       }
       /* ---- GPU stage (norm of l-1 + GEMV of l) and GPU -> TPU handoff ---- */
       bool ok = true;
+      bool wait_to = false;
       if (arm == ARM_HOST_STAGED) {
         ok = vk_.submit(cmds_[l], -1, nullptr, true, c);
-        ok = ok && vk_.wait_fence(c) && slot_end(p_->small, &sm, -1) &&
+        ok = ok && vk_.wait_fence(c, &wait_to);
+        if (wait_to) {
+          const std::string msg = "GPU VkFence timed out at layer " + std::to_string(l);
+          mark_live_fence_timeout(msg);
+          *err = msg;
+          return false;
+        }
+        ok = ok && slot_end(p_->small, &sm, -1) &&
              cpu_read(ctx, mid, stage_in_.data(), d * sizeof(float), &c->cpu_dma_syncs);
         c->inter_ip_host_copies += 1u;
       } else if (arm == ARM_SYNC_FILE) {
         /* GPU -> TPU: waiter-thread poll() of a real exported Vulkan SYNC_FD. */
         int g2t = -1;
         ok = vk_.submit(cmds_[l], -1, &g2t, false, c); /* fails if the SYNC_FD export fails */
-        if (ok && g2t >= 0) ok = wait_on_waiter(g2t, 5000, c);
+        if (ok && g2t >= 0) ok = wait_on_waiter(g2t, 5000, c, &wait_to);
         if (g2t >= 0) close(g2t);
+        if (wait_to) {
+          const std::string msg = "GPU -> TPU sync_file poll timed out at layer " + std::to_string(l);
+          mark_live_fence_timeout(msg);
+          *err = msg;
+          return false;
+        }
         ok = ok && slot_end(p_->small, &sm, -1);
         c->fence_handoffs += 1u;
       } else {
@@ -1899,13 +1964,19 @@ class LiveExecutor : public Executor {
          */
         if (ok && vk_.has_sem_fd) {
           if (g2t >= 0) {
-            ok = poll_sync_fd_timed(g2t, 5000, c);
+            ok = poll_sync_fd_timed(g2t, 5000, c, &wait_to);
             c->userspace_fence_polls += 1u;
           }
         } else if (ok) {
-          ok = vk_.wait_fence(c);
+          ok = vk_.wait_fence(c, &wait_to);
         }
         if (g2t >= 0) close(g2t);
+        if (wait_to) {
+          const std::string msg = "GPU -> TPU fence wait timed out at layer " + std::to_string(l);
+          mark_live_fence_timeout(msg);
+          *err = msg;
+          return false;
+        }
         ok = ok && iif_handoff(iif_, proxy_ip_gpu, ic_.timeout_ms, c, err) && slot_end(p_->small, &sm, -1);
       }
       if (!ok) {
@@ -1943,9 +2014,16 @@ class LiveExecutor : public Executor {
         int t2g = -1;
         ok = export_dmabuf_sync_file(out->dmabuf_fd, FS_TL_DMA_BUF_SYNC_READ, &t2g);
         if (ok && t2g >= 0) {
+          bool wait_to = false;
           c->sync_files_exported += 1u;
-          ok = wait_on_waiter(t2g, 5000, c);
+          ok = wait_on_waiter(t2g, 5000, c, &wait_to);
           close(t2g);
+          if (wait_to) {
+            const std::string msg = "TPU -> GPU sync_file poll timed out at layer " + std::to_string(l);
+            mark_live_fence_timeout(msg);
+            *err = msg;
+            return false;
+          }
           if (!ok && err->empty()) *err = "TPU -> GPU sync_file poll failed at layer " + std::to_string(l);
         } else if (!ok && err->empty()) {
           *err = "DMA_BUF_IOCTL_EXPORT_SYNC_FILE (TPU -> GPU) failed at layer " + std::to_string(l) + " (errno " +
@@ -1962,8 +2040,15 @@ class LiveExecutor : public Executor {
       }
     }
     /* Final residual + RMSNorm of layer L-1, then CPU readback at the token boundary. */
-    if (!vk_.submit(cmds_[m_.layers], -1, nullptr, true, c) || !vk_.wait_fence(c)) {
-      *err = "final GPU norm submit failed";
+    bool fin_to = false;
+    if (!vk_.submit(cmds_[m_.layers], -1, nullptr, true, c) || !vk_.wait_fence(c, &fin_to)) {
+      if (fin_to) {
+        const std::string msg = "final GPU norm VkFence timed out";
+        mark_live_fence_timeout(msg);
+        *err = msg;
+      } else {
+        *err = "final GPU norm submit failed";
+      }
       return false;
     }
     if (!cpu_read(ctx, xb, out_hidden, d * sizeof(float), &c->cpu_dma_syncs)) {
@@ -1975,8 +2060,8 @@ class LiveExecutor : public Executor {
 
   void shutdown() {
     waiter_.stop();
-    if (gpu_queue_blocked_ || iif_gate_blocks_queue_) {
-      /* Do not vkQueueWaitIdle/vkDeviceWaitIdle while the imported IIF gate is unreleased. */
+    if (gpu_queue_blocked_ || iif_gate_blocks_queue_ || last_failure_timed_out()) {
+      /* Do not vkQueueWaitIdle/vkDeviceWaitIdle while a fence timed out or an IIF gate is unreleased. */
       return;
     }
     vk_.wait_idle();
@@ -2356,15 +2441,30 @@ class LiveExecutor : public Executor {
           return false;
         }
         bool ok = true;
+        bool gpu_wait_to = false;
         if (arm == ARM_HOST_STAGED) {
           ok = vk_.submit(hcmds_[l], -1, nullptr, true, c);
-          ok = ok && vk_.wait_fence(c) && subs_end(&gsub) && q_read(hmid_[pp], stage_in_u8_.data(), d, c);
+          ok = ok && vk_.wait_fence(c, &gpu_wait_to);
+          if (gpu_wait_to) {
+            const std::string msg = "GPU VkFence timed out at layer " + std::to_string(l);
+            mark_live_fence_timeout(msg);
+            *err = msg;
+            return false;
+          }
+          ok = ok && subs_end(&gsub) && q_read(hmid_[pp], stage_in_u8_.data(), d, c);
           c->inter_ip_host_copies += 1u;
         } else {
           int g2t = -1;
           ok = vk_.submit_ex(cmds_[l], -1, VK_NULL_HANDLE, &vk_.sem_export, &g2t, false, false, c);
-          if (ok && g2t >= 0) ok = wait_on_waiter(g2t, 5000, c); /* userspace poll + cross-thread wakeup */
+          if (ok && g2t >= 0) ok = wait_on_waiter(g2t, 5000, c, &gpu_wait_to); /* userspace poll + cross-thread wakeup */
           if (g2t >= 0) close(g2t);
+          if (gpu_wait_to) {
+            const std::string msg = "GPU -> EdgeTPU sync_file poll timed out at layer " + std::to_string(l);
+            mark_live_fence_timeout(msg);
+            *err = msg;
+            c->fence_handoffs += 1u;
+            return false;
+          }
           ok = ok && subs_end(&gsub);
           c->fence_handoffs += 1u;
         }
@@ -2399,12 +2499,29 @@ class LiveExecutor : public Executor {
           c->nnapi_dep_event_create_us += inf.dep_event_create_us;
           c->host_wait_us += inf.unfenced_wait_us;
           if (unf) c->nnapi_unfenced_hops += 1u;
-          const uint64_t tw = now_ns();
+          bool wait_timed_out = false;
           if (ok && n2g >= 0) {
             c->sync_files_exported += 1u;
-            ok = wait_on_waiter(n2g, 5000, c);
+            ok = wait_on_waiter(n2g, 5000, c, &wait_timed_out);
           }
           if (n2g >= 0) close(n2g);
+          if (wait_timed_out) {
+            /*
+             * Bounded timeout recovery: do not call unbounded nn_.wait_done(),
+             * do not release live NNAPI objects, and do not retire tsub slots.
+             */
+            const std::string msg = "NNAPI completion fence timed out at layer " + std::to_string(l) +
+                                    " (skipped unbounded ANeuralNetworksEvent_wait and device drain)";
+            mark_live_fence_timeout(msg);
+            if (err->empty()) *err = msg;
+            c->fence_handoffs += 1u;
+            return false;
+          }
+          /*
+           * wait_on_waiter() already counted the TPU completion poll in host_wait_us.
+           * Start tw here so host_wait_us counts the poll once and check_done()/wait_done() once.
+           */
+          const uint64_t tw = now_ns();
           if (ok) {
             /* The fence signaled: confirm the NNAPI execution itself succeeded before consuming Y[l]. */
             std::string e;
@@ -2436,8 +2553,19 @@ class LiveExecutor : public Executor {
         *err = "pool submit(out, GPU) rejected";
         return false;
       }
-      if (!vk_.submit(fin, -1, nullptr, true, c) || !vk_.wait_fence(c) || !subs_end(&fsub)) {
-        *err = "final GPU norm submit failed";
+      bool fin_to = false;
+      if (!vk_.submit(fin, -1, nullptr, true, c) || !vk_.wait_fence(c, &fin_to)) {
+        if (fin_to) {
+          const std::string msg = "final GPU norm VkFence timed out";
+          mark_live_fence_timeout(msg);
+          *err = msg;
+        } else {
+          *err = "final GPU norm submit failed";
+        }
+        return false;
+      }
+      if (!subs_end(&fsub)) {
+        *err = "final GPU norm slot retire failed";
         return false;
       }
     }
@@ -2564,11 +2692,14 @@ class LiveExecutor : public Executor {
       c->fence_handoffs += 2u;
       wait_fd = n2g;
     }
+    bool fence_timed_out = false;
     if (ok) {
       ok = vk_.submit_ex(cmds_[L], wait_fd, sem_in_[L], nullptr, nullptr, true, false, c);
       wait_fd = -1;
-      ok = ok && vk_.wait_fence(c); /* the single CPU wait of the token */
-      if (!ok && err->empty()) *err = "final GPU norm (chain) failed";
+      if (ok) ok = vk_.wait_fence(c, &fence_timed_out); /* the single CPU wait of the token */
+      if (!ok && err->empty()) {
+        *err = fence_timed_out ? "final GPU norm (chain) VkFence timed out" : "final GPU norm (chain) failed";
+      }
     } else if (wait_fd >= 0) {
       close(wait_fd); /* an NNAPI completion fence, never imported */
       wait_fd = -1;
@@ -2581,6 +2712,20 @@ class LiveExecutor : public Executor {
         gate_signaled = true;
         iif_gate_blocks_queue_ = false;
       }
+    }
+    if (fence_timed_out) {
+      /*
+       * Bounded timeout recovery: VkFence timed out (e.g., an unsignaled TPU
+       * completion fence stalled the chain). Skip unbounded vkQueueWaitIdle /
+       * vkDeviceWaitIdle / ANeuralNetworksEvent_wait, keep unproven slots and
+       * NNAPI events quarantined, and taint immediately.
+       */
+      const std::string msg =
+          "r_iif chain VkFence timed out; skipped unbounded vkQueueWaitIdle/vkDeviceWaitIdle and "
+          "ANeuralNetworksEvent_wait (in-flight slots and NNAPI events quarantined)";
+      mark_live_fence_timeout(msg);
+      if (err->empty()) *err = msg;
+      return false;
     }
     if (!release_blocking_iif_gate(c, err)) return false;
     if (!vk_.replace_pending_signaled_export()) {
@@ -2682,6 +2827,16 @@ class LiveExecutor : public Executor {
    * gate cannot be released, this returns without vkDeviceWaitIdle.
    */
   bool quiesce(std::string* why) override {
+    if (last_failure_timed_out() || gpu_queue_blocked_) {
+      const std::string msg =
+          "fence wait timed out or GPU queue blocked; skipped unbounded vkQueueWaitIdle/vkDeviceWaitIdle";
+      taint(msg);
+      if (why) {
+        if (!why->empty()) *why += "; ";
+        *why += msg;
+      }
+      return false;
+    }
     if (!release_blocking_iif_gate(nullptr, why)) return false;
     if (!vk_.replace_pending_signaled_export()) {
       const std::string msg = "SYNC_FD export left a signaled binary semaphore and replacing it failed";
@@ -2838,7 +2993,7 @@ struct RunConfig {
 /* An arm failed: drain + retire (or taint) before any later arm may reuse the executor. */
 void fail_arm(Executor* ex, ArmResult* r, const std::string& error) {
   r->error = error;
-  r->recovery = ex->recover_after_failure() ? "drained_retired" : "tainted";
+  r->recovery = ex->recover_after_failure(ex->last_failure_timed_out()) ? "drained_retired" : "tainted";
   if (ex->tainted()) r->error += " [executor tainted: " + ex->taint_reason() + "]";
 }
 
@@ -2980,6 +3135,8 @@ void print_usage(const char* argv0) {
                "  --json                    Emit JSON\n"
                "  --fault-inject-gpu-fence <arm>:<call>:<layer>  MOCK TEST SEAM: fail that run_token call\n"
                "                            (0-based, warmup included) at <layer> with its GPU slot INFLIGHT\n"
+               "  --fault-inject-fence-timeout <arm>:<call>:<layer>  MOCK TEST SEAM: simulate an unsignaled\n"
+               "                            fence wait timeout at <layer> (bounded recovery, taints immediately)\n"
                "  --fault-inject-quiesce-fail  MOCK TEST SEAM: the failure drain cannot prove the device idle\n"
                "Numbers are parsed strictly (whole argument, finite, in range); invalid values exit 2.\n",
                argv0);
@@ -2998,18 +3155,18 @@ bool parse_ioctl_req(const char* s, unsigned long* out) {
   return true;
 }
 
-/* --fault-inject-gpu-fence ARM:CALL:LAYER (mock test seam). */
-bool parse_fault(const char* s, FaultInject* f) {
+/* --fault-inject-gpu-fence / --fault-inject-fence-timeout ARM:CALL:LAYER (mock test seam). */
+bool parse_fault_target(const char* s, int* out_arm, uint32_t* out_call, uint32_t* out_layer) {
   const std::string v(s ? s : "");
   const size_t a = v.find(':');
   const size_t b = (a == std::string::npos) ? std::string::npos : v.find(':', a + 1u);
   if (b == std::string::npos) return false;
   const std::string arm = v.substr(0u, a), call = v.substr(a + 1u, b - a - 1u), layer = v.substr(b + 1u);
-  f->arm = -1;
+  *out_arm = -1;
   for (int k = 0; k < ARM_COUNT; ++k) {
-    if (arm == kArmNames[k]) f->arm = k;
+    if (arm == kArmNames[k]) *out_arm = k;
   }
-  return f->arm >= 0 && parse_count(call.c_str(), &f->call) && parse_count(layer.c_str(), &f->layer);
+  return *out_arm >= 0 && parse_count(call.c_str(), out_call) && parse_count(layer.c_str(), out_layer);
 }
 
 }  // namespace
@@ -3088,7 +3245,10 @@ int main(int argc, char** argv) {
       /* J per ODPM count: a partial parse (e.g. a Unicode minus) would silently scale every energy figure. */
       else if (!std::strcmp(a, "--odpm-unit-j")) ok = parse_strict_positive_double(v, &rc.odpm_unit_j);
       else if (!std::strcmp(a, "--fault-inject-gpu-fence")) {
-        ok = parse_fault(v, &fault);
+        ok = parse_fault_target(v, &fault.arm, &fault.call, &fault.layer);
+        fault_set = true;
+      } else if (!std::strcmp(a, "--fault-inject-fence-timeout")) {
+        ok = parse_fault_target(v, &fault.timeout_arm, &fault.timeout_call, &fault.timeout_layer);
         fault_set = true;
       }
       else if (!std::strcmp(a, "--heap")) heap = v;

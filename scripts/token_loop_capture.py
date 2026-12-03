@@ -31,8 +31,10 @@ import os
 import posixpath
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 BENCH = "volcanic_tpu_token_loop_bench"
@@ -44,6 +46,10 @@ SUBSYS_RE = re.compile(r"pvr|powervr|rogue|volcanic|edgetpu|darwinn|\biif\b|gxp|
                        re.IGNORECASE)
 FAULT_RE = re.compile(r"fault|mmu|hwr|lockup|hang|time.?out|timed out|reset|crash|error|\berr\b|fail|panic|oops|bug:|"
                       r"watchdog|warning:|call trace|unable to handle|internal error", re.IGNORECASE)
+HAL_SNAPSHOT_KEYS = ("before", "before_dmabuf_guard", "after_dmabuf_guard", "end")
+HAL_PIDS_RE = re.compile(r"^[1-9][0-9]*(?: [1-9][0-9]*)*$")
+LOGCAT_TS_RE = re.compile(r"^\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$")
+LOGCAT_HEADER_RE = re.compile(r"^-{5,}\s+beginning of\b")
 
 
 def classify_kernel_log(new: list[str]) -> dict:
@@ -98,13 +104,122 @@ UNIT_RUNS = [("uid shell (adb shell), TMPDIR unset", "shell", ""),
              ("uid 0 (su)", "root", "")]
 
 
-def health_gate(hal: dict, kernel_log: dict, crash_buffer: dict) -> dict:
-    """Clean-session gate: no new kernel faults, no new crash entries, zero HAL restarts."""
+def parse_hal_pids(raw: object) -> tuple[int, ...] | None:
+    """Parse a space-separated list of one or more positive integer PIDs."""
+    if not isinstance(raw, str) or not HAL_PIDS_RE.fullmatch(raw):
+        return None
+    pids = tuple(int(tok) for tok in raw.split(" "))
+    return pids if pids and all(pid > 0 for pid in pids) else None
+
+
+def normalize_logcat_timestamp(raw: str) -> str:
+    """Normalize device date '+%m-%d %H:%M:%S.%N' output to Android logcat -T MM-DD HH:MM:SS.mmm."""
+    s = raw.strip()
+    m = re.fullmatch(r"(\d{2}-\d{2} \d{2}:\d{2}:\d{2})\.(\d{3})\d*", s)
+    if m:
+        return f"{m.group(1)}.{m.group(2)}"
+    m2 = re.fullmatch(r"(\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:\.%[0-9]*N)?", s)
+    if m2:
+        return f"{m2.group(1)}.000"
+    raise RuntimeError(f"unexpected device date output for logcat cursor: {raw!r}")
+
+
+def filter_crash_log_lines(lines: list[str]) -> list[str]:
+    """Drop blank lines and '--------- beginning of ...' logcat section headers."""
+    return [ln for ln in lines if ln.strip() and not LOGCAT_HEADER_RE.match(ln)]
+
+
+def health_gate(hal: dict, kernel_log: dict, crash_buffer: dict, hal_exit_codes: dict | None = None) -> dict:
+    """Clean-session gate: no new kernel faults, no new crash entries, valid unchanged HAL pids."""
     faults = len(kernel_log.get("subsystem_fault_lines") or []) + len(kernel_log.get("generic_kernel_fault_lines") or [])
     crashes = int((crash_buffer or {}).get("new_lines") or 0)
-    snaps = [hal[k] for k in ("before", "before_dmabuf_guard", "after_dmabuf_guard", "end") if k in hal]
-    unchanged = bool(snaps) and all(s == snaps[0] for s in snaps)
+    parsed: list[tuple[int, ...]] = []
+    hal_ok = isinstance(hal, dict)
+    if hal_ok:
+        for k in HAL_SNAPSHOT_KEYS:
+            if k not in hal:
+                hal_ok = False
+                break
+            if hal_exit_codes is not None and hal_exit_codes.get(k) != 0:
+                hal_ok = False
+                break
+            pids = parse_hal_pids(hal[k])
+            if pids is None:
+                hal_ok = False
+                break
+            parsed.append(tuple(sorted(pids)))
+    unchanged = hal_ok and len(parsed) == len(HAL_SNAPSHOT_KEYS) and all(p == parsed[0] for p in parsed)
     return {"new_kernel_faults": faults, "new_crash_entries": crashes, "hal_pids_unchanged": unchanged}
+
+
+def create_staging_dir(out_dir: str, explicit_staging: str | None = None) -> str:
+    """Create a fresh staging directory outside out_dir so existing captures stay untouched until publish."""
+    out_abs = os.path.abspath(out_dir)
+    parent = os.path.dirname(out_abs) or "."
+    os.makedirs(parent, exist_ok=True)
+    if explicit_staging is not None:
+        stage_abs = os.path.abspath(explicit_staging)
+        if stage_abs == out_abs or os.path.commonpath([out_abs, stage_abs]) == out_abs:
+            raise ValueError(f"--staging-dir {explicit_staging!r} must be outside --out {out_dir!r}")
+        os.makedirs(os.path.dirname(stage_abs) or ".", exist_ok=True)
+        os.makedirs(stage_abs, exist_ok=False)
+        return stage_abs
+    ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    base = os.path.basename(out_abs) or "capture"
+    return tempfile.mkdtemp(prefix=f".{base}.staging-{ts}-{os.getpid()}-", dir=parent)
+
+
+def _write_staged_bytes(path: str, data: bytes) -> None:
+    with open(path, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def publish_staged_capture(stage_dir: str, out_dir: str, filenames: list[str]) -> None:
+    """Atomically replace out_dir capture artifacts from stage_dir (session.json last), rolling back on error."""
+    for name in filenames:
+        src = os.path.join(stage_dir, name)
+        if not os.path.isfile(src):
+            raise RuntimeError(f"staged capture artifact missing before publish: {src}")
+    os.makedirs(out_dir, exist_ok=True)
+    out_abs = os.path.abspath(out_dir)
+    parent = os.path.dirname(out_abs) or "."
+    base = os.path.basename(out_abs) or "capture"
+    backup_dir = tempfile.mkdtemp(prefix=f".{base}.backup-{os.getpid()}-", dir=parent)
+    backed_up: set[str] = set()
+    replaced: list[str] = []
+    try:
+        for name in filenames:
+            dst = os.path.join(out_dir, name)
+            if os.path.exists(dst):
+                bak = os.path.join(backup_dir, name)
+                try:
+                    os.link(dst, bak)
+                except OSError:
+                    shutil.copy2(dst, bak)
+                backed_up.add(name)
+        ordered = [n for n in filenames if n != "session.json"]
+        if "session.json" in filenames:
+            ordered.append("session.json")
+        for name in ordered:
+            os.replace(os.path.join(stage_dir, name), os.path.join(out_dir, name))
+            replaced.append(name)
+    except Exception:
+        for name in reversed(replaced):
+            dst = os.path.join(out_dir, name)
+            bak = os.path.join(backup_dir, name)
+            try:
+                if name in backed_up and os.path.exists(bak):
+                    os.replace(bak, dst)
+                elif os.path.exists(dst):
+                    os.unlink(dst)
+            except OSError:
+                pass
+        shutil.rmtree(backup_dir, ignore_errors=True)
+        raise
+    shutil.rmtree(backup_dir, ignore_errors=True)
+    shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def listing_digest(names: list[str]) -> dict:
@@ -162,11 +277,18 @@ class Device:
         return out[0]
 
 
+def capture_hal_snapshot(dev: Device) -> tuple[str, int]:
+    p = dev.sh(f"pidof {HAL}", check=False)
+    raw = " ".join(p.stdout.decode(errors="replace").replace("\r", "").split())
+    return raw, p.returncode
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--serial", required=True)
     ap.add_argument("--build", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--staging-dir", default=None)
     ap.add_argument("--lock", default="/tmp/kodiak-pixel11-adb.lock")
     ap.add_argument("--device-dir", default="/data/local/tmp/fs59g6")
     a = ap.parse_args(argv[1:] if argv is not None else None)
@@ -177,11 +299,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     bench, unit = os.path.join(a.build, BENCH), os.path.join(a.build, UNIT)
     host_bench_sha, host_unit_sha = sha256_file(bench), sha256_file(unit)
-    os.makedirs(a.out, exist_ok=True)
     lock = open(a.lock, "a")
     t_lock = time.time()
     fcntl.flock(lock, fcntl.LOCK_EX)
     try:
+        try:
+            stage_dir = create_staging_dir(a.out, a.staging_dir)
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
         dev = Device(a.serial, D)
         qd = dev.qd
         created_device_dir = False
@@ -199,9 +325,13 @@ def main(argv: list[str] | None = None) -> int:
             if posixpath.basename(D) in tmp_before:
                 raise RuntimeError(f"session dir already exists: {D}")
             m["tmp_before"] = listing_digest(tmp_before)
-            hal = {"before": dev.text(f"pidof {HAL}", check=False).strip()}
+            hal: dict[str, str] = {}
+            hal_rc: dict[str, int] = {}
+            hal["before"], hal_rc["before"] = capture_hal_snapshot(dev)
             klog0 = dev.text("dmesg", "root").splitlines()
-            crash0 = dev.text("logcat -b crash -d").splitlines()
+            crash_start_ts = normalize_logcat_timestamp(dev.text("date '+%m-%d %H:%M:%S.%N'"))
+            crash_before_raw = dev.text(f"logcat -b crash -T {shlex.quote(crash_start_ts)} -d").splitlines()
+            crash0 = filter_crash_log_lines(crash_before_raw)
             dev.sh(f"mkdir -- {qd}", check=True)
             created_device_dir = True
             dev.adb("push", bench, unit, D + "/")
@@ -211,7 +341,7 @@ def main(argv: list[str] | None = None) -> int:
             runs = []
             for fname, uid, args, want, watch in RUNS:
                 if fname.startswith("edgetpu-dmabuf"):
-                    hal["before_dmabuf_guard"] = dev.text(f"pidof {HAL}", check=False).strip()
+                    hal["before_dmabuf_guard"], hal_rc["before_dmabuf_guard"] = capture_hal_snapshot(dev)
                 pre_sha = dev.sha(BENCH)
                 cmd = f"cd {qd} && unset LD_LIBRARY_PATH && ./{BENCH} " + " ".join(shlex.quote(x) for x in args)
                 if watch:
@@ -220,8 +350,7 @@ def main(argv: list[str] | None = None) -> int:
                 t0 = time.time()
                 p = dev.sh(cmd, uid)
                 dt = time.time() - t0
-                with open(os.path.join(a.out, fname), "wb") as f:
-                    f.write(p.stdout)
+                _write_staged_bytes(os.path.join(stage_dir, fname), p.stdout)
                 run = {"file": fname, "uid": uid, "args": args, "exit_code": p.returncode, "expected_exit_code": want,
                        "binary_sha256": pre_sha, "stdout_sha256": hashlib.sha256(p.stdout).hexdigest(),
                        "wall_s": round(dt, 1)}
@@ -231,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
                     run["iif_dev_open_watch_expect"] = watch
                     dev.sh(f"rm -f -- {qd}/iif-watch.txt", "root", check=True)
                 if fname.startswith("edgetpu-dmabuf"):
-                    hal["after_dmabuf_guard"] = dev.text(f"pidof {HAL}", check=False).strip()
+                    hal["after_dmabuf_guard"], hal_rc["after_dmabuf_guard"] = capture_hal_snapshot(dev)
                 print(f"{fname}: rc={p.returncode} (want {want}) {dt:.1f}s", flush=True)
                 runs.append(run)
             m["runs"] = runs
@@ -246,19 +375,24 @@ def main(argv: list[str] | None = None) -> int:
                 unit_runs.append({"title": title, "uid": uid, "exit_code": p.returncode, "expected_exit_code": 0,
                                   "all_checks_passed": passed, "binary_sha256": pre_unit_sha})
                 print(f"unit ({title}): rc={p.returncode} pass={passed}", flush=True)
-            with open(os.path.join(a.out, "unit-test-device.txt"), "w", encoding="utf-8") as f:
-                f.write("\n".join(unit_txt))
+            _write_staged_bytes(os.path.join(stage_dir, "unit-test-device.txt"),
+                                ("\n".join(unit_txt)).encode("utf-8"))
             m["unit_test_runs"] = unit_runs
             m["binary"]["bench_sha256_device_at_end"] = dev.sha(BENCH)
-            hal["end"] = dev.text(f"pidof {HAL}", check=False).strip()
+            hal["end"], hal_rc["end"] = capture_hal_snapshot(dev)
             m["hal_pids"] = hal
+            m["hal_pid_exit_codes"] = hal_rc
             klog1 = dev.text("dmesg", "root").splitlines()
             seen = set(klog0)  # the whole pre-session buffer: only lines logged during the session count as new
             new = [ln for ln in klog1 if ln not in seen]
             m["kernel_log"] = {**classify_kernel_log(new), "before_exit_code": 0, "after_exit_code": 0}
-            crash1 = dev.text("logcat -b crash -d").splitlines()
-            m["crash_buffer"] = {"lines_before": len(crash0), "lines_after": len(crash1),
-                                 "new_lines": max(0, len(crash1) - len(crash0)),
+            crash_after_raw = dev.text(f"logcat -b crash -T {shlex.quote(crash_start_ts)} -d").splitlines()
+            crash1 = filter_crash_log_lines(crash_after_raw)
+            crash_seen = set(crash0)
+            new_crashes = [ln for ln in crash1 if ln not in crash_seen]
+            m["crash_buffer"] = {"cursor_mode": "logcat_T", "start_timestamp": crash_start_ts,
+                                 "lines_before": len(crash0), "lines_after": len(crash1),
+                                 "new_lines": len(new_crashes), "new_entries_head": new_crashes[:20],
                                  "before_exit_code": 0, "after_exit_code": 0}
             m["leftover_processes"] = dev.text(f"pidof {BENCH} {UNIT}", "root", check=False).strip()
             if created_device_dir:
@@ -277,22 +411,28 @@ def main(argv: list[str] | None = None) -> int:
                                                          m["binary"]["bench_sha256_device_at_end"], host_bench_sha}
             unit_shas = {u["binary_sha256"] for u in unit_runs} | {m["binary"]["unit_test_sha256_device"],
                                                                    host_unit_sha}
-            hg = health_gate(m["hal_pids"], m["kernel_log"], m["crash_buffer"])
+            hg = health_gate(m["hal_pids"], m["kernel_log"], m["crash_buffer"], m["hal_pid_exit_codes"])
             m["health_gate"] = hg
             health_ok = (hg["new_kernel_faults"] == 0 and hg["new_crash_entries"] == 0
                          and hg["hal_pids_unchanged"] is True)
             overall_ok = (not bad and not bad_unit and len(shas) == 1 and len(unit_shas) == 1
                           and m["tmp_before"] == m["tmp_after"] and not m["leftover_processes"] and health_ok)
             m["overall_ok"] = overall_ok
-            with open(os.path.join(a.out, "session.json"), "w", encoding="utf-8") as f:
-                json.dump(m, f, indent=2, sort_keys=True)
-                f.write("\n")
+            _write_staged_bytes(os.path.join(stage_dir, "session.json"),
+                                (json.dumps(m, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+            staged_files = [*[r["file"] for r in runs], "unit-test-device.txt", "session.json"]
+            if overall_ok:
+                publish_staged_capture(stage_dir, a.out, staged_files)
+            else:
+                print(f"CAPTURE FAILED: previous {a.out} preserved; failed staging retained at {stage_dir}",
+                      file=sys.stderr)
             print(json.dumps({"unexpected_exit": bad, "failed_unit_tests": bad_unit,
                               "distinct_bench_sha256": sorted(shas), "health_gate": hg,
-                              "overall_ok": overall_ok}))
+                              "overall_ok": overall_ok, "published": overall_ok,
+                              "staging_dir": None if overall_ok else stage_dir}))
             return 0 if overall_ok else 1
         except RuntimeError as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
+            print(f"ERROR: {exc} (failed staging retained at {stage_dir})", file=sys.stderr)
             return 1
         finally:
             if created_device_dir:

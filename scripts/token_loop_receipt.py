@@ -92,6 +92,9 @@ ARM_KEYS = ("ran", "pass", "skip_reason", "error", "recovery", "tok_per_s", "cos
 PROSE_ALLOW = {"512", "1024", "1536", "2048", "4096", "2026", "27.3", "0.995", "0.9999", "256", "2212", "12x"}
 GEN_RE = re.compile(r"<!-- GENERATED:([a-z_0-9]+) -->\n(.*?)<!-- /GENERATED:\1 -->\n", re.S)
 NUM_RE = re.compile(r"(?<![\w.])(\d+\.\d+|\d+(?:\.\d+)?x\b|\d+(?:\.\d+)?%|[0-9a-f]{64}|\d{3,})(?![\w.])")
+HAL_SNAPSHOT_KEYS = ("before", "before_dmabuf_guard", "after_dmabuf_guard", "end")
+HAL_PIDS_RE = re.compile(r"^[1-9][0-9]*(?: [1-9][0-9]*)*$")
+LOGCAT_TS_RE = re.compile(r"^\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$")
 
 
 def _load(path):
@@ -227,7 +230,8 @@ class Packet:
         g["iif_open_watch"] = {r["file"]: {"events": r["iif_dev_open_events"], "expect": r["iif_dev_open_watch_expect"]}
                                for r in s["runs"] if "iif_dev_open_events" in r}
         kl = s["kernel_log"]
-        g["health"] = {"hal_pids": s["hal_pids"], "kernel_log_new_lines": kl["new_lines"],
+        g["health"] = {"hal_pids": s["hal_pids"], "hal_pid_exit_codes": s.get("hal_pid_exit_codes"),
+                       "kernel_log_new_lines": kl["new_lines"],
                        "kernel_log_selinux_avc_denials": kl["selinux_avc_denials"],
                        "kernel_log_subsystem_fault_lines": kl["subsystem_fault_lines"],
                        "kernel_log_generic_fault_lines": kl["generic_kernel_fault_lines"],
@@ -374,8 +378,11 @@ class Packet:
             f"{len(h['kernel_log_generic_fault_lines'])}; other subsystem lines (e.g. EdgeTPU power up/down): "
             f"{h['kernel_log_subsystem_info_lines']}; SELinux denials: "
             + (", ".join(f"`{k}` x{v}" for k, v in sorted(h["kernel_log_selinux_avc_denials"].items())) or "none")
-            + f". Crash buffer: {h['crash_buffer']['new_lines']} new lines.\n"
-            f"- Leftover bench/test processes: {j(h['leftover_processes'])}. Session directory "
+            + (f". Crash buffer (since `{h['crash_buffer']['start_timestamp']}`): "
+               f"{h['crash_buffer']['new_lines']} new entries.\n"
+               if h["crash_buffer"].get("start_timestamp")
+               else f". Crash buffer: {h['crash_buffer']['new_lines']} new lines.\n")
+            + f"- Leftover bench/test processes: {j(h['leftover_processes'])}. Session directory "
             f"`{h['cleanup']['removed']}` removed (`{h['cleanup']['ls_after']}`); the "
             f"{h['tmp_entries_before']} pre-existing `/data/local/tmp` entries are unchanged: "
             f"{j(h['tmp_unchanged'])}.\n")
@@ -430,14 +437,36 @@ def narrative_strings(o, path=""):
         yield path, o
 
 
+def parse_hal_pids(raw: object) -> tuple[int, ...] | None:
+    """Parse a space-separated list of one or more positive integer PIDs."""
+    if not isinstance(raw, str) or not HAL_PIDS_RE.fullmatch(raw):
+        return None
+    pids = tuple(int(tok) for tok in raw.split(" "))
+    return pids if pids and all(pid > 0 for pid in pids) else None
+
+
 def session_health_gate(session: dict) -> dict:
-    """Same gate as token_loop_capture.health_gate: faults, crash entries, HAL pid snapshots."""
+    """Same gate as token_loop_capture.health_gate: faults, crash entries, valid unchanged HAL pids."""
     kl = session.get("kernel_log") or {}
     faults = len(kl.get("subsystem_fault_lines") or []) + len(kl.get("generic_kernel_fault_lines") or [])
-    crashes = int((session.get("crash_buffer") or {}).get("new_lines") or 0)
-    hal = session.get("hal_pids") or {}
-    snaps = [hal[k] for k in ("before", "before_dmabuf_guard", "after_dmabuf_guard", "end") if k in hal]
-    unchanged = bool(snaps) and all(s == snaps[0] for s in snaps)
+    cb = session.get("crash_buffer") or {}
+    raw_crashes = cb.get("new_lines")
+    crashes = raw_crashes if isinstance(raw_crashes, int) and not isinstance(raw_crashes, bool) else -1
+    hal = session.get("hal_pids")
+    hal_rc = session.get("hal_pid_exit_codes")
+    parsed: list[tuple[int, ...]] = []
+    hal_ok = isinstance(hal, dict) and isinstance(hal_rc, dict)
+    if hal_ok:
+        for k in HAL_SNAPSHOT_KEYS:
+            if k not in hal or hal_rc.get(k) != 0:
+                hal_ok = False
+                break
+            pids = parse_hal_pids(hal[k])
+            if pids is None:
+                hal_ok = False
+                break
+            parsed.append(tuple(sorted(pids)))
+    unchanged = hal_ok and len(parsed) == len(HAL_SNAPSHOT_KEYS) and all(p == parsed[0] for p in parsed)
     return {"new_kernel_faults": faults, "new_crash_entries": crashes, "hal_pids_unchanged": unchanged}
 
 
@@ -561,6 +590,24 @@ def validate_capture(p: Packet, d: str) -> list[str]:
         errors.append(f"kernel_log snapshot read failed: {kl.get('before_exit_code')}/{kl.get('after_exit_code')}")
     if cb.get("before_exit_code") != 0 or cb.get("after_exit_code") != 0:
         errors.append(f"crash_buffer snapshot read failed: {cb.get('before_exit_code')}/{cb.get('after_exit_code')}")
+    if cb.get("cursor_mode") != "logcat_T":
+        errors.append(f"crash_buffer must use cursor_mode='logcat_T', got {cb.get('cursor_mode')!r}")
+    cb_ts = cb.get("start_timestamp")
+    if not isinstance(cb_ts, str) or not LOGCAT_TS_RE.fullmatch(cb_ts):
+        errors.append(f"crash_buffer start_timestamp invalid: {cb_ts!r}")
+    cb_new = cb.get("new_lines")
+    if not isinstance(cb_new, int) or isinstance(cb_new, bool) or cb_new < 0:
+        errors.append(f"crash_buffer new_lines invalid: {cb_new!r}")
+    hal = s.get("hal_pids")
+    hal_rc = s.get("hal_pid_exit_codes")
+    if not isinstance(hal, dict) or not isinstance(hal_rc, dict):
+        errors.append("session.json missing hal_pids or hal_pid_exit_codes mapping")
+    else:
+        for k in HAL_SNAPSHOT_KEYS:
+            if hal_rc.get(k) != 0:
+                errors.append(f"hal_pid_exit_codes[{k!r}]={hal_rc.get(k)!r}, expected 0")
+            if parse_hal_pids(hal.get(k)) is None:
+                errors.append(f"hal_pids[{k!r}]={hal.get(k)!r} is not a non-empty numeric PID list")
     hg = session_health_gate(s)
     if hg["new_kernel_faults"] != 0:
         errors.append(f"health gate: new_kernel_faults={hg['new_kernel_faults']}")
@@ -737,6 +784,85 @@ def resolve_ndk_cxx(ndk: str, override: str | None = None, platform_name: str | 
     raise RuntimeError(f"no NDK clang++ under {prebuilt} for host {preferred or platform_name}")
 
 
+def parse_cmake_cache(cache_path: str) -> dict[str, str]:
+    entries: dict[str, str] = {}
+    with open(cache_path, encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith(("//", "#")):
+                continue
+            eq = line.find("=")
+            if eq <= 0:
+                continue
+            lhs, val = line[:eq], line[eq + 1:]
+            key = lhs.split(":", 1)[0].strip()
+            entries[key] = val.strip()
+    return entries
+
+
+def is_elf_aarch64(path: str) -> bool:
+    try:
+        with open(path, "rb") as f:
+            hdr = f.read(20)
+    except OSError:
+        return False
+    return (len(hdr) >= 20 and hdr[:4] == b"\x7fELF" and hdr[4] == 2 and hdr[5] == 1
+            and int.from_bytes(hdr[18:20], "little") == 183)
+
+
+def verify_arm64_build_dir(bdir: str, want_openbuenos: bool, ndk: str, repo: str) -> tuple[bool, str, str | None]:
+    cache_p = os.path.join(bdir, "CMakeCache.txt")
+    if not os.path.isfile(cache_p):
+        return False, f"FAIL: missing CMakeCache.txt in {bdir}", None
+    cache = parse_cmake_cache(cache_p)
+    home = cache.get("CMAKE_HOME_DIRECTORY", "")
+    if not home or os.path.realpath(home) != os.path.realpath(repo):
+        return False, f"FAIL: CMakeCache CMAKE_HOME_DIRECTORY {home!r} does not match repo {repo!r}", None
+    abi = cache.get("ANDROID_ABI", "")
+    sysname = cache.get("CMAKE_SYSTEM_NAME", "")
+    if abi != "arm64-v8a" or (sysname and sysname != "Android"):
+        return False, f"FAIL: expected Android arm64-v8a, got CMAKE_SYSTEM_NAME={sysname!r} ANDROID_ABI={abi!r}", None
+    ndk_real = os.path.realpath(ndk)
+    ndk_base = os.path.basename(ndk_real)
+    ndk_refs = [cache.get(k, "") for k in ("ANDROID_NDK", "CMAKE_TOOLCHAIN_FILE", "CMAKE_CXX_COMPILER")]
+    if not any(r and (os.path.realpath(r).startswith(ndk_real) or ndk_base in r) for r in ndk_refs):
+        return False, f"FAIL: build dir {bdir} does not reference NDK {ndk_base!r}", None
+    ob_dir = cache.get("FREESCHED_OPENBUENOS_DIR", "")
+    ob_inc = cache.get("_FREESCHED_OB_INCLUDE", "")
+    ob_lib = cache.get("_FREESCHED_OB_LIB", "")
+    has_ob = (bool(ob_dir) and bool(ob_inc) and not ob_inc.endswith("-NOTFOUND")
+              and bool(ob_lib) and not ob_lib.endswith("-NOTFOUND"))
+    if want_openbuenos and not has_ob:
+        return False, (f"FAIL: expected libopenbuenos enabled (FREESCHED_OPENBUENOS_DIR={ob_dir!r}, "
+                       f"_FREESCHED_OB_LIB={ob_lib!r})"), None
+    if not want_openbuenos and (ob_dir or has_ob):
+        return False, (f"FAIL: expected libopenbuenos disabled, but FREESCHED_OPENBUENOS_DIR={ob_dir!r} "
+                       f"_FREESCHED_OB_LIB={ob_lib!r}"), None
+    rc, out = _run(["cmake", "--build", bdir, "--target", "volcanic_tpu_token_loop_bench", "test_token_loop_riif"])
+    if rc != 0:
+        return False, "FAIL: cmake --build failed: " + out.strip()[-200:], None
+    b, u = (os.path.join(bdir, x) for x in ("volcanic_tpu_token_loop_bench", "test_token_loop_riif"))
+    for label_bin, bp in (("bench", b), ("unit test", u)):
+        if not os.path.isfile(bp):
+            return False, f"FAIL: missing built {label_bin} binary {bp}", None
+        if not is_elf_aarch64(bp):
+            return False, f"FAIL: {label_bin} binary is not an ELF64 AArch64 executable: {bp}", None
+    bsha = _sha(b)
+    return True, f"PASS: bench `{bsha}`, unit test `{_sha(u)}`", bsha
+
+
+def verify_arm64_matrix(a64_ob: str, a64_noob: str, ndk: str, repo: str) -> list[tuple[str, str]]:
+    if os.path.realpath(a64_ob) == os.path.realpath(a64_noob):
+        msg = "FAIL: --a64-ob and --a64-noob resolve to the same build directory"
+        return [("with", msg), ("without", msg)]
+    ok_ob, res_ob, sha_ob = verify_arm64_build_dir(a64_ob, True, ndk, repo)
+    ok_no, res_no, sha_no = verify_arm64_build_dir(a64_noob, False, ndk, repo)
+    if ok_ob and ok_no and sha_ob == sha_no:
+        msg = f"FAIL: with/without libopenbuenos produced identical bench SHA-256 {sha_ob}"
+        return [("with", msg), ("without", msg)]
+    return [("with", res_ob), ("without", res_no)]
+
+
 def cmd_host_verify(a):
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     checks = []
@@ -755,11 +881,11 @@ def cmd_host_verify(a):
     m = re.search(r"(\d+) error", out)
     checks.append({"check": "`./scripts/clean-room-audit.sh`",
                    "result": f"{'PASS' if rc == 0 else 'FAIL'}, {m.group(1) if m else '?'} errors"})
-    for label, bdir in (("with", a.a64_ob), ("without", a.a64_noob)):
-        b, u = (os.path.join(bdir, x) for x in ("volcanic_tpu_token_loop_bench", "test_token_loop_riif"))
+    a64_results = verify_arm64_matrix(a.a64_ob, a.a64_noob, a.ndk, repo)
+    for label, result in a64_results:
         checks.append({"check": f"`arm64-v8a` CMake build {label} `libopenbuenos` (NDK `{os.path.basename(a.ndk)}`, "
                                 "`-Wall -Wextra -Werror`)",
-                       "result": f"PASS: bench `{_sha(b)}`, unit test `{_sha(u)}`"})
+                       "result": result})
     try:
         cxx = resolve_ndk_cxx(a.ndk, getattr(a, "ndk_cxx", None))
     except RuntimeError as exc:
