@@ -1855,6 +1855,8 @@ class LiveExecutor : public Executor {
 
   bool run_token(Arm arm, uint32_t tok, float* out_hidden, TokenCounters* c, std::string* err) override {
     if (tpu_ == TPU_NNAPI) return run_token_nnapi(arm, tok, out_hidden, c, err);
+    /* W8A16 sync_file_poll waits on FdWaiter; setup_nnapi() is the only other starter. */
+    if (arm == ARM_SYNC_FILE) waiter_.start();
     const uint32_t d = m_.d;
     fs_context_t* ctx = p_->ctx;
     fs_dmabuf_t* xb = p_->sbuf(SLOT_X);
