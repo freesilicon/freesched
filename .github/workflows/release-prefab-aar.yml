@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Release Prefab AAR
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (without v prefix, e.g. 0.2.0)'
+        required: false
+        default: '0.2.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK 27 and CMake 3.22.1
+        run: |
+          sdkmanager --install "ndk;27.0.12077973" "cmake;3.22.1" "platforms;android-35"
+
+      - name: Run host verification tests before packaging
+        run: |
+          make clean
+          make test
+          make clean
+
+      - name: Build arm64-v8a Prefab AAR
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            export FREESCHED_VERSION="${{ inputs.version || '0.2.0' }}"
+          else
+            export FREESCHED_VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          gradle -p android-aar assembleRelease --no-daemon
+
+      - name: Publish AAR to Maven Central (when secrets configured)
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          GPG_KEY_ID: ${{ vars.GPG_KEY_ID }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            export FREESCHED_VERSION="${{ inputs.version || '0.2.0' }}"
+          else
+            export FREESCHED_VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          if [ -n "${MAVEN_CENTRAL_USERNAME:-}" ] && [ -n "${MAVEN_CENTRAL_PASSWORD:-}" ]; then
+            gradle -p android-aar publishReleasePublicationToMavenCentralRepository --no-daemon
+          else
+            echo "Maven Central secrets not configured; skipping publish."
+          fi
+
+      - name: Collect release artifacts
+        run: |
+          mkdir -p dist
+          cp android-aar/build/outputs/aar/*-release.aar dist/
+          cp single_include/fs_mte.h dist/fs_mte.h
+          cp single_include/fs_contpte_heap.h dist/fs_contpte_heap.h
+
+      - name: Upload GitHub Release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.aar
+            dist/fs_mte.h
+            dist/fs_contpte_heap.h

@@ -130,6 +130,23 @@ See [`docs/FREEHEXAGON.md`](docs/FREEHEXAGON.md), [`docs/FREEHEXAGON_HMX.md`](do
 
 Running on a phone? [docs/ANDROID_PLAYBOOK.md](docs/ANDROID_PLAYBOOK.md) is the 60-second setup and operations guide: **Tier 1** unrooted, locked stock Android (16 KiB `arm64-v8a` Android AAR/JNI SDK, `.fspack` flash-streamed MoE, `AThermal_getThermalHeadroom()` thermal pacing, finite-dispatch Vulkan, and unprivileged `uid=2000` Android 16 `SM8850` proof) and **Tier 2** rooted direct EdgeTPU + zero-copy DMA-BUF, plus the prebuilt ARM64/AAR release checklist. Verify every documented host command offline with `./scripts/verify-android-playbook-smoke.sh`.
 
+---
+
+## ARM64 MTE Safety, `CONTPTE` DMA-BUF, Experimental Governors & Prefab AAR
+
+See [`SUPPORTED.md`](SUPPORTED.md) for the platform support matrix and safety contracts.
+
+- **`fs_mte`** ([`include/freesched/fs_mte.h`](include/freesched/fs_mte.h), [`src/fs_mte.c`](src/fs_mte.c), [`single_include/fs_mte.h`](single_include/fs_mte.h))
+  - Read-only runtime detection via `PR_GET_TAGGED_ADDR_CTRL` (`56`) and `getauxval(AT_HWCAP2)` (`HWCAP2_MTE` bit 18 / `HWCAP2_MTE3` bit 29).
+  - Pure bit-arithmetic tag-clean pointer helpers (`fs_mte_untag_ptr`, `fs_mte_ptr_tag`, `fs_mte_ptr_tbi_byte`, `fs_mte_is_granule_aligned`, `fs_mte_granule_align_up`, `fs_mte_ptr_equal_untagged`, `fs_mte_hash_ptr_untagged`) with zero TCF mutation (`FS_MTE_OPT_IN_UNSAFE_THREAD_DISABLE` defaults to `0`).
+- **`fs_dmabuf_contpte`** ([`include/freesched/fs_dmabuf.h`](include/freesched/fs_dmabuf.h), [`src/fs_dmabuf_contpte.cpp`](src/fs_dmabuf_contpte.cpp), [`single_include/fs_contpte_heap.h`](single_include/fs_contpte_heap.h))
+  - Runtime `/dev/dma_heap/system` + SELinux (`EACCES` / `ENOENT` / `ioctl` / `mmap`) probing via `fs_dmabuf_probe_contpte`, default-ON `system-uncached` rejection (`FS_DMABUF_ERR_UNCACHED_BLOCKED`), `64 KiB` (`CONTPTE`) / `2 MiB` alignment helpers, reusable pre-pinned arena, and silent aligned host fallback via `fs_dmabuf_contpte_alloc_or_fallback`.
+- **`fs_governor`** ([`include/freesched/fs_governor.h`](include/freesched/fs_governor.h), [`src/fs_governor.cpp`](src/fs_governor.cpp))
+  - Strictly gated behind BOTH compile-time `-DFS_GOV_EXPERIMENTAL=1` AND runtime `cfg.experimental_opt_in = true` (`ADPF` headroom curve + `83.33 ms` coalescing, `1 Hz` ARR idle scheduler hints, `LMKD <= 7.5 GiB` pinned admission + `O_DIRECT` guard, and `SVE2-PMULL` / `NEON-AES-CTR` cluster dispatcher).
+- **`fs_probe`** ([`tools/fs_probe.cpp`](tools/fs_probe.cpp)): Emits structured JSON diagnostics (`os`, `arch`, `mte`, `dmabuf_contpte`, `selinux_probe`, `governor_experimental`).
+- **Android Prefab AAR (`io.github.freesilicon:freesched-android`)**: Enable `buildFeatures { prefab = true }`, depend on `implementation("io.github.freesilicon:freesched-android:0.2.0")`, and consume `freesched::freesched` in CMake via `find_package(freesched REQUIRED CONFIG)`.
+- **Single-Header `stb` Libraries**: Drop `single_include/fs_mte.h` (`#define FS_MTE_IMPLEMENTATION`) or `single_include/fs_contpte_heap.h` (`#define FS_CONTPTE_HEAP_IMPLEMENTATION`) directly into C11 or C++17 projects.
+
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE).
