@@ -35,9 +35,12 @@
  *                    NNAPI compute) and bounces every tensor through host memory
  *                    (2L host copies per token).
  *   sync_file_poll : zero-copy. Each hop exports a sync_file (Vulkan SYNC_FD
- *                    semaphore / NNAPI output sync fence) that a waiter thread
- *                    poll()s before waking the submitting thread (2L userspace
- *                    polls + wakeups per token).
+ *                    semaphore / NNAPI output sync fence / libopenbuenos
+ *                    DMA-BUF sync_file) that a waiter thread poll()s before
+ *                    waking the submitting thread. NNAPI and libopenbuenos: 2L
+ *                    polls + wakeups per token. --tpu-backend cpu: L wakeups
+ *                    (only the GPU -> CPU Vulkan SYNC_FD; the CPU output hop
+ *                    has no producer fence).
  *   r_iif          : zero-copy. NNAPI backend: the whole token is one kernel fence
  *                    chain (vkGetSemaphoreFdKHR -> ANeuralNetworksEvent_createFromSyncFenceFd
  *                    -> startComputeWithDependencies -> ANeuralNetworksEvent_getSyncFenceFd
@@ -53,10 +56,12 @@
  *
  * Arms share one executor and its buffers. Every fs_iova_pool submission is
  * recorded in a ledger until its fence retires. When an arm fails, the
- * executor proves every engine idle (vkDeviceWaitIdle, no live NNAPI hop or
- * IIF fence) and only then retires the leftover submissions; if idleness
- * cannot be proven it is tainted and every later arm is skipped before it
- * touches SLOT_X (executor_state in the JSON).
+ * executor first releases any imported IIF gate, then proves every engine idle
+ * (vkDeviceWaitIdle, no live NNAPI hop or IIF fence) and only then retires the
+ * leftover submissions. If the gate cannot be signaled, it does not call
+ * vkQueueWaitIdle/vkDeviceWaitIdle (bounded vkWaitForFences only), taints the
+ * executor, and leaves in-flight slots unretired. A tainted executor skips
+ * every later arm before it touches SLOT_X (executor_state in the JSON).
  *
  * Attention scores/softmax over a KV cache are intentionally NOT modelled; each
  * token is teacher-forced from a deterministic embedding table so arms are
@@ -396,7 +401,16 @@ struct TokenCounters {
   uint64_t sync_files_exported = 0u;
   uint64_t sync_files_imported = 0u;
   uint64_t iif_fences = 0u;
+  /*
+   * tpu_hw_us is hardware EdgeTPU execution time only (libopenbuenos
+   * hw_execution_us). NNAPI, including synchronous ANeuralNetworksExecution_compute,
+   * does not measure it: the JSON emits null unless tpu_hw_measured is set.
+   * nnapi_sync_call_us is the host-side compute() duration and is null on fenced arms.
+   */
   double   tpu_hw_us = 0.0;
+  bool     tpu_hw_measured = false;
+  double   nnapi_sync_call_us = 0.0;
+  bool     nnapi_sync_call_measured = false;
   /*
    * Timing fields use the same interval definitions in every arm and executor:
    *  - host_wait_us: wall time the decode thread is blocked in host-side waits
@@ -522,6 +536,10 @@ class Executor {
  protected:
   /* Proves every engine idle (no queued device work, no live NNAPI/IIF object). */
   virtual bool quiesce(std::string* why) = 0;
+  void taint(const std::string& why) {
+    tainted_ = true;
+    taint_reason_ = why;
+  }
 
   /* Pool submission bookkeeping: a slot is INFLIGHT on `dev` (and in the ledger) until its fence retires. */
   bool slot_begin(fs_iova_pool_t* pool, uint32_t slot, fs_dev_t dev, fs_iova_submission_t* sub) {
@@ -548,10 +566,6 @@ class Executor {
     fs_iova_pool_t*      pool;
     fs_iova_submission_t sub;
   };
-  void taint(const std::string& why) {
-    tainted_ = true;
-    taint_reason_ = why;
-  }
   bool pools_idle(std::string* why) const {
     fs_iova_pool_t* const ps[2] = {pools_->small, pools_->weights};
     for (fs_iova_pool_t* pool : ps) {
@@ -991,6 +1005,9 @@ struct VkRunner {
   VkFence               fence = VK_NULL_HANDLE;
   VkSemaphore           sem_export = VK_NULL_HANDLE;
   VkSemaphore           sem_import = VK_NULL_HANDLE;
+  /* Set when vkQueueSubmit signaled an export semaphore but SYNC_FD export failed. */
+  VkSemaphore*          pending_signaled_export_ = nullptr;
+  bool                  export_semaphore_recovery_failed = false;
 
   PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = nullptr;
   PFN_vkCreateInstance      vkCreateInstance = nullptr;
@@ -1444,6 +1461,35 @@ struct VkRunner {
     if (!device || !vkDeviceWaitIdle) return VK_ERROR_INITIALIZATION_FAILED;
     return vkDeviceWaitIdle(device);
   }
+  /* Bounded completion check. Never a substitute for an idle proof when the queue is blocked. */
+  VkResult wait_fence_bounded(uint64_t timeout_ns) {
+    if (!device || !fence || !vkWaitForFences) return VK_ERROR_INITIALIZATION_FAILED;
+    return vkWaitForFences(device, 1u, &fence, VK_TRUE, timeout_ns);
+  }
+  bool export_replace_pending() const { return pending_signaled_export_ != nullptr; }
+  /*
+   * vkQueueSubmit succeeded and vkGetSemaphoreFdKHR failed, so `slot` is a
+   * signaled binary semaphore. Drain, then replace it. Callers must already
+   * have released any imported IIF gate; this uses vkDeviceWaitIdle.
+   * A failed drain or recreate sets export_semaphore_recovery_failed and leaves
+   * the semaphore unreplaced.
+   */
+  bool replace_pending_signaled_export() {
+    if (!pending_signaled_export_) return true;
+    VkSemaphore* slot = pending_signaled_export_;
+    const VkResult vr = device_wait_idle();
+    if (vr != VK_SUCCESS) {
+      export_semaphore_recovery_failed = true;
+      return false;
+    }
+    destroy_semaphore(slot);
+    pending_signaled_export_ = nullptr;
+    if (!make_semaphore(true, slot)) {
+      export_semaphore_recovery_failed = true;
+      return false;
+    }
+    return true;
+  }
 
   void dispatch_bridge(VkCommandBuffer cb, bool quantize, VkDescriptorSet set, uint32_t d, const Quant8& q) {
     const VkPipeline pipe = quantize ? quant_pipe : dequant_pipe;
@@ -1510,9 +1556,10 @@ struct VkRunner {
    * otherwise closed and the submit fails). If export_fd != nullptr the
    * completion is signaled on `exp` and exported as a SYNC_FD.
    */
-  bool submit_ex(VkCommandBuffer cb, int wait_fd, VkSemaphore imp, VkSemaphore exp, int* export_fd, bool use_fence,
+  bool submit_ex(VkCommandBuffer cb, int wait_fd, VkSemaphore imp, VkSemaphore* exp, int* export_fd, bool use_fence,
                  bool allow_poll, TokenCounters* c) {
     if (export_fd) *export_fd = -1;
+    VkSemaphore exp_sem = (exp && *exp != VK_NULL_HANDLE) ? *exp : VK_NULL_HANDLE;
     VkSemaphore wait_sem = VK_NULL_HANDLE;
     /*
      * Every recorded command buffer starts with a foreign -> compute queue-family
@@ -1554,10 +1601,10 @@ struct VkRunner {
       si.pWaitSemaphores = &wait_sem;
       si.pWaitDstStageMask = &wait_stage;
     }
-    const bool do_export = export_fd && has_sem_fd && exp != VK_NULL_HANDLE;
+    const bool do_export = export_fd && has_sem_fd && exp_sem != VK_NULL_HANDLE;
     if (do_export) {
       si.signalSemaphoreCount = 1u;
-      si.pSignalSemaphores = &exp;
+      si.pSignalSemaphores = &exp_sem;
     }
     if (use_fence) vkResetFences(device, 1u, &fence);
     const uint64_t ts = now_ns();
@@ -1567,10 +1614,18 @@ struct VkRunner {
     if (do_export) {
       VkSemaphoreGetFdInfoKHR gi{};
       gi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
-      gi.semaphore = exp;
+      gi.semaphore = exp_sem;
       gi.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
       int fd = -1;
-      if (vkGetSemaphoreFdKHR(device, &gi, &fd) != VK_SUCCESS) return false;
+      if (vkGetSemaphoreFdKHR(device, &gi, &fd) != VK_SUCCESS) {
+        /*
+         * The submit already signaled this binary semaphore. Remember the slot
+         * so the caller can replace it after any imported IIF gate is released.
+         * Do not vkDeviceWaitIdle here: the queue may still be blocked on that gate.
+         */
+        pending_signaled_export_ = exp;
+        return false;
+      }
       *export_fd = fd; /* -1 is legal: payload already signaled */
       c->sync_files_exported += 1u;
     }
@@ -1578,7 +1633,7 @@ struct VkRunner {
   }
 
   bool submit(VkCommandBuffer cb, int wait_fd, int* export_fd, bool use_fence, TokenCounters* c) {
-    return submit_ex(cb, wait_fd, sem_import, sem_export, export_fd, use_fence, true, c);
+    return submit_ex(cb, wait_fd, sem_import, &sem_export, export_fd, use_fence, true, c);
   }
 
   bool wait_fence(TokenCounters* c) {
@@ -1788,6 +1843,16 @@ class LiveExecutor : public Executor {
     return true;
   }
 
+  /* Cross-thread poll() of one real sync_file fd (same accounting as the NNAPI sync_file_poll arm). */
+  bool wait_on_waiter(int fd, int timeout_ms, TokenCounters* c) {
+    const uint64_t tw = now_ns();
+    const bool ok = waiter_.wait(fd, timeout_ms);
+    c->host_wait_us += us_since(tw);
+    c->userspace_fence_polls += 1u;
+    c->userspace_wakeups += 1u;
+    return ok;
+  }
+
   bool run_token(Arm arm, uint32_t tok, float* out_hidden, TokenCounters* c, std::string* err) override {
     if (tpu_ == TPU_NNAPI) return run_token_nnapi(arm, tok, out_hidden, c, err);
     const uint32_t d = m_.d;
@@ -1816,25 +1881,29 @@ class LiveExecutor : public Executor {
              cpu_read(ctx, mid, stage_in_.data(), d * sizeof(float), &c->cpu_dma_syncs);
         c->inter_ip_host_copies += 1u;
       } else if (arm == ARM_SYNC_FILE) {
-        /* GPU -> TPU: userspace poll() of the exported Vulkan SYNC_FD before the TPU stage. */
+        /* GPU -> TPU: waiter-thread poll() of a real exported Vulkan SYNC_FD. */
         int g2t = -1;
         ok = vk_.submit(cmds_[l], -1, &g2t, false, c); /* fails if the SYNC_FD export fails */
-        if (ok && g2t >= 0) {
-          ok = poll_sync_fd_timed(g2t, 5000, c);
-          c->userspace_fence_polls += 1u;
-        }
+        if (ok && g2t >= 0) ok = wait_on_waiter(g2t, 5000, c);
         if (g2t >= 0) close(g2t);
         ok = ok && slot_end(p_->small, &sm, -1);
         c->fence_handoffs += 1u;
       } else {
         int g2t = -1;
         ok = vk_.submit(cmds_[l], -1, &g2t, !vk_.has_sem_fd, c);
-        /* CPU proxy: observe GPU completion, then signal the IIF the TPU side waits on. */
-        ok = ok && (vk_.has_sem_fd ? poll_sync_fd_timed(g2t, 5000, c) : vk_.wait_fence(c));
-        if (g2t >= 0) {
-          close(g2t);
-          c->userspace_fence_polls += 1u;
+        /*
+         * CPU proxy: observe GPU completion, then signal the IIF the TPU side waits on.
+         * g2t == -1 is an already-signaled Vulkan SYNC_FD payload: do not poll it.
+         */
+        if (ok && vk_.has_sem_fd) {
+          if (g2t >= 0) {
+            ok = poll_sync_fd_timed(g2t, 5000, c);
+            c->userspace_fence_polls += 1u;
+          }
+        } else if (ok) {
+          ok = vk_.wait_fence(c);
         }
+        if (g2t >= 0) close(g2t);
         ok = ok && iif_handoff(iif_, proxy_ip_gpu, ic_.timeout_ms, c, err) && slot_end(p_->small, &sm, -1);
       }
       if (!ok) {
@@ -1871,13 +1940,12 @@ class LiveExecutor : public Executor {
          */
         int t2g = -1;
         ok = export_dmabuf_sync_file(out->dmabuf_fd, FS_TL_DMA_BUF_SYNC_READ, &t2g);
-        if (ok) {
+        if (ok && t2g >= 0) {
           c->sync_files_exported += 1u;
-          ok = poll_sync_fd_timed(t2g, 5000, c);
-          c->userspace_fence_polls += 1u;
+          ok = wait_on_waiter(t2g, 5000, c);
           close(t2g);
           if (!ok && err->empty()) *err = "TPU -> GPU sync_file poll failed at layer " + std::to_string(l);
-        } else if (err->empty()) {
+        } else if (!ok && err->empty()) {
           *err = "DMA_BUF_IOCTL_EXPORT_SYNC_FILE (TPU -> GPU) failed at layer " + std::to_string(l) + " (errno " +
                  std::to_string(errno) + ")";
         }
@@ -1905,6 +1973,10 @@ class LiveExecutor : public Executor {
 
   void shutdown() {
     waiter_.stop();
+    if (gpu_queue_blocked_ || iif_gate_blocks_queue_) {
+      /* Do not vkQueueWaitIdle/vkDeviceWaitIdle while the imported IIF gate is unreleased. */
+      return;
+    }
     vk_.wait_idle();
 #ifdef FREESCHED_HAVE_LIBOPENBUENOS
     shutdown_ob();
@@ -2288,14 +2360,8 @@ class LiveExecutor : public Executor {
           c->inter_ip_host_copies += 1u;
         } else {
           int g2t = -1;
-          ok = vk_.submit_ex(cmds_[l], -1, VK_NULL_HANDLE, vk_.sem_export, &g2t, false, false, c);
-          if (ok && g2t >= 0) {
-            const uint64_t tw = now_ns();
-            ok = waiter_.wait(g2t, 5000); /* userspace poll + cross-thread wakeup */
-            c->host_wait_us += us_since(tw);
-            c->userspace_fence_polls += 1u;
-            c->userspace_wakeups += 1u;
-          }
+          ok = vk_.submit_ex(cmds_[l], -1, VK_NULL_HANDLE, &vk_.sem_export, &g2t, false, false, c);
+          if (ok && g2t >= 0) ok = wait_on_waiter(g2t, 5000, c); /* userspace poll + cross-thread wakeup */
           if (g2t >= 0) close(g2t);
           ok = ok && subs_end(&gsub);
           c->fence_handoffs += 1u;
@@ -2312,7 +2378,8 @@ class LiveExecutor : public Executor {
            */
           const uint64_t tt = now_ns();
           ok = nn_.compute_host(l, stage_in_u8_.data(), stage_out_u8_.data(), err);
-          c->tpu_hw_us += us_since(tt);
+          c->nnapi_sync_call_us += us_since(tt);
+          c->nnapi_sync_call_measured = true;
           ok = ok && q_write(hout_[pp], stage_out_u8_.data(), d, c);
           c->inter_ip_host_copies += 1u;
         } else {
@@ -2333,9 +2400,7 @@ class LiveExecutor : public Executor {
           const uint64_t tw = now_ns();
           if (ok && n2g >= 0) {
             c->sync_files_exported += 1u;
-            ok = waiter_.wait(n2g, 5000);
-            c->userspace_fence_polls += 1u;
-            c->userspace_wakeups += 1u;
+            ok = wait_on_waiter(n2g, 5000, c);
           }
           if (n2g >= 0) close(n2g);
           if (ok) {
@@ -2460,14 +2525,20 @@ class LiveExecutor : public Executor {
     const uint64_t chain_t0 = now_ns();
     for (uint32_t l = 0u; l < L && ok; ++l) {
       int g2t = -1;
-      ok = vk_.submit_ex(cmds_[l], wait_fd, sem_in_[l], sem_out_[l], &g2t, false, false, c);
+      ok = vk_.submit_ex(cmds_[l], wait_fd, sem_in_[l], &sem_out_[l], &g2t, false, false, c);
       wait_fd = -1; /* imported (driver-owned) or closed by submit_ex */
+      if (l == 0u && use_gate && (ok || vk_.export_replace_pending())) {
+        /* The queue submit landed with the bridged dma_iif_fence imported. */
+        iif_imported_gate_fd_ = gate_fd;
+        iif_gate_blocks_queue_ = true;
+      }
       if (l == 0u && use_gate) {
         /* GPU layer 0 now waits on the dma_iif_fence; the AP releases it. */
         if (iif_->signal(gate_fd, ok ? 0 : -ECANCELED) == IIF_OK) {
           gate_signaled = true;
-          c->iif_fences += 1u;
-        } else if (ok) {
+          iif_gate_blocks_queue_ = false;
+          if (ok) c->iif_fences += 1u;
+        } else if (ok || vk_.export_replace_pending()) {
           *err = "IIF gate signal failed (" + std::string(iif_errno_reason(iif_->last_errno())) + ")";
           ok = false;
         }
@@ -2492,7 +2563,7 @@ class LiveExecutor : public Executor {
       wait_fd = n2g;
     }
     if (ok) {
-      ok = vk_.submit_ex(cmds_[L], wait_fd, sem_in_[L], VK_NULL_HANDLE, nullptr, true, false, c);
+      ok = vk_.submit_ex(cmds_[L], wait_fd, sem_in_[L], nullptr, nullptr, true, false, c);
       wait_fd = -1;
       ok = ok && vk_.wait_fence(c); /* the single CPU wait of the token */
       if (!ok && err->empty()) *err = "final GPU norm (chain) failed";
@@ -2502,9 +2573,19 @@ class LiveExecutor : public Executor {
     }
     c->pipelined_chain_us += us_since(chain_t0);
     c->pipelined_chains += 1u;
-    if (use_gate && !gate_signaled && gate_fd >= 0) {
-      /* Fail-safe: release a GPU wait on the imported dma_iif_fence before teardown. */
-      if (iif_->signal(gate_fd, -ECANCELED) == IIF_OK) gate_signaled = true;
+    if (use_gate && !gate_signaled && gate_fd >= 0 && iif_gate_blocks_queue_) {
+      /* Fail-safe: release a GPU wait on the imported dma_iif_fence BEFORE any idle wait. */
+      if (iif_->signal(gate_fd, -ECANCELED) == IIF_OK) {
+        gate_signaled = true;
+        iif_gate_blocks_queue_ = false;
+      }
+    }
+    if (!release_blocking_iif_gate(c, err)) return false;
+    if (!vk_.replace_pending_signaled_export()) {
+      const std::string msg = "SYNC_FD export left a signaled binary semaphore and replacing it failed";
+      taint(msg);
+      if (err->empty()) *err = msg;
+      return false;
     }
     /* pvrsrvkm retires imported IIF fences asynchronously: drain before closing the gate fd. */
     if (use_gate || !ok) {
@@ -2563,14 +2644,50 @@ class LiveExecutor : public Executor {
   }
 
   /*
-   * Failure-recovery drain: vkDeviceWaitIdle must return VK_SUCCESS (a lost or
-   * hung device cannot prove buffer reuse safe), any active libopenbuenos
-   * context must drain all in-flight jobs (ob_graph_wait_all == OB_OK), every
-   * NNAPI hop must have been waited and released, and no IIF fence may still be
-   * open (an unsignaled gate is intentionally leaked rather than closed, which
-   * also fails here).
+   * Signal/cancel an imported IIF gate before any unbounded queue wait. If the
+   * signal fails, the queue may still be blocked on it: bounded vkWaitForFences
+   * only, taint, and do not retire in-flight slots.
+   */
+  bool release_blocking_iif_gate(TokenCounters* c, std::string* why) {
+    if (!iif_gate_blocks_queue_) return true;
+    if (iif_imported_gate_fd_ >= 0 && iif_->signal(iif_imported_gate_fd_, -ECANCELED) == IIF_OK) {
+      iif_gate_blocks_queue_ = false;
+      return true;
+    }
+    const uint64_t tw = now_ns();
+    const VkResult vr = vk_.wait_fence_bounded(5000000000ull);
+    if (c) c->host_wait_us += us_since(tw);
+    gpu_queue_blocked_ = true;
+    const std::string msg =
+        "imported IIF gate could not be released; skipped vkQueueWaitIdle/vkDeviceWaitIdle after bounded "
+        "vkWaitForFences (VkResult " +
+        std::to_string(static_cast<int>(vr)) + ")";
+    taint(msg);
+    if (why) {
+      if (!why->empty()) *why += "; ";
+      *why += msg;
+    }
+    return false;
+  }
+
+  /*
+   * Failure-recovery drain. Release any imported IIF gate first. vkDeviceWaitIdle
+   * must return VK_SUCCESS (a lost or hung device cannot prove buffer reuse safe),
+   * any active libopenbuenos context must drain all in-flight jobs
+   * (ob_graph_wait_all == OB_OK), every NNAPI hop must have been waited and
+   * released, and no IIF fence may still be open (an unsignaled gate is
+   * intentionally leaked rather than closed, which also fails here). When the
+   * gate cannot be released, this returns without vkDeviceWaitIdle.
    */
   bool quiesce(std::string* why) override {
+    if (!release_blocking_iif_gate(nullptr, why)) return false;
+    if (!vk_.replace_pending_signaled_export()) {
+      const std::string msg = "SYNC_FD export left a signaled binary semaphore and replacing it failed";
+      taint(msg);
+      if (why->empty()) *why = msg;
+      else *why += "; " + msg;
+      return false;
+    }
     bool ok = true;
     const VkResult vr = vk_.device_wait_idle();
     if (vr != VK_SUCCESS) {
@@ -2619,6 +2736,7 @@ class LiveExecutor : public Executor {
         return false;
       }
       c->tpu_hw_us += static_cast<double>(st.hw_execution_us);
+      c->tpu_hw_measured = true;
       return true;
     }
 #endif
@@ -2670,6 +2788,9 @@ class LiveExecutor : public Executor {
   QBuf                         hmid_[2], hout_[2]; /* host_staged-only bridge tensors */
   std::string                  staged_mem_mode_ = "none", staged_fallback_reason_;
   FdWaiter                     waiter_;
+  int                          iif_imported_gate_fd_ = -1;
+  bool                         iif_gate_blocks_queue_ = false;
+  bool                         gpu_queue_blocked_ = false;
   uint64_t                     ob_upfront_maps_ = 0u;
   uint32_t                     nn_ahb_registrations_ = 0u;
   bool                         allow_edgetpu_dmabuf_probe_ = false;
@@ -3335,7 +3456,7 @@ int main(int argc, char** argv) {
                   "\"nnapi_unfenced_hops_per_tok\":%s,"
                   "\"nnapi_event_checks_per_tok\":%s,"
                   "\"host_wait_us_per_tok\":%s,\"dispatch_submit_us_per_tok\":%s,\"pipelined_chain_us_per_tok\":%s,"
-                  "\"tpu_hw_us_per_tok\":%s,\"expected_handoffs_per_tok\":%s}",
+                  "\"tpu_hw_us_per_tok\":%s,\"nnapi_sync_call_us_per_tok\":%s,\"expected_handoffs_per_tok\":%s}",
                   JNUM(static_cast<double>(r.totals.inter_ip_host_copies) / T, "%.3f"),
                   JNUM(static_cast<double>(r.totals.fence_handoffs) / T, "%.3f"),
                   JNUM(static_cast<double>(r.totals.synchronous_cpu_hops) / T, "%.3f"),
@@ -3351,7 +3472,10 @@ int main(int argc, char** argv) {
                   JNUM(static_cast<double>(r.totals.nnapi_event_checks) / T, "%.3f"),
                   JNUM(r.totals.host_wait_us / T, "%.3f"),
                   JNUM(r.totals.dispatch_submit_us / T, "%.3f"),
-                  JNUM(r.totals.pipelined_chains ? r.totals.pipelined_chain_us / T : NAN, "%.3f"), JNUM(r.totals.tpu_hw_us / T, "%.3f"), JNUM(L2, "%.0f"));
+                  JNUM(r.totals.pipelined_chains ? r.totals.pipelined_chain_us / T : NAN, "%.3f"),
+                  (r.totals.tpu_hw_measured ? JNUM(r.totals.tpu_hw_us / T, "%.3f") : "null"),
+                  (r.totals.nnapi_sync_call_measured ? JNUM(r.totals.nnapi_sync_call_us / T, "%.3f") : "null"),
+                  JNUM(L2, "%.0f"));
     }
     std::printf("],\"arms_max_abs_diff\":%s}\n", JNUM(arms_max_abs_diff, "%.6g"));
   } else {

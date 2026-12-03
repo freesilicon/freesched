@@ -25,9 +25,11 @@
  *         fence; that bridged fd is what GPU queues import.
  *       * FS_IIF_BACKEND_NONE: graceful runtime detection failure
  *         (missing node, EACCES, ENOTTY/EINVAL ABI mismatch) -> arm degrades.
- *   - sync_file handoff verification: poll(POLLIN) readiness plus
- *     SYNC_IOC_FILE_INFO.status == 1, so an errored producer fence (POLLIN with
- *     status < 0) is never consumed as a successful GPU<->TPU handoff.
+ *   - sync_file handoff verification. Real kernel sync_file fds always run
+ *     SYNC_IOC_FILE_INFO and require status == 1, so an errored producer fence
+ *     (POLLIN with status < 0) is never consumed. Software-mock stand-in fds
+ *     (pipe/eventfd) are a separate mode: poll() readiness only, and the ioctl
+ *     is not issued (Android shell SELinux returns EACCES for it on a pipe).
  *   - NNAPI TENSOR_QUANT8_ASYMM calibration / quantize / 1x1 CONV_2D reference
  *     helpers shared by the EdgeTPU NNAPI stage, the GPU bridge shaders and
  *     the host mock.
@@ -384,13 +386,14 @@ static_assert(FS_SYNC_IOC_FILE_INFO == static_cast<unsigned long>(_IOWR('>', 4, 
 static_assert(FS_SYNC_IOC_FILE_INFO == 0xc0383e04UL, "SYNC_IOC_FILE_INFO == 0xc0383e04");
 
 /*
- * What kind of fd a handoff waits on:
+ * What kind of fd a handoff waits on. The mode is explicit: never infer a
+ * stand-in from errno (SYNC_IOC_FILE_INFO on a pipe is ENOTTY/EINVAL on desktop
+ * Linux and EACCES under Android shell SELinux).
  *  - SYNC_FD_KERNEL_SYNC_FILE: Vulkan SYNC_FD exports, DMA_BUF_IOCTL_EXPORT_SYNC_FILE,
- *    NNAPI completion fences, FS_IIF_FENCE_BRIDGE_DMA bridges. SYNC_IOC_FILE_INFO
- *    must succeed and report status == 1; ENOTTY/EINVAL (not a sync_file) fails.
- *  - SYNC_FD_MOCK_NON_SYNC_FILE: host/mock pipe or eventfd stand-ins only. A
- *    readable fd that answers ENOTTY/EINVAL counts as signaled; a real sync_file
- *    passed in this mode is still status-checked.
+ *    NNAPI completion fences, FS_IIF_FENCE_BRIDGE_DMA bridges. The wait ALWAYS
+ *    runs SYNC_IOC_FILE_INFO and requires status == 1.
+ *  - SYNC_FD_MOCK_NON_SYNC_FILE: stand-in fds the software mock created (pipe or
+ *    eventfd). poll() readiness only; SYNC_IOC_FILE_INFO is not issued.
  */
 enum SyncFdMode { SYNC_FD_KERNEL_SYNC_FILE = 0, SYNC_FD_MOCK_NON_SYNC_FILE = 1 };
 
@@ -417,7 +420,8 @@ inline int sync_file_query_status(int fd, int32_t* status) {
 
 /*
  * Pure verdict of one handoff wait (unit-testable): poll() result + revents,
- * then the SYNC_IOC_FILE_INFO result (info_err = 0 or errno) and status.
+ * then (kernel sync_files only) the SYNC_IOC_FILE_INFO result and status.
+ * Mock stand-ins ignore info_err/status: the caller did not issue the ioctl.
  * Returns true only for a cleanly signaled producer fence; *why names the reason.
  */
 inline bool sync_handoff_verdict(int poll_rc, int revents, int info_err, int32_t status, SyncFdMode mode,
@@ -434,6 +438,11 @@ inline bool sync_handoff_verdict(int poll_rc, int revents, int info_err, int32_t
     w = "poll_err_or_nval";
   } else if ((revents & in) == 0) {
     w = "not_readable";
+  } else if (mode == SYNC_FD_MOCK_NON_SYNC_FILE) {
+    (void)info_err;
+    (void)status;
+    ok = true;
+    w = "ok_mock_poll_only";
   } else if (info_err == 0) {
     if (status == 1) {
       ok = true;
@@ -443,12 +452,7 @@ inline bool sync_handoff_verdict(int poll_rc, int revents, int info_err, int32_t
       w = "fence_unsignaled_status";
     }
   } else if (info_err == ENOTTY || info_err == EINVAL) {
-    if (mode == SYNC_FD_MOCK_NON_SYNC_FILE) {
-      ok = true;
-      w = "ok_mock_non_sync_file";
-    } else {
-      w = "not_a_sync_file";
-    }
+    w = "not_a_sync_file";
   } else {
     w = "sync_file_info_failed";
   }
@@ -458,7 +462,9 @@ inline bool sync_handoff_verdict(int poll_rc, int revents, int info_err, int32_t
 
 /*
  * Waits for a producer fence fd and verifies it before the consumer touches the
- * buffer: poll(POLLIN) without POLLERR/POLLNVAL, then SYNC_IOC_FILE_INFO.status == 1.
+ * buffer. Kernel sync_files: poll(POLLIN) without POLLERR/POLLNVAL, then
+ * SYNC_IOC_FILE_INFO.status == 1 (the ioctl always runs once poll returns).
+ * Mock stand-ins: poll() readiness only; SYNC_IOC_FILE_INFO is not called.
  * fd < 0 means "already signaled" (Vulkan SYNC_FD export of a completed payload).
  * *out_status (optional) receives the sync_file status, or 0 if not queried.
  */
@@ -478,6 +484,9 @@ inline bool sync_fd_wait_handoff(int fd, int timeout_ms, SyncFdMode mode, const 
   do {
     rc = poll(&pfd, 1, timeout_ms);
   } while (rc < 0 && errno == EINTR);
+  if (mode == SYNC_FD_MOCK_NON_SYNC_FILE) {
+    return sync_handoff_verdict(rc, pfd.revents, 0, 0, mode, why);
+  }
   int32_t status = 0;
   const int info_err = (rc > 0) ? sync_file_query_status(fd, &status) : 0;
   if (out_status) *out_status = status;

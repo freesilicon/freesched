@@ -216,6 +216,9 @@ def _check_scripts(proof_dir: str) -> int:
                 (0, "test_token_loop_riif: all checks passed\n"),
                 (0, "test_token_loop_riif: all checks passed\n"),
             ),
+            dmesg_after_extra: bytes = b"",
+            crash_after_extra: bytes = b"",
+            hal_pids: tuple[str, ...] = (),
         ) -> tuple[int, str, list[list[str]]]:
             td = tempfile.mkdtemp()
             self.addCleanup(shutil.rmtree, td, True)
@@ -243,17 +246,26 @@ def _check_scripts(proof_dir: str) -> int:
                 if inner.startswith("pidof " + cap.BENCH):
                     return subprocess.CompletedProcess(cmd, 1, b"", b"")
                 if inner.startswith("pidof "):
-                    return subprocess.CompletedProcess(cmd, 0, b"1234\n", b"")
+                    n = state.get("hal_n", 0)
+                    state["hal_n"] = n + 1
+                    pid = hal_pids[n] if n < len(hal_pids) else "1234"
+                    return subprocess.CompletedProcess(cmd, 0, (pid + "\n").encode(), b"")
                 if inner == "dmesg":
                     idx = state["dmesg"]
                     state["dmesg"] += 1
                     rc = dmesg_rcs[min(idx, 1)]
-                    return subprocess.CompletedProcess(cmd, rc, b"[1.0] boot\n" if rc == 0 else b"", b"denied")
+                    body = b"[1.0] boot\n" if rc == 0 else b""
+                    if idx >= 1 and rc == 0:
+                        body += dmesg_after_extra
+                    return subprocess.CompletedProcess(cmd, rc, body, b"denied")
                 if inner == "logcat -b crash -d":
                     idx = state["crash"]
                     state["crash"] += 1
                     rc = crash_rcs[min(idx, 1)]
-                    return subprocess.CompletedProcess(cmd, rc, b"" if rc != 0 else b"--------- beginning of crash\n", b"err")
+                    body = b"" if rc != 0 else b"--------- beginning of crash\n"
+                    if idx >= 1 and rc == 0:
+                        body += crash_after_extra
+                    return subprocess.CompletedProcess(cmd, rc, body, b"err")
                 if inner.startswith("mkdir "):
                     if mkdir_rc == 0:
                         state["dir_exists"] = True
@@ -389,6 +401,32 @@ def _check_scripts(proof_dir: str) -> int:
             self.assertFalse(sess["overall_ok"])
             self.assertEqual([u["exit_code"] for u in sess["unit_test_runs"]], [0, 1, 0])
 
+        def test_health_gate_fails_capture_on_faults_crashes_or_hal_restart(self) -> None:
+            rc, out_dir, _ = self._run_capture_mocked()
+            self.assertEqual(rc, 0)
+            with open(os.path.join(out_dir, "session.json"), encoding="utf-8") as f:
+                sess = json.load(f)
+            self.assertEqual(sess["health_gate"],
+                             {"new_kernel_faults": 0, "new_crash_entries": 0, "hal_pids_unchanged": True})
+            rc, out_dir, _ = self._run_capture_mocked(dmesg_after_extra=b"[2.0] edgetpu: fault on dma-buf\n")
+            self.assertEqual(rc, 1)
+            with open(os.path.join(out_dir, "session.json"), encoding="utf-8") as f:
+                sess = json.load(f)
+            self.assertGreater(sess["health_gate"]["new_kernel_faults"], 0)
+            self.assertFalse(sess["overall_ok"])
+            rc, out_dir, _ = self._run_capture_mocked(crash_after_extra=b"Fatal signal 11\n")
+            self.assertEqual(rc, 1)
+            with open(os.path.join(out_dir, "session.json"), encoding="utf-8") as f:
+                sess = json.load(f)
+            self.assertGreater(sess["health_gate"]["new_crash_entries"], 0)
+            self.assertFalse(sess["overall_ok"])
+            rc, out_dir, _ = self._run_capture_mocked(hal_pids=("111", "111", "111", "222"))
+            self.assertEqual(rc, 1)
+            with open(os.path.join(out_dir, "session.json"), encoding="utf-8") as f:
+                sess = json.load(f)
+            self.assertFalse(sess["health_gate"]["hal_pids_unchanged"])
+            self.assertFalse(sess["overall_ok"])
+
         def test_receipt_archived_unexpected_exit_and_manifest_checks(self) -> None:
             td = tempfile.mkdtemp()
             self.addCleanup(shutil.rmtree, td, True)
@@ -436,6 +474,96 @@ def _check_scripts(proof_dir: str) -> int:
                 json.dump(sdoc, f)
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 self.assertEqual(rec.cmd_check(pdir), 1)
+
+        def test_write_validates_before_replacing_proof_files(self) -> None:
+            td = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, td, True)
+            pdir = os.path.join(td, "proof")
+            shutil.copytree(proof_dir, pdir)
+            rp = os.path.join(pdir, "receipt.json")
+            pp = os.path.join(pdir, "PROOF.md")
+            with open(rp, "rb") as f:
+                receipt_before = f.read()
+            with open(pp, "rb") as f:
+                proof_before = f.read()
+            sess_p = os.path.join(pdir, "session.json")
+            with open(sess_p, encoding="utf-8") as f:
+                sdoc = json.load(f)
+            sdoc["kernel_log"]["subsystem_fault_lines"] = ["edgetpu: fault"]
+            sdoc["overall_ok"] = True
+            with open(sess_p, "w", encoding="utf-8") as f:
+                json.dump(sdoc, f)
+            err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                self.assertEqual(rec.cmd_write(pdir), 1)
+            self.assertIn("new_kernel_faults", err.getvalue())
+            with open(rp, "rb") as f:
+                self.assertEqual(f.read(), receipt_before)
+            with open(pp, "rb") as f:
+                self.assertEqual(f.read(), proof_before)
+            self.assertFalse(any(n.startswith(".receipt.json.") or n.startswith(".PROOF.md.")
+                             for n in os.listdir(pdir)))
+
+        def test_negative_runs_must_fail_for_the_structured_reason(self) -> None:
+            td = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, td, True)
+            pdir = os.path.join(td, "proof")
+            shutil.copytree(proof_dir, pdir)
+            rp = os.path.join(pdir, "receipt.json")
+            with open(rp, "rb") as f:
+                receipt_before = f.read()
+            raw_name = "neg-nobridge-require-iif-L4-T8-d512.json"
+            raw_p = os.path.join(pdir, raw_name)
+            with open(raw_p, encoding="utf-8") as f:
+                doc = json.load(f)
+            doc["iif"]["requirement_met"] = True
+            raw = (json.dumps(doc) + "\n").encode()
+            with open(raw_p, "wb") as f:
+                f.write(raw)
+            with open(os.path.join(pdir, "session.json"), encoding="utf-8") as f:
+                sdoc = json.load(f)
+            for run in sdoc["runs"]:
+                if run["file"] == raw_name:
+                    run["stdout_sha256"] = hashlib.sha256(raw).hexdigest()
+            with open(os.path.join(pdir, "session.json"), "w", encoding="utf-8") as f:
+                json.dump(sdoc, f)
+            err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                self.assertEqual(rec.cmd_write(pdir), 1)
+                self.assertEqual(rec.cmd_check(pdir), 1)
+            self.assertIn("require-iif gate not the failure cause", err.getvalue())
+            with open(rp, "rb") as f:
+                self.assertEqual(f.read(), receipt_before)
+
+        def test_ndk_cxx_follows_the_host(self) -> None:
+            td = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, td, True)
+            ndk = os.path.join(td, "ndk")
+            for host in ("darwin-x86_64", "darwin-arm64", "linux-x86_64"):
+                bindir = os.path.join(ndk, "toolchains", "llvm", "prebuilt", host, "bin")
+                os.makedirs(bindir)
+                with open(os.path.join(bindir, "clang++"), "w", encoding="utf-8") as f:
+                    f.write("#!/bin/sh\n")
+            self.assertTrue(rec.resolve_ndk_cxx(ndk, platform_name="darwin", machine="arm64").endswith(
+                "darwin-arm64/bin/clang++"))
+            self.assertTrue(rec.resolve_ndk_cxx(ndk, platform_name="darwin", machine="x86_64").endswith(
+                "darwin-x86_64/bin/clang++"))
+            self.assertTrue(rec.resolve_ndk_cxx(ndk, platform_name="linux", machine="x86_64").endswith(
+                "linux-x86_64/bin/clang++"))
+            only = os.path.join(td, "ndk-x86")
+            bindir = os.path.join(only, "toolchains", "llvm", "prebuilt", "linux-x86_64", "bin")
+            os.makedirs(bindir)
+            with open(os.path.join(bindir, "clang++"), "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\n")
+            self.assertTrue(rec.resolve_ndk_cxx(only, platform_name="darwin", machine="arm64").endswith(
+                "linux-x86_64/bin/clang++"))
+            custom = os.path.join(td, "clang++")
+            with open(custom, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\n")
+            self.assertEqual(rec.resolve_ndk_cxx(ndk, override=custom, platform_name="linux", machine="x86_64"),
+                             custom)
+            with self.assertRaises(RuntimeError):
+                rec.resolve_ndk_cxx(os.path.join(td, "missing-ndk"), platform_name="linux", machine="x86_64")
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestTokenLoopScripts)
     res = unittest.TextTestRunner(stream=sys.stdout, verbosity=2).run(suite)

@@ -439,9 +439,11 @@ static void test_json_escape() {
 }
 
 /*
- * sync_file handoff verdict: a readable producer fence is consumed only when
+ * sync_file handoff verdict: a readable kernel sync_file is consumed only when
  * SYNC_IOC_FILE_INFO reports status == 1. Errored fences (status < 0, e.g.
  * -EIO or -ECANCELED from an errored /dev/iif bridge) and unsignaled ones fail.
+ * Software-mock stand-ins are poll() readiness only: the ioctl result, including
+ * Android shell EACCES, is not consulted.
  */
 static void test_sync_handoff_verdict() {
   CHECK(FS_SYNC_IOC_FILE_INFO == 0xc0383e04UL);
@@ -451,8 +453,6 @@ static void test_sync_handoff_verdict() {
   CHECK(std::strcmp(why, "fence_error_status") == 0);
   CHECK(!sync_handoff_verdict(1, POLLIN, 0, -ECANCELED, SYNC_FD_KERNEL_SYNC_FILE, &why));
   CHECK(std::strcmp(why, "fence_error_status") == 0);
-  /* Errors are rejected even in mock mode when the fd is a real sync_file. */
-  CHECK(!sync_handoff_verdict(1, POLLIN, 0, -EIO, SYNC_FD_MOCK_NON_SYNC_FILE, &why));
   CHECK(!sync_handoff_verdict(1, POLLIN, 0, 0, SYNC_FD_KERNEL_SYNC_FILE, &why));
   CHECK(std::strcmp(why, "fence_unsignaled_status") == 0);
   CHECK(!sync_handoff_verdict(1, POLLIN | POLLERR, 0, 1, SYNC_FD_KERNEL_SYNC_FILE, &why));
@@ -461,37 +461,38 @@ static void test_sync_handoff_verdict() {
   CHECK(!sync_handoff_verdict(0, 0, 0, 1, SYNC_FD_KERNEL_SYNC_FILE, &why) && std::strcmp(why, "timeout") == 0);
   CHECK(!sync_handoff_verdict(-1, 0, 0, 1, SYNC_FD_KERNEL_SYNC_FILE, &why));
   CHECK(!sync_handoff_verdict(1, 0, 0, 1, SYNC_FD_KERNEL_SYNC_FILE, &why));
-  /* ENOTTY/EINVAL (not a sync_file): accepted only for mock stand-in fds. */
+  /* Kernel mode: ENOTTY/EINVAL/EACCES all fail closed. Mock mode ignores them. */
   CHECK(!sync_handoff_verdict(1, POLLIN, ENOTTY, 0, SYNC_FD_KERNEL_SYNC_FILE, &why));
   CHECK(std::strcmp(why, "not_a_sync_file") == 0);
   CHECK(!sync_handoff_verdict(1, POLLIN, EINVAL, 0, SYNC_FD_KERNEL_SYNC_FILE, &why));
+  CHECK(!sync_handoff_verdict(1, POLLIN, EACCES, 0, SYNC_FD_KERNEL_SYNC_FILE, &why));
+  CHECK(std::strcmp(why, "sync_file_info_failed") == 0);
+  CHECK(sync_handoff_verdict(1, POLLIN, 0, -EIO, SYNC_FD_MOCK_NON_SYNC_FILE, &why));
+  CHECK(std::strcmp(why, "ok_mock_poll_only") == 0);
   CHECK(sync_handoff_verdict(1, POLLIN, ENOTTY, 0, SYNC_FD_MOCK_NON_SYNC_FILE, &why));
   CHECK(sync_handoff_verdict(1, POLLIN, EINVAL, 0, SYNC_FD_MOCK_NON_SYNC_FILE, &why));
-  CHECK(!sync_handoff_verdict(1, POLLIN, EBADF, 0, SYNC_FD_MOCK_NON_SYNC_FILE, &why));
-  CHECK(std::strcmp(why, "sync_file_info_failed") == 0);
+  CHECK(sync_handoff_verdict(1, POLLIN, EACCES, 0, SYNC_FD_MOCK_NON_SYNC_FILE, &why));
+  CHECK(sync_handoff_verdict(1, POLLIN, EBADF, 0, SYNC_FD_MOCK_NON_SYNC_FILE, &why));
+  CHECK(!sync_handoff_verdict(0, POLLIN, 0, 1, SYNC_FD_MOCK_NON_SYNC_FILE, &why));
+  CHECK(std::strcmp(why, "timeout") == 0);
   CHECK(sync_fd_wait_handoff(-1, 0, SYNC_FD_KERNEL_SYNC_FILE, &why) && std::strcmp(why, "ok_no_fence") == 0);
 #if defined(__linux__)
-  /* Readable pipe: not a sync_file -> rejected for kernel handoffs, accepted as a mock stand-in. */
+  /*
+   * Readable pipe stand-in: kernel mode still runs SYNC_IOC_FILE_INFO and rejects
+   * the fd. Mock mode does not issue the ioctl, so Android shell EACCES cannot
+   * fail the wait.
+   */
   int pfd[2] = {-1, -1};
   CHECK(pipe(pfd) == 0);
   if (pfd[0] >= 0) {
     CHECK(!sync_fd_wait_handoff(pfd[0], 0, SYNC_FD_KERNEL_SYNC_FILE, &why) && std::strcmp(why, "timeout") == 0);
     const char b = 1;
     CHECK(write(pfd[1], &b, 1) == 1);
-    /*
-     * A pipe answers SYNC_IOC_FILE_INFO with ENOTTY, except under Android SELinux
-     * ioctl allowlisting (uid shell), which denies it with EACCES. Either way a
-     * kernel handoff fails closed; only ENOTTY/EINVAL count as a mock stand-in.
-     */
-    int32_t st = 0;
-    const int qe = sync_file_query_status(pfd[0], &st);
-    const bool not_sync_file = (qe == ENOTTY || qe == EINVAL);
-    CHECK(qe != 0);
     CHECK(!sync_fd_wait_handoff(pfd[0], 100, SYNC_FD_KERNEL_SYNC_FILE, &why));
-    CHECK(std::strcmp(why, not_sync_file ? "not_a_sync_file" : "sync_file_info_failed") == 0);
-    CHECK(sync_fd_wait_handoff(pfd[0], 100, SYNC_FD_MOCK_NON_SYNC_FILE, &why) == not_sync_file);
-    std::printf("test_sync_handoff_verdict: pipe SYNC_IOC_FILE_INFO errno=%d -> kernel handoff rejected, mock %s\n", qe,
-                not_sync_file ? "accepted" : "rejected (fail closed)");
+    CHECK(std::strcmp(why, "not_a_sync_file") == 0 || std::strcmp(why, "sync_file_info_failed") == 0);
+    CHECK(sync_fd_wait_handoff(pfd[0], 100, SYNC_FD_MOCK_NON_SYNC_FILE, &why));
+    CHECK(std::strcmp(why, "ok_mock_poll_only") == 0);
+    std::printf("test_sync_handoff_verdict: mock pipe accepted on poll readiness (no SYNC_IOC_FILE_INFO)\n");
     close(pfd[0]);
     close(pfd[1]);
   }

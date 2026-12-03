@@ -31,9 +31,11 @@ import argparse
 import hashlib
 import json
 import os
+import platform
 import re
 import subprocess
 import sys
+import tempfile
 
 ARMS = ("host_staged", "sync_file_poll", "r_iif")
 SWEEP = (512, 1024, 2048)
@@ -50,7 +52,8 @@ EXPECT = {
     "w8a16-cpu-tpu-L12-T16-d512.json":
         "PASS: W8A16 with the CPU-emulated TPU. Only the GPU -> CPU hop has an asynchronous producer (Vulkan) "
         "fence: both fenced arms report fence_handoffs_per_tok = L and synchronous_cpu_hops_per_tok = L; every arm "
-        "counts 2L host copies; 0 cross-thread wakeups.",
+        "counts 2L host copies. sync_file_poll waits through FdWaiter (L cross-thread wakeups/tok on the CPU "
+        "backend, 2L when libopenbuenos exports a TPU sync_file). r_iif skips poll when g2t == -1.",
     "neg-swfallback-require-iif-L4-T8-d512.json":
         "FAIL (exit 1): software IIF fallback with 0 kernel IIF fences must not satisfy --require-iif.",
     "nobridge-ungated-L4-T8-d512.json":
@@ -82,7 +85,8 @@ EXPECT = {
 ARM_KEYS = ("ran", "pass", "skip_reason", "error", "recovery", "tok_per_s", "cos", "fence_handoffs_per_tok",
             "synchronous_cpu_hops_per_tok", "iif_fences_per_tok", "sync_files_exported_per_tok",
             "sync_files_imported_per_tok", "userspace_fence_polls_per_tok", "userspace_wakeups_per_tok",
-            "inter_ip_host_copies_per_tok", "nnapi_event_checks_per_tok")
+            "inter_ip_host_copies_per_tok", "nnapi_event_checks_per_tok", "tpu_hw_us_per_tok",
+            "nnapi_sync_call_us_per_tok")
 # Prose allowlist (never measurements): model sizes / limits, the year, the NDK version, the min-cos gates,
 # "SHA-256", the U+2212 code point and the literal malformed CLI value "12x".
 PROSE_ALLOW = {"512", "1024", "1536", "2048", "4096", "2026", "27.3", "0.995", "0.9999", "256", "2212", "12x"}
@@ -426,36 +430,108 @@ def narrative_strings(o, path=""):
         yield path, o
 
 
-def cmd_write(d):
-    try:
-        p = Packet(d)
-        gen = p.generated()
-        blks = p.blocks()
-    except (OSError, ValueError, KeyError) as exc:
-        print("ERROR:", exc, file=sys.stderr)
-        return 1
-    rp = os.path.join(d, "receipt.json")
-    receipt = _load(rp)
-    receipt.update(gen)
-    with open(rp, "w", encoding="utf-8") as f:
-        json.dump(receipt, f, indent=2)
-        f.write("\n")
-    pp = os.path.join(d, "PROOF.md")
-    with open(pp, encoding="utf-8") as f:
-        text = f.read()
-    with open(pp, "w", encoding="utf-8") as f:
-        f.write(render_proof(text, blks))
-    print("receipt.json and PROOF.md regenerated from raw files")
-    return cmd_check(d)
+def session_health_gate(session: dict) -> dict:
+    """Same gate as token_loop_capture.health_gate: faults, crash entries, HAL pid snapshots."""
+    kl = session.get("kernel_log") or {}
+    faults = len(kl.get("subsystem_fault_lines") or []) + len(kl.get("generic_kernel_fault_lines") or [])
+    crashes = int((session.get("crash_buffer") or {}).get("new_lines") or 0)
+    hal = session.get("hal_pids") or {}
+    snaps = [hal[k] for k in ("before", "before_dmabuf_guard", "after_dmabuf_guard", "end") if k in hal]
+    unchanged = bool(snaps) and all(s == snaps[0] for s in snaps)
+    return {"new_kernel_faults": faults, "new_crash_entries": crashes, "hal_pids_unchanged": unchanged}
 
 
-def cmd_check(d):
+def _arm_doc(doc: dict, name: str) -> dict:
+    return next(a for a in doc["arms"] if a["arm"] == name)
+
+
+def negative_run_errors(fname: str, doc: dict) -> list[str]:
+    """Structured reason for each negative / guard proof, not just the process exit code."""
     errors = []
+
+    def bad(msg: str) -> None:
+        errors.append(f"{fname}: {msg}")
+
+    if "arms" not in doc:
+        bad("negative proof has no arms array")
+        return errors
     try:
-        p = Packet(d)
-    except (OSError, ValueError, KeyError) as exc:
-        print("ERROR:", exc, file=sys.stderr)
-        return 1
+        if fname == "neg-swfallback-require-iif-L4-T8-d512.json":
+            ri = _arm_doc(doc, "r_iif")
+            if doc.get("pass") is not False:
+                bad("overall pass must be false because requirement_met is false")
+            iif = doc["iif"]
+            if iif.get("require_iif") is not True or iif.get("requirement_met") is not False:
+                bad(f"require-iif gate not the failure cause: {iif.get('require_iif')}/{iif.get('requirement_met')}")
+            if iif.get("backend") != "sw_emulated":
+                bad(f"software fallback backend is {iif.get('backend')!r}")
+            if ri.get("ran") is not True or ri.get("pass") is not True:
+                bad("software r_iif arm itself must pass while --require-iif rejects the run")
+        elif fname == "neg-nobridge-require-iif-L4-T8-d512.json":
+            ri = _arm_doc(doc, "r_iif")
+            if doc.get("pass") is not False:
+                bad("overall pass must be false")
+            iif = doc["iif"]
+            if iif.get("require_iif") is not True or iif.get("requirement_met") is not False:
+                bad(f"require-iif gate not the failure cause: {iif.get('require_iif')}/{iif.get('requirement_met')}")
+            if iif.get("gpu_gate") is not False or iif.get("bridge_dma_ok") is not False:
+                bad("ungated run still reports a GPU IIF gate or a working bridge")
+            if ri.get("ran") is not True or ri.get("pass") is not True:
+                bad("ungated r_iif arm itself must pass")
+            if ri.get("iif_fences_per_tok") not in (0, 0.0):
+                bad(f"ungated arm recorded IIF fences: {ri.get('iif_fences_per_tok')!r}")
+            for a in doc["arms"]:
+                if a.get("ran") and a.get("pass") is not True:
+                    bad(f"{a.get('arm')} failed; overall failure would not be the IIF requirement alone")
+        elif fname == "edgetpu-dmabuf-fenced-blocked-L4-T8-d512.json":
+            if doc.get("pass") is not True:
+                bad("host-staged guard run must pass")
+            hs = _arm_doc(doc, "host_staged")
+            if hs.get("ran") is not True or hs.get("pass") is not True:
+                bad("host_staged must pass")
+            for name in ("sync_file_poll", "r_iif"):
+                a = _arm_doc(doc, name)
+                if a.get("ran") is not False or a.get("skip_reason") != "nnapi_fenced_dmabuf_unavailable_on_edgetpu":
+                    bad(f"{name} skip_reason is {a.get('skip_reason')!r}, want nnapi_fenced_dmabuf_unavailable_on_edgetpu")
+            nn = doc.get("nnapi") or {}
+            if nn.get("shared_mem") != "dmabuf_fd":
+                bad(f"shared_mem is {nn.get('shared_mem')!r}")
+            if nn.get("exec_start_calls") != 0:
+                bad(f"fenced arms were not skipped before dispatch (exec_start_calls={nn.get('exec_start_calls')})")
+        elif fname == "mock-root-fault-recovery-L4-T8-d512.json":
+            if doc.get("pass") is not False:
+                bad("injected fence failure must fail the run")
+            sf = _arm_doc(doc, "sync_file_poll")
+            ri = _arm_doc(doc, "r_iif")
+            if sf.get("ran") is not False or sf.get("recovery") != "drained_retired":
+                bad(f"sync_file_poll recovery is {sf.get('recovery')!r}")
+            if ri.get("ran") is not True or ri.get("pass") is not True:
+                bad("r_iif must run and pass after the drain")
+            st = doc.get("executor_state") or {}
+            if st.get("tainted") is not False or st.get("ledger_inflight_at_exit") != 0:
+                bad(f"executor was not drained clean: {st}")
+        elif fname == "mock-root-fault-tainted-L4-T8-d512.json":
+            if doc.get("pass") is not False:
+                bad("tainted executor must fail the run")
+            sf = _arm_doc(doc, "sync_file_poll")
+            ri = _arm_doc(doc, "r_iif")
+            if sf.get("recovery") != "tainted":
+                bad(f"sync_file_poll recovery is {sf.get('recovery')!r}")
+            if ri.get("ran") is not False or ri.get("skip_reason") != "executor_tainted":
+                bad(f"r_iif was not skipped as executor_tainted ({ri.get('skip_reason')!r})")
+            st = doc.get("executor_state") or {}
+            if st.get("tainted") is not True or st.get("submissions_retired_after_drain") != 0:
+                bad("in-flight slots were retired after a failed drain")
+            if st.get("ledger_inflight_at_exit") in (0, None):
+                bad("quarantined slot was dropped from the ledger")
+    except (KeyError, StopIteration, TypeError) as exc:
+        bad(f"malformed negative proof ({exc})")
+    return errors
+
+
+def validate_capture(p: Packet, d: str) -> list[str]:
+    """Hashes, exit codes, unit tests, health, and negative-run reasons. Does not touch proof files."""
+    errors: list[str] = []
     s = p.session
     for r in s["runs"]:
         if _sha(os.path.join(d, r["file"])) != r["stdout_sha256"]:
@@ -466,6 +542,14 @@ def cmd_check(d):
             errors.append(f"{r['file']}: /dev/iif opened during a --mock run")
         if r.get("iif_dev_open_watch_expect") == "nonzero" and r["iif_dev_open_events"] == 0:
             errors.append(f"{r['file']}: open watch positive control saw nothing")
+        if r["file"] in (
+            "neg-swfallback-require-iif-L4-T8-d512.json",
+            "neg-nobridge-require-iif-L4-T8-d512.json",
+            "edgetpu-dmabuf-fenced-blocked-L4-T8-d512.json",
+            "mock-root-fault-recovery-L4-T8-d512.json",
+            "mock-root-fault-tainted-L4-T8-d512.json",
+        ):
+            errors.extend(negative_run_errors(r["file"], p.raw[r["file"]]))
     shas = {r["binary_sha256"] for r in s["runs"]} | {s["binary"][k] for k in (
         "bench_sha256_host", "bench_sha256_device", "bench_sha256_device_at_end")}
     if len(shas) != 1:
@@ -477,6 +561,16 @@ def cmd_check(d):
         errors.append(f"kernel_log snapshot read failed: {kl.get('before_exit_code')}/{kl.get('after_exit_code')}")
     if cb.get("before_exit_code") != 0 or cb.get("after_exit_code") != 0:
         errors.append(f"crash_buffer snapshot read failed: {cb.get('before_exit_code')}/{cb.get('after_exit_code')}")
+    hg = session_health_gate(s)
+    if hg["new_kernel_faults"] != 0:
+        errors.append(f"health gate: new_kernel_faults={hg['new_kernel_faults']}")
+    if hg["new_crash_entries"] != 0:
+        errors.append(f"health gate: new_crash_entries={hg['new_crash_entries']}")
+    if hg["hal_pids_unchanged"] is not True:
+        errors.append(f"health gate: hal_pids_unchanged={hg['hal_pids_unchanged']!r}")
+    recorded = s.get("health_gate")
+    if recorded is not None and recorded != hg:
+        errors.append(f"session health_gate {recorded} does not match kernel/crash/hal snapshots {hg}")
     if s.get("overall_ok") is not True:
         errors.append(f"session.json overall_ok is {s.get('overall_ok')!r}, expected True")
     ut_manifest = s.get("unit_test_runs", [])
@@ -501,6 +595,67 @@ def cmd_check(d):
     for f in os.listdir(d):
         if f.endswith(".json") and f not in listed | {"receipt.json", "session.json", "host-verification.json"}:
             errors.append(f"{f}: raw file not produced by the capture session")
+    return errors
+
+
+def _atomic_write(path: str, text: str) -> None:
+    directory = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def cmd_write(d):
+    try:
+        p = Packet(d)
+    except (OSError, ValueError, KeyError) as exc:
+        print("ERROR:", exc, file=sys.stderr)
+        return 1
+    errors = validate_capture(p, d)
+    if errors:
+        for e in errors:
+            print("ERROR:", e, file=sys.stderr)
+        return 1
+    try:
+        gen = p.generated()
+        blks = p.blocks()
+        rp = os.path.join(d, "receipt.json")
+        pp = os.path.join(d, "PROOF.md")
+        receipt = _load(rp)
+        with open(pp, encoding="utf-8") as f:
+            rendered = render_proof(f.read(), blks)
+    except (OSError, ValueError, KeyError) as exc:
+        print("ERROR:", exc, file=sys.stderr)
+        return 1
+    receipt.update(gen)
+    body = json.dumps(receipt, indent=2) + "\n"
+    _atomic_write(rp, body)
+    _atomic_write(pp, rendered)
+    print("receipt.json and PROOF.md regenerated from raw files")
+    return cmd_check(d)
+
+
+def cmd_check(d):
+    errors = []
+    try:
+        p = Packet(d)
+    except (OSError, ValueError, KeyError) as exc:
+        print("ERROR:", exc, file=sys.stderr)
+        return 1
+    s = p.session
+    errors.extend(validate_capture(p, d))
+    shas = {r["binary_sha256"] for r in s["runs"]} | {s["binary"][k] for k in (
+        "bench_sha256_host", "bench_sha256_device", "bench_sha256_device_at_end")}
     receipt = _load(os.path.join(d, "receipt.json"))
     gen = p.generated()
     for k in GEN_KEYS:
@@ -544,6 +699,44 @@ def _ctest_summary(out):
     raise RuntimeError("no ctest summary in output:\n" + out[-2000:])
 
 
+def ndk_prebuilt_name(platform_name: str, machine: str) -> str | None:
+    """Host triple directory under <ndk>/toolchains/llvm/prebuilt."""
+    mach = machine.lower()
+    arm = mach in ("arm64", "aarch64")
+    if platform_name == "darwin":
+        return "darwin-arm64" if arm else "darwin-x86_64"
+    if platform_name.startswith("linux"):
+        return "linux-aarch64" if arm else "linux-x86_64"
+    return None
+
+
+def resolve_ndk_cxx(ndk: str, override: str | None = None, platform_name: str | None = None,
+                    machine: str | None = None) -> str:
+    """clang++ for this host: --ndk-cxx, else the matching prebuilt, else any prebuilt that has one."""
+    if override:
+        if not os.path.isfile(override):
+            raise RuntimeError(f"--ndk-cxx is not a file: {override}")
+        return override
+    platform_name = sys.platform if platform_name is None else platform_name
+    machine = platform.machine() if machine is None else machine
+    prebuilt = os.path.join(ndk, "toolchains", "llvm", "prebuilt")
+    preferred = ndk_prebuilt_name(platform_name, machine)
+    names: list[str] = []
+    if os.path.isdir(prebuilt):
+        names = sorted(n for n in os.listdir(prebuilt) if os.path.isdir(os.path.join(prebuilt, n)))
+    ordered: list[str] = []
+    if preferred:
+        ordered.append(preferred)
+    for name in names:
+        if name not in ordered:
+            ordered.append(name)
+    for name in ordered:
+        cxx = os.path.join(prebuilt, name, "bin", "clang++")
+        if os.path.isfile(cxx):
+            return cxx
+    raise RuntimeError(f"no NDK clang++ under {prebuilt} for host {preferred or platform_name}")
+
+
 def cmd_host_verify(a):
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     checks = []
@@ -567,7 +760,11 @@ def cmd_host_verify(a):
         checks.append({"check": f"`arm64-v8a` CMake build {label} `libopenbuenos` (NDK `{os.path.basename(a.ndk)}`, "
                                 "`-Wall -Wextra -Werror`)",
                        "result": f"PASS: bench `{_sha(b)}`, unit test `{_sha(u)}`"})
-    cxx = os.path.join(a.ndk, "toolchains/llvm/prebuilt/darwin-x86_64/bin/clang++")
+    try:
+        cxx = resolve_ndk_cxx(a.ndk, getattr(a, "ndk_cxx", None))
+    except RuntimeError as exc:
+        checks.append({"check": "NDK clang++ for this host", "result": "FAIL: " + str(exc)})
+        cxx = ""
     base = [cxx, "--target=aarch64-linux-android35", "-U__ANDROID__", "-std=c++17", "-fsyntax-only", "-Wall",
             "-Wextra", "-Werror", "-Wunused-parameter", "-Wunused-variable", "-Wunused-but-set-variable",
             "-fno-exceptions", "-fno-rtti", f"-I{repo}/include", f"-I{repo}/tools"]
@@ -598,6 +795,7 @@ def main(argv):
     for opt in ("--host-build", "--a64-ob", "--a64-noob", "--ndk", "--ob-include"):
         hv.add_argument(opt, required=True)
     hv.add_argument("--asan-build")
+    hv.add_argument("--ndk-cxx", help="clang++ to use instead of the host NDK prebuilt")
     a = ap.parse_args(argv[1:])
     if a.cmd == "write":
         return cmd_write(a.proof_dir)

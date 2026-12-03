@@ -140,13 +140,17 @@ The live NNAPI path shares the QUANT8 GPU <-> EdgeTPU tensors as `AHardwareBuffe
 - `pipelined_chain_us_per_tok`: `r_iif` NNAPI chain only, from the first chain `vkQueueSubmit` through the
   token-boundary `VkFence` (it spans the two fields above); `null` for arms without a pipelined chain.
 
-The synchronous `host_staged` NNAPI compute is counted in `tpu_hw_us_per_tok`, not in either field.
+Hardware EdgeTPU execution time is `tpu_hw_us_per_tok` only when the backend measured it (libopenbuenos).
+Fenced NNAPI and synchronous NNAPI leave that field null. The synchronous `ANeuralNetworksExecution_compute` host
+call is `nnapi_sync_call_us_per_tok`, and that field is null on fenced arms.
 
 ## W8A16 Path (`--tpu-backend cpu`, L = 12, T = 16, d = 512)
 
 Only the GPU -> CPU hop has an asynchronous producer fence: both fenced arms report `fence_handoffs_per_tok = L` and
-`synchronous_cpu_hops_per_tok = L`, every arm counts its 2L host copies per token, and its inline polls count 0
-cross-thread wakeups. Raw file `w8a16-cpu-tpu-L12-T16-d512.json`:
+`synchronous_cpu_hops_per_tok = L`, and every arm counts its 2L host copies per token. `sync_file_poll` waits on each
+real sync_file (`g2t != -1`, and `t2g != -1` when libopenbuenos exports one) on the `FdWaiter` thread: L cross-thread
+wakeups per token on the CPU backend and 2L on libopenbuenos. `r_iif` keeps inline waits and skips `poll` when the
+exported Vulkan SYNC_FD is already signaled (`g2t == -1`). Raw file `w8a16-cpu-tpu-L12-T16-d512.json`:
 
 <!-- GENERATED:w8a16 -->
 | arm | tok/s | fence handoffs/tok | synchronous CPU hops/tok | polls/tok | wakeups/tok | SYNC_FD exports/tok | IIF fences/tok | host copies/tok | cos |
@@ -357,12 +361,11 @@ Completed QUANT8 slot drains in `dmabuf_fd` mode remain unverified on silicon.
     implement, `ENOTTY`): probe `usable = true`, `bridge_dma_ok = false`; the run passes without
     `--require-iif` (exit 0) and fails with it (exit 1). Unit test `test_iif_raw_without_bridge` covers the
     decision table and, as root on the device, the live probe.
-12. **Cross-thread wakeup accounting.** `userspace_wakeups` counts only wakeups delivered by another thread
-    (the NNAPI `sync_file_poll` waiter). Inline `poll()`/waits on the submitting thread, i.e. the CPU-proxy
-    IIF handoff, the mock fence round trip and every `--tpu-backend cpu` poll, count only in
-    `userspace_fence_polls`. Regenerated W8A16 receipt: 0 wakeups/token for every arm (`sync_file_poll`
-    24 polls, `r_iif` 36 polls; 12 and 24 after Generation 4 item 18); the NNAPI `sync_file_poll` arm still reports
-    24 wakeups/token.
+12. **Cross-thread wakeup accounting.** `userspace_wakeups` counts only wakeups delivered by another thread.
+    Inline `poll()`/waits on the submitting thread (the CPU-proxy IIF handoff and the mock fence round trip) count
+    only in `userspace_fence_polls`. Generation 3 left W8A16 `sync_file_poll` on inline `poll` (0 wakeups). Generation 8
+    routes that arm's real sync_files through `FdWaiter` (see item 38); the NNAPI `sync_file_poll` arm still reports
+    2L wakeups/token.
 13. **Parity description.** See "Method": the cosine gate is measured against the unquantized FP64
     float-activation baseline and includes the INT8 activation quantization error; `arms_max_abs_diff`
     checks cross-arm agreement of the quantized outputs.
@@ -489,6 +492,35 @@ Completed QUANT8 slot drains in `dmabuf_fd` mode remain unverified on silicon.
     archived `observed-failures/` manifest entry with an unexpected exit (or failed pass state) to have its raw file on
     disk matching `stdout_sha256` in both `write` and `check`, while successful runs remain manifest-only. Unit-tested
     in CTest `token_loop_proof_scripts_unit`.
+
+## Review Repairs (Generation 8 autoreview)
+
+34. **[P2] Faults fail the proof health gate.** `new_kernel_faults`, `new_crash_entries` and `hal_pids_unchanged`
+    (zero HAL restarts, including the DMA-BUF guard window) are part of capture `overall_ok` and of
+    `token_loop_receipt.py check`. SELinux denials stay classified, but a subsystem or generic kernel fault line
+    fails the session.
+35. **[P3] Mock fence waits do not ioctl.** `SYNC_FD_MOCK_NON_SYNC_FILE` is poll readiness only. Real kernel
+    sync_files always run `SYNC_IOC_FILE_INFO` and require `status == 1`. The mode is explicit, so Android shell
+    `EACCES` on a mock pipe is not treated as a failed handoff. `test_token_loop_riif` covers both.
+36. **[P3] Negative proofs are checked structurally.** `write` and `check` parse each negative run. A `--require-iif`
+    rejection must be an arm that itself passed with `requirement_met = false`. The `--nnapi-mem dmabuf` guard must
+    pass `host_staged` and skip both fenced arms with `nnapi_fenced_dmabuf_unavailable_on_edgetpu`.
+37. **[P3] Validate, then replace.** `write` checks hashes, exit codes, unit tests, the health gate and those
+    negative-run reasons before it opens `receipt.json` or `PROOF.md`, and it publishes both through a temp file
+    and `os.replace`.
+38. **[P3] W8A16 `sync_file_poll` uses `FdWaiter`.** `g2t != -1` and a libopenbuenos `t2g != -1` are waited on the
+    waiter thread (L wakeups/tok on `--tpu-backend cpu`, 2L on libopenbuenos). The W8A16 `r_iif` arm skips
+    `poll_sync_fd_timed` when `vkGetSemaphoreFdKHR` reports an already-signaled fence (`g2t == -1`).
+39. **[P2] An imported IIF gate is released before any idle wait.** If signaling that gate fails, recovery does not
+    call `vkQueueWaitIdle` or `vkDeviceWaitIdle`. It uses a bounded `vkWaitForFences`, taints the executor, and
+    leaves in-flight slots unretired. Shutdown skips the unbounded wait in that state.
+40. **[P3] A failed SYNC_FD export replaces the binary semaphore.** After `vkQueueSubmit` signals it and
+    `vkGetSemaphoreFdKHR` fails, the semaphore is destroyed and recreated once `vkDeviceWaitIdle` succeeds. A failed
+    drain or recreate taints the executor so a later arm cannot signal it again.
+41. **[P3] NNAPI host time is not hardware time.** `tpu_hw_us_per_tok` is null unless hardware EdgeTPU execution was
+    measured. Synchronous `ANeuralNetworksExecution_compute` is `nnapi_sync_call_us_per_tok` and is null on fenced arms.
+42. **[P3] Host-verify finds the NDK clang for this machine.** `darwin-arm64`, `darwin-x86_64` and `linux-x86_64`
+    (and any other prebuilt directory that contains `clang++`) are probed. `--ndk-cxx` overrides the probe.
 
 ## Health Gate
 

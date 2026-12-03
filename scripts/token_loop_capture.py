@@ -98,6 +98,15 @@ UNIT_RUNS = [("uid shell (adb shell), TMPDIR unset", "shell", ""),
              ("uid 0 (su)", "root", "")]
 
 
+def health_gate(hal: dict, kernel_log: dict, crash_buffer: dict) -> dict:
+    """Clean-session gate: no new kernel faults, no new crash entries, zero HAL restarts."""
+    faults = len(kernel_log.get("subsystem_fault_lines") or []) + len(kernel_log.get("generic_kernel_fault_lines") or [])
+    crashes = int((crash_buffer or {}).get("new_lines") or 0)
+    snaps = [hal[k] for k in ("before", "before_dmabuf_guard", "after_dmabuf_guard", "end") if k in hal]
+    unchanged = bool(snaps) and all(s == snaps[0] for s in snaps)
+    return {"new_kernel_faults": faults, "new_crash_entries": crashes, "hal_pids_unchanged": unchanged}
+
+
 def listing_digest(names: list[str]) -> dict:
     """Pre-existing /data/local/tmp entries belong to other work: record only count + digest, never names."""
     names = sorted(names)
@@ -268,14 +277,19 @@ def main(argv: list[str] | None = None) -> int:
                                                          m["binary"]["bench_sha256_device_at_end"], host_bench_sha}
             unit_shas = {u["binary_sha256"] for u in unit_runs} | {m["binary"]["unit_test_sha256_device"],
                                                                    host_unit_sha}
+            hg = health_gate(m["hal_pids"], m["kernel_log"], m["crash_buffer"])
+            m["health_gate"] = hg
+            health_ok = (hg["new_kernel_faults"] == 0 and hg["new_crash_entries"] == 0
+                         and hg["hal_pids_unchanged"] is True)
             overall_ok = (not bad and not bad_unit and len(shas) == 1 and len(unit_shas) == 1
-                          and m["tmp_before"] == m["tmp_after"] and not m["leftover_processes"])
+                          and m["tmp_before"] == m["tmp_after"] and not m["leftover_processes"] and health_ok)
             m["overall_ok"] = overall_ok
             with open(os.path.join(a.out, "session.json"), "w", encoding="utf-8") as f:
                 json.dump(m, f, indent=2, sort_keys=True)
                 f.write("\n")
             print(json.dumps({"unexpected_exit": bad, "failed_unit_tests": bad_unit,
-                              "distinct_bench_sha256": sorted(shas), "overall_ok": overall_ok}))
+                              "distinct_bench_sha256": sorted(shas), "health_gate": hg,
+                              "overall_ok": overall_ok}))
             return 0 if overall_ok else 1
         except RuntimeError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)

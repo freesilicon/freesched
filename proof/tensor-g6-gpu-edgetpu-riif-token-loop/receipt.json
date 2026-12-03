@@ -1311,7 +1311,8 @@
             "userspace_fence_polls_per_tok": 0.0,
             "userspace_wakeups_per_tok": 0.0,
             "inter_ip_host_copies_per_tok": 8.0,
-            "nnapi_event_checks_per_tok": 0.0
+            "nnapi_event_checks_per_tok": 0.0,
+            "tpu_hw_us_per_tok": 5293.177
           },
           "sync_file_poll": {
             "ran": true,
@@ -1326,7 +1327,8 @@
             "userspace_fence_polls_per_tok": 8.0,
             "userspace_wakeups_per_tok": 8.0,
             "inter_ip_host_copies_per_tok": 0.0,
-            "nnapi_event_checks_per_tok": 4.0
+            "nnapi_event_checks_per_tok": 4.0,
+            "tpu_hw_us_per_tok": 0.0
           },
           "r_iif": {
             "ran": true,
@@ -1341,7 +1343,8 @@
             "userspace_fence_polls_per_tok": 0.0,
             "userspace_wakeups_per_tok": 0.0,
             "inter_ip_host_copies_per_tok": 0.0,
-            "nnapi_event_checks_per_tok": 4.0
+            "nnapi_event_checks_per_tok": 4.0,
+            "tpu_hw_us_per_tok": 0.0
           }
         }
       }
@@ -1363,7 +1366,7 @@
         "--require-iif",
         "--json"
       ],
-      "expected": "PASS: W8A16 with the CPU-emulated TPU. Only the GPU -> CPU hop has an asynchronous producer (Vulkan) fence: both fenced arms report fence_handoffs_per_tok = L and synchronous_cpu_hops_per_tok = L; every arm counts 2L host copies; 0 cross-thread wakeups.",
+      "expected": "PASS: W8A16 with the CPU-emulated TPU. Only the GPU -> CPU hop has an asynchronous producer (Vulkan) fence: both fenced arms report fence_handoffs_per_tok = L and synchronous_cpu_hops_per_tok = L; every arm counts 2L host copies. sync_file_poll waits through FdWaiter (L cross-thread wakeups/tok on the CPU backend, 2L when libopenbuenos exports a TPU sync_file). r_iif skips poll when g2t == -1.",
       "observed": {
         "uid": "root",
         "exit_code": 0,
@@ -1426,7 +1429,8 @@
             "userspace_fence_polls_per_tok": 0.0,
             "userspace_wakeups_per_tok": 0.0,
             "inter_ip_host_copies_per_tok": 24.0,
-            "nnapi_event_checks_per_tok": 0.0
+            "nnapi_event_checks_per_tok": 0.0,
+            "tpu_hw_us_per_tok": 0.0
           },
           "sync_file_poll": {
             "ran": true,
@@ -1441,7 +1445,8 @@
             "userspace_fence_polls_per_tok": 12.0,
             "userspace_wakeups_per_tok": 0.0,
             "inter_ip_host_copies_per_tok": 24.0,
-            "nnapi_event_checks_per_tok": 0.0
+            "nnapi_event_checks_per_tok": 0.0,
+            "tpu_hw_us_per_tok": 0.0
           },
           "r_iif": {
             "ran": true,
@@ -1456,7 +1461,8 @@
             "userspace_fence_polls_per_tok": 24.0,
             "userspace_wakeups_per_tok": 0.0,
             "inter_ip_host_copies_per_tok": 24.0,
-            "nnapi_event_checks_per_tok": 0.0
+            "nnapi_event_checks_per_tok": 0.0,
+            "tpu_hw_us_per_tok": 0.0
           }
         }
       }
@@ -1556,7 +1562,8 @@
             "userspace_fence_polls_per_tok": 0.0,
             "userspace_wakeups_per_tok": 0.0,
             "inter_ip_host_copies_per_tok": 0.0,
-            "nnapi_event_checks_per_tok": 4.0
+            "nnapi_event_checks_per_tok": 4.0,
+            "tpu_hw_us_per_tok": 0.0
           }
         }
       }
@@ -1642,7 +1649,8 @@
             "userspace_fence_polls_per_tok": 0.0,
             "userspace_wakeups_per_tok": 0.0,
             "inter_ip_host_copies_per_tok": 8.0,
-            "nnapi_event_checks_per_tok": 0.0
+            "nnapi_event_checks_per_tok": 0.0,
+            "tpu_hw_us_per_tok": 5223.963
           },
           "sync_file_poll": {
             "ran": true,
@@ -1657,7 +1665,8 @@
             "userspace_fence_polls_per_tok": 8.0,
             "userspace_wakeups_per_tok": 8.0,
             "inter_ip_host_copies_per_tok": 0.0,
-            "nnapi_event_checks_per_tok": 4.0
+            "nnapi_event_checks_per_tok": 4.0,
+            "tpu_hw_us_per_tok": 0.0
           },
           "r_iif": {
             "ran": true,
@@ -1672,7 +1681,8 @@
             "userspace_fence_polls_per_tok": 0.0,
             "userspace_wakeups_per_tok": 0.0,
             "inter_ip_host_copies_per_tok": 0.0,
-            "nnapi_event_checks_per_tok": 4.0
+            "nnapi_event_checks_per_tok": 4.0,
+            "tpu_hw_us_per_tok": 0.0
           }
         }
       }
@@ -1759,7 +1769,8 @@
             "userspace_fence_polls_per_tok": 0.0,
             "userspace_wakeups_per_tok": 0.0,
             "inter_ip_host_copies_per_tok": 8.0,
-            "nnapi_event_checks_per_tok": 0.0
+            "nnapi_event_checks_per_tok": 0.0,
+            "tpu_hw_us_per_tok": 5870.471
           },
           "sync_file_poll": {
             "ran": true,
@@ -1774,7 +1785,8 @@
             "userspace_fence_polls_per_tok": 8.0,
             "userspace_wakeups_per_tok": 8.0,
             "inter_ip_host_copies_per_tok": 0.0,
-            "nnapi_event_checks_per_tok": 4.0
+            "nnapi_event_checks_per_tok": 4.0,
+            "tpu_hw_us_per_tok": 0.0
           },
           "r_iif": {
             "ran": true,
@@ -1789,7 +1801,8 @@
             "userspace_fence_polls_per_tok": 0.0,
             "userspace_wakeups_per_tok": 0.0,
             "inter_ip_host_copies_per_tok": 0.0,
-            "nnapi_event_checks_per_tok": 4.0
+            "nnapi_event_checks_per_tok": 4.0,
+            "tpu_hw_us_per_tok": 0.0
           }
         }
       }
@@ -1875,7 +1888,8 @@
             "userspace_fence_polls_per_tok": 0.0,
             "userspace_wakeups_per_tok": 0.0,
             "inter_ip_host_copies_per_tok": 8.0,
-            "nnapi_event_checks_per_tok": 0.0
+            "nnapi_event_checks_per_tok": 0.0,
+            "tpu_hw_us_per_tok": 4493.648
           },
           "sync_file_poll": {
             "ran": false,
@@ -2054,7 +2068,8 @@
             "userspace_fence_polls_per_tok": 0.0,
             "userspace_wakeups_per_tok": 0.0,
             "inter_ip_host_copies_per_tok": 8.0,
-            "nnapi_event_checks_per_tok": 0.0
+            "nnapi_event_checks_per_tok": 0.0,
+            "tpu_hw_us_per_tok": 5874.704
           },
           "sync_file_poll": {
             "ran": true,
@@ -2069,7 +2084,8 @@
             "userspace_fence_polls_per_tok": 8.0,
             "userspace_wakeups_per_tok": 8.0,
             "inter_ip_host_copies_per_tok": 0.0,
-            "nnapi_event_checks_per_tok": 4.0
+            "nnapi_event_checks_per_tok": 4.0,
+            "tpu_hw_us_per_tok": 0.0
           },
           "r_iif": {
             "ran": true,
@@ -2084,7 +2100,8 @@
             "userspace_fence_polls_per_tok": 0.0,
             "userspace_wakeups_per_tok": 0.0,
             "inter_ip_host_copies_per_tok": 0.0,
-            "nnapi_event_checks_per_tok": 4.0
+            "nnapi_event_checks_per_tok": 4.0,
+            "tpu_hw_us_per_tok": 0.0
           }
         }
       }
@@ -2167,7 +2184,8 @@
             "userspace_fence_polls_per_tok": 0.0,
             "userspace_wakeups_per_tok": 0.0,
             "inter_ip_host_copies_per_tok": 8.0,
-            "nnapi_event_checks_per_tok": 0.0
+            "nnapi_event_checks_per_tok": 0.0,
+            "tpu_hw_us_per_tok": 0.0
           },
           "sync_file_poll": {
             "ran": true,
@@ -2182,7 +2200,8 @@
             "userspace_fence_polls_per_tok": 8.0,
             "userspace_wakeups_per_tok": 0.0,
             "inter_ip_host_copies_per_tok": 0.0,
-            "nnapi_event_checks_per_tok": 0.0
+            "nnapi_event_checks_per_tok": 0.0,
+            "tpu_hw_us_per_tok": 0.0
           },
           "r_iif": {
             "ran": true,
@@ -2197,7 +2216,8 @@
             "userspace_fence_polls_per_tok": 0.0,
             "userspace_wakeups_per_tok": 0.0,
             "inter_ip_host_copies_per_tok": 0.0,
-            "nnapi_event_checks_per_tok": 0.0
+            "nnapi_event_checks_per_tok": 0.0,
+            "tpu_hw_us_per_tok": 0.0
           }
         },
         "iif_dev_open_events": 0
@@ -2297,7 +2317,8 @@
             "userspace_fence_polls_per_tok": 0.0,
             "userspace_wakeups_per_tok": 0.0,
             "inter_ip_host_copies_per_tok": 0.0,
-            "nnapi_event_checks_per_tok": 0.0
+            "nnapi_event_checks_per_tok": 0.0,
+            "tpu_hw_us_per_tok": 0.0
           }
         },
         "iif_dev_open_events": 0
