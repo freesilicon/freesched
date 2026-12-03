@@ -32,8 +32,8 @@ listed under "Supplementary Runs" plus `bench-L12-T64-d{512,1024,2048}.json`.
 ## Method
 
 <!-- GENERATED:binary -->
-- Bench binary SHA-256 `fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f` (host build tree, after streaming to device, before every one of the 15 runs and at the end of the session: 1 distinct value). Unit test SHA-256 `772f75d4ea167fd93304d8fa1301cfa240a04de56763c7ddaba3ba72762872eb`.
-- Device: Pixel 11 Pro XL (`kodiak`, Tensor G6), Android 17, security patch 2026-06-05. Session 2026-12-03T21:05:24Z -> 2026-12-03T21:06:27Z under `fcntl.flock LOCK_EX` on `/tmp/kodiak-pixel11-adb.lock`.
+- Bench binary SHA-256 `556171c5ae13db8c48135152058a301112fc50976c882dc28281b9ff97cee705` (host build tree, after streaming to device, before every one of the 15 runs and at the end of the session: 1 distinct value). Unit test SHA-256 `c739635816221b9450e83b208a15ea2d821b782fb5abb19f8cf13b10993cbcf9`.
+- Device: Pixel 11 Pro XL (`kodiak`, Tensor G6), Android 17, security patch 2026-06-05. Session 2026-12-03T21:48:44Z -> 2026-12-03T21:49:44Z under `fcntl.flock LOCK_EX` on `/tmp/kodiak-pixel11-adb.lock`.
 <!-- /GENERATED:binary -->
 <!-- GENERATED:repro -->
 - Command (per `d`): `unset LD_LIBRARY_PATH; volcanic_tpu_token_loop_bench --live --tpu-backend nnapi --layers 12 --tokens 64 --warmup 4 --d <d> --min-cos 0.995 --require-iif --json`.
@@ -57,15 +57,15 @@ Values are the exact raw JSON numbers (energy in J/token).
 <!-- GENERATED:results -->
 | d | arm | tok/s | ms/tok p50 | ms/tok p99 | vol. ctx-sw/tok | userspace polls/tok | cross-thread wakeups/tok | host copies/tok | IIF fences/tok | imported sync_files/tok | NNAPI event checks/tok | cos | GPU J/tok | EdgeTPU J/tok | VSYS J/tok |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 512 | `host_staged` | 35.836515 | 27.105234 | 31.398323 | 25.0 | 0.0 | 0.0 | 24.0 | 0.0 | 0.0 | 0.0 | 0.999396411 | 0.00159664062 | 0.0012251875 | 0.0985305156 |
-| 512 | `sync_file_poll` | 54.141145 | 18.205156 | 23.856911 | 49.25 | 24.0 | 24.0 | 0.0 | 0.0 | 0.0 | 12.0 | 0.999396411 | 0.00124029687 | 0.000952828125 | 0.0677761094 |
-| 512 | `r_iif` | 58.611783 | 16.8269 | 21.870313 | 20.0156 | 0.0 | 0.0 | 0.0 | 1.0 | 13.0 | 12.0 | 0.999396411 | 0.00121465625 | 0.000871796875 | 0.0663350469 |
-| 1024 | `host_staged` | 28.359828 | 34.827942 | 38.235884 | 25.6719 | 0.0 | 0.0 | 24.0 | 0.0 | 0.0 | 0.0 | 0.999312121 | 0.00338285938 | 0.00164679687 | 0.130207 |
-| 1024 | `sync_file_poll` | 41.268134 | 23.807188 | 29.062812 | 49.0625 | 24.0 | 24.0 | 0.0 | 0.0 | 0.0 | 12.0 | 0.999312121 | 0.003043875 | 0.00130325 | 0.0966846406 |
-| 1024 | `r_iif` | 45.935961 | 21.514245 | 23.655927 | 22.8281 | 0.0 | 0.0 | 0.0 | 1.0 | 13.0 | 12.0 | 0.999312121 | 0.00297748438 | 0.0011860625 | 0.0898268281 |
-| 2048 | `host_staged` | 10.414986 | 96.65454 | 104.009962 | 26.5 | 0.0 | 0.0 | 24.0 | 0.0 | 0.0 | 0.0 | 0.999263834 | 0.0184791719 | 0.0047201875 | 0.383364578 |
-| 2048 | `sync_file_poll` | 11.814602 | 83.913394 | 92.746483 | 46.2188 | 24.0 | 24.0 | 0.0 | 0.0 | 0.0 | 12.0 | 0.999263834 | 0.0181521094 | 0.00424801562 | 0.347397156 |
-| 2048 | `r_iif` | 12.998065 | 76.292228 | 87.532202 | 43.3906 | 0.0 | 0.0 | 0.0 | 1.0 | 13.0 | 12.0 | 0.999263834 | 0.0174823594 | 0.00392710937 | 0.320816062 |
+| 512 | `host_staged` | 35.766218 | 27.321051 | 32.869062 | 25.0 | 0.0 | 0.0 | 24.0 | 0.0 | 0.0 | 0.0 | 0.999396411 | 0.00155890625 | 0.00121809375 | 0.109674187 |
+| 512 | `sync_file_poll` | 53.302744 | 18.51337 | 22.315171 | 49.0156 | 24.0 | 24.0 | 0.0 | 0.0 | 0.0 | 12.0 | 0.999396411 | 0.001231125 | 0.00093884375 | 0.0763692656 |
+| 512 | `r_iif` | 56.785738 | 17.114938 | 21.663515 | 19.9531 | 0.0 | 0.0 | 0.0 | 1.0 | 13.0 | 12.0 | 0.999396411 | 0.0012400625 | 0.000886 | 0.0752817031 |
+| 1024 | `host_staged` | 28.934808 | 34.749688 | 38.490922 | 25.5938 | 0.0 | 0.0 | 24.0 | 0.0 | 0.0 | 0.0 | 0.999312121 | 0.00337757812 | 0.00168639062 | 0.146782047 |
+| 1024 | `sync_file_poll` | 41.193422 | 23.879411 | 28.569999 | 48.9062 | 24.0 | 24.0 | 0.0 | 0.0 | 0.0 | 12.0 | 0.999312121 | 0.00311964062 | 0.001272125 | 0.107609578 |
+| 1024 | `r_iif` | 45.415103 | 21.833828 | 27.679192 | 23.0938 | 0.0 | 0.0 | 0.0 | 1.0 | 13.0 | 12.0 | 0.999312121 | 0.00294203125 | 0.00117323438 | 0.0986188594 |
+| 2048 | `host_staged` | 10.49263 | 95.774816 | 106.042352 | 26.2812 | 0.0 | 0.0 | 24.0 | 0.0 | 0.0 | 0.0 | 0.999263834 | 0.0182789219 | 0.00464123437 | 0.419996125 |
+| 2048 | `sync_file_poll` | 11.77054 | 84.330701 | 95.602603 | 46.0938 | 24.0 | 24.0 | 0.0 | 0.0 | 0.0 | 12.0 | 0.999263834 | 0.0179781719 | 0.00419584375 | 0.383372375 |
+| 2048 | `r_iif` | 13.076028 | 76.1694 | 85.628775 | 41.8594 | 0.0 | 0.0 | 0.0 | 1.0 | 13.0 | 12.0 | 0.999263834 | 0.0177053437 | 0.003883875 | 0.354426047 |
 <!-- /GENERATED:results -->
 
 Synchronization timing (us/token; the same interval definitions in every arm, see "Timing Fields" below):
@@ -73,15 +73,15 @@ Synchronization timing (us/token; the same interval definitions in every arm, se
 <!-- GENERATED:timing -->
 | d | arm | `host_wait_us_per_tok` | `dispatch_submit_us_per_tok` | `nnapi_start_block_us_per_tok` | `nnapi_dep_event_create_us_per_tok` | `pipelined_chain_us_per_tok` |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 512 | `host_staged` | 11520.845 | 737.408 | 0.0 | 0.0 | null |
-| 512 | `sync_file_poll` | 8063.968 | 9825.837 | 8754.838 | 0.0 | null |
-| 512 | `r_iif` | 2988.76 | 13536.048 | 6486.848 | 15.782 | 16521.916 |
-| 1024 | `host_staged` | 16057.188 | 692.925 | 0.0 | 0.0 | null |
-| 1024 | `sync_file_poll` | 13390.64 | 10225.906 | 9141.518 | 0.0 | null |
-| 1024 | `r_iif` | 6312.484 | 14836.437 | 6962.591 | 17.963 | 21152.228 |
-| 2048 | `host_staged` | 66765.711 | 1197.421 | 0.0 | 0.0 | null |
-| 2048 | `sync_file_poll` | 69841.717 | 14114.78 | 12993.893 | 0.0 | null |
-| 2048 | `r_iif` | 59397.255 | 16703.819 | 9297.476 | 21.045 | 76084.635 |
+| 512 | `host_staged` | 11535.667 | 701.375 | 0.0 | 0.0 | null |
+| 512 | `sync_file_poll` | 8251.997 | 9928.575 | 8903.161 | 0.0 | null |
+| 512 | `r_iif` | 3207.209 | 13841.45 | 6767.988 | 16.904 | 17040.323 |
+| 1024 | `host_staged` | 16274.261 | 693.066 | 0.0 | 0.0 | null |
+| 1024 | `sync_file_poll` | 13468.836 | 10209.799 | 9111.11 | 0.0 | null |
+| 1024 | `r_iif` | 6478.652 | 14917.961 | 6919.222 | 17.975 | 21396.186 |
+| 2048 | `host_staged` | 66629.519 | 1223.696 | 0.0 | 0.0 | null |
+| 2048 | `sync_file_poll` | 69793.019 | 14426.815 | 13239.781 | 0.0 | null |
+| 2048 | `r_iif` | 58565.004 | 17078.08 | 9616.854 | 22.31 | 75603.246 |
 <!-- /GENERATED:timing -->
 
 ### Sweep Facts
@@ -95,9 +95,9 @@ Synchronization timing (us/token; the same interval definitions in every arm, se
 ### Derived Comparisons (computed from the table above)
 
 <!-- GENERATED:observations -->
-- d = 512: `r_iif` / `host_staged` throughput = 1.64x, `r_iif` / `sync_file_poll` = 1.08x; `r_iif` VSYS J/tok vs. `host_staged` = -32.7%; host wait `r_iif` 3.0 ms vs. `sync_file_poll` 8.1 ms per token.
-- d = 1024: `r_iif` / `host_staged` throughput = 1.62x, `r_iif` / `sync_file_poll` = 1.11x; `r_iif` VSYS J/tok vs. `host_staged` = -31.0%; host wait `r_iif` 6.3 ms vs. `sync_file_poll` 13.4 ms per token.
-- d = 2048: `r_iif` / `host_staged` throughput = 1.25x, `r_iif` / `sync_file_poll` = 1.10x; `r_iif` VSYS J/tok vs. `host_staged` = -16.3%; host wait `r_iif` 59.4 ms vs. `sync_file_poll` 69.8 ms per token.
+- d = 512: `r_iif` / `host_staged` throughput = 1.59x, `r_iif` / `sync_file_poll` = 1.07x; `r_iif` VSYS J/tok vs. `host_staged` = -31.4%; host wait `r_iif` 3.2 ms vs. `sync_file_poll` 8.3 ms per token.
+- d = 1024: `r_iif` / `host_staged` throughput = 1.57x, `r_iif` / `sync_file_poll` = 1.10x; `r_iif` VSYS J/tok vs. `host_staged` = -32.8%; host wait `r_iif` 6.5 ms vs. `sync_file_poll` 13.5 ms per token.
+- d = 2048: `r_iif` / `host_staged` throughput = 1.25x, `r_iif` / `sync_file_poll` = 1.11x; `r_iif` VSYS J/tok vs. `host_staged` = -15.6%; host wait `r_iif` 58.6 ms vs. `sync_file_poll` 69.8 ms per token.
 <!-- /GENERATED:observations -->
 
 `r_iif` keeps its decode thread out of userspace fence polls between layers, while `sync_file_poll` pays one waiter
@@ -163,9 +163,9 @@ signaled (`g2t == -1`). Raw file `w8a16-cpu-tpu-L12-T16-d512.json`:
 <!-- GENERATED:w8a16 -->
 | arm | tok/s | fence handoffs/tok | synchronous CPU hops/tok | polls/tok | wakeups/tok | SYNC_FD exports/tok | IIF fences/tok | host copies/tok | cos |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `host_staged` | 21.572819 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 24.0 | 0.999999876 |
-| `sync_file_poll` | 24.473524 | 12.0 | 12.0 | 12.0 | 12.0 | 12.0 | 0.0 | 24.0 | 0.999999876 |
-| `r_iif` | 24.810452 | 12.0 | 12.0 | 24.0 | 0.0 | 12.0 | 12.0 | 24.0 | 0.999999876 |
+| `host_staged` | 21.745421 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 24.0 | 0.999999876 |
+| `sync_file_poll` | 24.46914 | 12.0 | 12.0 | 12.0 | 12.0 | 12.0 | 0.0 | 24.0 | 0.999999876 |
+| `r_iif` | 24.671081 | 12.0 | 12.0 | 24.0 | 0.0 | 12.0 | 12.0 | 24.0 | 0.999999876 |
 <!-- /GENERATED:w8a16 -->
 
 ## Supplementary Runs
@@ -607,8 +607,8 @@ Completed QUANT8 slot drains in `dmabuf_fd` mode remain unverified on silicon.
 
 <!-- GENERATED:health -->
 - NNAPI EdgeTPU HAL pids: before `9820 9829`, before the DMA-BUF guard run `9820 9829`, after it `9820 9829`, at the end `9820 9829`. DMA-BUF guard run: `shared_mem` = "dmabuf_fd", `fenced_dmabuf_policy` = "blocked_edgetpu_before_dispatch", `exec_start_calls` = 0.
-- Kernel log (1072 new lines, every line classified): GPU / EdgeTPU / IIF / DMA-BUF fault or error lines: 0; generic kernel fault lines: 0; other subsystem lines (e.g. EdgeTPU power up/down): 356; SELinux denials: `u:r:gxp_logging:s0 -> u:object_r:traced_producer_socket:s0` x2, `u:r:hal_camera_default:s0 -> u:object_r:traced_producer_socket:s0` x6, `u:r:hal_health_default:s0 -> u:object_r:fwk_stats_service:s0` x2, `u:r:hal_neuralnetworks_darwinn:s0 -> u:object_r:traced_producer_socket:s0` x2, `u:r:mediacodec_google:s0 -> u:object_r:traced_producer_socket:s0` x2, `u:r:shell:s0 -> u:object_r:iif_device:s0` x3, `u:r:shell:s0 -> u:object_r:shell_data_file:s0` x1, `u:r:shell:s0 -> u:object_r:sysfs_iio_devices:s0` x6, `u:r:shell:s0 -> u:r:shell:s0` x3. Crash buffer (since `12-03 16:05:26.600`): 0 new entries.
-- Leftover bench/test processes: "". Session directory `/data/local/freesched-root-capture/fs59g12-20261203210524` removed (`ls: /data/local/freesched-root-capture/fs59g12-20261203210524: No such file or directory`); the 15 pre-existing `/data/local/tmp` entries are unchanged: true.
+- Kernel log (1095 new lines, every line classified): GPU / EdgeTPU / IIF / DMA-BUF fault or error lines: 0; generic kernel fault lines: 0; other subsystem lines (e.g. EdgeTPU power up/down): 352; SELinux denials: `u:r:gxp_logging:s0 -> u:object_r:traced_producer_socket:s0` x2, `u:r:hal_camera_default:s0 -> u:object_r:traced_producer_socket:s0` x6, `u:r:hal_health_default:s0 -> u:object_r:fwk_stats_service:s0` x4, `u:r:hal_neuralnetworks_darwinn:s0 -> u:object_r:traced_producer_socket:s0` x2, `u:r:mediacodec_google:s0 -> u:object_r:traced_producer_socket:s0` x2, `u:r:shell:s0 -> u:object_r:iif_device:s0` x3, `u:r:shell:s0 -> u:object_r:shell_data_file:s0` x1, `u:r:shell:s0 -> u:object_r:sysfs_iio_devices:s0` x3, `u:r:shell:s0 -> u:r:shell:s0` x2. Crash buffer (since `12-03 16:48:46.861`): 0 new entries.
+- Leftover bench/test processes: "". Session directory `/data/local/freesched-root-capture/fs59g13` removed (`ls: /data/local/freesched-root-capture/fs59g13: No such file or directory`); the 15 pre-existing `/data/local/tmp` entries are unchanged: true.
 <!-- /GENERATED:health -->
 
 ## Host & Audit Verification (`host-verification.json`)
@@ -619,8 +619,8 @@ Completed QUANT8 slot drains in `dmabuf_fd` mode remain unverified on silicon.
 | `ctest` (host, Release; all tests except this reconciliation test, which checks the file it would be recorded in) | PASS, 67/67 |
 | ASan + UBSan `ctest -R token_loop` (`halt_on_error=1`) | PASS, 22/22 |
 | `./scripts/clean-room-audit.sh` | PASS, 0 errors |
-| `arm64-v8a` CMake build with `libopenbuenos` (NDK `27.3.13750724`, `-Wall -Wextra -Werror`) | PASS: bench `fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f`, unit test `772f75d4ea167fd93304d8fa1301cfa240a04de56763c7ddaba3ba72762872eb` |
-| `arm64-v8a` CMake build without `libopenbuenos` (NDK `27.3.13750724`, `-Wall -Wextra -Werror`) | PASS: bench `7b5e71f9e7980aafdd05ed3588b0ce00ec2684917e40e02f3b8abc30b57f86ec`, unit test `bde36a51c08c2102fe917f1cc1d258d67ad67bf22a162a432cbe7b22d8208275` |
+| `arm64-v8a` CMake build with `libopenbuenos` (NDK `27.3.13750724`, `-Wall -Wextra -Werror`) | PASS: bench `556171c5ae13db8c48135152058a301112fc50976c882dc28281b9ff97cee705`, unit test `c739635816221b9450e83b208a15ea2d821b782fb5abb19f8cf13b10993cbcf9` |
+| `arm64-v8a` CMake build without `libopenbuenos` (NDK `27.3.13750724`, `-Wall -Wextra -Werror`) | PASS: bench `a0b03fcec656e1e089a9873c0c89b8421f6c504fff2e410715de086d9376902e`, unit test `6926645c9511c26f1fdd1677efa3ee62a3993823a01003677d64c910387f6dc4` |
 | Non-Android Linux `-fsyntax-only` (bench; NDK clang, `__ANDROID__` undefined) | PASS |
 | Non-Android Linux `-fsyntax-only` (bench + `FREESCHED_HAVE_LIBOPENBUENOS`; NDK clang, `__ANDROID__` undefined) | PASS |
 | Non-Android Linux `-fsyntax-only` (unit test; NDK clang, `__ANDROID__` undefined) | PASS |
