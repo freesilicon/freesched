@@ -1,0 +1,545 @@
+#!/usr/bin/env python3
+"""Generate / verify the token-loop proof receipt from the checked-in raw files.
+
+  token_loop_receipt.py write <proof dir>
+      Regenerate every measured field of receipt.json and every
+      <!-- GENERATED:<name> --> block of PROOF.md from the raw run outputs
+      (*.json), session.json (capture manifest), unit-test-device.txt and
+      host-verification.json.
+  token_loop_receipt.py check <proof dir>
+      Fail unless receipt.json and PROOF.md are exactly what `write` produces,
+      and:
+        * every raw file's SHA-256 equals its session.json stdout_sha256;
+        * every run used ONE bench binary (per-run device SHA-256, push-time
+          device SHA-256, end-of-session SHA-256 and host SHA-256 identical);
+        * every run's exit code equals its expected exit code;
+        * hand-written prose (PROOF.md outside generated blocks, receipt.json
+          narrative keys) carries no measured value: no decimal number, ratio,
+          percentage, SHA-256 or >= 3-digit integer except the allowlist.
+  token_loop_receipt.py host-verify <proof dir> --host-build D --a64-ob D --a64-noob D --ndk D [--asan-build D]
+      Run the host checks (ctest without this reconciliation test, ASan/UBSan
+      token-loop ctest, clean-room audit, arm64 compile matrix) and record them
+      in host-verification.json.
+
+Copyright 2026 FreeSilicon Contributors
+SPDX-License-Identifier: Apache-2.0
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+
+ARMS = ("host_staged", "sync_file_poll", "r_iif")
+SWEEP = (512, 1024, 2048)
+GEN_KEYS = ("device", "binary", "runs", "iif_probe", "nnapi", "vk_shared_tensor_ownership", "iova_pool",
+            "executor_state", "iif_requirement", "arms_max_abs_diff", "all_pass", "min_cos_gate", "results",
+            "supplementary_runs", "iif_open_watch", "health", "on_device_unit_test", "host_verification",
+            "sync_fd_handoff_check", "observed_failures")
+# What each run must show; expectations are structural (no measured values).
+EXPECT = {
+    "smoke-L4-T8-d512.json": "PASS: live smoke of the sweep binary (all three arms, --require-iif).",
+    "bench-L12-T64-d512.json": "PASS: sweep, d = 512.",
+    "bench-L12-T64-d1024.json": "PASS: sweep, d = 1024.",
+    "bench-L12-T64-d2048.json": "PASS: sweep, d = 2048.",
+    "w8a16-cpu-tpu-L12-T16-d512.json":
+        "PASS: W8A16 with the CPU-emulated TPU. Only the GPU -> CPU hop has an asynchronous producer (Vulkan) "
+        "fence: both fenced arms report fence_handoffs_per_tok = L and synchronous_cpu_hops_per_tok = L; every arm "
+        "counts 2L host copies; 0 cross-thread wakeups.",
+    "neg-swfallback-require-iif-L4-T8-d512.json":
+        "FAIL (exit 1): software IIF fallback with 0 kernel IIF fences must not satisfy --require-iif.",
+    "nobridge-ungated-L4-T8-d512.json":
+        "PASS without --require-iif: raw kernel /dev/iif works but the bridge request fails (bridge_dma_ok = "
+        "false), so the NNAPI r_iif arm runs the ungated sync-fence chain (gpu_gate = false, 0 IIF fences).",
+    "neg-nobridge-require-iif-L4-T8-d512.json":
+        "FAIL (exit 1): the ungated chain records 0 IIF fences, so --require-iif rejects it.",
+    "edgetpu-dmabuf-fenced-blocked-L4-T8-d512.json":
+        "PASS: google-edgetpu x dmabuf_fd x fenced execution is refused before dispatch; both fenced arms are "
+        "skipped (nnapi_fenced_dmabuf_unavailable_on_edgetpu), exec_start_calls = 0, host_staged passes and the "
+        "EdgeTPU HAL pids are unchanged.",
+    "iif-probe-only.json": "/dev/iif usable and the FS_IIF_FENCE_BRIDGE_DMA bridge signals (bridge_dma_ok = true); "
+                           "the open watch sees the probe open the node.",
+    "iif-probe-only-hostile-dev.json":
+        "Strict JSON: the caller-supplied path with a quote and a backslash decodes to exactly the argument; ENOENT.",
+    "smoke-shell-uid-L4-T8-d512.json":
+        "PASS as uid shell: real sync_files answer SYNC_IOC_FILE_INFO, so the status-checked sync_file_poll arm "
+        "passes; /dev/iif is EACCES, so r_iif runs ungated.",
+    "mock-root-L4-T8-d512.json":
+        "PASS as root: --mock uses only the software fence backend; the IIF node is never opened (dev_open_calls = "
+        "0, probe not run, 0 inotify open events on /dev/iif).",
+    "mock-root-fault-recovery-L4-T8-d512.json":
+        "FAIL (exit 1) by design: an injected GPU fence failure leaves the sync_file_poll mid slot INFLIGHT; the "
+        "executor drains and retires it (recovery = drained_retired) and r_iif then runs and passes; 0 IIF opens.",
+    "mock-root-fault-tainted-L4-T8-d512.json":
+        "FAIL (exit 1) by design: the same failure with a drain that cannot prove the device idle taints the "
+        "executor; r_iif is skipped (executor_tainted) before it runs; 0 IIF opens.",
+}
+ARM_KEYS = ("ran", "pass", "skip_reason", "error", "recovery", "tok_per_s", "cos", "fence_handoffs_per_tok",
+            "synchronous_cpu_hops_per_tok", "iif_fences_per_tok", "sync_files_exported_per_tok",
+            "sync_files_imported_per_tok", "userspace_fence_polls_per_tok", "userspace_wakeups_per_tok",
+            "inter_ip_host_copies_per_tok", "nnapi_event_checks_per_tok")
+# Prose allowlist (never measurements): model sizes / limits, the year, the NDK version, the min-cos gates,
+# "SHA-256", the U+2212 code point and the literal malformed CLI value "12x".
+PROSE_ALLOW = {"512", "1024", "1536", "2048", "4096", "2026", "27.3", "0.995", "0.9999", "256", "2212", "12x"}
+GEN_RE = re.compile(r"<!-- GENERATED:([a-z_0-9]+) -->\n(.*?)<!-- /GENERATED:\1 -->\n", re.S)
+NUM_RE = re.compile(r"(?<![\w.])(\d+\.\d+|\d+(?:\.\d+)?x\b|\d+(?:\.\d+)?%|[0-9a-f]{64}|\d{3,})(?![\w.])")
+
+
+def _load(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+
+
+def _sha(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def j(v):
+    """Exact JSON spelling of a raw value (floats round-trip)."""
+    return "null" if v is None else json.dumps(v)
+
+
+def arm(doc, name):
+    return next(a for a in doc["arms"] if a["arm"] == name)
+
+
+class Packet:
+    def __init__(self, d):
+        self.d = d
+        self.session = _load(os.path.join(d, "session.json"))
+        self.raw = {r["file"]: _load(os.path.join(d, r["file"])) for r in self.session["runs"]}
+        self.host = _load(os.path.join(d, "host-verification.json"))
+        with open(os.path.join(d, "unit-test-device.txt"), encoding="utf-8") as f:
+            self.unit = f.read()
+        self.bench = {d_: self.raw[f"bench-L12-T64-d{d_}.json"] for d_ in SWEEP}
+        # Failures seen in other sessions of the SAME binary are kept, verified and reported, never dropped.
+        self.failures = []
+        fdir = os.path.join(d, "observed-failures")
+        for sub in sorted(os.listdir(fdir)) if os.path.isdir(fdir) else []:
+            sdir = os.path.join(fdir, sub)
+            sess = _load(os.path.join(sdir, "session.json"))
+            for r in sess["runs"]:
+                path = os.path.join(sdir, r["file"])
+                if os.path.exists(path):
+                    self.failures.append((sub, sess, r, path, _load(path)))
+
+    def run(self, fname):
+        return next(r for r in self.session["runs"] if r["file"] == fname)
+
+    # ------------------------------------------------------------------ receipt
+    def generated(self):
+        s, b512 = self.session, self.bench[512]
+        g = {}
+        g["device"] = {**s["device"], "gpu": b512["gpu"], "tpu_nnapi_device": b512["nnapi"]["device"],
+                       "iif_dev": self.raw["iif-probe-only.json"]["dev"], "iif_backend": b512["iif"]["backend"],
+                       "iif_signaler_ip": b512["iif"]["signaler_ip"]}
+        b = s["binary"]
+        g["binary"] = {"sha256": b["bench_sha256_host"], "unit_test_sha256": b["unit_test_sha256_host"],
+                       "bench_sha256_device_after_push": b["bench_sha256_device"],
+                       "bench_sha256_device_at_end": b["bench_sha256_device_at_end"],
+                       "unit_test_sha256_device": b["unit_test_sha256_device"],
+                       "distinct_bench_sha256_across_runs": sorted({r["binary_sha256"] for r in s["runs"]})}
+        g["runs"] = s["runs"]
+        g["iif_probe"] = self.raw["iif-probe-only.json"]
+        g["nnapi"] = {str(k): v["nnapi"] for k, v in self.bench.items()}
+        g["vk_shared_tensor_ownership"] = {str(k): v["vk_shared_tensor_ownership"] for k, v in self.bench.items()}
+        g["iova_pool"] = {str(k): v["iova_pool"] for k, v in self.bench.items()}
+        g["executor_state"] = {str(k): v["executor_state"] for k, v in self.bench.items()}
+        g["iif_requirement"] = {str(k): {x: v["iif"][x] for x in ("backend", "signal_path", "gpu_gate",
+                                                                   "bridge_dma_ok", "require_iif",
+                                                                   "requirement_met", "dev_open_calls")}
+                                for k, v in self.bench.items()}
+        g["arms_max_abs_diff"] = {str(k): v["arms_max_abs_diff"] for k, v in self.bench.items()}
+        g["all_pass"] = all(v["pass"] for v in self.bench.values())
+        g["min_cos_gate"] = sorted({v["min_cos"] for v in self.bench.values()})
+        g["sync_fd_handoff_check"] = sorted({v["sync_fd_handoff_check"] for v in self.bench.values()})
+        g["results"] = [{"d_model": k, "layers": v["layers"], "tokens": v["tokens"], "warmup": v["warmup"],
+                         **{x: y for x, y in a.items()}} for k, v in self.bench.items() for a in v["arms"]]
+        sup = []
+        for r in s["runs"]:
+            f = r["file"]
+            if f.startswith("bench-L12"):
+                continue
+            doc = self.raw[f]
+            obs = {"uid": r["uid"], "exit_code": r["exit_code"], "expected_exit_code": r["expected_exit_code"]}
+            if "arms" in doc:
+                obs.update({"pass": doc["pass"], "mode": doc["mode"], "executor": doc["executor"],
+                            "tpu_backend": doc["tpu_backend"], "layers": doc["layers"], "tokens": doc["tokens"],
+                            "d_model": doc["d_model"], "iif": {k: v for k, v in doc["iif"].items() if k != "probe"},
+                            "iif_probe": {k: doc["iif"]["probe"][k] for k in ("probed", "usable", "bridge_dma_ok",
+                                                                               "bridge_errno", "reason")},
+                            "nnapi": {k: doc["nnapi"][k] for k in ("shared_mem", "fenced_dmabuf_policy",
+                                                                    "exec_start_calls", "fenced_dmabuf_refusals")},
+                            "iova_observation_scope": doc["iova_pool"]["iova_observation_scope"],
+                            "vk_shared_tensor_ownership": doc["vk_shared_tensor_ownership"],
+                            "executor_state": doc["executor_state"], "arms_max_abs_diff": doc["arms_max_abs_diff"],
+                            "arms": {a["arm"]: {k: a[k] for k in ARM_KEYS if k in a} for a in doc["arms"]}})
+            else:
+                obs.update({"probe": doc})
+            if "iif_dev_open_events" in r:
+                obs["iif_dev_open_events"] = r["iif_dev_open_events"]
+            sup.append({"file": f, "args": r["args"], "expected": EXPECT[f], "observed": obs})
+        g["supplementary_runs"] = sup
+        g["iif_open_watch"] = {r["file"]: {"events": r["iif_dev_open_events"], "expect": r["iif_dev_open_watch_expect"]}
+                               for r in s["runs"] if "iif_dev_open_events" in r}
+        kl = s["kernel_log"]
+        g["health"] = {"hal_pids": s["hal_pids"], "kernel_log_new_lines": kl["new_lines"],
+                       "kernel_log_selinux_avc_denials": kl["selinux_avc_denials"],
+                       "kernel_log_subsystem_fault_lines": kl["subsystem_fault_lines"],
+                       "kernel_log_generic_fault_lines": kl["generic_kernel_fault_lines"],
+                       "kernel_log_subsystem_info_lines": kl["subsystem_info_line_count"],
+                       "crash_buffer": s["crash_buffer"], "leftover_processes": s["leftover_processes"],
+                       "cleanup": s["cleanup"], "tmp_entries_before": s["tmp_before"]["count"],
+                       "tmp_unchanged": s["tmp_before"] == s["tmp_after"], "lock": s["lock"],
+                       "started_utc": s["started_utc"], "finished_utc": s["finished_utc"]}
+        sections = []
+        for block in self.unit.split("## ")[1:]:
+            title, _, body = block.partition("\n")
+            m = re.search(r"\[exit code (-?\d+)\]", body)
+            sections.append({"title": title.strip(), "exit_code": int(m.group(1)) if m else None,
+                             "all_checks_passed": "test_token_loop_riif: all checks passed" in body})
+        g["on_device_unit_test"] = {"transcript": "unit-test-device.txt", "sections": sections}
+        g["host_verification"] = self.host
+        g["observed_failures"] = [
+            {"dir": f"observed-failures/{sub}", "file": r["file"], "session_started_utc": sess["started_utc"],
+             "args": r["args"], "uid": r["uid"], "exit_code": r["exit_code"],
+             "expected_exit_code": r["expected_exit_code"], "binary_sha256": r["binary_sha256"],
+             "stdout_sha256": r["stdout_sha256"],
+             "session_unexpected_exits": [x["file"] for x in sess["runs"] if x["exit_code"] != x["expected_exit_code"]],
+             "pass": doc["pass"], "executor_state": doc["executor_state"],
+             "arms": {a["arm"]: {k: a[k] for k in ("ran", "pass", "cos", "cos_min_tok", "max_abs_err", "error")
+                                 if k in a} for a in doc["arms"]}}
+            for sub, sess, r, path, doc in self.failures]
+        return g
+
+    # ------------------------------------------------------------------ PROOF.md blocks
+    def blocks(self):
+        s, g = self.session, self.generated()
+        out = {}
+        bn = g["binary"]
+        out["binary"] = (
+            f"- Bench binary SHA-256 `{bn['sha256']}` (host build tree, after `adb push`, before every one of the "
+            f"{len(s['runs'])} runs and at the end of the session: {len(bn['distinct_bench_sha256_across_runs'])} "
+            f"distinct value). Unit test SHA-256 `{bn['unit_test_sha256']}`.\n"
+            f"- Device: {s['device']['model']} (`{s['device']['product']}`, {s['device']['soc_model']}), Android "
+            f"{s['device']['android_release']}, security patch {s['device']['security_patch']}. Session "
+            f"{s['started_utc']} -> {s['finished_utc']} under `{s['lock']['mode']}` on `{s['lock']['path']}`.\n")
+        rows = ["| d | arm | tok/s | ms/tok p50 | ms/tok p99 | vol. ctx-sw/tok | userspace polls/tok | "
+                "cross-thread wakeups/tok | host copies/tok | IIF fences/tok | imported sync_files/tok | "
+                "NNAPI event checks/tok | cos | GPU J/tok | EdgeTPU J/tok | VSYS J/tok |",
+                ("| ---: | --- | " + "---: | " * 14).rstrip()]
+        trows = ["| d | arm | `host_wait_us_per_tok` | `dispatch_submit_us_per_tok` | `nnapi_start_block_us_per_tok` | "
+                 "`nnapi_dep_event_create_us_per_tok` | `pipelined_chain_us_per_tok` |",
+                 "| ---: | --- | ---: | ---: | ---: | ---: | ---: |"]
+        for d_, doc in self.bench.items():
+            for a in doc["arms"]:
+                rows.append(f"| {d_} | `{a['arm']}` | " + " | ".join(j(a[k]) for k in (
+                    "tok_per_s", "ms_per_tok_p50", "ms_per_tok_p99", "voluntary_ctxt_switches_per_tok",
+                    "userspace_fence_polls_per_tok", "userspace_wakeups_per_tok", "inter_ip_host_copies_per_tok",
+                    "iif_fences_per_tok", "sync_files_imported_per_tok", "nnapi_event_checks_per_tok", "cos",
+                    "j_per_tok_gpu", "j_per_tok_tpu", "j_per_tok_vsys")) + " |")
+                trows.append(f"| {d_} | `{a['arm']}` | " + " | ".join(j(a[k]) for k in (
+                    "host_wait_us_per_tok", "dispatch_submit_us_per_tok", "nnapi_start_block_us_per_tok",
+                    "nnapi_dep_event_create_us_per_tok", "pipelined_chain_us_per_tok")) + " |")
+        out["results"] = "\n".join(rows) + "\n"
+        out["timing"] = "\n".join(trows) + "\n"
+        facts = []
+        for d_, doc in self.bench.items():
+            facts.append(f"- d = {d_}: top-level `pass` = {j(doc['pass'])}, `arms_max_abs_diff` = "
+                         f"{j(doc['arms_max_abs_diff'])}, `hot_loop_map_count` = {doc['iova_pool']['hot_loop_map_count']}"
+                         f", `hot_loop_unmap_count` = {doc['iova_pool']['hot_loop_unmap_count']}, `total_submissions` = "
+                         f"`completed_drains` = {doc['iova_pool']['total_submissions']} / "
+                         f"{doc['iova_pool']['completed_drains']}, IIF `{doc['iif']['backend']}` (`gpu_gate` = "
+                         f"{j(doc['iif']['gpu_gate'])}, `bridge_dma_ok` = {j(doc['iif']['bridge_dma_ok'])}, "
+                         f"`requirement_met` = {j(doc['iif']['requirement_met'])}), ownership barriers recorded = "
+                         f"{doc['vk_shared_tensor_ownership']['release_acquire_barriers_recorded']} "
+                         f"(`{doc['vk_shared_tensor_ownership']['queue_family']}`), `executor_state.failure_recoveries` "
+                         f"= {doc['executor_state']['failure_recoveries']}.")
+        out["sweep_facts"] = "\n".join(facts) + "\n"
+        obs = []
+        for d_, doc in self.bench.items():
+            hs, sf, ri = (arm(doc, x) for x in ARMS)
+            obs.append(f"- d = {d_}: `r_iif` / `host_staged` throughput = {ri['tok_per_s'] / hs['tok_per_s']:.2f}x, "
+                       f"`r_iif` / `sync_file_poll` = {ri['tok_per_s'] / sf['tok_per_s']:.2f}x; `r_iif` VSYS J/tok vs. "
+                       f"`host_staged` = {100.0 * (ri['j_per_tok_vsys'] / hs['j_per_tok_vsys'] - 1.0):+.1f}%; "
+                       f"host wait `r_iif` {ri['host_wait_us_per_tok'] / 1e3:.1f} ms vs. `sync_file_poll` "
+                       f"{sf['host_wait_us_per_tok'] / 1e3:.1f} ms per token.")
+        out["observations"] = "\n".join(obs) + "\n"
+        sup = ["| file | uid | exit (expected) | top-level pass | arms (ran / pass / skip) | key observation |",
+               "| --- | --- | --- | --- | --- | --- |"]
+        for r in s["runs"]:
+            f = r["file"]
+            if f.startswith("bench-L12"):
+                continue
+            doc = self.raw[f]
+            if "arms" in doc:
+                arms_s = ", ".join(f"`{a['arm']}` " + ("ran/" + ("pass" if a["pass"] else "FAIL") if a["ran"]
+                                                       else "skip: " + a.get("skip_reason", ""))
+                                   for a in doc["arms"])
+                key = (f"iif `{doc['iif']['backend']}` / `{doc['iif']['signal_path']}`, requirement_met "
+                       f"{j(doc['iif']['requirement_met'])}, dev_open_calls {doc['iif']['dev_open_calls']}, "
+                       f"exec_start_calls {doc['nnapi']['exec_start_calls']}, recoveries "
+                       f"{doc['executor_state']['failure_recoveries']}, tainted {j(doc['executor_state']['tainted'])}")
+                top = j(doc["pass"])
+            else:
+                arms_s, top = "-", "-"
+                key = (f"dev {j(doc['dev'])}, usable {j(doc['usable'])}, bridge_dma_ok {j(doc['bridge_dma_ok'])}, "
+                       f"reason {j(doc['reason'])}")
+            if "iif_dev_open_events" in r:
+                key += f"; inotify /dev/iif open events {r['iif_dev_open_events']}"
+            sup.append(f"| `{f}` | {r['uid']} | {r['exit_code']} ({r['expected_exit_code']}) | {top} | {arms_s} | "
+                       f"{key} |")
+        out["supplementary"] = "\n".join(sup) + "\n"
+        w = self.raw["w8a16-cpu-tpu-L12-T16-d512.json"]
+        wr = ["| arm | tok/s | fence handoffs/tok | synchronous CPU hops/tok | polls/tok | wakeups/tok | "
+              "SYNC_FD exports/tok | IIF fences/tok | host copies/tok | cos |", ("| --- | " + "---: | " * 9).rstrip()]
+        for a in w["arms"]:
+            wr.append(f"| `{a['arm']}` | " + " | ".join(j(a[k]) for k in (
+                "tok_per_s", "fence_handoffs_per_tok", "synchronous_cpu_hops_per_tok", "userspace_fence_polls_per_tok",
+                "userspace_wakeups_per_tok", "sync_files_exported_per_tok", "iif_fences_per_tok",
+                "inter_ip_host_copies_per_tok", "cos")) + " |")
+        out["w8a16"] = "\n".join(wr) + "\n"
+        rec = []
+        for f in ("mock-root-fault-recovery-L4-T8-d512.json", "mock-root-fault-tainted-L4-T8-d512.json"):
+            doc, r = self.raw[f], self.run(f)
+            st = doc["executor_state"]
+            rec.append(f"- `{f}` (exit {r['exit_code']}): " + "; ".join(
+                f"`{a['arm']}` " + (("ran, pass = " + j(a["pass"])) if a["ran"] else
+                                    (f"not run ({a.get('skip_reason')})" +
+                                     (f", recovery = `{a['recovery']}`" if "recovery" in a else "")))
+                for a in doc["arms"] if a.get("skip_reason") != "not_selected") +
+                f"; `executor_state` = {j(st)}.")
+        out["recovery"] = "\n".join(rec) + "\n"
+        watch = [f"- `{f}`: {v['events']} open event(s) (expected {v['expect']})" for f, v in g["iif_open_watch"].items()]
+        m = self.raw["mock-root-L4-T8-d512.json"]
+        watch.append(f"- `mock-root-L4-T8-d512.json`: `iif.backend` = {j(m['iif']['backend'])}, `dev_open_calls` = "
+                     f"{m['iif']['dev_open_calls']}, `probe.probed` = {j(m['iif']['probe']['probed'])}, "
+                     f"`probe.reason` = {j(m['iif']['probe']['reason'])}; live sweep runs report `dev_open_calls` = "
+                     f"{self.bench[512]['iif']['dev_open_calls']} (probe + kept device fd).")
+        out["mock_iif"] = "\n".join(watch) + "\n"
+        h = g["health"]
+        dm = self.raw["edgetpu-dmabuf-fenced-blocked-L4-T8-d512.json"]
+        out["health"] = (
+            f"- NNAPI EdgeTPU HAL pids: before `{h['hal_pids']['before']}`, before the DMA-BUF guard run "
+            f"`{h['hal_pids']['before_dmabuf_guard']}`, after it `{h['hal_pids']['after_dmabuf_guard']}`, at the end "
+            f"`{h['hal_pids']['end']}`. DMA-BUF guard run: `shared_mem` = {j(dm['nnapi']['shared_mem'])}, "
+            f"`fenced_dmabuf_policy` = {j(dm['nnapi']['fenced_dmabuf_policy'])}, `exec_start_calls` = "
+            f"{dm['nnapi']['exec_start_calls']}.\n"
+            f"- Kernel log ({h['kernel_log_new_lines']} new lines, every line classified): GPU / EdgeTPU / IIF / DMA-BUF "
+            f"fault or error lines: {len(h['kernel_log_subsystem_fault_lines'])}; generic kernel fault lines: "
+            f"{len(h['kernel_log_generic_fault_lines'])}; other subsystem lines (e.g. EdgeTPU power up/down): "
+            f"{h['kernel_log_subsystem_info_lines']}; SELinux denials: "
+            + (", ".join(f"`{k}` x{v}" for k, v in sorted(h["kernel_log_selinux_avc_denials"].items())) or "none")
+            + f". Crash buffer: {h['crash_buffer']['new_lines']} new lines.\n"
+            f"- Leftover bench/test processes: {j(h['leftover_processes'])}. Session directory "
+            f"`{h['cleanup']['removed']}` removed (`{h['cleanup']['ls_after']}`); the "
+            f"{h['tmp_entries_before']} pre-existing `/data/local/tmp` entries are unchanged: "
+            f"{j(h['tmp_unchanged'])}.\n")
+        ut = [f"- {x['title']}: exit {x['exit_code']}, all checks passed = {j(x['all_checks_passed'])}"
+              for x in g["on_device_unit_test"]["sections"]]
+        out["unit"] = "\n".join(ut) + "\n"
+        hv = self.host
+        hr = ["| Check | Result |", "| --- | --- |"]
+        for item in hv["checks"]:
+            hr.append(f"| {item['check']} | {item['result']} |")
+        out["host"] = "\n".join(hr) + "\n"
+        fl = []
+        for f in g["observed_failures"]:
+            arms_s = "; ".join(f"`{k}` pass = {j(v['pass'])}, cos = {j(v.get('cos'))}, cos_min_tok = "
+                               f"{j(v.get('cos_min_tok'))}, max_abs_err = {j(v.get('max_abs_err'))}"
+                               for k, v in f["arms"].items())
+            fl.append(f"- `{f['dir']}/{f['file']}` (session {f['session_started_utc']}, same bench SHA-256 "
+                      f"`{f['binary_sha256']}`, exit {f['exit_code']}, expected {f['expected_exit_code']}; unexpected "
+                      f"exits in that session: {', '.join(f'`{x}`' for x in f['session_unexpected_exits'])}): "
+                      f"{arms_s}; `executor_state` = {j(f['executor_state'])}.")
+        out["observed_failures"] = ("\n".join(fl) if fl else "- none") + "\n"
+        return out
+
+
+def render_proof(text, blocks):
+    def sub(m):
+        name = m.group(1)
+        if name not in blocks:
+            raise KeyError(f"unknown generated block {name}")
+        return f"<!-- GENERATED:{name} -->\n{blocks[name]}<!-- /GENERATED:{name} -->\n"
+    return GEN_RE.sub(sub, text)
+
+
+def prose_violations(text):
+    bad = []
+    for ln, line in enumerate(text.splitlines(), 1):
+        for tok in NUM_RE.findall(line):
+            if tok not in PROSE_ALLOW:
+                bad.append((ln, tok, line.strip()[:120]))
+    return bad
+
+
+def narrative_strings(o, path=""):
+    if isinstance(o, dict):
+        for k, v in o.items():
+            yield from narrative_strings(v, f"{path}.{k}")
+    elif isinstance(o, list):
+        for i, v in enumerate(o):
+            yield from narrative_strings(v, f"{path}[{i}]")
+    elif isinstance(o, str):
+        yield path, o
+
+
+def cmd_write(d):
+    p = Packet(d)
+    rp = os.path.join(d, "receipt.json")
+    receipt = _load(rp)
+    receipt.update(p.generated())
+    with open(rp, "w", encoding="utf-8") as f:
+        json.dump(receipt, f, indent=2)
+        f.write("\n")
+    pp = os.path.join(d, "PROOF.md")
+    with open(pp, encoding="utf-8") as f:
+        text = f.read()
+    with open(pp, "w", encoding="utf-8") as f:
+        f.write(render_proof(text, p.blocks()))
+    print("receipt.json and PROOF.md regenerated from raw files")
+    return cmd_check(d)
+
+
+def cmd_check(d):
+    errors = []
+    p = Packet(d)
+    s = p.session
+    for r in s["runs"]:
+        if _sha(os.path.join(d, r["file"])) != r["stdout_sha256"]:
+            errors.append(f"{r['file']}: SHA-256 differs from the captured stdout")
+        if r["exit_code"] != r["expected_exit_code"]:
+            errors.append(f"{r['file']}: exit {r['exit_code']} != expected {r['expected_exit_code']}")
+        if r.get("iif_dev_open_watch_expect") == "zero" and r["iif_dev_open_events"] != 0:
+            errors.append(f"{r['file']}: /dev/iif opened during a --mock run")
+        if r.get("iif_dev_open_watch_expect") == "nonzero" and r["iif_dev_open_events"] == 0:
+            errors.append(f"{r['file']}: open watch positive control saw nothing")
+    shas = {r["binary_sha256"] for r in s["runs"]} | {s["binary"][k] for k in (
+        "bench_sha256_host", "bench_sha256_device", "bench_sha256_device_at_end")}
+    if len(shas) != 1:
+        errors.append(f"bench binaries differ across runs: {sorted(shas)}")
+    if s["binary"]["unit_test_sha256_host"] != s["binary"]["unit_test_sha256_device"]:
+        errors.append("unit test binary hash differs host vs device")
+    for sub, sess, r, path, doc in p.failures:
+        if _sha(path) != r["stdout_sha256"]:
+            errors.append(f"observed-failures/{sub}/{r['file']}: SHA-256 differs from its session manifest")
+        if r["binary_sha256"] != s["binary"]["bench_sha256_host"]:
+            errors.append(f"observed-failures/{sub}/{r['file']}: produced by a different bench binary")
+    listed = {r["file"] for r in s["runs"]}
+    for f in os.listdir(d):
+        if f.endswith(".json") and f not in listed | {"receipt.json", "session.json", "host-verification.json"}:
+            errors.append(f"{f}: raw file not produced by the capture session")
+    receipt = _load(os.path.join(d, "receipt.json"))
+    gen = p.generated()
+    for k in GEN_KEYS:
+        if receipt.get(k) != gen[k]:
+            errors.append(f"receipt.json[{k}] is not the value generated from the raw files")
+    for path, sval in narrative_strings({k: v for k, v in receipt.items() if k not in GEN_KEYS}):
+        for ln, tok, _ in prose_violations(sval):
+            errors.append(f"receipt.json{path}: hand-written measured value {tok!r}")
+    with open(os.path.join(d, "PROOF.md"), encoding="utf-8") as f:
+        text = f.read()
+    names = [m.group(1) for m in GEN_RE.finditer(text)]
+    missing = set(p.blocks()) - set(names)
+    if missing:
+        errors.append(f"PROOF.md lacks generated blocks {sorted(missing)}")
+    if render_proof(text, p.blocks()) != text:
+        errors.append("PROOF.md generated blocks are stale (run token_loop_receipt.py write)")
+    for ln, tok, line in prose_violations(GEN_RE.sub("", text)):
+        errors.append(f"PROOF.md prose (outside generated blocks): measured value {tok!r} in: {line}")
+    for e in errors:
+        print("ERROR:", e, file=sys.stderr)
+    if errors:
+        return 1
+    print(f"receipt reconciled: {len(s['runs'])} raw files, 1 bench binary {next(iter(shas))[:16]}..., "
+          f"{len(GEN_KEYS)} generated receipt keys, {len(names)} generated PROOF.md blocks, prose clean")
+    return 0
+
+
+def _run(cmd, cwd=None, env=None):
+    p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, check=False)
+    return p.returncode, p.stdout + p.stderr
+
+
+def _ctest_summary(out):
+    m = re.search(r"\d+% tests passed, (\d+) tests? failed out of (\d+)", out)
+    if m:
+        total, failed = int(m.group(2)), int(m.group(1))
+        return total - failed, total
+    m = re.search(r"100% tests passed out of (\d+)", out)
+    if m:
+        return int(m.group(1)), int(m.group(1))
+    raise RuntimeError("no ctest summary in output:\n" + out[-2000:])
+
+
+def cmd_host_verify(a):
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    checks = []
+    rc, out = _run(["ctest", "-E", "token_loop_proof_receipt_reconciled"], cwd=a.host_build)
+    ok, tot = _ctest_summary(out)
+    checks.append({"check": "`ctest` (host, Release; all tests except this reconciliation test, which checks the "
+                            "file it would be recorded in)", "result": f"{'PASS' if rc == 0 else 'FAIL'}, {ok}/{tot}"})
+    if a.asan_build:
+        env = dict(os.environ, ASAN_OPTIONS="halt_on_error=1", UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1")
+        rc, out = _run(["ctest", "-R", "token_loop", "-E", "token_loop_proof_receipt_reconciled"], cwd=a.asan_build,
+                       env=env)
+        ok, tot = _ctest_summary(out)
+        checks.append({"check": "ASan + UBSan `ctest -R token_loop` (`halt_on_error=1`)",
+                       "result": f"{'PASS' if rc == 0 else 'FAIL'}, {ok}/{tot}"})
+    rc, out = _run(["./scripts/clean-room-audit.sh"], cwd=repo)
+    m = re.search(r"(\d+) error", out)
+    checks.append({"check": "`./scripts/clean-room-audit.sh`",
+                   "result": f"{'PASS' if rc == 0 else 'FAIL'}, {m.group(1) if m else '?'} errors"})
+    for label, bdir in (("with", a.a64_ob), ("without", a.a64_noob)):
+        b, u = (os.path.join(bdir, x) for x in ("volcanic_tpu_token_loop_bench", "test_token_loop_riif"))
+        checks.append({"check": f"`arm64-v8a` CMake build {label} `libopenbuenos` (NDK `{os.path.basename(a.ndk)}`, "
+                                "`-Wall -Wextra -Werror`)",
+                       "result": f"PASS: bench `{_sha(b)}`, unit test `{_sha(u)}`"})
+    cxx = os.path.join(a.ndk, "toolchains/llvm/prebuilt/darwin-x86_64/bin/clang++")
+    base = [cxx, "--target=aarch64-linux-android35", "-U__ANDROID__", "-std=c++17", "-fsyntax-only", "-Wall",
+            "-Wextra", "-Werror", "-Wunused-parameter", "-Wunused-variable", "-Wunused-but-set-variable",
+            "-fno-exceptions", "-fno-rtti", f"-I{repo}/include", f"-I{repo}/tools"]
+    variants = [("bench", [], "tools/volcanic_tpu_token_loop_bench.cpp"),
+                ("bench + `FREESCHED_HAVE_LIBOPENBUENOS`", ["-DFREESCHED_HAVE_LIBOPENBUENOS=1",
+                                                          f"-I{a.ob_include}"], "tools/volcanic_tpu_token_loop_bench.cpp"),
+                ("unit test", [], "tests/test_token_loop_riif.cpp")]
+    for label, extra, src in variants:
+        rc, out = _run([*base, *extra, os.path.join(repo, src)])
+        checks.append({"check": f"Non-Android Linux `-fsyntax-only` ({label}; NDK clang, `__ANDROID__` undefined)",
+                       "result": "PASS" if rc == 0 else "FAIL: " + out[:200]})
+    path = os.path.join(a.proof_dir, "host-verification.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"schema": "freesched.proof.host_verification/v1", "checks": checks}, f, indent=2)
+        f.write("\n")
+    for c in checks:
+        print(c["check"], "->", c["result"])
+    return 0 if all(c["result"].startswith("PASS") for c in checks) else 1
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    for c in ("write", "check"):
+        sp.add_parser(c).add_argument("proof_dir")
+    hv = sp.add_parser("host-verify")
+    hv.add_argument("proof_dir")
+    for opt in ("--host-build", "--a64-ob", "--a64-noob", "--ndk", "--ob-include"):
+        hv.add_argument(opt, required=True)
+    hv.add_argument("--asan-build")
+    a = ap.parse_args(argv[1:])
+    if a.cmd == "write":
+        return cmd_write(a.proof_dir)
+    if a.cmd == "check":
+        return cmd_check(a.proof_dir)
+    return cmd_host_verify(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

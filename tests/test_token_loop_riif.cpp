@@ -5,7 +5,9 @@
  * nearest-rank percentiles / parity, the --require-iif gate, the NNAPI IIF
  * bridge gate, non-finite JSON diagnostics, the sync_file handoff status check
  * (SYNC_IOC_FILE_INFO.status, incl. a live errored /dev/iif bridge) and the
- * NNAPI EdgeTPU x dmabuf_fd fenced-dispatch guard / submission timer (mock).
+ * NNAPI EdgeTPU x dmabuf_fd fenced-dispatch guard / submission timer (mock),
+ * strict CLI number parsing, the mock-mode IIF probe skip and IIF fence
+ * outstanding accounting (failure-recovery drain).
  *
  * Copyright 2026 FreeSilicon Contributors
  * SPDX-License-Identifier: Apache-2.0
@@ -430,7 +432,7 @@ static void test_json_escape() {
   CHECK(json_escape("/dev/iif") == "\"/dev/iif\"");
   CHECK(json_escape(kHostileIifDev) == "\"/tmp/iif\\\"\\\\test\\u000a\\u0001\\u001f\"");
   const std::string j = hostile_probe_json();
-  CHECK(j.rfind("{\"dev\":\"/tmp/iif\\\"\\\\test\\u000a\\u0001\\u001f\",\"node_present\":false,", 0) == 0);
+  CHECK(j.rfind("{\"dev\":\"/tmp/iif\\\"\\\\test\\u000a\\u0001\\u001f\",\"probed\":false,\"node_present\":false,", 0) == 0);
   CHECK(j.find("\"reason\":\"say \\\"hi\\\"\\\\\",\"abi\":\"google-iif-uapi\"") != std::string::npos);
   CHECK(j.back() == '}');
   for (char ch : j) CHECK(static_cast<unsigned char>(ch) >= 0x20u);
@@ -677,6 +679,92 @@ static void test_nnapi_edgetpu_dmabuf_fenced_guard() {
 #endif
 }
 
+static void test_strict_cli_parsing() {
+  double d = -1.0;
+  CHECK(parse_strict_positive_double("1e-6", &d) && d == 1e-6);
+  CHECK(parse_strict_positive_double("0.000001", &d) && d == 1e-6);
+  CHECK(parse_strict_positive_double("2.5", &d) && d == 2.5);
+  /* "1e\u22126" (U+2212 MINUS SIGN): atof() returned 1, a factor 1e6 energy overstatement. */
+  d = -1.0;
+  CHECK(!parse_strict_positive_double("1e\xe2\x88\x92" "6", &d) && d == -1.0);
+  CHECK(!parse_strict_positive_double("0", &d));
+  CHECK(!parse_strict_positive_double("-0", &d));
+  CHECK(!parse_strict_positive_double("-1e-6", &d));
+  CHECK(!parse_strict_positive_double("nan", &d));
+  CHECK(!parse_strict_positive_double("NaN", &d));
+  CHECK(!parse_strict_positive_double("inf", &d));
+  CHECK(!parse_strict_positive_double("infinity", &d));
+  CHECK(!parse_strict_positive_double("1e999", &d));  /* ERANGE overflow */
+  CHECK(!parse_strict_positive_double("1e-400", &d)); /* ERANGE underflow */
+  CHECK(!parse_strict_positive_double("", &d));
+  CHECK(!parse_strict_positive_double(nullptr, &d));
+  CHECK(!parse_strict_positive_double(" 1e-6", &d));
+  CHECK(!parse_strict_positive_double("1e-6 ", &d));
+  CHECK(!parse_strict_positive_double("1e-6J", &d));
+  CHECK(parse_strict_double("0.995", 0.0, 1.0, &d) && d == 0.995);
+  CHECK(!parse_strict_double("1.5", 0.0, 1.0, &d));
+  CHECK(!parse_strict_double("0.99x", 0.0, 1.0, &d));
+  uint32_t u = 7u;
+  CHECK(parse_strict_u32("12", 10, &u) && u == 12u);
+  CHECK(parse_strict_u32("4294967295", 10, &u) && u == 0xFFFFFFFFu);
+  u = 7u;
+  CHECK(!parse_strict_u32("12x", 10, &u) && u == 7u);
+  CHECK(!parse_strict_u32("-1", 10, &u));
+  CHECK(!parse_strict_u32("+1", 10, &u));
+  CHECK(!parse_strict_u32(" 12", 10, &u));
+  CHECK(!parse_strict_u32("4294967296", 10, &u));
+  CHECK(!parse_strict_u32("0x10", 10, &u));
+  CHECK(parse_strict_u32("0x10", 0, &u) && u == 16u);
+  CHECK(!parse_strict_u32("", 10, &u));
+  unsigned long long ull = 0u;
+  CHECK(parse_strict_uint("0x8004697f", 0, 0xFFFFFFFFull, &ull) && ull == 0x8004697full);
+  CHECK(!parse_strict_uint("0x8004697fz", 0, 0xFFFFFFFFull, &ull));
+  CHECK(!parse_strict_uint("99999999999999999999999", 10, ~0ull, &ull)); /* ERANGE */
+  long long ll = 0;
+  CHECK(parse_strict_int("-5", -10, 10, &ll) && ll == -5);
+  CHECK(!parse_strict_int("-11", -10, 10, &ll));
+  CHECK(!parse_strict_int("5.0", -10, 10, &ll));
+}
+
+/* --mock never probes /dev/iif: the not-run probe touches nothing and says why. */
+static void test_iif_probe_not_run() {
+  const uint64_t opens0 = iif_dev_open_calls();
+  const IifProbe p = iif_probe_not_run("not_probed_mock");
+  CHECK(!p.probed && !p.node_present && !p.opened && !p.usable && !p.bridge_dma_ok);
+  CHECK(p.open_errno == 0 && p.create_errno == 0);
+  CHECK(std::strcmp(p.reason, "not_probed_mock") == 0);
+  CHECK(iif_dev_open_calls() == opens0);
+  const std::string j = iif_probe_json("/dev/iif", p, iif_default_abi());
+  CHECK(j.find("\"probed\":false") != std::string::npos);
+  CHECK(j.find("\"reason\":\"not_probed_mock\"") != std::string::npos);
+  IifFences keep;
+  const IifProbe q = iif_probe("/nonexistent-freesched-iif-node", iif_default_abi(), FS_IIF_IP_AP, &keep);
+  CHECK(q.probed);
+#if defined(__linux__)
+  CHECK(iif_dev_open_calls() == opens0 + 1u); /* a real probe counts its open(2) */
+#endif
+}
+
+/* Failure-recovery drain input: IIF fences created and not destroyed stay outstanding. */
+static void test_iif_outstanding_accounting() {
+  IifFences f;
+  f.init_sw();
+  CHECK(f.outstanding() == 0u);
+  int a = -1, b = -1;
+  CHECK(f.create(FS_IIF_IP_AP, 1u, &a) == IIF_OK);
+  CHECK(f.create(FS_IIF_IP_AP, 1u, &b) == IIF_OK);
+  CHECK(f.outstanding() == 2u);
+  f.destroy(a);
+  CHECK(f.outstanding() == 1u);
+  f.destroy(a); /* double destroy of a dead handle is not counted twice */
+  CHECK(f.outstanding() == 1u);
+  f.destroy(b);
+  CHECK(f.outstanding() == 0u);
+  CHECK(f.create(FS_IIF_IP_AP, 1u, &a) == IIF_OK);
+  f.shutdown();
+  CHECK(f.outstanding() == 0u);
+}
+
 int main(int argc, char** argv) {
   if (argc > 1 && std::strcmp(argv[1], "--emit-hostile-probe-json") == 0) {
     std::printf("%s\n", hostile_probe_json().c_str()); /* strict python3 json check in CTest */
@@ -702,6 +790,9 @@ int main(int argc, char** argv) {
   test_sync_handoff_verdict();
   test_iif_errored_bridge_rejected();
   test_nnapi_edgetpu_dmabuf_fenced_guard();
+  test_strict_cli_parsing();
+  test_iif_probe_not_run();
+  test_iif_outstanding_accounting();
   if (g_failures != 0) {
     std::fprintf(stderr, "test_token_loop_riif: %d failure(s)\n", g_failures);
     return 1;

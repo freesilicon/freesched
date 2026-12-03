@@ -1,0 +1,459 @@
+{
+  "binary": {
+    "bench_sha256_device": "47393eab7f61a72e08dfd0c9fcc7e64694931d3655136525764b60f54b6608ca",
+    "bench_sha256_device_at_end": "47393eab7f61a72e08dfd0c9fcc7e64694931d3655136525764b60f54b6608ca",
+    "bench_sha256_host": "47393eab7f61a72e08dfd0c9fcc7e64694931d3655136525764b60f54b6608ca",
+    "unit_test_sha256_device": "918b0dffad2296b40e61380355330e7f1bba900448b31f96c7eb02d5ea9a3347",
+    "unit_test_sha256_host": "918b0dffad2296b40e61380355330e7f1bba900448b31f96c7eb02d5ea9a3347"
+  },
+  "cleanup": {
+    "ls_after": "ls: /data/local/tmp/fs59g6: No such file or directory",
+    "removed": "/data/local/tmp/fs59g6"
+  },
+  "crash_buffer": {
+    "lines_after": 0,
+    "lines_before": 0,
+    "new_lines": 0
+  },
+  "device": {
+    "android_release": "17",
+    "model": "Pixel 11 Pro XL",
+    "product": "kodiak",
+    "security_patch": "2026-06-05",
+    "soc_model": "Tensor G6"
+  },
+  "finished_utc": "2026-12-03T03:32:38Z",
+  "hal_pids": {
+    "after_dmabuf_guard": "9820 9829",
+    "before": "9820 9829",
+    "before_dmabuf_guard": "9820 9829",
+    "end": "9820 9829"
+  },
+  "kernel_log": {
+    "generic_kernel_fault_lines": [],
+    "new_lines": 1113,
+    "selinux_avc_denials": {
+      "u:r:gxp_logging:s0 -> u:object_r:traced_producer_socket:s0": 2,
+      "u:r:hal_camera_default:s0 -> u:object_r:traced_producer_socket:s0": 6,
+      "u:r:hal_health_default:s0 -> u:object_r:fwk_stats_service:s0": 2,
+      "u:r:hal_neuralnetworks_darwinn:s0 -> u:object_r:traced_producer_socket:s0": 2,
+      "u:r:mediacodec_google:s0 -> u:object_r:traced_producer_socket:s0": 2,
+      "u:r:shell:s0 -> u:object_r:iif_device:s0": 2,
+      "u:r:shell:s0 -> u:object_r:shell_data_file:s0": 1,
+      "u:r:shell:s0 -> u:object_r:sysfs_iio_devices:s0": 5,
+      "u:r:shell:s0 -> u:r:shell:s0": 4
+    },
+    "subsystem_fault_lines": [],
+    "subsystem_info_line_count": 416,
+    "subsystem_info_lines_head": [
+      "[185868.787142] edgetpu santafe: Powering up",
+      "[185868.793099] edgetpu santafe: R52 boot stage: 0",
+      "[185868.793117] edgetpu santafe: loaded prod firmware (1.1 929443913)",
+      "[185868.796742] edgetpu santafe: Powering down",
+      "[185868.903502] edgetpu santafe: Powering up",
+      "[185868.910205] edgetpu santafe: R52 boot stage: 0",
+      "[185868.910252] edgetpu santafe: loaded prod firmware (1.1 929443913)",
+      "[185868.913396] edgetpu santafe: Powering down",
+      "[185869.041714] edgetpu santafe: Powering up",
+      "[185869.047932] edgetpu santafe: R52 boot stage: 0",
+      "[185869.047953] edgetpu santafe: loaded prod firmware (1.1 929443913)",
+      "[185869.051912] edgetpu santafe: Powering down",
+      "[185869.177070] edgetpu santafe: Powering up",
+      "[185869.183584] edgetpu santafe: R52 boot stage: 0",
+      "[185869.183616] edgetpu santafe: loaded prod firmware (1.1 929443913)",
+      "[185869.186107] edgetpu santafe: Powering down",
+      "[185869.204558] edgetpu santafe: Powering up",
+      "[185869.209214] edgetpu santafe: R52 boot stage: 0",
+      "[185869.209237] edgetpu santafe: loaded prod firmware (1.1 929443913)",
+      "[185869.209895] edgetpu santafe: Powering down"
+    ]
+  },
+  "leftover_processes": "",
+  "lock": {
+    "mode": "fcntl.flock LOCK_EX",
+    "path": "/tmp/kodiak-pixel11-adb.lock",
+    "waited_s": 0.0
+  },
+  "runs": [
+    {
+      "args": [
+        "--live",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--min-cos",
+        "0.995",
+        "--require-iif",
+        "--json"
+      ],
+      "binary_sha256": "47393eab7f61a72e08dfd0c9fcc7e64694931d3655136525764b60f54b6608ca",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "file": "smoke-L4-T8-d512.json",
+      "stdout_sha256": "3ab24fd6568c65354bd12506beca3cf731e1e3a45b3a68c8d7a6bdc645bb7a35",
+      "uid": "root",
+      "wall_s": 1.5
+    },
+    {
+      "args": [
+        "--live",
+        "--layers",
+        "12",
+        "--tokens",
+        "64",
+        "--warmup",
+        "4",
+        "--d",
+        "512",
+        "--min-cos",
+        "0.995",
+        "--require-iif",
+        "--json"
+      ],
+      "binary_sha256": "47393eab7f61a72e08dfd0c9fcc7e64694931d3655136525764b60f54b6608ca",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "file": "bench-L12-T64-d512.json",
+      "stdout_sha256": "5c736b5410397829adfa934c887c97fd75feaaf754738ad4b5f375cf9b7b6785",
+      "uid": "root",
+      "wall_s": 6.5
+    },
+    {
+      "args": [
+        "--live",
+        "--layers",
+        "12",
+        "--tokens",
+        "64",
+        "--warmup",
+        "4",
+        "--d",
+        "1024",
+        "--min-cos",
+        "0.995",
+        "--require-iif",
+        "--json"
+      ],
+      "binary_sha256": "47393eab7f61a72e08dfd0c9fcc7e64694931d3655136525764b60f54b6608ca",
+      "exit_code": 1,
+      "expected_exit_code": 0,
+      "file": "bench-L12-T64-d1024.json",
+      "stdout_sha256": "155675817f227138d6a01a74452c923c08a1940f57b586a68f6ed27c23fd1156",
+      "uid": "root",
+      "wall_s": 8.9
+    },
+    {
+      "args": [
+        "--live",
+        "--layers",
+        "12",
+        "--tokens",
+        "64",
+        "--warmup",
+        "4",
+        "--d",
+        "2048",
+        "--min-cos",
+        "0.995",
+        "--require-iif",
+        "--json"
+      ],
+      "binary_sha256": "47393eab7f61a72e08dfd0c9fcc7e64694931d3655136525764b60f54b6608ca",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "file": "bench-L12-T64-d2048.json",
+      "stdout_sha256": "7d48cbe4449789a8ee7fe9ccf341c441b87bf3a3b60a7edcb79f52c752cbadce",
+      "uid": "root",
+      "wall_s": 24.9
+    },
+    {
+      "args": [
+        "--live",
+        "--tpu-backend",
+        "cpu",
+        "--layers",
+        "12",
+        "--tokens",
+        "16",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--require-iif",
+        "--json"
+      ],
+      "binary_sha256": "47393eab7f61a72e08dfd0c9fcc7e64694931d3655136525764b60f54b6608ca",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "file": "w8a16-cpu-tpu-L12-T16-d512.json",
+      "stdout_sha256": "1eb3d44224233f4d5053452fc4e577acfaaf8062f9b0fd6e1ef9bde2c518177d",
+      "uid": "root",
+      "wall_s": 2.6
+    },
+    {
+      "args": [
+        "--live",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--min-cos",
+        "0.995",
+        "--arms",
+        "r_iif",
+        "--iif-dev",
+        "/dev/nonexistent-iif",
+        "--iif-sw-fallback",
+        "--require-iif",
+        "--json"
+      ],
+      "binary_sha256": "47393eab7f61a72e08dfd0c9fcc7e64694931d3655136525764b60f54b6608ca",
+      "exit_code": 1,
+      "expected_exit_code": 1,
+      "file": "neg-swfallback-require-iif-L4-T8-d512.json",
+      "stdout_sha256": "a6491ee87f191e34ef852f6cfd6210622ae446dfe3a14554d176d03ca8acf61c",
+      "uid": "root",
+      "wall_s": 1.3
+    },
+    {
+      "args": [
+        "--live",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--min-cos",
+        "0.995",
+        "--iif-ioctl-bridge",
+        "0x8004697f",
+        "--json"
+      ],
+      "binary_sha256": "47393eab7f61a72e08dfd0c9fcc7e64694931d3655136525764b60f54b6608ca",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "file": "nobridge-ungated-L4-T8-d512.json",
+      "stdout_sha256": "6128665726284adbe6581f714bf2c7c2c5699e6f7294a5f337ef28463cf42164",
+      "uid": "root",
+      "wall_s": 1.5
+    },
+    {
+      "args": [
+        "--live",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--min-cos",
+        "0.995",
+        "--iif-ioctl-bridge",
+        "0x8004697f",
+        "--require-iif",
+        "--json"
+      ],
+      "binary_sha256": "47393eab7f61a72e08dfd0c9fcc7e64694931d3655136525764b60f54b6608ca",
+      "exit_code": 1,
+      "expected_exit_code": 1,
+      "file": "neg-nobridge-require-iif-L4-T8-d512.json",
+      "stdout_sha256": "15512470af01e849dcc93df19876e0e2b39a0df815d52159095ae712e0ac2565",
+      "uid": "root",
+      "wall_s": 1.5
+    },
+    {
+      "args": [
+        "--live",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--min-cos",
+        "0.995",
+        "--nnapi-mem",
+        "dmabuf",
+        "--json"
+      ],
+      "binary_sha256": "47393eab7f61a72e08dfd0c9fcc7e64694931d3655136525764b60f54b6608ca",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "file": "edgetpu-dmabuf-fenced-blocked-L4-T8-d512.json",
+      "stdout_sha256": "55beb745f21362fa78875faa3121cca48c99452979d5ebb29f21d8963dabca7d",
+      "uid": "root",
+      "wall_s": 1.3
+    },
+    {
+      "args": [
+        "--iif-probe-only"
+      ],
+      "binary_sha256": "47393eab7f61a72e08dfd0c9fcc7e64694931d3655136525764b60f54b6608ca",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "file": "iif-probe-only.json",
+      "iif_dev_open_events": 1,
+      "iif_dev_open_watch_expect": "nonzero",
+      "stdout_sha256": "b047c2033a418ffaae42a981b869e84814792505c366cdd178f1c162f1adf11e",
+      "uid": "root",
+      "wall_s": 1.2
+    },
+    {
+      "args": [
+        "--iif-probe-only",
+        "--iif-dev",
+        "/data/local/tmp/iif\"\\test"
+      ],
+      "binary_sha256": "47393eab7f61a72e08dfd0c9fcc7e64694931d3655136525764b60f54b6608ca",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "file": "iif-probe-only-hostile-dev.json",
+      "stdout_sha256": "82bbd3b182bf4b5c6f979160befe6160433cdec0177b070341581db72a5520b0",
+      "uid": "shell",
+      "wall_s": 0.0
+    },
+    {
+      "args": [
+        "--live",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--min-cos",
+        "0.995",
+        "--json"
+      ],
+      "binary_sha256": "47393eab7f61a72e08dfd0c9fcc7e64694931d3655136525764b60f54b6608ca",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "file": "smoke-shell-uid-L4-T8-d512.json",
+      "stdout_sha256": "08aac86359504378974c9a10e68985ef1076c9789a11c79bdddc42fdf87b0b70",
+      "uid": "shell",
+      "wall_s": 1.3
+    },
+    {
+      "args": [
+        "--mock",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--require-iif",
+        "--json"
+      ],
+      "binary_sha256": "47393eab7f61a72e08dfd0c9fcc7e64694931d3655136525764b60f54b6608ca",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "file": "mock-root-L4-T8-d512.json",
+      "iif_dev_open_events": 0,
+      "iif_dev_open_watch_expect": "zero",
+      "stdout_sha256": "9cc312afeaa9c0a7dda301a2c3cfc6ad9cbbe8510498105a14d45d751f019657",
+      "uid": "root",
+      "wall_s": 1.7
+    },
+    {
+      "args": [
+        "--mock",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--arms",
+        "sync_file_poll,r_iif",
+        "--fault-inject-gpu-fence",
+        "sync_file_poll:3:2",
+        "--require-iif",
+        "--json"
+      ],
+      "binary_sha256": "47393eab7f61a72e08dfd0c9fcc7e64694931d3655136525764b60f54b6608ca",
+      "exit_code": 1,
+      "expected_exit_code": 1,
+      "file": "mock-root-fault-recovery-L4-T8-d512.json",
+      "iif_dev_open_events": 0,
+      "iif_dev_open_watch_expect": "zero",
+      "stdout_sha256": "40fca7210a4008d73d1c135614be705847e019a6feb59977f1dfd0fb428b2c46",
+      "uid": "root",
+      "wall_s": 1.5
+    },
+    {
+      "args": [
+        "--mock",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--arms",
+        "sync_file_poll,r_iif",
+        "--fault-inject-gpu-fence",
+        "sync_file_poll:3:2",
+        "--fault-inject-quiesce-fail",
+        "--json"
+      ],
+      "binary_sha256": "47393eab7f61a72e08dfd0c9fcc7e64694931d3655136525764b60f54b6608ca",
+      "exit_code": 1,
+      "expected_exit_code": 1,
+      "file": "mock-root-fault-tainted-L4-T8-d512.json",
+      "iif_dev_open_events": 0,
+      "iif_dev_open_watch_expect": "zero",
+      "stdout_sha256": "8f34ae7d244d72e9cc0e23c99099ddbf5e1da81af6c192aa3140ba19e00c9679",
+      "uid": "root",
+      "wall_s": 1.3
+    }
+  ],
+  "schema": "freesched.proof.token_loop_session/v1",
+  "started_utc": "2026-12-03T03:31:36Z",
+  "tmp_after": {
+    "count": 15,
+    "sha256": "1bf7117b89968517d82924e40b0bca2eb8f6a8e3601f41ee1e8fe5fe98268f03"
+  },
+  "tmp_before": {
+    "count": 15,
+    "sha256": "1bf7117b89968517d82924e40b0bca2eb8f6a8e3601f41ee1e8fe5fe98268f03"
+  },
+  "unit_test_runs": [
+    {
+      "title": "uid shell (adb shell), TMPDIR unset",
+      "uid": "shell"
+    },
+    {
+      "title": "uid shell, TMPDIR=<session dir>",
+      "uid": "shell"
+    },
+    {
+      "title": "uid 0 (su)",
+      "uid": "root"
+    }
+  ]
+}

@@ -49,6 +49,14 @@
  * software IIF emulator) so host CI verifies the full control/data path,
  * numerics (cos vs an FP64 reference) and the JSON schema; --mock
  * --tpu-backend nnapi emulates the QUANT8 bridge + 1x1 CONV_2D bit-for-bit.
+ * --mock never opens or ioctls the IIF node; only --live and --iif-probe-only do.
+ *
+ * Arms share one executor and its buffers. Every fs_iova_pool submission is
+ * recorded in a ledger until its fence retires. When an arm fails, the
+ * executor proves every engine idle (vkDeviceWaitIdle, no live NNAPI hop or
+ * IIF fence) and only then retires the leftover submissions; if idleness
+ * cannot be proven it is tainted and every later arm is skipped before it
+ * touches SLOT_X (executor_state in the JSON).
  *
  * Attention scores/softmax over a KV cache are intentionally NOT modelled; each
  * token is teacher-forced from a deterministic embedding table so arms are
@@ -376,13 +384,6 @@ HotStats context_hot_stats(fs_context_t* ctx) {
   return s;
 }
 
-/* Pool submission bookkeeping (a slot is INFLIGHT on `dev` until its fence retires). */
-bool slot_begin(fs_iova_pool_t* pool, uint32_t slot, fs_dev_t dev, fs_iova_submission_t* sub) {
-  return fs_iova_pool_submit(pool, slot, dev, sub) == FS_OK;
-}
-bool slot_end(fs_iova_pool_t* pool, fs_iova_submission_t* sub, int sync_fd) {
-  return fs_iova_pool_signal_fence(pool, sub, sync_fd, FS_OK) == FS_OK;
-}
 
 /* =========================================================================
  * Per-token counters + executor interface
@@ -462,11 +463,131 @@ void dequantize_buf(const uint8_t* src, float* dst, const Quant8& q, uint32_t d)
 
 class Executor {
  public:
+  explicit Executor(Pools* pools) : pools_(pools) {}
   virtual ~Executor() = default;
   virtual const char* name() const = 0;
   /* Returns nullptr if the arm can run, else a short skip reason. */
   virtual const char* arm_unavailable(Arm arm) const = 0;
   virtual bool run_token(Arm arm, uint32_t tok, float* out_hidden, TokenCounters* c, std::string* err) = 0;
+
+  /*
+   * Failure recovery between arms. A failed or timed-out hop can return with
+   * device work still queued and with fs_iova_pool submissions INFLIGHT (e.g.
+   * a rejected GPU fence short-circuits the slot retire). Reusing the executor
+   * is safe only once every engine is proven idle, so:
+   *   1. quiesce(): vkDeviceWaitIdle (live), and no NNAPI execution/event or
+   *      IIF fence may still be outstanding;
+   *   2. only if (1) holds, retire every submission still in the ledger
+   *      (its device work is proven finished) and require every pool slot to
+   *      be IDLE again (no INFLIGHT / CANCELED_DRAINING slot).
+   * Any failure taints the executor: buffer reuse cannot be proven safe, and
+   * run_arm() skips every later arm before it writes SLOT_X or any buffer.
+   */
+  bool recover_after_failure() {
+    ++recoveries_;
+    std::string why;
+    if (!quiesce(&why)) {
+      taint("engines not proven idle: " + why);
+      return false;
+    }
+    while (!ledger_.empty()) {
+      LedgerEntry e = ledger_.back();
+      ledger_.pop_back();
+      if (fs_iova_pool_signal_fence(e.pool, &e.sub, -1, FS_OK) != FS_OK) {
+        taint("retiring drained slot " + std::to_string(e.sub.slot_index) + " failed");
+        return false;
+      }
+      ++retired_after_drain_;
+    }
+    if (!pools_idle(&why)) {
+      taint(why);
+      return false;
+    }
+    return true;
+  }
+  /* A successful arm must leave nothing in flight. */
+  bool clean_after_success(std::string* why) const {
+    if (!ledger_.empty()) {
+      *why = std::to_string(ledger_.size()) + " pool submission(s) left INFLIGHT";
+      return false;
+    }
+    return pools_idle(why);
+  }
+  bool               tainted() const { return tainted_; }
+  const std::string& taint_reason() const { return taint_reason_; }
+  uint64_t           recoveries() const { return recoveries_; }
+  uint64_t           retired_after_drain() const { return retired_after_drain_; }
+  size_t             ledger_size() const { return ledger_.size(); }
+
+ protected:
+  /* Proves every engine idle (no queued device work, no live NNAPI/IIF object). */
+  virtual bool quiesce(std::string* why) = 0;
+
+  /* Pool submission bookkeeping: a slot is INFLIGHT on `dev` (and in the ledger) until its fence retires. */
+  bool slot_begin(fs_iova_pool_t* pool, uint32_t slot, fs_dev_t dev, fs_iova_submission_t* sub) {
+    if (fs_iova_pool_submit(pool, slot, dev, sub) != FS_OK) return false;
+    ledger_.push_back(LedgerEntry{pool, *sub});
+    return true;
+  }
+  bool slot_end(fs_iova_pool_t* pool, fs_iova_submission_t* sub, int sync_fd) {
+    const fs_iova_submission_t key = *sub;
+    if (fs_iova_pool_signal_fence(pool, sub, sync_fd, FS_OK) != FS_OK) return false;
+    for (size_t i = 0u; i < ledger_.size(); ++i) {
+      const LedgerEntry& e = ledger_[i];
+      if (e.pool == pool && e.sub.slot_index == key.slot_index && e.sub.generation == key.generation &&
+          e.sub.fence_seq == key.fence_seq) {
+        ledger_.erase(ledger_.begin() + static_cast<std::ptrdiff_t>(i));
+        break;
+      }
+    }
+    return true;
+  }
+
+ private:
+  struct LedgerEntry {
+    fs_iova_pool_t*      pool;
+    fs_iova_submission_t sub;
+  };
+  void taint(const std::string& why) {
+    tainted_ = true;
+    taint_reason_ = why;
+  }
+  bool pools_idle(std::string* why) const {
+    fs_iova_pool_t* const ps[2] = {pools_->small, pools_->weights};
+    for (fs_iova_pool_t* pool : ps) {
+      fs_iova_pool_stats_t st{};
+      if (!pool || fs_iova_pool_get_stats(pool, &st) != FS_OK) {
+        *why = "fs_iova_pool_get_stats failed";
+        return false;
+      }
+      if (st.inflight_slots != 0u || st.canceled_draining_slots != 0u) {
+        *why = "pool not idle after drain: " + std::to_string(st.inflight_slots) + " INFLIGHT, " +
+               std::to_string(st.canceled_draining_slots) + " CANCELED_DRAINING slot(s)";
+        return false;
+      }
+    }
+    return true;
+  }
+
+  Pools*                   pools_;
+  std::vector<LedgerEntry> ledger_;
+  bool                     tainted_ = false;
+  std::string              taint_reason_;
+  uint64_t                 recoveries_ = 0u;
+  uint64_t                 retired_after_drain_ = 0u;
+};
+
+/*
+ * Mock-only test seam (--fault-inject-gpu-fence ARM:CALL:LAYER): run_token call
+ * CALL (0-based, warmup included) of ARM fails at LAYER as if the GPU fence of
+ * the stage were rejected, with that stage's pool slot left INFLIGHT.
+ * --fault-inject-quiesce-fail makes the drain unable to prove the device idle.
+ */
+struct FaultInject {
+  int      arm = -1;
+  uint32_t call = 0u;
+  uint32_t layer = 0u;
+  bool     quiesce_fail = false;
 };
 
 /*
@@ -509,9 +630,10 @@ bool iif_handoff(IifFences* iif, uint32_t signaler_ip, uint32_t timeout_ms, Toke
 
 class MockExecutor : public Executor {
  public:
-  MockExecutor(const Model& m, Pools* p, IifFences* iif, const IifConfig& ic, const QuantCal* qc)
-      : m_(m), p_(p), iif_(iif), ic_(ic), qc_(qc), stage_in_(m.d), stage_out_(m.d), stage_in_u8_(m.d),
-        stage_out_u8_(m.d) {}
+  MockExecutor(const Model& m, Pools* p, IifFences* iif, const IifConfig& ic, const QuantCal* qc,
+               const FaultInject& fault)
+      : Executor(p), m_(m), p_(p), iif_(iif), ic_(ic), qc_(qc), fault_(fault), stage_in_(m.d), stage_out_(m.d),
+        stage_in_u8_(m.d), stage_out_u8_(m.d) {}
   const char* name() const override { return qc_ ? "mock_cpu_nnapi_quant8" : "mock_cpu"; }
   const char* arm_unavailable(Arm arm) const override {
     if (arm == ARM_R_IIF && iif_->kind() == FS_IIF_BACKEND_NONE) return "iif_unavailable";
@@ -520,6 +642,7 @@ class MockExecutor : public Executor {
 
   bool run_token(Arm arm, uint32_t tok, float* out_hidden, TokenCounters* c, std::string* err) override {
     const uint32_t d = m_.d;
+    const uint32_t call = calls_[arm]++;
     fs_context_t* ctx = p_->ctx;
     fs_dmabuf_t* xb = p_->sbuf(SLOT_X);
     if (!cpu_write(ctx, xb, m_.embed.data() + static_cast<size_t>(tok) * d, d * sizeof(float),
@@ -543,6 +666,11 @@ class MockExecutor : public Executor {
       }
       cpu_gemv_f32(p_->host(p_->wbuf(l)), x, p_->host(mid), d);
       if (qc_) quantize_buf(p_->host(mid), p_->host_u8(qmid), qc_->a[l], d); /* GPU FP32->QUANT8 bridge */
+      if (fault_.arm == static_cast<int>(arm) && fault_.call == call && fault_.layer == l) {
+        /* Same shape as a live rejected GPU fence: return before the mid slot retires. */
+        *err = "injected GPU fence failure at layer " + std::to_string(l) + " (mid slot left INFLIGHT)";
+        return false;
+      }
       bool ok = true;
       if (staged) {
         ok = slot_end(p_->small, &sm, -1) &&
@@ -617,11 +745,26 @@ class MockExecutor : public Executor {
     return ok;
   }
 
+  /* CPU "devices" finish synchronously: idle unless the test seam says otherwise or an IIF fence leaked. */
+  bool quiesce(std::string* why) override {
+    if (fault_.quiesce_fail) {
+      *why = "injected quiesce failure (device idle cannot be proven)";
+      return false;
+    }
+    if (iif_->outstanding() != 0u) {
+      *why = std::to_string(iif_->outstanding()) + " IIF fence(s) still open";
+      return false;
+    }
+    return true;
+  }
+
   const Model&         m_;
   Pools*               p_;
   IifFences*           iif_;
   IifConfig            ic_;
   const QuantCal*      qc_;
+  FaultInject          fault_;
+  uint32_t             calls_[ARM_COUNT] = {0u, 0u, 0u};
   std::vector<float>   stage_in_, stage_out_, scratch_;
   std::vector<uint8_t> stage_in_u8_, stage_out_u8_;
 };
@@ -784,6 +927,7 @@ struct VkDmaBuffer {
   X(vkGetDeviceQueue)                 \
   X(vkQueueSubmit)                    \
   X(vkQueueWaitIdle)                  \
+  X(vkDeviceWaitIdle)                 \
   X(vkCreateBuffer)                   \
   X(vkDestroyBuffer)                  \
   X(vkGetBufferMemoryRequirements)    \
@@ -1295,6 +1439,11 @@ struct VkRunner {
   void wait_idle() {
     if (device && queue) vkQueueWaitIdle(queue);
   }
+  /* Whole-device drain for failure recovery: VK_SUCCESS proves no queued GPU work remains. */
+  VkResult device_wait_idle() {
+    if (!device || !vkDeviceWaitIdle) return VK_ERROR_INITIALIZATION_FAILED;
+    return vkDeviceWaitIdle(device);
+  }
 
   void dispatch_bridge(VkCommandBuffer cb, bool quantize, VkDescriptorSet set, uint32_t d, const Quant8& q) {
     const VkPipeline pipe = quantize ? quant_pipe : dequant_pipe;
@@ -1482,7 +1631,8 @@ class LiveExecutor : public Executor {
  public:
   LiveExecutor(const Model& m, Pools* p, IifFences* iif, const IifConfig& ic, const QuantCal& qc,
                const char* req_backend, const char* nn_device, const char* nn_mem)
-      : m_(m), p_(p), iif_(iif), ic_(ic), qc_(qc), req_(req_backend), nn_device_(nn_device), nn_mem_req_(nn_mem),
+      : Executor(p), m_(m), p_(p), iif_(iif), ic_(ic), qc_(qc), req_(req_backend), nn_device_(nn_device),
+        nn_mem_req_(nn_mem),
         stage_in_(m.d), stage_out_(m.d), ones_(m.d, 1.0f), stage_in_u8_(m.d), stage_out_u8_(m.d) {}
   ~LiveExecutor() override { shutdown(); }
 
@@ -2174,7 +2324,7 @@ class LiveExecutor : public Executor {
           NnInflight inf;
           double bus = 0.0;
           bool unf = false;
-          ok = nn_.start(l, -1, &n2g, &inf, &bus, &unf, err);
+          ok = nn_start(l, -1, &n2g, &inf, &bus, &unf, err);
           c->nnapi_start_block_us += bus;
           c->dispatch_submit_us += bus;
           c->nnapi_dep_event_create_us += inf.dep_event_create_us;
@@ -2198,7 +2348,7 @@ class LiveExecutor : public Executor {
             nn_.wait_done(&inf);
           }
           c->host_wait_us += us_since(tw);
-          nn_.release(&inf);
+          nn_release(&inf);
           /*
            * The hop is drained here (never started, check_done() returned, or
            * wait_done() blocked until it finished), so its QUANT8 slots retire even
@@ -2330,7 +2480,7 @@ class LiveExecutor : public Executor {
       int n2g = -1;
       double bus = 0.0;
       bool unf = false;
-      ok = nn_.start(l, g2t, &n2g, &infl[l], &bus, &unf, err);
+      ok = nn_start(l, g2t, &n2g, &infl[l], &bus, &unf, err);
       if (g2t >= 0) close(g2t); /* NNAPI dup'd the dependency fd */
       c->nnapi_start_block_us += bus;
       c->dispatch_submit_us += bus;
@@ -2384,7 +2534,7 @@ class LiveExecutor : public Executor {
         nn_.wait_done(&inf);
         c->host_wait_us += us_since(tw);
       }
-      nn_.release(&inf);
+      nn_release(&inf);
     }
     if (use_gate && gate_fd >= 0) {
       if (gate_signaled) {
@@ -2397,6 +2547,43 @@ class LiveExecutor : public Executor {
     }
     for (uint32_t i = 0u; i < nsubs; ++i) ok = slot_end(p_->small, &subs[i], -1) && ok;
     if (!ok && err->empty()) *err = "r_iif chain failed";
+    return ok;
+  }
+
+  /* NNAPI hop accounting: every started hop is released (after its wait) before run_token returns. */
+  static bool nn_holds(const NnInflight& inf) { return inf.execution || inf.dep_event || inf.out_event; }
+  bool nn_start(uint32_t l, int dep_fd, int* out_fd, NnInflight* inf, double* bus, bool* unf, std::string* err) {
+    const bool ok = nn_.start(l, dep_fd, out_fd, inf, bus, unf, err);
+    if (nn_holds(*inf)) ++nn_outstanding_;
+    return ok;
+  }
+  void nn_release(NnInflight* inf) {
+    if (nn_holds(*inf) && nn_outstanding_ > 0u) --nn_outstanding_;
+    nn_.release(inf);
+  }
+
+  /*
+   * Failure-recovery drain: vkDeviceWaitIdle must return VK_SUCCESS (a lost or
+   * hung device cannot prove buffer reuse safe), every NNAPI hop must have been
+   * waited and released, and no IIF fence may still be open (an unsignaled gate
+   * is intentionally leaked rather than closed, which also fails here).
+   */
+  bool quiesce(std::string* why) override {
+    bool ok = true;
+    const VkResult vr = vk_.device_wait_idle();
+    if (vr != VK_SUCCESS) {
+      *why = "vkDeviceWaitIdle returned " + std::to_string(static_cast<int>(vr));
+      ok = false;
+    }
+    if (nn_outstanding_ != 0u) {
+      *why += std::string(why->empty() ? "" : "; ") + std::to_string(nn_outstanding_) +
+              " NNAPI hop(s) never waited/released";
+      ok = false;
+    }
+    if (iif_->outstanding() != 0u) {
+      *why += std::string(why->empty() ? "" : "; ") + std::to_string(iif_->outstanding()) + " IIF fence(s) still open";
+      ok = false;
+    }
     return ok;
   }
 
@@ -2473,6 +2660,7 @@ class LiveExecutor : public Executor {
   uint32_t                     nn_ahb_registrations_ = 0u;
   bool                         allow_edgetpu_dmabuf_probe_ = false;
   bool                         nn_zero_copy_bound_ = true; /* false: dmabuf_fd blocked from NNAPI (EdgeTPU) */
+  uint64_t                     nn_outstanding_ = 0u;       /* started NNAPI hops not yet released */
 #ifdef FREESCHED_HAVE_LIBOPENBUENOS
   ob_context_t* ob_ = nullptr;
   uint64_t      mid_iova_[2] = {0u, 0u};
@@ -2490,6 +2678,7 @@ struct ArmResult {
   bool               pass = false;
   std::string        skip_reason;
   std::string        error;
+  std::string        recovery; /* after an error: "drained_retired" or "tainted" */
   std::vector<double> ms_per_tok;
   double             tok_per_s = 0.0;
   double             cos = 0.0, cos_min_tok = 0.0, max_abs_err = 0.0;
@@ -2509,8 +2698,21 @@ struct RunConfig {
   double      odpm_unit_j = 1e-6;
 };
 
+/* An arm failed: drain + retire (or taint) before any later arm may reuse the executor. */
+void fail_arm(Executor* ex, ArmResult* r, const std::string& error) {
+  r->error = error;
+  r->recovery = ex->recover_after_failure() ? "drained_retired" : "tainted";
+  if (ex->tainted()) r->error += " [executor tainted: " + ex->taint_reason() + "]";
+}
+
 void run_arm(Executor* ex, Arm arm, const Model& m, const RunConfig& rc, const std::vector<double>& ref,
              Pools* pools, ArmResult* r) {
+  /* Checked before arm_unavailable() and before any run_token(): SLOT_X is never written. */
+  if (ex->tainted()) {
+    r->skip_reason = "executor_tainted";
+    r->error = "skipped: executor tainted by an earlier arm (" + ex->taint_reason() + ")";
+    return;
+  }
   const char* why = ex->arm_unavailable(arm);
   if (why) {
     r->skip_reason = why;
@@ -2522,7 +2724,7 @@ void run_arm(Executor* ex, Arm arm, const Model& m, const RunConfig& rc, const s
   for (uint32_t w = 0u; w < rc.warmup; ++w) {
     TokenCounters junk{};
     if (!ex->run_token(arm, token_id(w, m.vocab), tmp.data(), &junk, &err)) {
-      r->error = "warmup: " + err;
+      fail_arm(ex, r, "warmup: " + err);
       return;
     }
   }
@@ -2538,7 +2740,7 @@ void run_arm(Executor* ex, Arm arm, const Model& m, const RunConfig& rc, const s
     const uint64_t t0 = now_ns();
     if (!ex->run_token(arm, token_id(t, m.vocab), r->outputs.data() + static_cast<size_t>(t) * d, &r->totals,
                        &err)) {
-      r->error = "token " + std::to_string(t) + ": " + err;
+      fail_arm(ex, r, "token " + std::to_string(t) + ": " + err);
       return;
     }
     const uint64_t t1 = now_ns();
@@ -2550,6 +2752,10 @@ void run_arm(Executor* ex, Arm arm, const Model& m, const RunConfig& rc, const s
     from_proc &= c1.from_proc_status;
   }
   const uint64_t loop1 = now_ns();
+  if (!ex->clean_after_success(&err)) {
+    fail_arm(ex, r, "arm finished with work in flight: " + err);
+    return;
+  }
   odpm_read_all(rc.odpm_root, &e1);
   r->energy = odpm_delta(e0, e1, rc.odpm_unit_j);
   const HotStats hot1 = context_hot_stats(pools->ctx);
@@ -2617,9 +2823,10 @@ void print_usage(const char* argv0) {
                "  --iif-sw-fallback         Live: run CPU-proxy r_iif on the software IIF emulator\n"
                "  --require-iif             Fail unless r_iif ran and created IIF fences (live: kernel\n"
                "                            /dev/iif fences; --iif-sw-fallback does not satisfy it)\n"
-               "  --iif-probe-only          Probe the IIF node, print JSON and exit\n"
+               "  --iif-probe-only          Probe the IIF node, print JSON and exit (only this and --live\n"
+               "                            open the IIF node; --mock uses the software fence backend)\n"
                "  --odpm-root <dir>         IIO root (default /sys/bus/iio/devices)\n"
-               "  --odpm-unit-j <x>         Joules per energy_value unit (default 1e-6)\n"
+               "  --odpm-unit-j <x>         Joules per energy_value unit (finite, > 0; default 1e-6)\n"
                "  --heap <path>             DMA-BUF heap (default /dev/dma_heap/system)\n"
                "  --dive <path>             Optional RV64 DIVE interpreter for libopenbuenos\n"
                "  --preferred-driver <str>  Vulkan device name filter (default PowerVR)\n"
@@ -2633,28 +2840,39 @@ void print_usage(const char* argv0) {
                "                            execution: the fenced arms are skipped before dispatch\n"
                "  --allow-edgetpu-dmabuf-fenced-probe  DEBUG ONLY: dispatch fenced EdgeTPU executions over\n"
                "                            dmabuf_fd memory (crashed the shared Tensor G6 EdgeTPU HAL)\n"
-               "  --json                    Emit JSON\n",
+               "  --json                    Emit JSON\n"
+               "  --fault-inject-gpu-fence <arm>:<call>:<layer>  MOCK TEST SEAM: fail that run_token call\n"
+               "                            (0-based, warmup included) at <layer> with its GPU slot INFLIGHT\n"
+               "  --fault-inject-quiesce-fail  MOCK TEST SEAM: the failure drain cannot prove the device idle\n"
+               "Numbers are parsed strictly (whole argument, finite, in range); invalid values exit 2.\n",
                argv0);
 }
 
-bool parse_u32(const char* s, uint32_t* out) {
-  if (!s || !*s) return false;
-  char* end = nullptr;
-  errno = 0;
-  const unsigned long v = std::strtoul(s, &end, 0);
-  if (errno != 0 || !end || *end != '\0' || v > 0xFFFFFFFFul) return false;
-  *out = static_cast<uint32_t>(v);
+/* Decimal counts (--layers 12x, " 12", "-1", "012" style surprises are rejected or decimal). */
+bool parse_count(const char* s, uint32_t* out) { return parse_strict_u32(s, 10, out); }
+
+/* IP ids and ioctl request numbers accept 0x hex. */
+bool parse_id(const char* s, uint32_t* out) { return parse_strict_u32(s, 0, out); }
+
+bool parse_ioctl_req(const char* s, unsigned long* out) {
+  unsigned long long v = 0u;
+  if (!parse_strict_uint(s, 0, std::numeric_limits<unsigned long>::max(), &v)) return false;
+  *out = static_cast<unsigned long>(v);
   return true;
 }
 
-bool parse_ulong(const char* s, unsigned long* out) {
-  if (!s || !*s) return false;
-  char* end = nullptr;
-  errno = 0;
-  const unsigned long v = std::strtoul(s, &end, 0);
-  if (errno != 0 || !end || *end != '\0') return false;
-  *out = v;
-  return true;
+/* --fault-inject-gpu-fence ARM:CALL:LAYER (mock test seam). */
+bool parse_fault(const char* s, FaultInject* f) {
+  const std::string v(s ? s : "");
+  const size_t a = v.find(':');
+  const size_t b = (a == std::string::npos) ? std::string::npos : v.find(':', a + 1u);
+  if (b == std::string::npos) return false;
+  const std::string arm = v.substr(0u, a), call = v.substr(a + 1u, b - a - 1u), layer = v.substr(b + 1u);
+  f->arm = -1;
+  for (int k = 0; k < ARM_COUNT; ++k) {
+    if (arm == kArmNames[k]) f->arm = k;
+  }
+  return f->arm >= 0 && parse_count(call.c_str(), &f->call) && parse_count(layer.c_str(), &f->layer);
 }
 
 }  // namespace
@@ -2680,6 +2898,8 @@ int main(int argc, char** argv) {
   RunConfig   rc;
   IifConfig   ic;
   IifAbi      abi = iif_default_abi();
+  FaultInject fault;
+  bool        fault_set = false;
 
   for (int i = 1; i < argc; ++i) {
     const char* a = argv[i];
@@ -2699,6 +2919,9 @@ int main(int argc, char** argv) {
       iif_sw_fallback = true;
     } else if (!std::strcmp(a, "--allow-edgetpu-dmabuf-fenced-probe")) {
       allow_edgetpu_dmabuf_probe = true;
+    } else if (!std::strcmp(a, "--fault-inject-quiesce-fail")) {
+      fault.quiesce_fail = true;
+      fault_set = true;
     } else if (!std::strcmp(a, "--help") || !std::strcmp(a, "-h")) {
       print_usage(argv[0]);
       return 0;
@@ -2706,25 +2929,31 @@ int main(int argc, char** argv) {
       ok = false;
     } else {
       ++i;
-      if (!std::strcmp(a, "--layers")) ok = parse_u32(v, &layers);
-      else if (!std::strcmp(a, "--tokens")) ok = parse_u32(v, &rc.tokens);
-      else if (!std::strcmp(a, "--d")) ok = parse_u32(v, &d);
-      else if (!std::strcmp(a, "--warmup")) ok = parse_u32(v, &rc.warmup);
-      else if (!std::strcmp(a, "--seed")) ok = parse_u32(v, &seed);
+      if (!std::strcmp(a, "--layers")) ok = parse_count(v, &layers);
+      else if (!std::strcmp(a, "--tokens")) ok = parse_count(v, &rc.tokens);
+      else if (!std::strcmp(a, "--d")) ok = parse_count(v, &d);
+      else if (!std::strcmp(a, "--warmup")) ok = parse_count(v, &rc.warmup);
+      else if (!std::strcmp(a, "--seed")) ok = parse_count(v, &seed);
       else if (!std::strcmp(a, "--min-cos")) {
-        rc.min_cos = std::atof(v);
+        /* (0, 1]: finite, fully parsed; 0 is rejected by the config check below. */
+        ok = parse_strict_double(v, 0.0, 1.0, &rc.min_cos) && rc.min_cos > 0.0;
         min_cos_set = true;
       }
       else if (!std::strcmp(a, "--iif-dev")) iif_dev = v;
-      else if (!std::strcmp(a, "--iif-signaler-ip")) ok = parse_u32(v, &ic.ap_ip) && ic.ap_ip <= 0xFFu;
-      else if (!std::strcmp(a, "--iif-gpu-ip")) ok = parse_u32(v, &ic.gpu_ip);
-      else if (!std::strcmp(a, "--iif-tpu-ip")) ok = parse_u32(v, &ic.tpu_ip);
-      else if (!std::strcmp(a, "--iif-ioctl-create")) ok = parse_ulong(v, &abi.create_req);
-      else if (!std::strcmp(a, "--iif-ioctl-submit")) ok = parse_ulong(v, &abi.submit_signaler_req);
-      else if (!std::strcmp(a, "--iif-ioctl-signal")) ok = parse_ulong(v, &abi.signal_req);
-      else if (!std::strcmp(a, "--iif-ioctl-bridge")) ok = parse_ulong(v, &abi.bridge_dma_req);
+      else if (!std::strcmp(a, "--iif-signaler-ip")) ok = parse_id(v, &ic.ap_ip) && ic.ap_ip <= 0xFFu;
+      else if (!std::strcmp(a, "--iif-gpu-ip")) ok = parse_id(v, &ic.gpu_ip);
+      else if (!std::strcmp(a, "--iif-tpu-ip")) ok = parse_id(v, &ic.tpu_ip);
+      else if (!std::strcmp(a, "--iif-ioctl-create")) ok = parse_ioctl_req(v, &abi.create_req);
+      else if (!std::strcmp(a, "--iif-ioctl-submit")) ok = parse_ioctl_req(v, &abi.submit_signaler_req);
+      else if (!std::strcmp(a, "--iif-ioctl-signal")) ok = parse_ioctl_req(v, &abi.signal_req);
+      else if (!std::strcmp(a, "--iif-ioctl-bridge")) ok = parse_ioctl_req(v, &abi.bridge_dma_req);
       else if (!std::strcmp(a, "--odpm-root")) rc.odpm_root = v;
-      else if (!std::strcmp(a, "--odpm-unit-j")) rc.odpm_unit_j = std::atof(v);
+      /* J per ODPM count: a partial parse (e.g. a Unicode minus) would silently scale every energy figure. */
+      else if (!std::strcmp(a, "--odpm-unit-j")) ok = parse_strict_positive_double(v, &rc.odpm_unit_j);
+      else if (!std::strcmp(a, "--fault-inject-gpu-fence")) {
+        ok = parse_fault(v, &fault);
+        fault_set = true;
+      }
       else if (!std::strcmp(a, "--heap")) heap = v;
       else if (!std::strcmp(a, "--dive")) dive = v;
       else if (!std::strcmp(a, "--preferred-driver")) preferred = v;
@@ -2758,6 +2987,11 @@ int main(int argc, char** argv) {
       print_usage(argv[0]);
       return 2;
     }
+  }
+
+  if (fault_set && live) {
+    std::fprintf(stderr, "Invalid option: --fault-inject-* is a --mock test seam\n");
+    return 2;
   }
 
   if (probe_only) {
@@ -2798,9 +3032,13 @@ int main(int argc, char** argv) {
   }
   const bool mock_quant = !live && req == "nnapi";
 
-  /* IIF runtime detection (probe fences are AP-signaled). */
+  /*
+   * IIF runtime detection (probe fences are AP-signaled). Only --live (and
+   * --iif-probe-only above) touch the kernel driver: --mock never opens or
+   * ioctls the IIF node, even as root on a Tensor device.
+   */
   IifFences iif;
-  const IifProbe probe = iif_probe(iif_dev, abi, ic.ap_ip, live ? &iif : nullptr);
+  const IifProbe probe = live ? iif_probe(iif_dev, abi, ic.ap_ip, &iif) : iif_probe_not_run("not_probed_mock");
   const char* iif_signal_path = "none";
   if (!live) {
     iif.init_sw();
@@ -2845,7 +3083,7 @@ int main(int argc, char** argv) {
   LiveExecutor* live_ex = nullptr;
 #endif
   if (!live) {
-    mock_ex = new MockExecutor(model, &pools, &iif, ic, mock_quant ? &qcal : nullptr);
+    mock_ex = new MockExecutor(model, &pools, &iif, ic, mock_quant ? &qcal : nullptr, fault);
     ex = mock_ex;
   } else {
 #if FS_TL_HAVE_VULKAN
@@ -3015,11 +3253,20 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(ps_small.completed_drains + ps_w.completed_drains),
                 static_cast<unsigned long long>(ob_upfront_maps), JSTR(iova_scope),
                 static_cast<unsigned long long>(ahb_hot_allocs), nn_ahb_regs);
+    std::printf("\"executor_state\":{\"tainted\":%s,\"taint_reason\":%s,\"failure_recoveries\":%llu,"
+                "\"submissions_retired_after_drain\":%llu,\"ledger_inflight_at_exit\":%llu,"
+                "\"pool_inflight_slots_at_exit\":%u},",
+                ex->tainted() ? "true" : "false", JSTR(ex->taint_reason()),
+                static_cast<unsigned long long>(ex->recoveries()),
+                static_cast<unsigned long long>(ex->retired_after_drain()),
+                static_cast<unsigned long long>(ex->ledger_size()),
+                ps_small.inflight_slots + ps_small.canceled_draining_slots + ps_w.inflight_slots +
+                    ps_w.canceled_draining_slots);
     std::printf("\"iif\":{\"backend\":%s,\"signal_path\":%s,\"gpu_gate\":%s,\"bridge_dma_ok\":%s,"
-                "\"signaler_ip\":%u,\"require_iif\":%s,\"requirement_met\":%s,\"probe\":",
+                "\"signaler_ip\":%u,\"require_iif\":%s,\"requirement_met\":%s,\"dev_open_calls\":%llu,\"probe\":",
                 JSTR(iif_backend_name(iif.kind())), JSTR(iif_signal_path), iif_gate ? "true" : "false",
                 probe.bridge_dma_ok ? "true" : "false", ic.ap_ip, require_iif ? "true" : "false",
-                iif_met ? "true" : "false");
+                iif_met ? "true" : "false", static_cast<unsigned long long>(iif_dev_open_calls()));
     print_iif_probe_json(iif_dev, probe, abi);
     std::printf("},\"arms\":[");
     bool first_out = true;
@@ -3030,10 +3277,14 @@ int main(int argc, char** argv) {
       std::printf("{\"arm\":%s,\"ran\":%s", JSTR(kArmNames[k]), r.ran ? "true" : "false");
       if (!r.ran) {
         std::printf(",\"pass\":false,\"skip_reason\":");
-        json_escape_print(r.error.empty() ? r.skip_reason : std::string("error"));
+        json_escape_print(r.skip_reason.empty() ? std::string("error") : r.skip_reason);
         if (!r.error.empty()) {
           std::printf(",\"error\":");
           json_escape_print(r.error);
+        }
+        if (!r.recovery.empty()) {
+          std::printf(",\"recovery\":");
+          json_escape_print(r.recovery);
         }
         std::printf("}");
         continue;
@@ -3097,7 +3348,8 @@ int main(int argc, char** argv) {
     for (int k = 0; k < ARM_COUNT; ++k) {
       const ArmResult& r = results[k];
       if (!r.ran) {
-        std::printf("  %-14s skipped: %s %s\n", kArmNames[k], r.skip_reason.c_str(), r.error.c_str());
+        std::printf("  %-14s skipped: %s %s%s%s\n", kArmNames[k], r.skip_reason.c_str(), r.error.c_str(),
+                    r.recovery.empty() ? "" : " recovery=", r.recovery.c_str());
         continue;
       }
       const double T = static_cast<double>(rc.tokens);

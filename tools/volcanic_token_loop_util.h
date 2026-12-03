@@ -48,6 +48,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -650,6 +651,8 @@ class IifFences {
   uint64_t signaled() const { return signaled_; }
   uint64_t waited() const { return waited_; }
   uint32_t last_remaining() const { return last_remaining_; }
+  /* Fences created and not yet destroy()ed (kernel fds still open / live sw entries). */
+  uint64_t outstanding() const { return created_ - destroyed_; }
   size_t live_count() const {
     size_t n = 0u;
     for (const SwFence& f : sw_) n += f.live ? 1u : 0u;
@@ -875,11 +878,17 @@ class IifFences {
   void destroy(int handle) {
     if (kind_ == FS_IIF_BACKEND_SW_EMULATED) {
       SwFence* f = sw_get(handle);
-      if (f) f->live = false;
+      if (f) {
+        f->live = false;
+        ++destroyed_;
+      }
       return;
     }
 #if defined(__linux__)
-    if (kind_ == FS_IIF_BACKEND_KERNEL && handle >= 0) close(handle);
+    if (kind_ == FS_IIF_BACKEND_KERNEL && handle >= 0) {
+      close(handle);
+      ++destroyed_;
+    }
 #endif
   }
 
@@ -890,6 +899,7 @@ class IifFences {
     dev_fd_ = -1;
     sw_.clear();
     kind_ = FS_IIF_BACKEND_NONE;
+    destroyed_ = created_; /* backend torn down: nothing of it is outstanding */
   }
 
  private:
@@ -916,12 +926,14 @@ class IifFences {
   int                  last_errno_ = 0;
   uint32_t             last_remaining_ = 0u;
   uint64_t             created_ = 0u;
+  uint64_t             destroyed_ = 0u;
   uint64_t             submitted_ = 0u;
   uint64_t             signaled_ = 0u;
   uint64_t             waited_ = 0u;
 };
 
 struct IifProbe {
+  bool        probed;       /* false: the node was never opened (e.g. --mock uses the software backend) */
   bool        node_present; /* open reached the node (any errno other than ENOENT/ENOTDIR) */
   bool        opened;       /* open(O_RDWR) succeeded */
   bool        create_ok;
@@ -967,10 +979,26 @@ inline const char* iif_errno_reason(int e) {
  * the signal is always safe. If `keep` is non-null and the probe succeeds, a
  * fresh device fd is handed to `keep` (kernel backend).
  */
+/* open(2) calls this process made on an IIF device node (iif_probe() is the only opener). */
+inline uint64_t& iif_dev_open_calls() {
+  static uint64_t n = 0u;
+  return n;
+}
+
+/* A probe that never touched the node: `reason` says why (e.g. "not_probed_mock"). */
+inline IifProbe iif_probe_not_run(const char* reason) {
+  IifProbe p{};
+  p.probed = false;
+  p.reason = reason;
+  return p;
+}
+
 inline IifProbe iif_probe(const char* dev_path, const IifAbi& abi, uint32_t signaler_ip, IifFences* keep) {
   IifProbe p{};
+  p.probed = true;
   p.reason = "unsupported_os";
 #if defined(__linux__)
+  if (dev_path != nullptr) ++iif_dev_open_calls();
   const int fd = (dev_path != nullptr) ? open(dev_path, O_RDWR | O_CLOEXEC) : -1;
   if (fd < 0) {
     p.open_errno = (dev_path != nullptr) ? errno : ENOENT;
@@ -1035,6 +1063,7 @@ inline IifProbe iif_probe(const char* dev_path, const IifAbi& abi, uint32_t sign
   p.usable = true;
   p.reason = "ok";
   if (keep) {
+    ++iif_dev_open_calls();
     const int fd2 = open(dev_path, O_RDWR | O_CLOEXEC);
     if (fd2 >= 0) {
       keep->init_kernel(fd2, abi);
@@ -1133,12 +1162,12 @@ inline std::string iif_probe_json(const char* dev, const IifProbe& p, const IifA
   auto tf = [](bool v) { return v ? "true" : "false"; };
   char mid[1024];
   std::snprintf(mid, sizeof(mid),
-                ",\"node_present\":%s,\"opened\":%s,\"create_ok\":%s,\"submit_ok\":%s,\"signal_ok\":%s,"
+                ",\"probed\":%s,\"node_present\":%s,\"opened\":%s,\"create_ok\":%s,\"submit_ok\":%s,\"signal_ok\":%s,"
                 "\"wait_ok\":%s,\"usable\":%s,\"open_errno\":%d,\"create_errno\":%d,\"submit_errno\":%d,"
                 "\"signal_errno\":%d,\"wait_errno\":%d,\"remaining_after_signal\":%u,\"fence_is_sync_file\":%s,"
                 "\"bridge_sync_file_ok\":%s,\"bridge_signaled\":%s,\"bridge_dma_ok\":%s,\"bridge_errno\":%d,"
                 "\"reason\":",
-                tf(p.node_present), tf(p.opened), tf(p.create_ok), tf(p.submit_ok), tf(p.signal_ok), tf(p.wait_ok),
+                tf(p.probed), tf(p.node_present), tf(p.opened), tf(p.create_ok), tf(p.submit_ok), tf(p.signal_ok), tf(p.wait_ok),
                 tf(p.usable), p.open_errno, p.create_errno, p.submit_errno, p.signal_errno, p.wait_errno,
                 static_cast<unsigned>(p.remaining_after_signal), tf(p.fence_is_sync_file), tf(p.bridge_ok),
                 tf(p.bridge_signaled), tf(p.bridge_dma_ok), p.bridge_errno);
@@ -1148,6 +1177,66 @@ inline std::string iif_probe_json(const char* dev, const IifProbe& p, const IifA
                 "\"ioctl_signal\":\"0x%lx\",\"ioctl_bridge_dma\":\"0x%lx\",\"ioctl_signaler_done\":\"0x%lx\"}",
                 abi.create_req, abi.submit_signaler_req, abi.signal_req, abi.bridge_dma_req, abi.signaler_done_req);
   return "{\"dev\":" + json_escape(dev ? dev : "") + mid + json_escape(p.reason ? p.reason : "") + tail;
+}
+
+/* =========================================================================
+ * Strict CLI number parsing (the bench never uses atoi/atof/atol)
+ *
+ * The whole argument must parse: no leading whitespace, no trailing bytes
+ * (so a Unicode minus in "1e\xe2\x88\x926" is rejected instead of
+ * truncating to 1), no ERANGE, finite values only and an inclusive range.
+ * Unsigned values also reject a sign (strtoull silently negates "-1").
+ * ========================================================================= */
+
+inline bool strict_number_start_ok(const char* s) {
+  return s != nullptr && *s != '\0' && !std::isspace(static_cast<unsigned char>(*s));
+}
+
+/* base 10 for counts, 0 (decimal / 0x hex / 0 octal) for ioctl numbers and IP ids. */
+inline bool parse_strict_uint(const char* s, int base, unsigned long long max, unsigned long long* out) {
+  if (!strict_number_start_ok(s) || *s == '-' || *s == '+') return false;
+  char* end = nullptr;
+  errno = 0;
+  const unsigned long long v = std::strtoull(s, &end, base);
+  if (errno != 0 || end == s || *end != '\0' || v > max) return false;
+  *out = v;
+  return true;
+}
+
+inline bool parse_strict_int(const char* s, long long min, long long max, long long* out) {
+  if (!strict_number_start_ok(s)) return false;
+  char* end = nullptr;
+  errno = 0;
+  const long long v = std::strtoll(s, &end, 10);
+  if (errno != 0 || end == s || *end != '\0' || v < min || v > max) return false;
+  *out = v;
+  return true;
+}
+
+inline bool parse_strict_u32(const char* s, int base, uint32_t* out) {
+  unsigned long long v = 0u;
+  if (!parse_strict_uint(s, base, 0xFFFFFFFFull, &v)) return false;
+  *out = static_cast<uint32_t>(v);
+  return true;
+}
+
+/* Finite double within [min, max]; NaN, +/-Inf, ERANGE and partial parses are rejected. */
+inline bool parse_strict_double(const char* s, double min, double max, double* out) {
+  if (!strict_number_start_ok(s)) return false;
+  char* end = nullptr;
+  errno = 0;
+  const double v = std::strtod(s, &end);
+  if (errno != 0 || end == s || *end != '\0' || !std::isfinite(v) || !(v >= min && v <= max)) return false;
+  *out = v;
+  return true;
+}
+
+/* Finite and strictly positive (e.g. the --odpm-unit-j energy conversion factor). */
+inline bool parse_strict_positive_double(const char* s, double* out) {
+  double v = 0.0;
+  if (!parse_strict_double(s, 0.0, std::numeric_limits<double>::max(), &v) || !(v > 0.0)) return false;
+  *out = v;
+  return true;
 }
 
 }  // namespace fs_tokloop
