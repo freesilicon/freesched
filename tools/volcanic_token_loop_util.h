@@ -52,12 +52,12 @@
 #include <errno.h>
 #include <sys/resource.h>
 #include <sys/time.h>
+#include <unistd.h>
 
 #if defined(__linux__)
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/ioctl.h>
-#include <unistd.h>
 #endif
 
 namespace fs_tokloop {
@@ -105,6 +105,30 @@ struct Parity {
   double max_abs_err;
   double rmse;
 };
+
+/*
+ * JSON has no inf/nan literals. Parity failures deliberately produce non-finite
+ * diagnostics (max_abs_err = inf on NaN), so every floating JSON field goes
+ * through this: finite values use `fmt`, anything else becomes null.
+ */
+inline std::string json_finite_or_null(double v, const char* fmt = "%.9g") {
+  if (!std::isfinite(v)) return "null";
+  char buf[64];
+  const int n = std::snprintf(buf, sizeof(buf), fmt, v);
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof(buf)) return "null";
+  return std::string(buf);
+}
+
+/*
+ * Temporary directory usable on host Linux/macOS and on a stock Android shell
+ * (no /tmp there): $TMPDIR, then /data/local/tmp when writable, then /tmp.
+ */
+inline std::string fs_temp_dir() {
+  const char* t = std::getenv("TMPDIR");
+  if (t != nullptr && *t != '\0' && access(t, W_OK | X_OK) == 0) return std::string(t);
+  if (access("/data/local/tmp", W_OK | X_OK) == 0) return "/data/local/tmp";
+  return "/tmp";
+}
 
 inline Parity parity_f32_vs_f64(const float* got, const double* ref, size_t n) {
   Parity p{1.0, 0.0, 0.0};
@@ -416,6 +440,24 @@ inline const char* iif_backend_name(IifBackendKind k) {
 inline bool iif_requirement_met(bool live, bool r_iif_ran, IifBackendKind backend, uint64_t r_iif_fences) {
   if (!r_iif_ran || r_iif_fences == 0u) return false;
   return live ? backend == FS_IIF_BACKEND_KERNEL : backend != FS_IIF_BACKEND_NONE;
+}
+
+/*
+ * Raw IIF fences (create -> submit -> signal -> poll) are enough for the CPU-proxy
+ * r_iif handoffs, so any initialized backend keeps that arm available.
+ */
+inline bool iif_cpu_proxy_available(IifBackendKind backend) { return backend != FS_IIF_BACKEND_NONE; }
+
+/*
+ * The NNAPI r_iif chain imports its AP-signaled IIF gate into a Vulkan queue.
+ * The raw IIF fd is not a sync_file, so the gate needs FS_IIF_FENCE_BRIDGE_DMA
+ * to return a sync_file that signals with the IIF fence (IifProbe::bridge_dma_ok).
+ * Older Google IIF drivers expose create/submit/signal/poll without the bridge:
+ * there the NNAPI arm runs the ungated sync-fence chain, records 0 IIF fences
+ * and therefore still fails --require-iif.
+ */
+inline bool iif_nnapi_gate_enabled(IifBackendKind backend, bool bridge_dma_ok) {
+  return backend == FS_IIF_BACKEND_KERNEL && bridge_dma_ok;
 }
 
 /* Return codes of IifFences operations (0 == OK). */
@@ -768,6 +810,7 @@ struct IifProbe {
   bool        fence_is_sync_file;   /* the raw IIF fence fd answers SYNC_IOC_FILE_INFO */
   bool        bridge_ok;            /* FS_IIF_FENCE_BRIDGE_DMA returned a sync_file fd */
   bool        bridge_signaled;      /* bridged sync_file became readable after the IIF signal */
+  bool        bridge_dma_ok;        /* bridge_ok && bridge_signaled: a GPU queue can wait on the IIF fence */
   int         bridge_errno;
   const char* reason;       /* short machine-readable reason */
 };
@@ -846,6 +889,11 @@ inline IifProbe iif_probe(const char* dev_path, const IifAbi& abi, uint32_t sign
     p.bridge_signaled = poll(&bp, 1, 1000) == 1 && (bp.revents & POLLIN) != 0;
     close(bfd);
   }
+  /*
+   * Recorded separately from `usable`: raw IIF (create/submit/signal/poll) is
+   * enough for CPU-proxy handoffs; only the Vulkan-imported gate needs the bridge.
+   */
+  p.bridge_dma_ok = p.bridge_ok && p.bridge_signaled;
   p.signal_ok = true;
   p.remaining_after_signal = f.last_remaining();
   const int wrc = f.wait(h, 1000u);

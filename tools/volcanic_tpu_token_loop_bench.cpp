@@ -397,8 +397,13 @@ struct TokenCounters {
   uint64_t iif_fences = 0u;
   double   tpu_hw_us = 0.0;
   double   sync_us = 0.0; /* time spent in fence waits / exports / imports / staging */
-  uint64_t userspace_fence_polls = 0u; /* poll()/CPU waits on an inter-IP fence */
-  uint64_t userspace_wakeups = 0u;     /* cross-thread wakeups to resume the pipeline */
+  uint64_t userspace_fence_polls = 0u; /* poll()/CPU waits on an inter-IP fence (any thread) */
+  /*
+   * Cross-thread wakeups only: a separate waiter thread observed the fence and
+   * woke the decode thread. Inline poll()/waits on the submitting thread count
+   * in userspace_fence_polls but never here.
+   */
+  uint64_t userspace_wakeups = 0u;
   uint64_t nnapi_unfenced_hops = 0u;   /* NNAPI ran synchronously (driver lacks fenced exec) */
   double   nnapi_start_block_us = 0.0; /* wall time inside startComputeWithDependencies */
   uint64_t nnapi_event_checks = 0u;    /* ANeuralNetworksEvent_wait status checks of fenced hops */
@@ -457,8 +462,7 @@ bool iif_handoff(IifFences* iif, uint32_t signaler_ip, uint32_t timeout_ms, Toke
     return false;
   }
   if (iif->kind() == FS_IIF_BACKEND_KERNEL) {
-    c->userspace_fence_polls += 1u;
-    c->userspace_wakeups += 1u;
+    c->userspace_fence_polls += 1u; /* inline poll() on the submitting thread: no cross-thread wakeup */
   }
   c->iif_fences += 1u;
   c->fence_handoffs += 1u;
@@ -570,8 +574,7 @@ class MockExecutor : public Executor {
               slot_end(p_->small, sub, -1);
     fs_fence_close(&f);
     c->fence_handoffs += 1u;
-    c->userspace_fence_polls += 1u;
-    c->userspace_wakeups += 1u;
+    c->userspace_fence_polls += 1u; /* inline wait on the submitting thread: no cross-thread wakeup */
     return ok;
   }
 
@@ -1442,7 +1445,13 @@ class LiveExecutor : public Executor {
   uint64_t vk_ownership_barriers() const { return vk_.ownership_barriers; }
   bool nn_reusable() const { return nn_.reusable(); }
   bool nn_fenced() const { return nn_.fenced_api(); }
-  bool iif_gate() const { return tpu_ == TPU_NNAPI && iif_->kind() == FS_IIF_BACKEND_KERNEL; }
+  /*
+   * The NNAPI chain imports the IIF gate into the GPU queue, which needs a working
+   * FS_IIF_FENCE_BRIDGE_DMA sync_file (IifProbe::bridge_dma_ok). Raw kernel IIF
+   * without the bridge stays available for the CPU-proxy handoffs only.
+   */
+  bool iif_gate() const { return tpu_ == TPU_NNAPI && iif_nnapi_gate_enabled(iif_->kind(), iif_bridge_dma_ok_); }
+  void set_iif_bridge_dma_ok(bool ok) { iif_bridge_dma_ok_ = ok; }
 
   const char* arm_unavailable(Arm arm) const override {
     if (tpu_ == TPU_NNAPI) {
@@ -1454,7 +1463,7 @@ class LiveExecutor : public Executor {
       return nullptr;
     }
     if (arm == ARM_SYNC_FILE && !vk_.has_sem_fd) return "vk_external_semaphore_sync_fd_unavailable";
-    if (arm == ARM_R_IIF && iif_->kind() == FS_IIF_BACKEND_NONE) return "iif_unavailable";
+    if (arm == ARM_R_IIF && !iif_cpu_proxy_available(iif_->kind())) return "iif_unavailable";
     return nullptr;
   }
   const VkRunner& vk() const { return vk_; }
@@ -2097,7 +2106,8 @@ class LiveExecutor : public Executor {
    * GPU -> TPU: vkGetSemaphoreFdKHR(SYNC_FD) -> ANeuralNetworksEvent_createFromSyncFenceFd
    * dependency of ANeuralNetworksExecution_startComputeWithDependencies.
    * TPU -> GPU: ANeuralNetworksEvent_getSyncFenceFd -> vkImportSemaphoreFdKHR.
-   * When /dev/iif is usable, layer 0's GPU submission additionally waits on an
+   * When /dev/iif is usable AND its FS_IIF_FENCE_BRIDGE_DMA bridge works
+   * (probe bridge_dma_ok), layer 0's GPU submission additionally waits on an
    * FS_IIF_CREATE_FENCE(AP, 1) fence, bridged to a sync_file with
    * FS_IIF_FENCE_BRIDGE_DMA and imported as a SYNC_FD semaphore; the AP
    * signals it right after the submit, and the fence fd is closed only after
@@ -2120,7 +2130,8 @@ class LiveExecutor : public Executor {
       *err = "pool submit(chain) rejected";
       return false;
     }
-    const bool use_gate = iif_->kind() == FS_IIF_BACKEND_KERNEL;
+    /* Ungated sync-fence chain (0 IIF fences) when the bridge is unavailable. */
+    const bool use_gate = iif_gate();
     int gate_fd = -1;
     bool gate_signaled = false;
     int wait_fd = -1;
@@ -2282,6 +2293,7 @@ class LiveExecutor : public Executor {
   const Model&                 m_;
   Pools*                       p_;
   IifFences*                   iif_;
+  bool                         iif_bridge_dma_ok_ = false;
   IifConfig                    ic_;
   const QuantCal&              qc_;
   std::string                  req_, nn_device_, nn_mem_req_;
@@ -2404,8 +2416,11 @@ void run_arm(Executor* ex, Arm arm, const Model& m, const RunConfig& rc, const s
   r->pass = r->cos >= rc.min_cos && r->cos_min_tok >= rc.min_cos && r->hot.maps == 0u && r->hot.unmaps == 0u;
 }
 
+/* printf("%s") argument for a JSON number: finite -> fmt, inf/nan -> null. */
+#define JNUM(v, fmt) json_finite_or_null(static_cast<double>(v), fmt).c_str()
+
 void print_num_or_null(bool avail, double v) {
-  if (avail) {
+  if (avail && std::isfinite(v)) {
     std::printf("%.9g", v);
   } else {
     std::printf("null");
@@ -2432,14 +2447,15 @@ void print_iif_probe_json(const char* dev, const IifProbe& p, const IifAbi& abi)
       "{\"dev\":\"%s\",\"node_present\":%s,\"opened\":%s,\"create_ok\":%s,\"submit_ok\":%s,\"signal_ok\":%s,"
       "\"wait_ok\":%s,\"usable\":%s,\"open_errno\":%d,\"create_errno\":%d,\"submit_errno\":%d,\"signal_errno\":%d,"
       "\"wait_errno\":%d,\"remaining_after_signal\":%u,\"fence_is_sync_file\":%s,\"bridge_sync_file_ok\":%s,"
-      "\"bridge_signaled\":%s,\"bridge_errno\":%d,\"reason\":\"%s\",\"abi\":\"google-iif-uapi\","
+      "\"bridge_signaled\":%s,\"bridge_dma_ok\":%s,\"bridge_errno\":%d,\"reason\":\"%s\",\"abi\":\"google-iif-uapi\","
       "\"ioctl_create\":\"0x%lx\",\"ioctl_submit_signaler\":\"0x%lx\",\"ioctl_signal\":\"0x%lx\","
       "\"ioctl_bridge_dma\":\"0x%lx\",\"ioctl_signaler_done\":\"0x%lx\"}",
       dev ? dev : "", p.node_present ? "true" : "false", p.opened ? "true" : "false",
       p.create_ok ? "true" : "false", p.submit_ok ? "true" : "false", p.signal_ok ? "true" : "false",
       p.wait_ok ? "true" : "false", p.usable ? "true" : "false", p.open_errno, p.create_errno, p.submit_errno,
       p.signal_errno, p.wait_errno, p.remaining_after_signal, p.fence_is_sync_file ? "true" : "false",
-      p.bridge_ok ? "true" : "false", p.bridge_signaled ? "true" : "false", p.bridge_errno,
+      p.bridge_ok ? "true" : "false", p.bridge_signaled ? "true" : "false", p.bridge_dma_ok ? "true" : "false",
+      p.bridge_errno,
       p.reason ? p.reason : "", abi.create_req,
       abi.submit_signaler_req, abi.signal_req, abi.bridge_dma_req, abi.signaler_done_req);
 }
@@ -2459,7 +2475,9 @@ void print_usage(const char* argv0) {
                "  --iif-dev <path>          IIF device node (default /dev/iif)\n"
                "  --iif-signaler-ip <n>     Signaler IP of CPU-signaled IIF fences (default 3 = AP)\n"
                "  --iif-gpu-ip <n> / --iif-tpu-ip <n>  Software-emulator producer ids (default 2 / 1)\n"
-               "  --iif-ioctl-create|--iif-ioctl-submit|--iif-ioctl-signal <hex>  UAPI request overrides\n"
+               "  --iif-ioctl-create|--iif-ioctl-submit|--iif-ioctl-signal|--iif-ioctl-bridge <hex>\n"
+               "                            UAPI request overrides (a bogus bridge request emulates an IIF\n"
+               "                            driver without FS_IIF_FENCE_BRIDGE_DMA)\n"
                "  --iif-sw-fallback         Live: run CPU-proxy r_iif on the software IIF emulator\n"
                "  --require-iif             Fail unless r_iif ran and created IIF fences (live: kernel\n"
                "                            /dev/iif fences; --iif-sw-fallback does not satisfy it)\n"
@@ -2561,6 +2579,7 @@ int main(int argc, char** argv) {
       else if (!std::strcmp(a, "--iif-ioctl-create")) ok = parse_ulong(v, &abi.create_req);
       else if (!std::strcmp(a, "--iif-ioctl-submit")) ok = parse_ulong(v, &abi.submit_signaler_req);
       else if (!std::strcmp(a, "--iif-ioctl-signal")) ok = parse_ulong(v, &abi.signal_req);
+      else if (!std::strcmp(a, "--iif-ioctl-bridge")) ok = parse_ulong(v, &abi.bridge_dma_req);
       else if (!std::strcmp(a, "--odpm-root")) rc.odpm_root = v;
       else if (!std::strcmp(a, "--odpm-unit-j")) rc.odpm_unit_j = std::atof(v);
       else if (!std::strcmp(a, "--heap")) heap = v;
@@ -2687,6 +2706,7 @@ int main(int argc, char** argv) {
   } else {
 #if FS_TL_HAVE_VULKAN
     live_ex = new LiveExecutor(model, &pools, &iif, ic, qcal, tpu_backend, nn_device, nn_mem);
+    live_ex->set_iif_bridge_dma_ok(probe.bridge_dma_ok);
     if (!live_ex->init(preferred, heap, dive, &err)) {
       std::fprintf(stderr, "ERROR: live init failed: %s\n", err.c_str());
       delete live_ex;
@@ -2710,7 +2730,11 @@ int main(int argc, char** argv) {
       nn_reusable = live_ex->nn_reusable();
       nn_fenced = live_ex->nn_fenced();
       iif_gate = live_ex->iif_gate();
-      if (iif_gate) iif_signal_path = "ap_signaled_gate_imported_into_gpu_queue";
+      if (iif_gate) {
+        iif_signal_path = "ap_signaled_gate_imported_into_gpu_queue";
+      } else if (iif.kind() == FS_IIF_BACKEND_KERNEL) {
+        iif_signal_path = "ungated_nnapi_sync_fence_chain_bridge_unavailable";
+      }
     }
     ex = live_ex;
 #else
@@ -2805,8 +2829,8 @@ int main(int argc, char** argv) {
     std::printf(",\"reusable_executions\":%s,\"fenced_api\":%s},", nn_reusable ? "true" : "false",
                 nn_fenced ? "true" : "false");
     std::printf("\"layers\":%u,\"tokens\":%u,\"warmup\":%u,\"d_model\":%u,"
-                "\"min_cos\":%.6f,\"handoffs_per_tok\":%u,",
-                layers, rc.tokens, rc.warmup, d, rc.min_cos, 2u * layers);
+                "\"min_cos\":%s,\"handoffs_per_tok\":%u,",
+                layers, rc.tokens, rc.warmup, d, json_finite_or_null(rc.min_cos, "%.6f").c_str(), 2u * layers);
     std::printf("\"iova_pool\":{\"slots\":%u,\"weight_slots\":%u,\"cacheability\":\"%s\",\"coherency\":\"%s\","
                 "\"upfront_pin_count\":%llu,\"hot_loop_map_count\":%llu,\"hot_loop_unmap_count\":%llu,"
                 "\"total_submissions\":%llu,\"completed_drains\":%llu,\"ob_upfront_iova_maps\":%llu},",
@@ -2817,10 +2841,11 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(ps_small.total_submissions + ps_w.total_submissions),
                 static_cast<unsigned long long>(ps_small.completed_drains + ps_w.completed_drains),
                 static_cast<unsigned long long>(ob_upfront_maps));
-    std::printf("\"iif\":{\"backend\":\"%s\",\"signal_path\":\"%s\",\"gpu_gate\":%s,\"signaler_ip\":%u,"
-                "\"require_iif\":%s,\"requirement_met\":%s,\"probe\":",
-                iif_backend_name(iif.kind()), iif_signal_path, iif_gate ? "true" : "false", ic.ap_ip,
-                require_iif ? "true" : "false", iif_met ? "true" : "false");
+    std::printf("\"iif\":{\"backend\":\"%s\",\"signal_path\":\"%s\",\"gpu_gate\":%s,\"bridge_dma_ok\":%s,"
+                "\"signaler_ip\":%u,\"require_iif\":%s,\"requirement_met\":%s,\"probe\":",
+                iif_backend_name(iif.kind()), iif_signal_path, iif_gate ? "true" : "false",
+                probe.bridge_dma_ok ? "true" : "false", ic.ap_ip, require_iif ? "true" : "false",
+                iif_met ? "true" : "false");
     print_iif_probe_json(iif_dev, probe, abi);
     std::printf("},\"arms\":[");
     bool first_out = true;
@@ -2841,10 +2866,10 @@ int main(int argc, char** argv) {
       }
       const double T = static_cast<double>(rc.tokens);
       const bool e = r.energy.available;
-      std::printf(",\"pass\":%s,\"tok_per_s\":%.6f,\"ms_per_tok_p50\":%.6f,\"ms_per_tok_p99\":%.6f,"
-                  "\"ms_per_tok_mean\":%.6f,",
-                  r.pass ? "true" : "false", r.tok_per_s, percentile(r.ms_per_tok, 50.0),
-                  percentile(r.ms_per_tok, 99.0), mean(r.ms_per_tok));
+      std::printf(",\"pass\":%s,\"tok_per_s\":%s,\"ms_per_tok_p50\":%s,\"ms_per_tok_p99\":%s,"
+                  "\"ms_per_tok_mean\":%s,",
+                  r.pass ? "true" : "false", JNUM(r.tok_per_s, "%.6f"), JNUM(percentile(r.ms_per_tok, 50.0), "%.6f"),
+                  JNUM(percentile(r.ms_per_tok, 99.0), "%.6f"), JNUM(mean(r.ms_per_tok), "%.6f"));
       std::printf("\"j_per_tok_gpu\":");
       print_num_or_null(e && r.energy.gpu_rails > 0, r.energy.gpu_j / T);
       std::printf(",\"j_per_tok_tpu\":");
@@ -2852,34 +2877,38 @@ int main(int argc, char** argv) {
       std::printf(",\"j_per_tok_vsys\":");
       print_num_or_null(e, r.energy.total_j / T);
       std::printf(",\"odpm_rails\":%d,", r.energy.rails);
-      std::printf("\"cpu_ctx_switches_per_tok\":%.4f,\"voluntary_ctxt_switches_per_tok\":%.4f,"
-                  "\"nonvoluntary_ctxt_switches_per_tok\":%.4f,\"ctx_switches_all_threads_per_tok\":%.4f,"
+      std::printf("\"cpu_ctx_switches_per_tok\":%s,\"voluntary_ctxt_switches_per_tok\":%s,"
+                  "\"nonvoluntary_ctxt_switches_per_tok\":%s,\"ctx_switches_all_threads_per_tok\":%s,"
                   "\"ctx_source\":\"%s\",",
-                  r.ctx_vol_per_tok + r.ctx_nonvol_per_tok, r.ctx_vol_per_tok, r.ctx_nonvol_per_tok,
-                  r.ctx_all_threads_per_tok, r.ctx_from_proc ? "proc_self_status" : "getrusage");
+                  JNUM(r.ctx_vol_per_tok + r.ctx_nonvol_per_tok, "%.4f"), JNUM(r.ctx_vol_per_tok, "%.4f"),
+                  JNUM(r.ctx_nonvol_per_tok, "%.4f"), JNUM(r.ctx_all_threads_per_tok, "%.4f"),
+                  r.ctx_from_proc ? "proc_self_status" : "getrusage");
       std::printf("\"hot_loop_map_count\":%llu,\"hot_loop_unmap_count\":%llu,",
                   static_cast<unsigned long long>(r.hot.maps), static_cast<unsigned long long>(r.hot.unmaps));
-      std::printf("\"cos\":%.9f,\"cos_min_tok\":%.9f,\"max_abs_err\":%.6g,",
-                  r.cos, r.cos_min_tok, r.max_abs_err);
-      std::printf("\"inter_ip_host_copies_per_tok\":%.3f,\"fence_handoffs_per_tok\":%.3f,"
-                  "\"iif_fences_per_tok\":%.3f,\"sync_files_exported_per_tok\":%.3f,"
-                  "\"sync_files_imported_per_tok\":%.3f,\"userspace_fence_polls_per_tok\":%.3f,"
-                  "\"userspace_wakeups_per_tok\":%.3f,\"cpu_dma_syncs_per_tok\":%.3f,"
-                  "\"nnapi_start_block_us_per_tok\":%.3f,\"nnapi_unfenced_hops_per_tok\":%.3f,"
-                  "\"nnapi_event_checks_per_tok\":%.3f,"
-                  "\"sync_us_per_tok\":%.3f,\"tpu_hw_us_per_tok\":%.3f,\"expected_handoffs_per_tok\":%.0f}",
-                  static_cast<double>(r.totals.inter_ip_host_copies) / T,
-                  static_cast<double>(r.totals.fence_handoffs) / T, static_cast<double>(r.totals.iif_fences) / T,
-                  static_cast<double>(r.totals.sync_files_exported) / T,
-                  static_cast<double>(r.totals.sync_files_imported) / T,
-                  static_cast<double>(r.totals.userspace_fence_polls) / T,
-                  static_cast<double>(r.totals.userspace_wakeups) / T,
-                  static_cast<double>(r.totals.cpu_dma_syncs) / T, r.totals.nnapi_start_block_us / T,
-                  static_cast<double>(r.totals.nnapi_unfenced_hops) / T,
-                  static_cast<double>(r.totals.nnapi_event_checks) / T, r.totals.sync_us / T,
-                  r.totals.tpu_hw_us / T, L2);
+      /* Failed parity keeps pass=false; non-finite diagnostics (max_abs_err = inf on NaN) become null. */
+      std::printf("\"cos\":%s,\"cos_min_tok\":%s,\"max_abs_err\":%s,", JNUM(r.cos, "%.9f"),
+                  JNUM(r.cos_min_tok, "%.9f"), JNUM(r.max_abs_err, "%.6g"));
+      std::printf("\"inter_ip_host_copies_per_tok\":%s,\"fence_handoffs_per_tok\":%s,"
+                  "\"iif_fences_per_tok\":%s,\"sync_files_exported_per_tok\":%s,"
+                  "\"sync_files_imported_per_tok\":%s,\"userspace_fence_polls_per_tok\":%s,"
+                  "\"userspace_wakeups_per_tok\":%s,\"cpu_dma_syncs_per_tok\":%s,"
+                  "\"nnapi_start_block_us_per_tok\":%s,\"nnapi_unfenced_hops_per_tok\":%s,"
+                  "\"nnapi_event_checks_per_tok\":%s,"
+                  "\"sync_us_per_tok\":%s,\"tpu_hw_us_per_tok\":%s,\"expected_handoffs_per_tok\":%s}",
+                  JNUM(static_cast<double>(r.totals.inter_ip_host_copies) / T, "%.3f"),
+                  JNUM(static_cast<double>(r.totals.fence_handoffs) / T, "%.3f"),
+                  JNUM(static_cast<double>(r.totals.iif_fences) / T, "%.3f"),
+                  JNUM(static_cast<double>(r.totals.sync_files_exported) / T, "%.3f"),
+                  JNUM(static_cast<double>(r.totals.sync_files_imported) / T, "%.3f"),
+                  JNUM(static_cast<double>(r.totals.userspace_fence_polls) / T, "%.3f"),
+                  JNUM(static_cast<double>(r.totals.userspace_wakeups) / T, "%.3f"),
+                  JNUM(static_cast<double>(r.totals.cpu_dma_syncs) / T, "%.3f"),
+                  JNUM(r.totals.nnapi_start_block_us / T, "%.3f"),
+                  JNUM(static_cast<double>(r.totals.nnapi_unfenced_hops) / T, "%.3f"),
+                  JNUM(static_cast<double>(r.totals.nnapi_event_checks) / T, "%.3f"),
+                  JNUM(r.totals.sync_us / T, "%.3f"), JNUM(r.totals.tpu_hw_us / T, "%.3f"), JNUM(L2, "%.0f"));
     }
-    std::printf("],\"arms_max_abs_diff\":%.6g}\n", arms_max_abs_diff);
+    std::printf("],\"arms_max_abs_diff\":%s}\n", JNUM(arms_max_abs_diff, "%.6g"));
   } else {
     std::printf("[%s] volcanic_tpu_token_loop_bench (%s) L=%u T=%u d=%u gpu=%s tpu=%s%s%s iif=%s(%s)\n",
                 pass ? "PASS" : "FAIL", live ? "live" : "mock", layers, rc.tokens, d, gpu_name, tpu_selected.c_str(),

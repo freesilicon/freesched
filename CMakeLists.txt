@@ -222,25 +222,39 @@ if (FREESCHED_BUILD_TESTS)
   enable_testing()
   add_test(NAME freesched_dmabuf_smoke COMMAND freesched_dmabuf_smoke --profile laguna --mock --json)
   add_test(NAME volcanic_tpu_dmabuf_bench_mock COMMAND volcanic_tpu_dmabuf_bench --mock --m-pre 4 --k 512 --n 512 --json)
+  # Token-loop bench tests rely on the exit code (0 only when the top-level
+  # result passes). Never use PASS_REGULAR_EXPRESSION here: it makes CTest
+  # ignore the exit code, and an unanchored "pass":true also matches nested arm
+  # objects. Content checks go through ctest_run_expect.cmake (exit 0 AND match).
+  set(_FS_RUN_EXPECT ${CMAKE_CURRENT_SOURCE_DIR}/tests/ctest_run_expect.cmake)
   add_test(NAME volcanic_tpu_token_loop_bench_mock
-    COMMAND volcanic_tpu_token_loop_bench --mock --layers 12 --tokens 64 --d 512 --json)
-  set_tests_properties(volcanic_tpu_token_loop_bench_mock PROPERTIES
-    PASS_REGULAR_EXPRESSION "\"pass\":true,\"mode\":\"mock\"")
+    COMMAND ${CMAKE_COMMAND}
+            "-DCMD=$<TARGET_FILE:volcanic_tpu_token_loop_bench>|--mock|--layers|12|--tokens|64|--d|512|--json"
+            "-DEXPECT_REGEX=^[{]\"pass\":true,\"mode\":\"mock\""
+            -P ${_FS_RUN_EXPECT})
   add_test(NAME volcanic_tpu_token_loop_bench_mock_riif_d1024
     COMMAND volcanic_tpu_token_loop_bench --mock --layers 4 --tokens 8 --d 1024 --arms sync_file,r_iif --require-iif --json)
   add_test(NAME volcanic_tpu_token_loop_iif_probe_absent
-    COMMAND volcanic_tpu_token_loop_bench --iif-probe-only --iif-dev /nonexistent-freesched-iif-node)
-  set_tests_properties(volcanic_tpu_token_loop_iif_probe_absent PROPERTIES
-    PASS_REGULAR_EXPRESSION "\"usable\":false.*\"abi\":\"google-iif-uapi\",\"ioctl_create\":\"0xc0086900\",\"ioctl_submit_signaler\":\"0x6981\",\"ioctl_signal\":\"0xc0086982\"")
+    COMMAND ${CMAKE_COMMAND}
+            "-DCMD=$<TARGET_FILE:volcanic_tpu_token_loop_bench>|--iif-probe-only|--iif-dev|/nonexistent-freesched-iif-node"
+            "-DEXPECT_REGEX=\"usable\":false.*\"bridge_dma_ok\":false.*\"abi\":\"google-iif-uapi\",\"ioctl_create\":\"0xc0086900\",\"ioctl_submit_signaler\":\"0x6981\",\"ioctl_signal\":\"0xc0086982\""
+            -P ${_FS_RUN_EXPECT})
   add_test(NAME volcanic_tpu_token_loop_bench_mock_nnapi_quant8
-    COMMAND volcanic_tpu_token_loop_bench --mock --tpu-backend nnapi --layers 12 --tokens 32 --d 512 --json)
-  set_tests_properties(volcanic_tpu_token_loop_bench_mock_nnapi_quant8 PROPERTIES
-    PASS_REGULAR_EXPRESSION "\"pass\":true,\"mode\":\"mock\",\"executor\":\"mock_cpu_nnapi_quant8\".*\"tpu_numerics\":\"quant8_asymm_conv1x1\"")
+    COMMAND ${CMAKE_COMMAND}
+            "-DCMD=$<TARGET_FILE:volcanic_tpu_token_loop_bench>|--mock|--tpu-backend|nnapi|--layers|12|--tokens|32|--d|512|--json"
+            "-DEXPECT_REGEX=^[{]\"pass\":true,\"mode\":\"mock\",\"executor\":\"mock_cpu_nnapi_quant8\".*\"tpu_numerics\":\"quant8_asymm_conv1x1\""
+            -P ${_FS_RUN_EXPECT})
+  # d2048 smoke: exit code only (the bench exits 1 unless the top-level result passes).
   add_test(NAME volcanic_tpu_token_loop_bench_mock_nnapi_quant8_d2048
     COMMAND volcanic_tpu_token_loop_bench --mock --tpu-backend nnapi --layers 8 --tokens 4 --d 2048
             --arms host_staged,sync_file_poll,r_iif --require-iif --json)
-  set_tests_properties(volcanic_tpu_token_loop_bench_mock_nnapi_quant8_d2048 PROPERTIES
-    PASS_REGULAR_EXPRESSION "\"pass\":true")
+  # Negative: both arms pass ("pass":true in nested arm objects) but --require-iif
+  # rejects the run without r_iif, so the top-level result and exit code fail.
+  add_test(NAME volcanic_tpu_token_loop_bench_mock_nnapi_quant8_d2048_require_iif_rejects
+    COMMAND volcanic_tpu_token_loop_bench --mock --tpu-backend nnapi --layers 8 --tokens 4 --d 2048
+            --arms host_staged,sync_file_poll --require-iif --json)
+  set_tests_properties(volcanic_tpu_token_loop_bench_mock_nnapi_quant8_d2048_require_iif_rejects
+    PROPERTIES WILL_FAIL TRUE)
   add_test(NAME volcanic_tpu_token_loop_bench_rejects_bad_backend
     COMMAND volcanic_tpu_token_loop_bench --mock --tpu-backend bogus --json)
   set_tests_properties(volcanic_tpu_token_loop_bench_rejects_bad_backend PROPERTIES WILL_FAIL TRUE)
@@ -255,6 +269,18 @@ if (FREESCHED_BUILD_TESTS)
   target_compile_features(test_token_loop_riif PRIVATE cxx_std_17)
   target_compile_options(test_token_loop_riif PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
   add_test(NAME test_token_loop_riif COMMAND test_token_loop_riif)
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if (Python3_FOUND)
+    # Strict JSON (inf/nan rejected): non-finite diagnostics become null, and the
+    # mock bench output parses with a true top-level pass.
+    add_test(NAME test_token_loop_riif_nonfinite_json
+      COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/token_loop_json_check.py nonfinite
+              $<TARGET_FILE:test_token_loop_riif>)
+    add_test(NAME volcanic_tpu_token_loop_bench_mock_json_valid
+      COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/token_loop_json_check.py bench
+              $<TARGET_FILE:volcanic_tpu_token_loop_bench> --mock --tpu-backend nnapi --layers 4 --tokens 4 --d 512
+              --require-iif --json)
+  endif()
   add_test(NAME freesched_dmabuf_smoke_iq9075 COMMAND freesched_dmabuf_smoke --profile iq9075 --mock --json)
   add_test(NAME adreno663_vk_dmabuf_probe_mock COMMAND adreno663_vk_dmabuf_probe --mock --json)
   add_test(NAME pocketcoder_run_bench_synthetic COMMAND pocketcoder-run --bench-synthetic --iters 20)

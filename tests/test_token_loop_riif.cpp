@@ -2,7 +2,8 @@
  * test_token_loop_riif - Host unit tests for the token-loop benchmark helpers:
  * software IIF fence semantics, graceful /dev/iif runtime detection,
  * /proc/self/status context-switch parsing, ODPM energy parsing/deltas and
- * nearest-rank percentiles / parity and the --require-iif gate.
+ * nearest-rank percentiles / parity, the --require-iif gate, the NNAPI IIF
+ * bridge gate and non-finite JSON diagnostics.
  *
  * Copyright 2026 FreeSilicon Contributors
  * SPDX-License-Identifier: Apache-2.0
@@ -15,8 +16,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
+
+#include <errno.h>
+#include <fcntl.h>
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -174,13 +179,17 @@ static void test_iif_probe_graceful() {
   CHECK(!p.usable);
   CHECK(!p.opened);
   CHECK(!p.node_present);
+  CHECK(!p.bridge_ok && !p.bridge_signaled && !p.bridge_dma_ok);
   CHECK(p.reason != nullptr);
   CHECK(keep.kind() == FS_IIF_BACKEND_NONE);
 #if defined(__linux__)
   CHECK(p.open_errno == ENOENT);
   CHECK(std::strcmp(p.reason, "ENOENT") == 0);
   /* A regular file is not an IIF node: create must fail with an ABI-mismatch class errno. */
-  char tmpl[] = "/tmp/fs_iif_probe_XXXXXX";
+  std::string tpath = fs_temp_dir() + "/fs_iif_probe_XXXXXX";
+  std::vector<char> tbuf(tpath.begin(), tpath.end());
+  tbuf.push_back('\0');
+  char* tmpl = tbuf.data();
   const int fd = mkstemp(tmpl);
   CHECK(fd >= 0);
   if (fd >= 0) {
@@ -189,6 +198,7 @@ static void test_iif_probe_graceful() {
     CHECK(q.opened);
     CHECK(!q.create_ok);
     CHECK(!q.usable);
+    CHECK(!q.bridge_dma_ok);
     /* Android SELinux ioctl allowlisting rejects unknown ioctls on tmpfs files with EACCES. */
     CHECK(q.create_errno == ENOTTY || q.create_errno == EINVAL || q.create_errno == EACCES);
     CHECK(keep.kind() == FS_IIF_BACKEND_NONE);
@@ -247,8 +257,10 @@ static void test_odpm() {
   CHECK(odpm_classify("S6S_VDD_TPU") == ODPM_CLASS_TPU);
   CHECK(odpm_classify("VSYS_PWR_DISPLAY") == ODPM_CLASS_OTHER);
 
-  char dir_tmpl[] = "/tmp/fs_odpm_XXXXXX";
-  char* root = mkdtemp(dir_tmpl);
+  std::string dpath = fs_temp_dir() + "/fs_odpm_XXXXXX";
+  std::vector<char> dbuf(dpath.begin(), dpath.end());
+  dbuf.push_back('\0');
+  char* root = mkdtemp(dbuf.data());
   CHECK(root != nullptr);
   if (!root) return;
   const std::string r(root);
@@ -327,7 +339,84 @@ static void test_require_iif_gate() {
   CHECK(!iif_requirement_met(false, true, FS_IIF_BACKEND_NONE, 16u));
 }
 
-int main() {
+/*
+ * Raw kernel IIF without a working FS_IIF_FENCE_BRIDGE_DMA (older Google IIF
+ * drivers): the CPU-proxy r_iif handoffs stay available, the NNAPI Vulkan gate
+ * is disabled (ungated sync-fence chain, 0 IIF fences), and --require-iif still
+ * rejects that ungated chain.
+ */
+static void test_iif_raw_without_bridge() {
+  CHECK(iif_cpu_proxy_available(FS_IIF_BACKEND_KERNEL));
+  CHECK(iif_cpu_proxy_available(FS_IIF_BACKEND_SW_EMULATED));
+  CHECK(!iif_cpu_proxy_available(FS_IIF_BACKEND_NONE));
+  CHECK(iif_nnapi_gate_enabled(FS_IIF_BACKEND_KERNEL, true));
+  CHECK(!iif_nnapi_gate_enabled(FS_IIF_BACKEND_KERNEL, false)); /* raw IIF, no bridge */
+  CHECK(!iif_nnapi_gate_enabled(FS_IIF_BACKEND_SW_EMULATED, true));
+  CHECK(!iif_nnapi_gate_enabled(FS_IIF_BACKEND_NONE, true));
+  /* Ungated NNAPI chain records 0 IIF fences: --require-iif must fail. */
+  CHECK(!iif_requirement_met(true, true, FS_IIF_BACKEND_KERNEL, 0u));
+  /* CPU-proxy handoffs on raw kernel IIF (no bridge needed) still satisfy it. */
+  CHECK(iif_requirement_met(true, true, FS_IIF_BACKEND_KERNEL, 24u));
+#if defined(__linux__)
+  /*
+   * Live: when /dev/iif opens (root on Tensor G5/G6), a bridge request the driver
+   * does not implement must leave the raw round trip usable and bridge_dma_ok false.
+   */
+  const int dfd = open("/dev/iif", O_RDWR | O_CLOEXEC);
+  if (dfd < 0) {
+    std::printf("test_iif_raw_without_bridge: /dev/iif not openable (errno %d), live probe skipped\n", errno);
+    return;
+  }
+  close(dfd);
+  const IifAbi good = iif_default_abi();
+  const IifProbe g = iif_probe("/dev/iif", good, FS_IIF_IP_AP, nullptr);
+  CHECK(g.usable);
+  CHECK(g.bridge_dma_ok == (g.bridge_ok && g.bridge_signaled));
+  IifAbi nobridge = good;
+  nobridge.bridge_dma_req = 0x8004697fUL; /* _IOR('i', 0x7f, 4): not an IIF request */
+  const IifProbe n = iif_probe("/dev/iif", nobridge, FS_IIF_IP_AP, nullptr);
+  CHECK(n.usable);
+  CHECK(n.create_ok && n.submit_ok && n.signal_ok && n.wait_ok);
+  CHECK(!n.bridge_ok && !n.bridge_dma_ok && n.bridge_errno != 0);
+  CHECK(!iif_nnapi_gate_enabled(FS_IIF_BACKEND_KERNEL, n.bridge_dma_ok));
+  std::printf("test_iif_raw_without_bridge: live /dev/iif bridge_dma_ok=%d, without bridge usable=%d errno=%d\n",
+              g.bridge_dma_ok ? 1 : 0, n.usable ? 1 : 0, n.bridge_errno);
+#endif
+}
+
+/* Diagnostics document with every non-finite case the bench can produce. */
+static std::string nonfinite_diag_json() {
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  std::string j = "{\"pass\":false,\"cos\":" + json_finite_or_null(0.0, "%.9f");
+  j += ",\"max_abs_err\":" + json_finite_or_null(inf, "%.6g");
+  j += ",\"neg_inf\":" + json_finite_or_null(-inf, "%.6g");
+  j += ",\"cross_arm_max_abs_diff\":" + json_finite_or_null(nan, "%.6g");
+  j += ",\"ms_per_tok_p50\":" + json_finite_or_null(nan, "%.6f");
+  j += ",\"j_per_tok_vsys\":" + json_finite_or_null(inf);
+  j += ",\"tok_per_s\":" + json_finite_or_null(12.5, "%.6f") + "}";
+  return j;
+}
+
+static void test_json_finite_or_null() {
+  CHECK(json_finite_or_null(std::numeric_limits<double>::infinity()) == "null");
+  CHECK(json_finite_or_null(-std::numeric_limits<double>::infinity(), "%.6g") == "null");
+  CHECK(json_finite_or_null(std::numeric_limits<double>::quiet_NaN(), "%.9f") == "null");
+  CHECK(json_finite_or_null(0.5, "%.6f") == "0.500000");
+  CHECK(json_finite_or_null(24.0, "%.3f") == "24.000");
+  CHECK(json_finite_or_null(1e-7, "%.6g") == "1e-07");
+  const std::string j = nonfinite_diag_json();
+  for (const char* bad : {":inf", ":-inf", ":nan", ":-nan", ":INF", ":NAN"}) CHECK(j.find(bad) == std::string::npos);
+  CHECK(j.find("\"max_abs_err\":null") != std::string::npos);
+  CHECK(j.find("\"cross_arm_max_abs_diff\":null") != std::string::npos);
+  CHECK(j.find("\"pass\":false") != std::string::npos);
+}
+
+int main(int argc, char** argv) {
+  if (argc > 1 && std::strcmp(argv[1], "--emit-nonfinite-json") == 0) {
+    std::printf("%s\n", nonfinite_diag_json().c_str()); /* validated by python3 json in CTest */
+    return 0;
+  }
   test_sw_iif_semantics();
   test_iif_uapi_constants();
   test_sw_iif_submit_signaler();
@@ -338,6 +427,8 @@ int main() {
   test_odpm();
   test_stats();
   test_require_iif_gate();
+  test_iif_raw_without_bridge();
+  test_json_finite_or_null();
   if (g_failures != 0) {
     std::fprintf(stderr, "test_token_loop_riif: %d failure(s)\n", g_failures);
     return 1;
