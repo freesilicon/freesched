@@ -1,16 +1,14 @@
 {
   "binary": {
-    "bench_sha256_device": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
-    "bench_sha256_device_at_end": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
-    "bench_sha256_host": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
-    "unit_test_sha256_device": "2aee4b6594f23d00442e656396336f495e2905b3cbbfb0bae12c9e11a5ec732e",
-    "unit_test_sha256_host": "2aee4b6594f23d00442e656396336f495e2905b3cbbfb0bae12c9e11a5ec732e"
+    "bench_sha256_device": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
+    "bench_sha256_device_at_end": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
+    "bench_sha256_host": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
+    "unit_test_sha256_device": "772f75d4ea167fd93304d8fa1301cfa240a04de56763c7ddaba3ba72762872eb",
+    "unit_test_sha256_host": "772f75d4ea167fd93304d8fa1301cfa240a04de56763c7ddaba3ba72762872eb"
   },
   "cleanup": {
-    "ls_after": "ls: <device-tmp>/fs59g10: No such file or directory",
-    "removed": "<device-tmp>/fs59g10",
-    "root_ls_after": "ls: /data/local/freesched-root-capture/fs59g10: No such file or directory",
-    "root_removed": "/data/local/freesched-root-capture/fs59g10"
+    "ls_after": "ls: /data/local/freesched-root-capture/fs59g12-20261203210524: No such file or directory",
+    "removed": "/data/local/freesched-root-capture/fs59g12-20261203210524"
   },
   "crash_buffer": {
     "after_exit_code": 0,
@@ -20,7 +18,7 @@
     "lines_before": 0,
     "new_entries_head": [],
     "new_lines": 0,
-    "start_timestamp": "12-03 15:23:08.907"
+    "start_timestamp": "12-03 16:05:26.600"
   },
   "device": {
     "android_release": "17",
@@ -30,11 +28,16 @@
     "soc_model": "Tensor G6"
   },
   "execution_dirs": {
-    "root_exec_dir": "/data/local/freesched-root-capture/fs59g10",
+    "root_exec_dir": "/data/local/freesched-root-capture/fs59g12-20261203210524/root-exec",
     "root_exec_mode": "0700",
-    "shell_staging_dir": "<device-tmp>/fs59g10"
+    "session_dir": "/data/local/freesched-root-capture/fs59g12-20261203210524",
+    "session_dir_mode": "0711",
+    "shell_exec_dir": "/data/local/freesched-root-capture/fs59g12-20261203210524/shell-exec",
+    "shell_exec_mode": "0755",
+    "shell_tmp_dir": "/data/local/freesched-root-capture/fs59g12-20261203210524/shell-tmp",
+    "shell_tmp_mode": "0700"
   },
-  "finished_utc": "2026-12-03T20:24:01Z",
+  "finished_utc": "2026-12-03T21:06:27Z",
   "hal_pid_exit_codes": {
     "after_dmabuf_guard": 0,
     "before": 0,
@@ -56,41 +59,41 @@
     "after_exit_code": 0,
     "before_exit_code": 0,
     "generic_kernel_fault_lines": [],
-    "new_lines": 1830,
+    "new_lines": 1072,
     "selinux_avc_denials": {
       "u:r:gxp_logging:s0 -> u:object_r:traced_producer_socket:s0": 2,
       "u:r:hal_camera_default:s0 -> u:object_r:traced_producer_socket:s0": 6,
       "u:r:hal_health_default:s0 -> u:object_r:fwk_stats_service:s0": 2,
       "u:r:hal_neuralnetworks_darwinn:s0 -> u:object_r:traced_producer_socket:s0": 2,
-      "u:r:mediacodec_google:s0 -> u:object_r:traced_producer_socket:s0": 1,
+      "u:r:mediacodec_google:s0 -> u:object_r:traced_producer_socket:s0": 2,
       "u:r:shell:s0 -> u:object_r:iif_device:s0": 3,
-      "u:r:shell:s0 -> u:object_r:shell_data_file:s0": 2,
-      "u:r:shell:s0 -> u:object_r:sysfs_iio_devices:s0": 5,
+      "u:r:shell:s0 -> u:object_r:shell_data_file:s0": 1,
+      "u:r:shell:s0 -> u:object_r:sysfs_iio_devices:s0": 6,
       "u:r:shell:s0 -> u:r:shell:s0": 3
     },
     "subsystem_fault_lines": [],
-    "subsystem_info_line_count": 392,
+    "subsystem_info_line_count": 356,
     "subsystem_info_lines_head": [
-      "[246559.207654] edgetpu santafe: Powering up",
-      "[246559.213231] edgetpu santafe: R52 boot stage: 0",
-      "[246559.213236] edgetpu santafe: loaded prod firmware (1.1 929443913)",
-      "[246559.215316] edgetpu santafe: Powering down",
-      "[246559.270308] edgetpu santafe: Powering up",
-      "[246559.275074] edgetpu santafe: R52 boot stage: 0",
-      "[246559.275088] edgetpu santafe: loaded prod firmware (1.1 929443913)",
-      "[246559.276393] edgetpu santafe: Powering down",
-      "[246559.353023] edgetpu santafe: Powering up",
-      "[246559.359843] edgetpu santafe: R52 boot stage: 0",
-      "[246559.359865] edgetpu santafe: loaded prod firmware (1.1 929443913)",
-      "[246559.363407] edgetpu santafe: Powering down",
-      "[246559.474976] edgetpu santafe: Powering up",
-      "[246559.481486] edgetpu santafe: R52 boot stage: 0",
-      "[246559.481515] edgetpu santafe: loaded prod firmware (1.1 929443913)",
-      "[246559.483121] edgetpu santafe: Powering down",
-      "[246559.613055] edgetpu santafe: Powering up",
-      "[246559.619564] edgetpu santafe: R52 boot stage: 0",
-      "[246559.619585] edgetpu santafe: loaded prod firmware (1.1 929443913)",
-      "[246559.622209] edgetpu santafe: Powering down"
+      "[249098.135013] edgetpu santafe: Powering up",
+      "[249098.141083] edgetpu santafe: R52 boot stage: 0",
+      "[249098.141115] edgetpu santafe: loaded prod firmware (1.1 929443913)",
+      "[249098.143312] edgetpu santafe: Powering down",
+      "[249098.263649] edgetpu santafe: Powering up",
+      "[249098.270715] edgetpu santafe: R52 boot stage: 0",
+      "[249098.270759] edgetpu santafe: loaded prod firmware (1.1 929443913)",
+      "[249098.274527] edgetpu santafe: Powering down",
+      "[249098.401099] edgetpu santafe: Powering up",
+      "[249098.409206] edgetpu santafe: R52 boot stage: 0",
+      "[249098.409256] edgetpu santafe: loaded prod firmware (1.1 929443913)",
+      "[249098.412250] edgetpu santafe: Powering down",
+      "[249098.540178] edgetpu santafe: Powering up",
+      "[249098.546975] edgetpu santafe: R52 boot stage: 0",
+      "[249098.547009] edgetpu santafe: loaded prod firmware (1.1 929443913)",
+      "[249098.549352] edgetpu santafe: Powering down",
+      "[249098.628587] edgetpu santafe: Powering up",
+      "[249098.634683] edgetpu santafe: R52 boot stage: 0",
+      "[249098.634713] edgetpu santafe: loaded prod firmware (1.1 929443913)",
+      "[249099.048875] edgetpu santafe: Powering down"
     ]
   },
   "leftover_processes": "",
@@ -104,6 +107,8 @@
     {
       "args": [
         "--live",
+        "--tpu-backend",
+        "nnapi",
         "--layers",
         "4",
         "--tokens",
@@ -117,17 +122,19 @@
         "--require-iif",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 0,
       "expected_exit_code": 0,
       "file": "smoke-L4-T8-d512.json",
-      "stdout_sha256": "d951d51c19a3ba0e0207e1e4427f356286065e3a6b3812dbb142522818b37191",
+      "stdout_sha256": "aac352f5fbe0e52b0e76894a9374daa5cc16b45fc44a3be96484da337703abcd",
       "uid": "root",
       "wall_s": 1.2
     },
     {
       "args": [
         "--live",
+        "--tpu-backend",
+        "nnapi",
         "--layers",
         "12",
         "--tokens",
@@ -141,17 +148,19 @@
         "--require-iif",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 0,
       "expected_exit_code": 0,
       "file": "bench-L12-T64-d512.json",
-      "stdout_sha256": "0a33c0b9cac00efc9802ad1cc390db712e09f85c5793b08c2aeb482197984210",
+      "stdout_sha256": "98faa48a5c725653fb11f9651451ee34a44dec2b809b1e1fea76adeacfb8f193",
       "uid": "root",
-      "wall_s": 6.9
+      "wall_s": 6.6
     },
     {
       "args": [
         "--live",
+        "--tpu-backend",
+        "nnapi",
         "--layers",
         "12",
         "--tokens",
@@ -165,17 +174,19 @@
         "--require-iif",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 0,
       "expected_exit_code": 0,
       "file": "bench-L12-T64-d1024.json",
-      "stdout_sha256": "b9dc8b79ce96c13bce5cee889c1efc89cecf699f8bda8f675eb4ae55afa43ad9",
+      "stdout_sha256": "34220c11d0bccfe5411e08186ef7b97cfccabf1c4b121c4c4166ef753aa4c58e",
       "uid": "root",
-      "wall_s": 8.4
+      "wall_s": 8.9
     },
     {
       "args": [
         "--live",
+        "--tpu-backend",
+        "nnapi",
         "--layers",
         "12",
         "--tokens",
@@ -189,13 +200,13 @@
         "--require-iif",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 0,
       "expected_exit_code": 0,
       "file": "bench-L12-T64-d2048.json",
-      "stdout_sha256": "7915909f04e112a3ec11d6f3d7e4e510717ac0e6516649873d2ea6338d09d600",
+      "stdout_sha256": "11157fd259af17c13714d8e3d657ae015809253e8a11f0c207eba9a341c2f77d",
       "uid": "root",
-      "wall_s": 20.7
+      "wall_s": 24.6
     },
     {
       "args": [
@@ -213,17 +224,19 @@
         "--require-iif",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 0,
       "expected_exit_code": 0,
       "file": "w8a16-cpu-tpu-L12-T16-d512.json",
-      "stdout_sha256": "086df08b650bbee8500dfba8fe7ed6ac5a47b6d33c25151dcc2c13cecdf07da4",
+      "stdout_sha256": "260f969bc897932ce619ac04e1bafaf981529bf4672edf3797a86965919be72f",
       "uid": "root",
-      "wall_s": 1.2
+      "wall_s": 2.7
     },
     {
       "args": [
         "--live",
+        "--tpu-backend",
+        "nnapi",
         "--layers",
         "4",
         "--tokens",
@@ -242,17 +255,19 @@
         "--require-iif",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 1,
       "expected_exit_code": 1,
       "file": "neg-swfallback-require-iif-L4-T8-d512.json",
-      "stdout_sha256": "f22d71c1fe28c068218a5566e3d8f59913ec42979e6391cc8409f48285174fee",
+      "stdout_sha256": "b56f1d1792fa78fc2d83ab992684d468b74941ca734bbb9eb3e0ab764ffa2f54",
       "uid": "root",
-      "wall_s": 0.8
+      "wall_s": 1.0
     },
     {
       "args": [
         "--live",
+        "--tpu-backend",
+        "nnapi",
         "--layers",
         "4",
         "--tokens",
@@ -267,17 +282,19 @@
         "0x8004697f",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 0,
       "expected_exit_code": 0,
       "file": "nobridge-ungated-L4-T8-d512.json",
-      "stdout_sha256": "36d1f2151246d17e2a01ee8da826564f88e143e9a51d7e1b6ffc38a9c2aace3e",
+      "stdout_sha256": "dbd9d600560dc6918e668bef2204ba065fb637eefdd364c8f8d2424b97195c40",
       "uid": "root",
-      "wall_s": 1.2
+      "wall_s": 1.3
     },
     {
       "args": [
         "--live",
+        "--tpu-backend",
+        "nnapi",
         "--layers",
         "4",
         "--tokens",
@@ -293,17 +310,19 @@
         "--require-iif",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 1,
       "expected_exit_code": 1,
       "file": "neg-nobridge-require-iif-L4-T8-d512.json",
-      "stdout_sha256": "63a5260ce2a09b7251fc7869b29f5b633a9b54fefab54d15ec934fb5f2f6078e",
+      "stdout_sha256": "02e623d32e87fa459ec54de9d6148c7d4de561904a29e4b5d352c584c924a27b",
       "uid": "root",
       "wall_s": 1.3
     },
     {
       "args": [
         "--live",
+        "--tpu-backend",
+        "nnapi",
         "--layers",
         "4",
         "--tokens",
@@ -318,19 +337,19 @@
         "dmabuf",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 0,
       "expected_exit_code": 0,
       "file": "edgetpu-dmabuf-fenced-blocked-L4-T8-d512.json",
-      "stdout_sha256": "5d2c56e2823bb3c68cc111db75ae9ef70d8d00810a0ebca6cb6e7fe2d861d09a",
+      "stdout_sha256": "dfd200d980617f275aadf914758c20663a0c5057ef028ce9f91b8d0ec2d9c053",
       "uid": "root",
-      "wall_s": 1.0
+      "wall_s": 1.1
     },
     {
       "args": [
         "--iif-probe-only"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 0,
       "expected_exit_code": 0,
       "file": "iif-probe-only.json",
@@ -338,7 +357,7 @@
       "iif_dev_open_watch_expect": "nonzero",
       "stdout_sha256": "b047c2033a418ffaae42a981b869e84814792505c366cdd178f1c162f1adf11e",
       "uid": "root",
-      "wall_s": 1.1
+      "wall_s": 1.3
     },
     {
       "args": [
@@ -346,17 +365,19 @@
         "--iif-dev",
         "/tmp/iif\"\\test"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 0,
       "expected_exit_code": 0,
       "file": "iif-probe-only-hostile-dev.json",
       "stdout_sha256": "c19ce112c420f7b39985d78eea3be61cb1eefee7eae57c1d782ee40fa04d431c",
       "uid": "shell",
-      "wall_s": 0.0
+      "wall_s": 0.1
     },
     {
       "args": [
         "--live",
+        "--tpu-backend",
+        "nnapi",
         "--layers",
         "4",
         "--tokens",
@@ -369,13 +390,13 @@
         "0.995",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 0,
       "expected_exit_code": 0,
       "file": "smoke-shell-uid-L4-T8-d512.json",
-      "stdout_sha256": "fc20942cbe1bc5bad02031095a31ab8cb8d2a23d98ae8f5e3b42a86b22a85634",
+      "stdout_sha256": "d9d1a9846baa74a970b10ae93a76f264d7469780ad2329039297edc4e05248f6",
       "uid": "shell",
-      "wall_s": 1.1
+      "wall_s": 1.2
     },
     {
       "args": [
@@ -391,13 +412,13 @@
         "--require-iif",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 0,
       "expected_exit_code": 0,
       "file": "mock-root-L4-T8-d512.json",
       "iif_dev_open_events": 0,
       "iif_dev_open_watch_expect": "zero",
-      "stdout_sha256": "f39481dc57ae713855013aa26039b9b36746b719b6a34544e7eac3c9ed52d6d8",
+      "stdout_sha256": "970fb40bcb90618dc85293eda51441f09306d44d3fc2041758893e2af99c0169",
       "uid": "root",
       "wall_s": 1.7
     },
@@ -419,15 +440,15 @@
         "--require-iif",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 1,
       "expected_exit_code": 1,
       "file": "mock-root-fault-recovery-L4-T8-d512.json",
       "iif_dev_open_events": 0,
       "iif_dev_open_watch_expect": "zero",
-      "stdout_sha256": "73a744ccd8bb181b8df5d92fe5de5380b754a9cc3a461008e2cbb0f0f56661a6",
+      "stdout_sha256": "f67075e21773a76c0cbeee9f9b789bdaeeae78aa8e9ac47966e8afbaf7c08ec5",
       "uid": "root",
-      "wall_s": 1.3
+      "wall_s": 1.5
     },
     {
       "args": [
@@ -447,19 +468,19 @@
         "--fault-inject-quiesce-fail",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 1,
       "expected_exit_code": 1,
       "file": "mock-root-fault-tainted-L4-T8-d512.json",
       "iif_dev_open_events": 0,
       "iif_dev_open_watch_expect": "zero",
-      "stdout_sha256": "fcbb20a77fd3c5cdae9359a06da4fff2b1f394b44f59d275accf7a9ad941b824",
+      "stdout_sha256": "8cbc76ecb6c8804ac633583a490770424401f6620add9eb09b805f9ef5ab56eb",
       "uid": "root",
-      "wall_s": 1.2
+      "wall_s": 1.4
     }
   ],
   "schema": "freesched.proof.token_loop_session/v1",
-  "started_utc": "2026-12-03T20:23:06Z",
+  "started_utc": "2026-12-03T21:05:24Z",
   "tmp_after": {
     "count": 15,
     "sha256": "1bf7117b89968517d82924e40b0bca2eb8f6a8e3601f41ee1e8fe5fe98268f03"
@@ -471,7 +492,7 @@
   "unit_test_runs": [
     {
       "all_checks_passed": true,
-      "binary_sha256": "2aee4b6594f23d00442e656396336f495e2905b3cbbfb0bae12c9e11a5ec732e",
+      "binary_sha256": "772f75d4ea167fd93304d8fa1301cfa240a04de56763c7ddaba3ba72762872eb",
       "exit_code": 0,
       "expected_exit_code": 0,
       "title": "uid shell (adb shell), TMPDIR unset",
@@ -479,7 +500,7 @@
     },
     {
       "all_checks_passed": true,
-      "binary_sha256": "2aee4b6594f23d00442e656396336f495e2905b3cbbfb0bae12c9e11a5ec732e",
+      "binary_sha256": "772f75d4ea167fd93304d8fa1301cfa240a04de56763c7ddaba3ba72762872eb",
       "exit_code": 0,
       "expected_exit_code": 0,
       "title": "uid shell, TMPDIR=<session dir>",
@@ -487,7 +508,7 @@
     },
     {
       "all_checks_passed": true,
-      "binary_sha256": "2aee4b6594f23d00442e656396336f495e2905b3cbbfb0bae12c9e11a5ec732e",
+      "binary_sha256": "772f75d4ea167fd93304d8fa1301cfa240a04de56763c7ddaba3ba72762872eb",
       "exit_code": 0,
       "expected_exit_code": 0,
       "title": "uid 0 (su)",

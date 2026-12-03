@@ -342,19 +342,21 @@
     "iif_signaler_ip": 3
   },
   "binary": {
-    "sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
-    "unit_test_sha256": "2aee4b6594f23d00442e656396336f495e2905b3cbbfb0bae12c9e11a5ec732e",
-    "bench_sha256_device_after_push": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
-    "bench_sha256_device_at_end": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
-    "unit_test_sha256_device": "2aee4b6594f23d00442e656396336f495e2905b3cbbfb0bae12c9e11a5ec732e",
+    "sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
+    "unit_test_sha256": "772f75d4ea167fd93304d8fa1301cfa240a04de56763c7ddaba3ba72762872eb",
+    "bench_sha256_device_after_push": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
+    "bench_sha256_device_at_end": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
+    "unit_test_sha256_device": "772f75d4ea167fd93304d8fa1301cfa240a04de56763c7ddaba3ba72762872eb",
     "distinct_bench_sha256_across_runs": [
-      "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026"
+      "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f"
     ]
   },
   "runs": [
     {
       "args": [
         "--live",
+        "--tpu-backend",
+        "nnapi",
         "--layers",
         "4",
         "--tokens",
@@ -368,17 +370,19 @@
         "--require-iif",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 0,
       "expected_exit_code": 0,
       "file": "smoke-L4-T8-d512.json",
-      "stdout_sha256": "d951d51c19a3ba0e0207e1e4427f356286065e3a6b3812dbb142522818b37191",
+      "stdout_sha256": "aac352f5fbe0e52b0e76894a9374daa5cc16b45fc44a3be96484da337703abcd",
       "uid": "root",
       "wall_s": 1.2
     },
     {
       "args": [
         "--live",
+        "--tpu-backend",
+        "nnapi",
         "--layers",
         "12",
         "--tokens",
@@ -392,17 +396,19 @@
         "--require-iif",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 0,
       "expected_exit_code": 0,
       "file": "bench-L12-T64-d512.json",
-      "stdout_sha256": "0a33c0b9cac00efc9802ad1cc390db712e09f85c5793b08c2aeb482197984210",
+      "stdout_sha256": "98faa48a5c725653fb11f9651451ee34a44dec2b809b1e1fea76adeacfb8f193",
       "uid": "root",
-      "wall_s": 6.9
+      "wall_s": 6.6
     },
     {
       "args": [
         "--live",
+        "--tpu-backend",
+        "nnapi",
         "--layers",
         "12",
         "--tokens",
@@ -416,17 +422,19 @@
         "--require-iif",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 0,
       "expected_exit_code": 0,
       "file": "bench-L12-T64-d1024.json",
-      "stdout_sha256": "b9dc8b79ce96c13bce5cee889c1efc89cecf699f8bda8f675eb4ae55afa43ad9",
+      "stdout_sha256": "34220c11d0bccfe5411e08186ef7b97cfccabf1c4b121c4c4166ef753aa4c58e",
       "uid": "root",
-      "wall_s": 8.4
+      "wall_s": 8.9
     },
     {
       "args": [
         "--live",
+        "--tpu-backend",
+        "nnapi",
         "--layers",
         "12",
         "--tokens",
@@ -440,13 +448,13 @@
         "--require-iif",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 0,
       "expected_exit_code": 0,
       "file": "bench-L12-T64-d2048.json",
-      "stdout_sha256": "7915909f04e112a3ec11d6f3d7e4e510717ac0e6516649873d2ea6338d09d600",
+      "stdout_sha256": "11157fd259af17c13714d8e3d657ae015809253e8a11f0c207eba9a341c2f77d",
       "uid": "root",
-      "wall_s": 20.7
+      "wall_s": 24.6
     },
     {
       "args": [
@@ -464,17 +472,19 @@
         "--require-iif",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 0,
       "expected_exit_code": 0,
       "file": "w8a16-cpu-tpu-L12-T16-d512.json",
-      "stdout_sha256": "086df08b650bbee8500dfba8fe7ed6ac5a47b6d33c25151dcc2c13cecdf07da4",
+      "stdout_sha256": "260f969bc897932ce619ac04e1bafaf981529bf4672edf3797a86965919be72f",
       "uid": "root",
-      "wall_s": 1.2
+      "wall_s": 2.7
     },
     {
       "args": [
         "--live",
+        "--tpu-backend",
+        "nnapi",
         "--layers",
         "4",
         "--tokens",
@@ -493,17 +503,19 @@
         "--require-iif",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 1,
       "expected_exit_code": 1,
       "file": "neg-swfallback-require-iif-L4-T8-d512.json",
-      "stdout_sha256": "f22d71c1fe28c068218a5566e3d8f59913ec42979e6391cc8409f48285174fee",
+      "stdout_sha256": "b56f1d1792fa78fc2d83ab992684d468b74941ca734bbb9eb3e0ab764ffa2f54",
       "uid": "root",
-      "wall_s": 0.8
+      "wall_s": 1.0
     },
     {
       "args": [
         "--live",
+        "--tpu-backend",
+        "nnapi",
         "--layers",
         "4",
         "--tokens",
@@ -518,17 +530,19 @@
         "0x8004697f",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 0,
       "expected_exit_code": 0,
       "file": "nobridge-ungated-L4-T8-d512.json",
-      "stdout_sha256": "36d1f2151246d17e2a01ee8da826564f88e143e9a51d7e1b6ffc38a9c2aace3e",
+      "stdout_sha256": "dbd9d600560dc6918e668bef2204ba065fb637eefdd364c8f8d2424b97195c40",
       "uid": "root",
-      "wall_s": 1.2
+      "wall_s": 1.3
     },
     {
       "args": [
         "--live",
+        "--tpu-backend",
+        "nnapi",
         "--layers",
         "4",
         "--tokens",
@@ -544,17 +558,19 @@
         "--require-iif",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 1,
       "expected_exit_code": 1,
       "file": "neg-nobridge-require-iif-L4-T8-d512.json",
-      "stdout_sha256": "63a5260ce2a09b7251fc7869b29f5b633a9b54fefab54d15ec934fb5f2f6078e",
+      "stdout_sha256": "02e623d32e87fa459ec54de9d6148c7d4de561904a29e4b5d352c584c924a27b",
       "uid": "root",
       "wall_s": 1.3
     },
     {
       "args": [
         "--live",
+        "--tpu-backend",
+        "nnapi",
         "--layers",
         "4",
         "--tokens",
@@ -569,19 +585,19 @@
         "dmabuf",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 0,
       "expected_exit_code": 0,
       "file": "edgetpu-dmabuf-fenced-blocked-L4-T8-d512.json",
-      "stdout_sha256": "5d2c56e2823bb3c68cc111db75ae9ef70d8d00810a0ebca6cb6e7fe2d861d09a",
+      "stdout_sha256": "dfd200d980617f275aadf914758c20663a0c5057ef028ce9f91b8d0ec2d9c053",
       "uid": "root",
-      "wall_s": 1.0
+      "wall_s": 1.1
     },
     {
       "args": [
         "--iif-probe-only"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 0,
       "expected_exit_code": 0,
       "file": "iif-probe-only.json",
@@ -589,7 +605,7 @@
       "iif_dev_open_watch_expect": "nonzero",
       "stdout_sha256": "b047c2033a418ffaae42a981b869e84814792505c366cdd178f1c162f1adf11e",
       "uid": "root",
-      "wall_s": 1.1
+      "wall_s": 1.3
     },
     {
       "args": [
@@ -597,17 +613,19 @@
         "--iif-dev",
         "/tmp/iif\"\\test"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 0,
       "expected_exit_code": 0,
       "file": "iif-probe-only-hostile-dev.json",
       "stdout_sha256": "c19ce112c420f7b39985d78eea3be61cb1eefee7eae57c1d782ee40fa04d431c",
       "uid": "shell",
-      "wall_s": 0.0
+      "wall_s": 0.1
     },
     {
       "args": [
         "--live",
+        "--tpu-backend",
+        "nnapi",
         "--layers",
         "4",
         "--tokens",
@@ -620,13 +638,13 @@
         "0.995",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 0,
       "expected_exit_code": 0,
       "file": "smoke-shell-uid-L4-T8-d512.json",
-      "stdout_sha256": "fc20942cbe1bc5bad02031095a31ab8cb8d2a23d98ae8f5e3b42a86b22a85634",
+      "stdout_sha256": "d9d1a9846baa74a970b10ae93a76f264d7469780ad2329039297edc4e05248f6",
       "uid": "shell",
-      "wall_s": 1.1
+      "wall_s": 1.2
     },
     {
       "args": [
@@ -642,13 +660,13 @@
         "--require-iif",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 0,
       "expected_exit_code": 0,
       "file": "mock-root-L4-T8-d512.json",
       "iif_dev_open_events": 0,
       "iif_dev_open_watch_expect": "zero",
-      "stdout_sha256": "f39481dc57ae713855013aa26039b9b36746b719b6a34544e7eac3c9ed52d6d8",
+      "stdout_sha256": "970fb40bcb90618dc85293eda51441f09306d44d3fc2041758893e2af99c0169",
       "uid": "root",
       "wall_s": 1.7
     },
@@ -670,15 +688,15 @@
         "--require-iif",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 1,
       "expected_exit_code": 1,
       "file": "mock-root-fault-recovery-L4-T8-d512.json",
       "iif_dev_open_events": 0,
       "iif_dev_open_watch_expect": "zero",
-      "stdout_sha256": "73a744ccd8bb181b8df5d92fe5de5380b754a9cc3a461008e2cbb0f0f56661a6",
+      "stdout_sha256": "f67075e21773a76c0cbeee9f9b789bdaeeae78aa8e9ac47966e8afbaf7c08ec5",
       "uid": "root",
-      "wall_s": 1.3
+      "wall_s": 1.5
     },
     {
       "args": [
@@ -698,15 +716,15 @@
         "--fault-inject-quiesce-fail",
         "--json"
       ],
-      "binary_sha256": "b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026",
+      "binary_sha256": "fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f",
       "exit_code": 1,
       "expected_exit_code": 1,
       "file": "mock-root-fault-tainted-L4-T8-d512.json",
       "iif_dev_open_events": 0,
       "iif_dev_open_watch_expect": "zero",
-      "stdout_sha256": "fcbb20a77fd3c5cdae9359a06da4fff2b1f394b44f59d275accf7a9ad941b824",
+      "stdout_sha256": "8cbc76ecb6c8804ac633583a490770424401f6620add9eb09b805f9ef5ab56eb",
       "uid": "root",
-      "wall_s": 1.2
+      "wall_s": 1.4
     }
   ],
   "iif_probe": {
@@ -741,6 +759,7 @@
   "nnapi": {
     "512": {
       "device": "google-edgetpu",
+      "device_feature_level": 1000008,
       "shared_mem": "ahb_blob_gpu_data_buffer",
       "shared_mem_fallback": "",
       "host_staged_mem": "isolated_ahb_blob",
@@ -754,6 +773,7 @@
     },
     "1024": {
       "device": "google-edgetpu",
+      "device_feature_level": 1000008,
       "shared_mem": "ahb_blob_gpu_data_buffer",
       "shared_mem_fallback": "",
       "host_staged_mem": "isolated_ahb_blob",
@@ -767,6 +787,7 @@
     },
     "2048": {
       "device": "google-edgetpu",
+      "device_feature_level": 1000008,
       "shared_mem": "ahb_blob_gpu_data_buffer",
       "shared_mem_fallback": "",
       "host_staged_mem": "isolated_ahb_blob",
@@ -919,18 +940,18 @@
       "arm": "host_staged",
       "ran": true,
       "pass": true,
-      "tok_per_s": 36.516648,
-      "ms_per_tok_p50": 26.144245,
-      "ms_per_tok_p99": 34.121797,
-      "ms_per_tok_mean": 27.223644,
-      "j_per_tok_gpu": 0.00160626563,
-      "j_per_tok_tpu": 0.00137145312,
-      "j_per_tok_vsys": 0.0991779687,
+      "tok_per_s": 35.836515,
+      "ms_per_tok_p50": 27.105234,
+      "ms_per_tok_p99": 31.398323,
+      "ms_per_tok_mean": 27.73853,
+      "j_per_tok_gpu": 0.00159664062,
+      "j_per_tok_tpu": 0.0012251875,
+      "j_per_tok_vsys": 0.0985305156,
       "odpm_rails": 32,
-      "cpu_ctx_switches_per_tok": 25.1562,
-      "voluntary_ctxt_switches_per_tok": 25.0625,
-      "nonvoluntary_ctxt_switches_per_tok": 0.0938,
-      "ctx_switches_all_threads_per_tok": 25.6875,
+      "cpu_ctx_switches_per_tok": 25.1719,
+      "voluntary_ctxt_switches_per_tok": 25.0,
+      "nonvoluntary_ctxt_switches_per_tok": 0.1719,
+      "ctx_switches_all_threads_per_tok": 25.7188,
       "ctx_source": "proc_self_status",
       "hot_loop_map_count": 0,
       "hot_loop_unmap_count": 0,
@@ -951,11 +972,11 @@
       "nnapi_dep_event_create_us_per_tok": 0.0,
       "nnapi_unfenced_hops_per_tok": 0.0,
       "nnapi_event_checks_per_tok": 0.0,
-      "host_wait_us_per_tok": 10898.191,
-      "dispatch_submit_us_per_tok": 662.964,
+      "host_wait_us_per_tok": 11520.845,
+      "dispatch_submit_us_per_tok": 737.408,
       "pipelined_chain_us_per_tok": null,
       "tpu_hw_us_per_tok": null,
-      "nnapi_sync_call_us_per_tok": 15031.667,
+      "nnapi_sync_call_us_per_tok": 14761.675,
       "expected_handoffs_per_tok": 24
     },
     {
@@ -966,18 +987,18 @@
       "arm": "sync_file_poll",
       "ran": true,
       "pass": true,
-      "tok_per_s": 52.604239,
-      "ms_per_tok_p50": 18.539506,
-      "ms_per_tok_p99": 24.82685,
-      "ms_per_tok_mean": 18.843098,
-      "j_per_tok_gpu": 0.00129453125,
-      "j_per_tok_tpu": 0.00104804687,
-      "j_per_tok_vsys": 0.0717922812,
+      "tok_per_s": 54.141145,
+      "ms_per_tok_p50": 18.205156,
+      "ms_per_tok_p99": 23.856911,
+      "ms_per_tok_mean": 18.302854,
+      "j_per_tok_gpu": 0.00124029687,
+      "j_per_tok_tpu": 0.000952828125,
+      "j_per_tok_vsys": 0.0677761094,
       "odpm_rails": 32,
-      "cpu_ctx_switches_per_tok": 53.8281,
-      "voluntary_ctxt_switches_per_tok": 48.7969,
-      "nonvoluntary_ctxt_switches_per_tok": 5.0312,
-      "ctx_switches_all_threads_per_tok": 93.25,
+      "cpu_ctx_switches_per_tok": 52.2969,
+      "voluntary_ctxt_switches_per_tok": 49.25,
+      "nonvoluntary_ctxt_switches_per_tok": 3.0469,
+      "ctx_switches_all_threads_per_tok": 91.2656,
       "ctx_source": "proc_self_status",
       "hot_loop_map_count": 0,
       "hot_loop_unmap_count": 0,
@@ -994,12 +1015,12 @@
       "userspace_fence_polls_per_tok": 24.0,
       "userspace_wakeups_per_tok": 24.0,
       "cpu_dma_syncs_per_tok": 4.0,
-      "nnapi_start_block_us_per_tok": 8945.408,
+      "nnapi_start_block_us_per_tok": 8754.838,
       "nnapi_dep_event_create_us_per_tok": 0.0,
       "nnapi_unfenced_hops_per_tok": 0.0,
       "nnapi_event_checks_per_tok": 12.0,
-      "host_wait_us_per_tok": 8485.687,
-      "dispatch_submit_us_per_tok": 9962.554,
+      "host_wait_us_per_tok": 8063.968,
+      "dispatch_submit_us_per_tok": 9825.837,
       "pipelined_chain_us_per_tok": null,
       "tpu_hw_us_per_tok": null,
       "nnapi_sync_call_us_per_tok": null,
@@ -1013,18 +1034,18 @@
       "arm": "r_iif",
       "ran": true,
       "pass": true,
-      "tok_per_s": 60.325828,
-      "ms_per_tok_p50": 16.151355,
-      "ms_per_tok_p99": 22.532041,
-      "ms_per_tok_mean": 16.460462,
-      "j_per_tok_gpu": 0.00133390625,
-      "j_per_tok_tpu": 0.00092078125,
-      "j_per_tok_vsys": 0.0705179531,
+      "tok_per_s": 58.611783,
+      "ms_per_tok_p50": 16.8269,
+      "ms_per_tok_p99": 21.870313,
+      "ms_per_tok_mean": 16.94758,
+      "j_per_tok_gpu": 0.00121465625,
+      "j_per_tok_tpu": 0.000871796875,
+      "j_per_tok_vsys": 0.0663350469,
       "odpm_rails": 32,
-      "cpu_ctx_switches_per_tok": 36.7188,
-      "voluntary_ctxt_switches_per_tok": 21.4219,
-      "nonvoluntary_ctxt_switches_per_tok": 15.2969,
-      "ctx_switches_all_threads_per_tok": 38.1719,
+      "cpu_ctx_switches_per_tok": 36.2188,
+      "voluntary_ctxt_switches_per_tok": 20.0156,
+      "nonvoluntary_ctxt_switches_per_tok": 16.2031,
+      "ctx_switches_all_threads_per_tok": 37.7344,
       "ctx_source": "proc_self_status",
       "hot_loop_map_count": 0,
       "hot_loop_unmap_count": 0,
@@ -1041,13 +1062,13 @@
       "userspace_fence_polls_per_tok": 0.0,
       "userspace_wakeups_per_tok": 0.0,
       "cpu_dma_syncs_per_tok": 4.0,
-      "nnapi_start_block_us_per_tok": 6824.888,
-      "nnapi_dep_event_create_us_per_tok": 16.53,
+      "nnapi_start_block_us_per_tok": 6486.848,
+      "nnapi_dep_event_create_us_per_tok": 15.782,
       "nnapi_unfenced_hops_per_tok": 0.0,
       "nnapi_event_checks_per_tok": 12.0,
-      "host_wait_us_per_tok": 3038.863,
-      "dispatch_submit_us_per_tok": 13000.924,
-      "pipelined_chain_us_per_tok": 16030.351,
+      "host_wait_us_per_tok": 2988.76,
+      "dispatch_submit_us_per_tok": 13536.048,
+      "pipelined_chain_us_per_tok": 16521.916,
       "tpu_hw_us_per_tok": null,
       "nnapi_sync_call_us_per_tok": null,
       "expected_handoffs_per_tok": 24
@@ -1060,18 +1081,18 @@
       "arm": "host_staged",
       "ran": true,
       "pass": true,
-      "tok_per_s": 32.894058,
-      "ms_per_tok_p50": 30.344453,
-      "ms_per_tok_p99": 42.835338,
-      "ms_per_tok_mean": 30.216458,
-      "j_per_tok_gpu": 0.00759404687,
-      "j_per_tok_tpu": 0.00182051562,
-      "j_per_tok_vsys": 0.177729828,
+      "tok_per_s": 28.359828,
+      "ms_per_tok_p50": 34.827942,
+      "ms_per_tok_p99": 38.235884,
+      "ms_per_tok_mean": 35.087004,
+      "j_per_tok_gpu": 0.00338285938,
+      "j_per_tok_tpu": 0.00164679687,
+      "j_per_tok_vsys": 0.130207,
       "odpm_rails": 32,
-      "cpu_ctx_switches_per_tok": 28.1719,
-      "voluntary_ctxt_switches_per_tok": 26.2812,
-      "nonvoluntary_ctxt_switches_per_tok": 1.8906,
-      "ctx_switches_all_threads_per_tok": 28.7812,
+      "cpu_ctx_switches_per_tok": 25.75,
+      "voluntary_ctxt_switches_per_tok": 25.6719,
+      "nonvoluntary_ctxt_switches_per_tok": 0.0781,
+      "ctx_switches_all_threads_per_tok": 26.4688,
       "ctx_source": "proc_self_status",
       "hot_loop_map_count": 0,
       "hot_loop_unmap_count": 0,
@@ -1092,11 +1113,11 @@
       "nnapi_dep_event_create_us_per_tok": 0.0,
       "nnapi_unfenced_hops_per_tok": 0.0,
       "nnapi_event_checks_per_tok": 0.0,
-      "host_wait_us_per_tok": 14166.731,
-      "dispatch_submit_us_per_tok": 780.086,
+      "host_wait_us_per_tok": 16057.188,
+      "dispatch_submit_us_per_tok": 692.925,
       "pipelined_chain_us_per_tok": null,
       "tpu_hw_us_per_tok": null,
-      "nnapi_sync_call_us_per_tok": 14463.479,
+      "nnapi_sync_call_us_per_tok": 17661.808,
       "expected_handoffs_per_tok": 24
     },
     {
@@ -1107,18 +1128,18 @@
       "arm": "sync_file_poll",
       "ran": true,
       "pass": true,
-      "tok_per_s": 39.113479,
-      "ms_per_tok_p50": 24.63676,
-      "ms_per_tok_p99": 40.852135,
-      "ms_per_tok_mean": 25.383029,
-      "j_per_tok_gpu": 0.0054086875,
-      "j_per_tok_tpu": 0.00154265625,
-      "j_per_tok_vsys": 0.125012312,
+      "tok_per_s": 41.268134,
+      "ms_per_tok_p50": 23.807188,
+      "ms_per_tok_p99": 29.062812,
+      "ms_per_tok_mean": 24.058966,
+      "j_per_tok_gpu": 0.003043875,
+      "j_per_tok_tpu": 0.00130325,
+      "j_per_tok_vsys": 0.0966846406,
       "odpm_rails": 32,
-      "cpu_ctx_switches_per_tok": 54.8281,
-      "voluntary_ctxt_switches_per_tok": 53.8281,
-      "nonvoluntary_ctxt_switches_per_tok": 1.0,
-      "ctx_switches_all_threads_per_tok": 98.8438,
+      "cpu_ctx_switches_per_tok": 52.9688,
+      "voluntary_ctxt_switches_per_tok": 49.0625,
+      "nonvoluntary_ctxt_switches_per_tok": 3.9062,
+      "ctx_switches_all_threads_per_tok": 92.4688,
       "ctx_source": "proc_self_status",
       "hot_loop_map_count": 0,
       "hot_loop_unmap_count": 0,
@@ -1135,12 +1156,12 @@
       "userspace_fence_polls_per_tok": 24.0,
       "userspace_wakeups_per_tok": 24.0,
       "cpu_dma_syncs_per_tok": 4.0,
-      "nnapi_start_block_us_per_tok": 9762.23,
+      "nnapi_start_block_us_per_tok": 9141.518,
       "nnapi_dep_event_create_us_per_tok": 0.0,
       "nnapi_unfenced_hops_per_tok": 0.0,
       "nnapi_event_checks_per_tok": 12.0,
-      "host_wait_us_per_tok": 14096.348,
-      "dispatch_submit_us_per_tok": 10857.465,
+      "host_wait_us_per_tok": 13390.64,
+      "dispatch_submit_us_per_tok": 10225.906,
       "pipelined_chain_us_per_tok": null,
       "tpu_hw_us_per_tok": null,
       "nnapi_sync_call_us_per_tok": null,
@@ -1154,18 +1175,18 @@
       "arm": "r_iif",
       "ran": true,
       "pass": true,
-      "tok_per_s": 44.398403,
-      "ms_per_tok_p50": 22.743264,
-      "ms_per_tok_p99": 34.774427,
-      "ms_per_tok_mean": 22.402779,
-      "j_per_tok_gpu": 0.00655445312,
-      "j_per_tok_tpu": 0.00153578125,
-      "j_per_tok_vsys": 0.179316891,
+      "tok_per_s": 45.935961,
+      "ms_per_tok_p50": 21.514245,
+      "ms_per_tok_p99": 23.655927,
+      "ms_per_tok_mean": 21.635955,
+      "j_per_tok_gpu": 0.00297748438,
+      "j_per_tok_tpu": 0.0011860625,
+      "j_per_tok_vsys": 0.0898268281,
       "odpm_rails": 32,
-      "cpu_ctx_switches_per_tok": 43.0938,
-      "voluntary_ctxt_switches_per_tok": 37.4844,
-      "nonvoluntary_ctxt_switches_per_tok": 5.6094,
-      "ctx_switches_all_threads_per_tok": 45.0781,
+      "cpu_ctx_switches_per_tok": 39.3906,
+      "voluntary_ctxt_switches_per_tok": 22.8281,
+      "nonvoluntary_ctxt_switches_per_tok": 16.5625,
+      "ctx_switches_all_threads_per_tok": 40.9844,
       "ctx_source": "proc_self_status",
       "hot_loop_map_count": 0,
       "hot_loop_unmap_count": 0,
@@ -1182,13 +1203,13 @@
       "userspace_fence_polls_per_tok": 0.0,
       "userspace_wakeups_per_tok": 0.0,
       "cpu_dma_syncs_per_tok": 4.0,
-      "nnapi_start_block_us_per_tok": 7978.835,
-      "nnapi_dep_event_create_us_per_tok": 15.446,
+      "nnapi_start_block_us_per_tok": 6962.591,
+      "nnapi_dep_event_create_us_per_tok": 17.963,
       "nnapi_unfenced_hops_per_tok": 0.0,
       "nnapi_event_checks_per_tok": 12.0,
-      "host_wait_us_per_tok": 8777.41,
-      "dispatch_submit_us_per_tok": 13193.816,
-      "pipelined_chain_us_per_tok": 21986.008,
+      "host_wait_us_per_tok": 6312.484,
+      "dispatch_submit_us_per_tok": 14836.437,
+      "pipelined_chain_us_per_tok": 21152.228,
       "tpu_hw_us_per_tok": null,
       "nnapi_sync_call_us_per_tok": null,
       "expected_handoffs_per_tok": 24
@@ -1201,18 +1222,18 @@
       "arm": "host_staged",
       "ran": true,
       "pass": true,
-      "tok_per_s": 12.315177,
-      "ms_per_tok_p50": 84.119322,
-      "ms_per_tok_p99": 99.752551,
-      "ms_per_tok_mean": 81.018342,
-      "j_per_tok_gpu": 0.0230108437,
-      "j_per_tok_tpu": 0.00505803125,
-      "j_per_tok_vsys": 0.453178641,
+      "tok_per_s": 10.414986,
+      "ms_per_tok_p50": 96.65454,
+      "ms_per_tok_p99": 104.009962,
+      "ms_per_tok_mean": 95.788688,
+      "j_per_tok_gpu": 0.0184791719,
+      "j_per_tok_tpu": 0.0047201875,
+      "j_per_tok_vsys": 0.383364578,
       "odpm_rails": 32,
-      "cpu_ctx_switches_per_tok": 35.2656,
-      "voluntary_ctxt_switches_per_tok": 32.8594,
-      "nonvoluntary_ctxt_switches_per_tok": 2.4062,
-      "ctx_switches_all_threads_per_tok": 36.875,
+      "cpu_ctx_switches_per_tok": 28.625,
+      "voluntary_ctxt_switches_per_tok": 26.5,
+      "nonvoluntary_ctxt_switches_per_tok": 2.125,
+      "ctx_switches_all_threads_per_tok": 30.5156,
       "ctx_source": "proc_self_status",
       "hot_loop_map_count": 0,
       "hot_loop_unmap_count": 0,
@@ -1233,11 +1254,11 @@
       "nnapi_dep_event_create_us_per_tok": 0.0,
       "nnapi_unfenced_hops_per_tok": 0.0,
       "nnapi_event_checks_per_tok": 0.0,
-      "host_wait_us_per_tok": 61355.481,
-      "dispatch_submit_us_per_tok": 914.735,
+      "host_wait_us_per_tok": 66765.711,
+      "dispatch_submit_us_per_tok": 1197.421,
       "pipelined_chain_us_per_tok": null,
       "tpu_hw_us_per_tok": null,
-      "nnapi_sync_call_us_per_tok": 17716.051,
+      "nnapi_sync_call_us_per_tok": 26417.372,
       "expected_handoffs_per_tok": 24
     },
     {
@@ -1248,18 +1269,18 @@
       "arm": "sync_file_poll",
       "ran": true,
       "pass": true,
-      "tok_per_s": 15.52444,
-      "ms_per_tok_p50": 59.906145,
-      "ms_per_tok_p99": 92.395676,
-      "ms_per_tok_mean": 64.219905,
-      "j_per_tok_gpu": 0.0244793125,
-      "j_per_tok_tpu": 0.00430296875,
-      "j_per_tok_vsys": 0.399892797,
+      "tok_per_s": 11.814602,
+      "ms_per_tok_p50": 83.913394,
+      "ms_per_tok_p99": 92.746483,
+      "ms_per_tok_mean": 84.422183,
+      "j_per_tok_gpu": 0.0181521094,
+      "j_per_tok_tpu": 0.00424801562,
+      "j_per_tok_vsys": 0.347397156,
       "odpm_rails": 32,
-      "cpu_ctx_switches_per_tok": 58.0781,
-      "voluntary_ctxt_switches_per_tok": 46.625,
-      "nonvoluntary_ctxt_switches_per_tok": 11.4531,
-      "ctx_switches_all_threads_per_tok": 101.4375,
+      "cpu_ctx_switches_per_tok": 52.0156,
+      "voluntary_ctxt_switches_per_tok": 46.2188,
+      "nonvoluntary_ctxt_switches_per_tok": 5.7969,
+      "ctx_switches_all_threads_per_tok": 96.0938,
       "ctx_source": "proc_self_status",
       "hot_loop_map_count": 0,
       "hot_loop_unmap_count": 0,
@@ -1276,12 +1297,12 @@
       "userspace_fence_polls_per_tok": 24.0,
       "userspace_wakeups_per_tok": 24.0,
       "cpu_dma_syncs_per_tok": 4.0,
-      "nnapi_start_block_us_per_tok": 10204.857,
+      "nnapi_start_block_us_per_tok": 12993.893,
       "nnapi_dep_event_create_us_per_tok": 0.0,
       "nnapi_unfenced_hops_per_tok": 0.0,
       "nnapi_event_checks_per_tok": 12.0,
-      "host_wait_us_per_tok": 52476.374,
-      "dispatch_submit_us_per_tok": 11286.573,
+      "host_wait_us_per_tok": 69841.717,
+      "dispatch_submit_us_per_tok": 14114.78,
       "pipelined_chain_us_per_tok": null,
       "tpu_hw_us_per_tok": null,
       "nnapi_sync_call_us_per_tok": null,
@@ -1295,18 +1316,18 @@
       "arm": "r_iif",
       "ran": true,
       "pass": true,
-      "tok_per_s": 17.067202,
-      "ms_per_tok_p50": 57.99177,
-      "ms_per_tok_p99": 77.070416,
-      "ms_per_tok_mean": 58.446272,
-      "j_per_tok_gpu": 0.0230685156,
-      "j_per_tok_tpu": 0.00396970312,
-      "j_per_tok_vsys": 0.406942422,
+      "tok_per_s": 12.998065,
+      "ms_per_tok_p50": 76.292228,
+      "ms_per_tok_p99": 87.532202,
+      "ms_per_tok_mean": 76.740818,
+      "j_per_tok_gpu": 0.0174823594,
+      "j_per_tok_tpu": 0.00392710937,
+      "j_per_tok_vsys": 0.320816062,
       "odpm_rails": 32,
-      "cpu_ctx_switches_per_tok": 64.4531,
-      "voluntary_ctxt_switches_per_tok": 44.6562,
-      "nonvoluntary_ctxt_switches_per_tok": 19.7969,
-      "ctx_switches_all_threads_per_tok": 66.75,
+      "cpu_ctx_switches_per_tok": 59.4219,
+      "voluntary_ctxt_switches_per_tok": 43.3906,
+      "nonvoluntary_ctxt_switches_per_tok": 16.0312,
+      "ctx_switches_all_threads_per_tok": 62.0156,
       "ctx_source": "proc_self_status",
       "hot_loop_map_count": 0,
       "hot_loop_unmap_count": 0,
@@ -1323,13 +1344,13 @@
       "userspace_fence_polls_per_tok": 0.0,
       "userspace_wakeups_per_tok": 0.0,
       "cpu_dma_syncs_per_tok": 4.0,
-      "nnapi_start_block_us_per_tok": 5919.799,
-      "nnapi_dep_event_create_us_per_tok": 15.054,
+      "nnapi_start_block_us_per_tok": 9297.476,
+      "nnapi_dep_event_create_us_per_tok": 21.045,
       "nnapi_unfenced_hops_per_tok": 0.0,
       "nnapi_event_checks_per_tok": 12.0,
-      "host_wait_us_per_tok": 46810.776,
-      "dispatch_submit_us_per_tok": 11007.44,
-      "pipelined_chain_us_per_tok": 57851.745,
+      "host_wait_us_per_tok": 59397.255,
+      "dispatch_submit_us_per_tok": 16703.819,
+      "pipelined_chain_us_per_tok": 76084.635,
       "tpu_hw_us_per_tok": null,
       "nnapi_sync_call_us_per_tok": null,
       "expected_handoffs_per_tok": 24
@@ -1340,6 +1361,8 @@
       "file": "smoke-L4-T8-d512.json",
       "args": [
         "--live",
+        "--tpu-backend",
+        "nnapi",
         "--layers",
         "4",
         "--tokens",
@@ -1406,7 +1429,7 @@
           "host_staged": {
             "ran": true,
             "pass": true,
-            "tok_per_s": 98.493727,
+            "tok_per_s": 89.577882,
             "cos": 0.999846113,
             "fence_handoffs_per_tok": 0.0,
             "synchronous_cpu_hops_per_tok": 0.0,
@@ -1419,12 +1442,12 @@
             "inter_ip_host_copies_per_tok": 8.0,
             "nnapi_event_checks_per_tok": 0.0,
             "tpu_hw_us_per_tok": null,
-            "nnapi_sync_call_us_per_tok": 5555.964
+            "nnapi_sync_call_us_per_tok": 6125.189
           },
           "sync_file_poll": {
             "ran": true,
             "pass": true,
-            "tok_per_s": 128.529488,
+            "tok_per_s": 123.980151,
             "cos": 0.999846113,
             "fence_handoffs_per_tok": 8.0,
             "synchronous_cpu_hops_per_tok": 0.0,
@@ -1442,7 +1465,7 @@
           "r_iif": {
             "ran": true,
             "pass": true,
-            "tok_per_s": 149.855561,
+            "tok_per_s": 156.218857,
             "cos": 0.999846113,
             "fence_handoffs_per_tok": 8.0,
             "synchronous_cpu_hops_per_tok": 0.0,
@@ -1530,7 +1553,7 @@
           "host_staged": {
             "ran": true,
             "pass": true,
-            "tok_per_s": 66.60084,
+            "tok_per_s": 21.572819,
             "cos": 0.999999876,
             "fence_handoffs_per_tok": 0.0,
             "synchronous_cpu_hops_per_tok": 0.0,
@@ -1548,7 +1571,7 @@
           "sync_file_poll": {
             "ran": true,
             "pass": true,
-            "tok_per_s": 83.160046,
+            "tok_per_s": 24.473524,
             "cos": 0.999999876,
             "fence_handoffs_per_tok": 12.0,
             "synchronous_cpu_hops_per_tok": 12.0,
@@ -1566,7 +1589,7 @@
           "r_iif": {
             "ran": true,
             "pass": true,
-            "tok_per_s": 50.513256,
+            "tok_per_s": 24.810452,
             "cos": 0.999999876,
             "fence_handoffs_per_tok": 12.0,
             "synchronous_cpu_hops_per_tok": 12.0,
@@ -1588,6 +1611,8 @@
       "file": "neg-swfallback-require-iif-L4-T8-d512.json",
       "args": [
         "--live",
+        "--tpu-backend",
+        "nnapi",
         "--layers",
         "4",
         "--tokens",
@@ -1669,7 +1694,7 @@
           "r_iif": {
             "ran": true,
             "pass": true,
-            "tok_per_s": 150.879864,
+            "tok_per_s": 154.9245,
             "cos": 0.999846113,
             "fence_handoffs_per_tok": 8.0,
             "synchronous_cpu_hops_per_tok": 0.0,
@@ -1691,6 +1716,8 @@
       "file": "nobridge-ungated-L4-T8-d512.json",
       "args": [
         "--live",
+        "--tpu-backend",
+        "nnapi",
         "--layers",
         "4",
         "--tokens",
@@ -1758,7 +1785,7 @@
           "host_staged": {
             "ran": true,
             "pass": true,
-            "tok_per_s": 108.583814,
+            "tok_per_s": 93.668458,
             "cos": 0.999846113,
             "fence_handoffs_per_tok": 0.0,
             "synchronous_cpu_hops_per_tok": 0.0,
@@ -1771,12 +1798,12 @@
             "inter_ip_host_copies_per_tok": 8.0,
             "nnapi_event_checks_per_tok": 0.0,
             "tpu_hw_us_per_tok": null,
-            "nnapi_sync_call_us_per_tok": 4420.757
+            "nnapi_sync_call_us_per_tok": 5644.853
           },
           "sync_file_poll": {
             "ran": true,
             "pass": true,
-            "tok_per_s": 193.992673,
+            "tok_per_s": 129.691448,
             "cos": 0.999846113,
             "fence_handoffs_per_tok": 8.0,
             "synchronous_cpu_hops_per_tok": 0.0,
@@ -1794,7 +1821,7 @@
           "r_iif": {
             "ran": true,
             "pass": true,
-            "tok_per_s": 203.17321,
+            "tok_per_s": 147.99007,
             "cos": 0.999846113,
             "fence_handoffs_per_tok": 8.0,
             "synchronous_cpu_hops_per_tok": 0.0,
@@ -1816,6 +1843,8 @@
       "file": "neg-nobridge-require-iif-L4-T8-d512.json",
       "args": [
         "--live",
+        "--tpu-backend",
+        "nnapi",
         "--layers",
         "4",
         "--tokens",
@@ -1884,7 +1913,7 @@
           "host_staged": {
             "ran": true,
             "pass": true,
-            "tok_per_s": 117.558665,
+            "tok_per_s": 99.427207,
             "cos": 0.999846113,
             "fence_handoffs_per_tok": 0.0,
             "synchronous_cpu_hops_per_tok": 0.0,
@@ -1897,12 +1926,12 @@
             "inter_ip_host_copies_per_tok": 8.0,
             "nnapi_event_checks_per_tok": 0.0,
             "tpu_hw_us_per_tok": null,
-            "nnapi_sync_call_us_per_tok": 4312.012
+            "nnapi_sync_call_us_per_tok": 5196.745
           },
           "sync_file_poll": {
             "ran": true,
             "pass": true,
-            "tok_per_s": 137.549392,
+            "tok_per_s": 135.931875,
             "cos": 0.999846113,
             "fence_handoffs_per_tok": 8.0,
             "synchronous_cpu_hops_per_tok": 0.0,
@@ -1920,7 +1949,7 @@
           "r_iif": {
             "ran": true,
             "pass": true,
-            "tok_per_s": 154.530385,
+            "tok_per_s": 142.895661,
             "cos": 0.999846113,
             "fence_handoffs_per_tok": 8.0,
             "synchronous_cpu_hops_per_tok": 0.0,
@@ -1942,6 +1971,8 @@
       "file": "edgetpu-dmabuf-fenced-blocked-L4-T8-d512.json",
       "args": [
         "--live",
+        "--tpu-backend",
+        "nnapi",
         "--layers",
         "4",
         "--tokens",
@@ -2009,7 +2040,7 @@
           "host_staged": {
             "ran": true,
             "pass": true,
-            "tok_per_s": 117.012793,
+            "tok_per_s": 85.667811,
             "cos": 0.999846113,
             "fence_handoffs_per_tok": 0.0,
             "synchronous_cpu_hops_per_tok": 0.0,
@@ -2022,7 +2053,7 @@
             "inter_ip_host_copies_per_tok": 8.0,
             "nnapi_event_checks_per_tok": 0.0,
             "tpu_hw_us_per_tok": null,
-            "nnapi_sync_call_us_per_tok": 4283.967
+            "nnapi_sync_call_us_per_tok": 6767.255
           },
           "sync_file_poll": {
             "ran": false,
@@ -2126,6 +2157,8 @@
       "file": "smoke-shell-uid-L4-T8-d512.json",
       "args": [
         "--live",
+        "--tpu-backend",
+        "nnapi",
         "--layers",
         "4",
         "--tokens",
@@ -2191,7 +2224,7 @@
           "host_staged": {
             "ran": true,
             "pass": true,
-            "tok_per_s": 110.744807,
+            "tok_per_s": 97.785741,
             "cos": 0.999846113,
             "fence_handoffs_per_tok": 0.0,
             "synchronous_cpu_hops_per_tok": 0.0,
@@ -2204,12 +2237,12 @@
             "inter_ip_host_copies_per_tok": 8.0,
             "nnapi_event_checks_per_tok": 0.0,
             "tpu_hw_us_per_tok": null,
-            "nnapi_sync_call_us_per_tok": 4545.793
+            "nnapi_sync_call_us_per_tok": 5132.851
           },
           "sync_file_poll": {
             "ran": true,
             "pass": true,
-            "tok_per_s": 139.482425,
+            "tok_per_s": 135.306055,
             "cos": 0.999846113,
             "fence_handoffs_per_tok": 8.0,
             "synchronous_cpu_hops_per_tok": 0.0,
@@ -2227,7 +2260,7 @@
           "r_iif": {
             "ran": true,
             "pass": true,
-            "tok_per_s": 162.400912,
+            "tok_per_s": 161.747922,
             "cos": 0.999846113,
             "fence_handoffs_per_tok": 8.0,
             "synchronous_cpu_hops_per_tok": 0.0,
@@ -2313,7 +2346,7 @@
           "host_staged": {
             "ran": true,
             "pass": true,
-            "tok_per_s": 92.657805,
+            "tok_per_s": 97.487478,
             "cos": 0.99999996,
             "fence_handoffs_per_tok": 0.0,
             "synchronous_cpu_hops_per_tok": 0.0,
@@ -2331,7 +2364,7 @@
           "sync_file_poll": {
             "ran": true,
             "pass": true,
-            "tok_per_s": 129.581437,
+            "tok_per_s": 108.581227,
             "cos": 0.99999996,
             "fence_handoffs_per_tok": 8.0,
             "synchronous_cpu_hops_per_tok": 0.0,
@@ -2349,7 +2382,7 @@
           "r_iif": {
             "ran": true,
             "pass": true,
-            "tok_per_s": 115.197653,
+            "tok_per_s": 107.488846,
             "cos": 0.99999996,
             "fence_handoffs_per_tok": 8.0,
             "synchronous_cpu_hops_per_tok": 0.0,
@@ -2452,7 +2485,7 @@
           "r_iif": {
             "ran": true,
             "pass": true,
-            "tok_per_s": 172.773214,
+            "tok_per_s": 100.678434,
             "cos": 0.99999996,
             "fence_handoffs_per_tok": 8.0,
             "synchronous_cpu_hops_per_tok": 0.0,
@@ -2594,21 +2627,21 @@
       "before_dmabuf_guard": 0,
       "end": 0
     },
-    "kernel_log_new_lines": 1830,
+    "kernel_log_new_lines": 1072,
     "kernel_log_selinux_avc_denials": {
       "u:r:gxp_logging:s0 -> u:object_r:traced_producer_socket:s0": 2,
       "u:r:hal_camera_default:s0 -> u:object_r:traced_producer_socket:s0": 6,
       "u:r:hal_health_default:s0 -> u:object_r:fwk_stats_service:s0": 2,
       "u:r:hal_neuralnetworks_darwinn:s0 -> u:object_r:traced_producer_socket:s0": 2,
-      "u:r:mediacodec_google:s0 -> u:object_r:traced_producer_socket:s0": 1,
+      "u:r:mediacodec_google:s0 -> u:object_r:traced_producer_socket:s0": 2,
       "u:r:shell:s0 -> u:object_r:iif_device:s0": 3,
-      "u:r:shell:s0 -> u:object_r:shell_data_file:s0": 2,
-      "u:r:shell:s0 -> u:object_r:sysfs_iio_devices:s0": 5,
+      "u:r:shell:s0 -> u:object_r:shell_data_file:s0": 1,
+      "u:r:shell:s0 -> u:object_r:sysfs_iio_devices:s0": 6,
       "u:r:shell:s0 -> u:r:shell:s0": 3
     },
     "kernel_log_subsystem_fault_lines": [],
     "kernel_log_generic_fault_lines": [],
-    "kernel_log_subsystem_info_lines": 392,
+    "kernel_log_subsystem_info_lines": 356,
     "crash_buffer": {
       "after_exit_code": 0,
       "before_exit_code": 0,
@@ -2617,14 +2650,12 @@
       "lines_before": 0,
       "new_entries_head": [],
       "new_lines": 0,
-      "start_timestamp": "12-03 15:23:08.907"
+      "start_timestamp": "12-03 16:05:26.600"
     },
     "leftover_processes": "",
     "cleanup": {
-      "ls_after": "ls: <device-tmp>/fs59g10: No such file or directory",
-      "removed": "<device-tmp>/fs59g10",
-      "root_ls_after": "ls: /data/local/freesched-root-capture/fs59g10: No such file or directory",
-      "root_removed": "/data/local/freesched-root-capture/fs59g10"
+      "ls_after": "ls: /data/local/freesched-root-capture/fs59g12-20261203210524: No such file or directory",
+      "removed": "/data/local/freesched-root-capture/fs59g12-20261203210524"
     },
     "tmp_entries_before": 15,
     "tmp_unchanged": true,
@@ -2633,8 +2664,8 @@
       "path": "/tmp/kodiak-pixel11-adb.lock",
       "waited_s": 0.0
     },
-    "started_utc": "2026-12-03T20:23:06Z",
-    "finished_utc": "2026-12-03T20:24:01Z"
+    "started_utc": "2026-12-03T21:05:24Z",
+    "finished_utc": "2026-12-03T21:06:27Z"
   },
   "on_device_unit_test": {
     "transcript": "unit-test-device.txt",
@@ -2661,7 +2692,7 @@
     "checks": [
       {
         "check": "`ctest` (host, Release; all tests except this reconciliation test, which checks the file it would be recorded in)",
-        "result": "PASS, 64/64"
+        "result": "PASS, 67/67"
       },
       {
         "check": "ASan + UBSan `ctest -R token_loop` (`halt_on_error=1`)",
@@ -2673,11 +2704,11 @@
       },
       {
         "check": "`arm64-v8a` CMake build with `libopenbuenos` (NDK `27.3.13750724`, `-Wall -Wextra -Werror`)",
-        "result": "PASS: bench `b2f06efe0349423b1ea455f9fb553ecfeec5c2fa4ff7e58c8b9ab7721a4cb026`, unit test `2aee4b6594f23d00442e656396336f495e2905b3cbbfb0bae12c9e11a5ec732e`"
+        "result": "PASS: bench `fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f`, unit test `772f75d4ea167fd93304d8fa1301cfa240a04de56763c7ddaba3ba72762872eb`"
       },
       {
         "check": "`arm64-v8a` CMake build without `libopenbuenos` (NDK `27.3.13750724`, `-Wall -Wextra -Werror`)",
-        "result": "PASS: bench `cfca590c23073c1e478c2c295a6c489865d078af925d59ab5167ea78f017b296`, unit test `650d02a4a3b9847253c4a4f209fa2d90d496ac97777ef4e4f5205bbfb3d360a9`"
+        "result": "PASS: bench `7b5e71f9e7980aafdd05ed3588b0ce00ec2684917e40e02f3b8abc30b57f86ec`, unit test `bde36a51c08c2102fe917f1cc1d258d67ad67bf22a162a432cbe7b22d8208275`"
       },
       {
         "check": "Non-Android Linux `-fsyntax-only` (bench; NDK clang, `__ANDROID__` undefined)",
