@@ -25,6 +25,9 @@
  *         fence; that bridged fd is what GPU queues import.
  *       * FS_IIF_BACKEND_NONE: graceful runtime detection failure
  *         (missing node, EACCES, ENOTTY/EINVAL ABI mismatch) -> arm degrades.
+ *   - sync_file handoff verification: poll(POLLIN) readiness plus
+ *     SYNC_IOC_FILE_INFO.status == 1, so an errored producer fence (POLLIN with
+ *     status < 0) is never consumed as a successful GPU<->TPU handoff.
  *   - NNAPI TENSOR_QUANT8_ASYMM calibration / quantize / 1x1 CONV_2D reference
  *     helpers shared by the EdgeTPU NNAPI stage, the GPU bridge shaders and
  *     the host mock.
@@ -50,13 +53,13 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <poll.h>
 #include <sys/resource.h>
 #include <sys/time.h>
 #include <unistd.h>
 
 #if defined(__linux__)
 #include <fcntl.h>
-#include <poll.h>
 #include <sys/ioctl.h>
 #endif
 
@@ -344,6 +347,146 @@ inline OdpmDelta odpm_delta(const std::vector<OdpmRail>& before, const std::vect
   }
   dl.available = dl.rails > 0;
   return dl;
+}
+
+/* =========================================================================
+ * sync_file handoff verification (poll readiness + SYNC_IOC_FILE_INFO.status)
+ * ========================================================================= */
+
+/*
+ * Linux reports POLLIN on a sync_file once its fence signals, including when
+ * the fence signaled WITH an error (dma_fence_set_error before signaling). A
+ * readable sync_file is therefore not a successful handoff by itself: the
+ * consumer must also read SYNC_IOC_FILE_INFO and require status == 1
+ * (signaled without error). status == 0 means still active, status < 0 is the
+ * propagated fence error (-EIO, -ECANCELED, ...).
+ *
+ * struct sync_file_info (include/uapi/linux/sync_file.h) is 56 bytes on every
+ * ABI, so SYNC_IOC_FILE_INFO = _IOWR('>', 4, struct sync_file_info) = 0xc0383e04.
+ */
+struct fs_sync_file_info {
+  char     name[32];
+  int32_t  status;
+  uint32_t flags;
+  uint32_t num_fences;
+  uint32_t pad;
+  uint64_t sync_fence_info;
+};
+static_assert(sizeof(struct fs_sync_file_info) == 56u, "sync_file_info layout");
+#define FS_SYNC_IOC_FILE_INFO                                                                                    \
+  ((3UL << 30) | (static_cast<unsigned long>(sizeof(struct fs_sync_file_info)) << 16) |                         \
+   (static_cast<unsigned long>('>') << 8) | 4UL)
+#if defined(__linux__)
+static_assert(FS_SYNC_IOC_FILE_INFO == static_cast<unsigned long>(_IOWR('>', 4, struct fs_sync_file_info)),
+              "SYNC_IOC_FILE_INFO encoding");
+#endif
+static_assert(FS_SYNC_IOC_FILE_INFO == 0xc0383e04UL, "SYNC_IOC_FILE_INFO == 0xc0383e04");
+
+/*
+ * What kind of fd a handoff waits on:
+ *  - SYNC_FD_KERNEL_SYNC_FILE: Vulkan SYNC_FD exports, DMA_BUF_IOCTL_EXPORT_SYNC_FILE,
+ *    NNAPI completion fences, FS_IIF_FENCE_BRIDGE_DMA bridges. SYNC_IOC_FILE_INFO
+ *    must succeed and report status == 1; ENOTTY/EINVAL (not a sync_file) fails.
+ *  - SYNC_FD_MOCK_NON_SYNC_FILE: host/mock pipe or eventfd stand-ins only. A
+ *    readable fd that answers ENOTTY/EINVAL counts as signaled; a real sync_file
+ *    passed in this mode is still status-checked.
+ */
+enum SyncFdMode { SYNC_FD_KERNEL_SYNC_FILE = 0, SYNC_FD_MOCK_NON_SYNC_FILE = 1 };
+
+/* SYNC_IOC_FILE_INFO on fd: returns 0 and *status, or the errno (ENOTTY/EINVAL for a non-sync_file). */
+inline int sync_file_query_status(int fd, int32_t* status) {
+  *status = 0;
+#if defined(__linux__)
+  if (fd < 0) return EBADF;
+  struct fs_sync_file_info info;
+  std::memset(&info, 0, sizeof(info)); /* num_fences = 0: count only; flags/pad must be 0 */
+  int rc = 0;
+  do {
+    errno = 0;
+    rc = ioctl(fd, FS_SYNC_IOC_FILE_INFO, &info);
+  } while (rc != 0 && errno == EINTR);
+  if (rc != 0) return errno ? errno : EIO;
+  *status = info.status;
+  return 0;
+#else
+  (void)fd;
+  return ENOTTY;
+#endif
+}
+
+/*
+ * Pure verdict of one handoff wait (unit-testable): poll() result + revents,
+ * then the SYNC_IOC_FILE_INFO result (info_err = 0 or errno) and status.
+ * Returns true only for a cleanly signaled producer fence; *why names the reason.
+ */
+inline bool sync_handoff_verdict(int poll_rc, int revents, int info_err, int32_t status, SyncFdMode mode,
+                                 const char** why) {
+  const char* w = "ok";
+  bool ok = false;
+  const int bad = POLLERR | POLLNVAL;
+  const int in = POLLIN;
+  if (poll_rc == 0) {
+    w = "timeout";
+  } else if (poll_rc < 0) {
+    w = "poll_failed";
+  } else if ((revents & bad) != 0) {
+    w = "poll_err_or_nval";
+  } else if ((revents & in) == 0) {
+    w = "not_readable";
+  } else if (info_err == 0) {
+    if (status == 1) {
+      ok = true;
+    } else if (status < 0) {
+      w = "fence_error_status";
+    } else {
+      w = "fence_unsignaled_status";
+    }
+  } else if (info_err == ENOTTY || info_err == EINVAL) {
+    if (mode == SYNC_FD_MOCK_NON_SYNC_FILE) {
+      ok = true;
+      w = "ok_mock_non_sync_file";
+    } else {
+      w = "not_a_sync_file";
+    }
+  } else {
+    w = "sync_file_info_failed";
+  }
+  if (why) *why = w;
+  return ok;
+}
+
+/*
+ * Waits for a producer fence fd and verifies it before the consumer touches the
+ * buffer: poll(POLLIN) without POLLERR/POLLNVAL, then SYNC_IOC_FILE_INFO.status == 1.
+ * fd < 0 means "already signaled" (Vulkan SYNC_FD export of a completed payload).
+ * *out_status (optional) receives the sync_file status, or 0 if not queried.
+ */
+inline bool sync_fd_wait_handoff(int fd, int timeout_ms, SyncFdMode mode, const char** why = nullptr,
+                                 int32_t* out_status = nullptr) {
+  if (out_status) *out_status = 0;
+  if (fd < 0) {
+    if (why) *why = "ok_no_fence";
+    return true;
+  }
+#if defined(__linux__)
+  struct pollfd pfd;
+  std::memset(&pfd, 0, sizeof(pfd));
+  pfd.fd = fd;
+  pfd.events = POLLIN;
+  int rc = 0;
+  do {
+    rc = poll(&pfd, 1, timeout_ms);
+  } while (rc < 0 && errno == EINTR);
+  int32_t status = 0;
+  const int info_err = (rc > 0) ? sync_file_query_status(fd, &status) : 0;
+  if (out_status) *out_status = status;
+  return sync_handoff_verdict(rc, pfd.revents, info_err, status, mode, why);
+#else
+  (void)timeout_ms;
+  (void)mode;
+  if (why) *why = "unsupported_os";
+  return false;
+#endif
 }
 
 /* =========================================================================
@@ -707,23 +850,8 @@ class IifFences {
 
   /* True if fd answers SYNC_IOC_FILE_INFO (i.e. it is a sync_file). */
   static bool fd_is_sync_file(int fd) {
-#if defined(__linux__)
-    struct {
-      char     name[32];
-      int32_t  status;
-      uint32_t flags;
-      uint32_t num_fences;
-      uint32_t pad;
-      uint64_t sync_fence_info;
-    } info{};
-    static_assert(sizeof(info) == 56u, "sync_file_info layout");
-    /* SYNC_IOC_FILE_INFO = _IOWR('>', 4, struct sync_file_info) */
-    const unsigned long req = (3UL << 30) | (sizeof(info) << 16) | (static_cast<unsigned long>('>') << 8) | 4UL;
-    return fd >= 0 && ioctl(fd, req, &info) == 0;
-#else
-    (void)fd;
-    return false;
-#endif
+    int32_t status = 0;
+    return fd >= 0 && sync_file_query_status(fd, &status) == 0;
   }
 
   /* FS_IIF_FENCE_SIGNALER_DONE (_IO) on a fence fd. */

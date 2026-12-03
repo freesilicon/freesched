@@ -1,0 +1,19 @@
+## uid shell (adb shell), TMPDIR unset
+test_iif_raw_without_bridge: /dev/iif not openable (errno 13), live probe skipped
+test_sync_handoff_verdict: pipe SYNC_IOC_FILE_INFO errno=13 -> kernel handoff rejected, mock rejected (fail closed)
+test_iif_errored_bridge_rejected: /dev/iif not openable (errno 13), live check skipped
+test_token_loop_riif: all checks passed
+
+## uid shell, TMPDIR=/data/local/tmp/fs59g5
+test_iif_raw_without_bridge: /dev/iif not openable (errno 13), live probe skipped
+test_sync_handoff_verdict: pipe SYNC_IOC_FILE_INFO errno=13 -> kernel handoff rejected, mock rejected (fail closed)
+test_iif_errored_bridge_rejected: /dev/iif not openable (errno 13), live check skipped
+test_token_loop_riif: all checks passed
+
+## uid 0 (su)
+test_iif_raw_without_bridge: live /dev/iif bridge_dma_ok=1, without bridge usable=1 errno=25
+test_sync_handoff_verdict: pipe SYNC_IOC_FILE_INFO errno=25 -> kernel handoff rejected, mock accepted
+test_iif_errored_bridge_rejected: signal(error=-5) -> poll rc=1 revents=0x1, SYNC_IOC_FILE_INFO.status=-5, handoff rejected (fence_error_status)
+test_iif_errored_bridge_rejected: signal(error=0) -> poll rc=1 revents=0x1, SYNC_IOC_FILE_INFO.status=1, handoff accepted (ok)
+test_token_loop_riif: all checks passed
+

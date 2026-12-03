@@ -14,6 +14,10 @@
       The bench must exit 0 and print one JSON object whose top-level pass is
       true and whose every number is finite.
 
+Leading --emulator-arg=<arg> options (one per CMAKE_CROSSCOMPILING_EMULATOR list
+element, command first) are prepended to every launched target executable, as
+CTest does for tests that name an executable target.
+
 Copyright 2026 FreeSilicon Contributors
 SPDX-License-Identifier: Apache-2.0
 """
@@ -37,13 +41,25 @@ def _load(text: str):
     return json.loads(text, parse_constant=_reject_constant)
 
 
+def _split_emulator(argv: list[str]) -> tuple[list[str], list[str]]:
+    emu: list[str] = []
+    rest = [argv[0]]
+    i = 1
+    while i < len(argv) and argv[i].startswith("--emulator-arg="):
+        emu.append(argv[i][len("--emulator-arg="):])
+        i += 1
+    rest.extend(argv[i:])
+    return emu, rest
+
+
 def main(argv: list[str]) -> int:
+    emu, argv = _split_emulator(argv)
     if len(argv) < 3 or argv[1] not in ("nonfinite", "escape", "probe", "bench"):
         print(__doc__, file=sys.stderr)
         return 2
     mode, exe = argv[1], argv[2]
     if mode == "nonfinite":
-        proc = subprocess.run([exe, "--emit-nonfinite-json"], capture_output=True, text=True, check=False)
+        proc = subprocess.run([*emu, exe, "--emit-nonfinite-json"], capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             print(f"exit code {proc.returncode}", file=sys.stderr)
             return 1
@@ -55,7 +71,7 @@ def main(argv: list[str]) -> int:
         print("nonfinite diagnostics: valid JSON, inf/nan -> null")
         return 0
     if mode == "escape":
-        proc = subprocess.run([exe, "--emit-hostile-probe-json"], capture_output=True, text=True, check=False)
+        proc = subprocess.run([*emu, exe, "--emit-hostile-probe-json"], capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             print(f"exit code {proc.returncode}", file=sys.stderr)
             return 1
@@ -65,7 +81,7 @@ def main(argv: list[str]) -> int:
         print("hostile IIF probe JSON: valid, dev and reason round-trip")
         return 0
     if mode == "probe":
-        proc = subprocess.run([exe, "--iif-probe-only", "--iif-dev", HOSTILE_IIF_DEV], capture_output=True,
+        proc = subprocess.run([*emu, exe, "--iif-probe-only", "--iif-dev", HOSTILE_IIF_DEV], capture_output=True,
                               text=True, check=False)
         if proc.returncode != 0:
             print(f"exit code {proc.returncode}\n{proc.stdout}\n{proc.stderr}", file=sys.stderr)
@@ -75,7 +91,7 @@ def main(argv: list[str]) -> int:
         assert doc["usable"] is False and doc["abi"] == "google-iif-uapi", doc
         print("--iif-probe-only with a hostile --iif-dev: valid JSON, dev round-trips")
         return 0
-    proc = subprocess.run([exe, *argv[3:]], capture_output=True, text=True, check=False)
+    proc = subprocess.run([*emu, exe, *argv[3:]], capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         print(f"exit code {proc.returncode}\n{proc.stdout}\n{proc.stderr}", file=sys.stderr)
         return 1

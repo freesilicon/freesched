@@ -403,7 +403,8 @@ struct TokenCounters {
    *    vkWaitForFences, vkQueueWaitIdle (IIF gate drain), ANeuralNetworksEvent_wait
    *    and the /dev/iif wait ioctl. Submission calls are excluded.
    *  - dispatch_submit_us: wall time inside vkQueueSubmit and
-   *    ANeuralNetworksExecution_startComputeWithDependencies only.
+   *    ANeuralNetworksExecution_startComputeWithDependencies only (the NNAPI
+   *    dependency event is created before that timer starts).
    *  - pipelined_chain_us: r_iif NNAPI chain only: first chain vkQueueSubmit
    *    through the token-boundary VkFence (it spans both fields above);
    *    pipelined_chains counts the chains.
@@ -426,7 +427,13 @@ struct TokenCounters {
    */
   uint64_t userspace_wakeups = 0u;
   uint64_t nnapi_unfenced_hops = 0u;   /* NNAPI ran synchronously (driver lacks fenced exec) */
-  double   nnapi_start_block_us = 0.0; /* wall time inside startComputeWithDependencies */
+  double   nnapi_start_block_us = 0.0; /* wall time inside startComputeWithDependencies only */
+  /*
+   * ANeuralNetworksEvent_createFromSyncFenceFd (r_iif dependency events), kept
+   * out of nnapi_start_block_us and dispatch_submit_us so both fenced arms time
+   * the identical submission call.
+   */
+  double   nnapi_dep_event_create_us = 0.0;
   uint64_t nnapi_event_checks = 0u;    /* ANeuralNetworksEvent_wait status checks of fenced hops */
 };
 
@@ -629,17 +636,19 @@ int dup_cloexec(int fd) {
   return fcntl(fd, F_DUPFD_CLOEXEC, 0);
 }
 
+/*
+ * Every producer fence the live executor polls is a kernel sync_file (Vulkan
+ * SYNC_FD export, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, NNAPI completion fence).
+ * POLLIN alone is not success: a fence that signaled with an error is readable
+ * too, so sync_fd_wait_handoff() also requires SYNC_IOC_FILE_INFO.status == 1
+ * before the consumer may touch the buffer.
+ */
 bool poll_sync_fd(int fd, int timeout_ms) {
-  if (fd < 0) return true;
-  struct pollfd pfd;
-  std::memset(&pfd, 0, sizeof(pfd));
-  pfd.fd = fd;
-  pfd.events = POLLIN;
-  int rc = 0;
-  do {
-    rc = poll(&pfd, 1, timeout_ms);
-  } while (rc < 0 && errno == EINTR);
-  return rc > 0 && (pfd.revents & (POLLERR | POLLNVAL)) == 0;
+  const char* why = nullptr;
+  int32_t status = 0;
+  const bool ok = sync_fd_wait_handoff(fd, timeout_ms, SYNC_FD_KERNEL_SYNC_FILE, &why, &status);
+  if (!ok) std::fprintf(stderr, "sync_file handoff rejected: %s (status=%d)\n", why ? why : "?", static_cast<int>(status));
+  return ok;
 }
 
 /* poll_sync_fd() on the decode thread, accounted as host_wait_us. */
@@ -727,15 +736,14 @@ class FdWaiter {
       const int to = timeout_ms_;
       has_job_ = false;
       lk.unlock();
-      int rc = 0;
-      struct pollfd pfd;
-      std::memset(&pfd, 0, sizeof(pfd));
-      pfd.fd = fd;
-      pfd.events = POLLIN;
-      do {
-        rc = poll(&pfd, 1, to);
-      } while (rc < 0 && errno == EINTR);
-      const bool ok = rc > 0 && (pfd.revents & (POLLERR | POLLNVAL)) == 0;
+      /* Same verdict as poll_sync_fd(): POLLIN plus SYNC_IOC_FILE_INFO.status == 1. */
+      const char* why = nullptr;
+      int32_t status = 0;
+      const bool ok = sync_fd_wait_handoff(fd, to, SYNC_FD_KERNEL_SYNC_FILE, &why, &status);
+      if (!ok) {
+        std::fprintf(stderr, "sync_file handoff rejected (waiter): %s (status=%d)\n", why ? why : "?",
+                     static_cast<int>(status));
+      }
       lk.lock();
       ok_ = ok;
       done_ = true;
@@ -1493,6 +1501,11 @@ class LiveExecutor : public Executor {
   uint64_t vk_ownership_barriers() const { return vk_.ownership_barriers; }
   bool nn_reusable() const { return nn_.reusable(); }
   bool nn_fenced() const { return nn_.fenced_api(); }
+  const char* nn_fenced_dmabuf_policy() const { return nn_.fenced_policy(); }
+  uint64_t nn_fenced_refusals() const { return nn_.fenced_refusals(); }
+  uint64_t nn_exec_start_calls() const { return nn_.exec_start_calls(); }
+  /* Debug-only opt-in to fenced DMA-BUF execution on an EdgeTPU (see nnapi_fenced_dmabuf_block_reason()). */
+  void set_allow_edgetpu_dmabuf_fenced_probe(bool on) { allow_edgetpu_dmabuf_probe_ = on; }
   /*
    * The NNAPI chain imports the IIF gate into the GPU queue, which needs a working
    * FS_IIF_FENCE_BRIDGE_DMA sync_file (IifProbe::bridge_dma_ok). Raw kernel IIF
@@ -1505,6 +1518,8 @@ class LiveExecutor : public Executor {
     if (tpu_ == TPU_NNAPI) {
       /* Never alias the zero-copy tensors from the CPU: no isolated staging -> no host_staged arm. */
       if (arm == ARM_HOST_STAGED) return staged_isolated() ? nullptr : "host_staged_isolated_staging_unavailable";
+      /* EdgeTPU x dmabuf_fd x fenced execution: skipped before any dispatch (shared HAL crash). */
+      if (const char* why = nn_.fenced_block_reason()) return why;
       if (!vk_.has_sem_fd) return "vk_external_semaphore_sync_fd_unavailable";
       if (!nn_.fenced_api()) return "nnapi_fenced_execution_unavailable";
       if (arm == ARM_R_IIF && sem_in_.size() != m_.layers + 1u) return "vk_chain_semaphores_unavailable";
@@ -1909,21 +1924,39 @@ class LiveExecutor : public Executor {
       }
     }
     if (ahb_ok) {
+      nn_.set_fenced_memory(false, allow_edgetpu_dmabuf_probe_);
       nn_mem_mode_ = "ahb_blob_gpu_data_buffer";
       nn_ahb_registrations_ = 4u; /* ANeuralNetworksMemory_createFromAHardwareBuffer, once, before the hot loop */
     } else {
+      /*
+       * dmabuf_fd shared tensors (explicit --nnapi-mem dmabuf, or the automatic
+       * fallback after an AHB failure). On an EdgeTPU the first fenced execution
+       * over these memories crashed the shared HAL, so unless the debug probe is
+       * explicitly allowed the tensors are imported for the GPU only: NNAPI never
+       * sees them, no fenced execution is created, and both fenced arms are
+       * reported unavailable before dispatch.
+       */
+      nn_.set_fenced_memory(true, allow_edgetpu_dmabuf_probe_);
+      const bool nn_blocked = nn_.fenced_block_reason() != nullptr;
+      if (nn_blocked) {
+        const std::string why = std::string(FS_NN_FENCED_DMABUF_BLOCKED) + " (" + nn_.device_name() +
+                                "): fenced dmabuf_fd execution is disabled before dispatch; pass "
+                                "--allow-edgetpu-dmabuf-fenced-probe to probe it";
+        mem_fallback_reason_ = mem_fallback_reason_.empty() ? why : mem_fallback_reason_ + "; " + why;
+      }
       for (uint32_t i = 0u; i < 4u; ++i) {
         QBuf& q = (i < 2u) ? qmid_[i] : qout_[i - 2u];
         q.pool = p_->sbuf((i < 2u) ? p_->qmid_slot(i) : p_->qout_slot(i - 2u));
         q.fd = q.pool->dmabuf_fd;
         q.bytes = q.pool->size;
         if (!vk_.import_dmabuf(q.pool, &q.vk, err)) return false;
-        if (!nn_.import_fd(q.fd, q.bytes, &q.nn_mem)) {
+        if (!nn_blocked && !nn_.import_fd(q.fd, q.bytes, &q.nn_mem)) {
           *err = "ANeuralNetworksMemory_createFromFd(DMA-BUF) failed";
           return false;
         }
       }
       nn_mem_mode_ = "dmabuf_fd";
+      nn_zero_copy_bound_ = !nn_blocked;
     }
     /*
      * Live-silicon rule (Tensor G6): the zero-copy GPU<->EdgeTPU tensors must
@@ -1942,7 +1975,7 @@ class LiveExecutor : public Executor {
       in[l] = qmid_[l & 1u].nn_mem;
       out[l] = qout_[l & 1u].nn_mem;
     }
-    if (!nn_.bind_zero_copy(in, out, err)) return false;
+    if (nn_zero_copy_bound_ && !nn_.bind_zero_copy(in, out, err)) return false;
     if (!vk_.init_quant(err)) return false;
     if (vk_.has_sem_fd) {
       sem_in_.assign(L + 1u, VK_NULL_HANDLE);
@@ -2144,6 +2177,7 @@ class LiveExecutor : public Executor {
           ok = nn_.start(l, -1, &n2g, &inf, &bus, &unf, err);
           c->nnapi_start_block_us += bus;
           c->dispatch_submit_us += bus;
+          c->nnapi_dep_event_create_us += inf.dep_event_create_us;
           c->host_wait_us += inf.unfenced_wait_us;
           if (unf) c->nnapi_unfenced_hops += 1u;
           const uint64_t tw = now_ns();
@@ -2300,6 +2334,7 @@ class LiveExecutor : public Executor {
       if (g2t >= 0) close(g2t); /* NNAPI dup'd the dependency fd */
       c->nnapi_start_block_us += bus;
       c->dispatch_submit_us += bus;
+      c->nnapi_dep_event_create_us += infl[l].dep_event_create_us;
       c->host_wait_us += infl[l].unfenced_wait_us;
       if (unf) c->nnapi_unfenced_hops += 1u;
       if (n2g >= 0) c->sync_files_exported += 1u;
@@ -2436,6 +2471,8 @@ class LiveExecutor : public Executor {
   FdWaiter                     waiter_;
   uint64_t                     ob_upfront_maps_ = 0u;
   uint32_t                     nn_ahb_registrations_ = 0u;
+  bool                         allow_edgetpu_dmabuf_probe_ = false;
+  bool                         nn_zero_copy_bound_ = true; /* false: dmabuf_fd blocked from NNAPI (EdgeTPU) */
 #ifdef FREESCHED_HAVE_LIBOPENBUENOS
   ob_context_t* ob_ = nullptr;
   uint64_t      mid_iova_[2] = {0u, 0u};
@@ -2591,7 +2628,11 @@ void print_usage(const char* argv0) {
                "                            accelerator; mock: nnapi selects the QUANT8 emulation)\n"
                "  --nnapi-device <auto|str> NNAPI accelerator name substring (default auto, google-edgetpu first)\n"
                "  --nnapi-mem <auto|ahb|dmabuf>  Shared QUANT8 tensor memory (default auto: AHB BLOB\n"
-               "                            GPU_DATA_BUFFER, falling back to the pinned DMA-BUF fd)\n"
+               "                            GPU_DATA_BUFFER, falling back to the pinned DMA-BUF fd).\n"
+               "                            On an EdgeTPU, dmabuf_fd memory is never used for fenced\n"
+               "                            execution: the fenced arms are skipped before dispatch\n"
+               "  --allow-edgetpu-dmabuf-fenced-probe  DEBUG ONLY: dispatch fenced EdgeTPU executions over\n"
+               "                            dmabuf_fd memory (crashed the shared Tensor G6 EdgeTPU HAL)\n"
                "  --json                    Emit JSON\n",
                argv0);
 }
@@ -2625,6 +2666,7 @@ int main(int argc, char** argv) {
   bool        require_iif = false;
   bool        iif_sw_fallback = false;
   bool        min_cos_set = false;
+  bool        allow_edgetpu_dmabuf_probe = false;
   uint32_t    layers = 12u, d = 512u;
   uint32_t    seed = 20261202u;
   bool        arm_on[ARM_COUNT] = {true, true, true};
@@ -2655,6 +2697,8 @@ int main(int argc, char** argv) {
       require_iif = true;
     } else if (!std::strcmp(a, "--iif-sw-fallback")) {
       iif_sw_fallback = true;
+    } else if (!std::strcmp(a, "--allow-edgetpu-dmabuf-fenced-probe")) {
+      allow_edgetpu_dmabuf_probe = true;
     } else if (!std::strcmp(a, "--help") || !std::strcmp(a, "-h")) {
       print_usage(argv[0]);
       return 0;
@@ -2796,6 +2840,7 @@ int main(int argc, char** argv) {
   std::string staged_mem_fallback, vk_qf_transfer = "none";
   uint64_t vk_ownership_barriers = 0u;
   bool quant = mock_quant, nn_reusable = false, nn_fenced = false, iif_gate = false;
+  const char* nn_fenced_policy = "not_applicable";
 #if FS_TL_HAVE_VULKAN
   LiveExecutor* live_ex = nullptr;
 #endif
@@ -2805,6 +2850,7 @@ int main(int argc, char** argv) {
   } else {
 #if FS_TL_HAVE_VULKAN
     live_ex = new LiveExecutor(model, &pools, &iif, ic, qcal, tpu_backend, nn_device, nn_mem);
+    live_ex->set_allow_edgetpu_dmabuf_fenced_probe(allow_edgetpu_dmabuf_probe);
     live_ex->set_iif_bridge_dma_ok(probe.bridge_dma_ok);
     if (!live_ex->init(preferred, heap, dive, &err)) {
       std::fprintf(stderr, "ERROR: live init failed: %s\n", err.c_str());
@@ -2828,6 +2874,7 @@ int main(int argc, char** argv) {
       nn_mem_fallback = live_ex->nn_mem_fallback();
       nn_reusable = live_ex->nn_reusable();
       nn_fenced = live_ex->nn_fenced();
+      nn_fenced_policy = live_ex->nn_fenced_dmabuf_policy();
       iif_gate = live_ex->iif_gate();
       if (iif_gate) {
         iif_signal_path = "ap_signaled_gate_imported_into_gpu_queue";
@@ -2881,10 +2928,13 @@ int main(int argc, char** argv) {
    */
   uint64_t ahb_hot_allocs = 0u;
   uint32_t nn_ahb_regs = 0u;
+  uint64_t nn_refusals = 0u, nn_exec_starts = 0u; /* fenced EdgeTPU dmabuf refusals / startComputeWithDependencies calls */
 #if FS_TL_HAVE_VULKAN
   if (live_ex) {
     ahb_hot_allocs = live_ex->ahb_allocs() - ahb_allocs0;
     nn_ahb_regs = live_ex->nn_ahb_registrations();
+    nn_refusals = live_ex->nn_fenced_refusals();
+    nn_exec_starts = live_ex->nn_exec_start_calls();
   }
 #endif
   const char* iova_scope = !live ? "full_pool_mock"
@@ -2941,9 +2991,14 @@ int main(int argc, char** argv) {
                 JSTR(tpu_selected), JSTR(tpu_backend), JSTR(quant ? "quant8_asymm_conv1x1" : "w8a16_f32"),
                 JSTR(tpu_fallback));
     std::printf(",\"nnapi\":{\"device\":%s,\"shared_mem\":%s,\"shared_mem_fallback\":%s,\"host_staged_mem\":%s,"
-                "\"host_staged_mem_fallback\":%s,\"reusable_executions\":%s,\"fenced_api\":%s},",
+                "\"host_staged_mem_fallback\":%s,\"reusable_executions\":%s,\"fenced_api\":%s,"
+                "\"fenced_dmabuf_policy\":%s,\"allow_edgetpu_dmabuf_fenced_probe\":%s,"
+                "\"fenced_dmabuf_refusals\":%llu,\"exec_start_calls\":%llu},",
                 JSTR(nn_dev_name), JSTR(nn_mem_mode), JSTR(nn_mem_fallback), JSTR(staged_mem_mode),
-                JSTR(staged_mem_fallback), nn_reusable ? "true" : "false", nn_fenced ? "true" : "false");
+                JSTR(staged_mem_fallback), nn_reusable ? "true" : "false", nn_fenced ? "true" : "false",
+                JSTR(nn_fenced_policy), allow_edgetpu_dmabuf_probe ? "true" : "false",
+                static_cast<unsigned long long>(nn_refusals), static_cast<unsigned long long>(nn_exec_starts));
+    std::printf("\"sync_fd_handoff_check\":%s,", JSTR("poll_pollin_no_err_nval_and_sync_ioc_file_info_status_eq_1"));
     std::printf("\"layers\":%u,\"tokens\":%u,\"warmup\":%u,\"d_model\":%u,"
                 "\"min_cos\":%s,\"handoffs_per_tok\":%u,",
                 layers, rc.tokens, rc.warmup, d, json_finite_or_null(rc.min_cos, "%.6f").c_str(), 2u * layers);
@@ -3011,7 +3066,8 @@ int main(int argc, char** argv) {
                   "\"iif_fences_per_tok\":%s,\"sync_files_exported_per_tok\":%s,"
                   "\"sync_files_imported_per_tok\":%s,\"userspace_fence_polls_per_tok\":%s,"
                   "\"userspace_wakeups_per_tok\":%s,\"cpu_dma_syncs_per_tok\":%s,"
-                  "\"nnapi_start_block_us_per_tok\":%s,\"nnapi_unfenced_hops_per_tok\":%s,"
+                  "\"nnapi_start_block_us_per_tok\":%s,\"nnapi_dep_event_create_us_per_tok\":%s,"
+                  "\"nnapi_unfenced_hops_per_tok\":%s,"
                   "\"nnapi_event_checks_per_tok\":%s,"
                   "\"host_wait_us_per_tok\":%s,\"dispatch_submit_us_per_tok\":%s,\"pipelined_chain_us_per_tok\":%s,"
                   "\"tpu_hw_us_per_tok\":%s,\"expected_handoffs_per_tok\":%s}",
@@ -3025,6 +3081,7 @@ int main(int argc, char** argv) {
                   JNUM(static_cast<double>(r.totals.userspace_wakeups) / T, "%.3f"),
                   JNUM(static_cast<double>(r.totals.cpu_dma_syncs) / T, "%.3f"),
                   JNUM(r.totals.nnapi_start_block_us / T, "%.3f"),
+                  JNUM(r.totals.nnapi_dep_event_create_us / T, "%.3f"),
                   JNUM(static_cast<double>(r.totals.nnapi_unfenced_hops) / T, "%.3f"),
                   JNUM(static_cast<double>(r.totals.nnapi_event_checks) / T, "%.3f"),
                   JNUM(r.totals.host_wait_us / T, "%.3f"),

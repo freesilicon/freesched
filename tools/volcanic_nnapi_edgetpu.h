@@ -26,6 +26,7 @@
 #include "fs_android_ahb_nnapi.h"
 #include "volcanic_token_loop_util.h"
 
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -47,7 +48,40 @@ struct NnInflight {
   void* dep_event = nullptr;
   void* out_event = nullptr;
   double unfenced_wait_us = 0.0; /* ANeuralNetworksEvent_wait inside start() when the driver lacks fenced execution */
+  double dep_event_create_us = 0.0; /* ANeuralNetworksEvent_createFromSyncFenceFd, outside the submission timer */
 };
+
+/*
+ * Fenced DMA-BUF policy. On Tensor G6 the shared google-edgetpu NNAPI HAL
+ * crashed (and was restarted by init) on the FIRST
+ * ANeuralNetworksExecution_startComputeWithDependencies whose operands were
+ * ANeuralNetworksMemory_createFromFd(dmabuf_fd) memories. Retiring pool slots
+ * afterwards cannot undo a crash of a system-wide service, so the combination
+ * EdgeTPU device x dmabuf_fd memory x fenced execution is refused BEFORE any
+ * dispatch, unless the operator explicitly opts into the
+ * --allow-edgetpu-dmabuf-fenced-probe debug probe.
+ */
+inline bool nnapi_device_is_edgetpu(const char* name) {
+  if (!name) return false;
+  std::string low(name);
+  for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  return low.find("edgetpu") != std::string::npos;
+}
+
+#define FS_NN_FENCED_DMABUF_BLOCKED "nnapi_fenced_dmabuf_unavailable_on_edgetpu"
+
+/* nullptr when fenced execution may be dispatched; otherwise the stable skip/refusal reason. */
+inline const char* nnapi_fenced_dmabuf_block_reason(const char* device, bool dmabuf_mem, bool allow_edgetpu_probe) {
+  if (!dmabuf_mem || allow_edgetpu_probe || !nnapi_device_is_edgetpu(device)) return nullptr;
+  return FS_NN_FENCED_DMABUF_BLOCKED;
+}
+
+/* JSON label of the policy for a (device, memory, flag) combination. */
+inline const char* nnapi_fenced_dmabuf_policy(const char* device, bool dmabuf_mem, bool allow_edgetpu_probe) {
+  if (!dmabuf_mem) return "not_applicable_ahb";
+  if (!nnapi_device_is_edgetpu(device)) return "allowed_non_edgetpu";
+  return allow_edgetpu_probe ? "allowed_edgetpu_debug_probe" : "blocked_edgetpu_before_dispatch";
+}
 
 class NnEdgeTpu {
  public:
@@ -60,6 +94,141 @@ class NnEdgeTpu {
   const char* device_name() const { return dev_name_.c_str(); }
   bool        reusable() const { return reusable_; }
   bool        fenced_api() const { return fenced_api_; }
+  /*
+   * Records the shared-tensor memory kind before any fenced dispatch. With
+   * dmabuf_fd memory on an EdgeTPU device, start() refuses every hop before
+   * calling into NNAPI unless allow_edgetpu_probe is set.
+   */
+  void set_fenced_memory(bool dmabuf_mem, bool allow_edgetpu_probe) {
+    dmabuf_mem_ = dmabuf_mem;
+    allow_edgetpu_dmabuf_probe_ = allow_edgetpu_probe;
+  }
+  const char* fenced_block_reason() const {
+    return nnapi_fenced_dmabuf_block_reason(dev_name_.c_str(), dmabuf_mem_, allow_edgetpu_dmabuf_probe_);
+  }
+  const char* fenced_policy() const {
+    return nnapi_fenced_dmabuf_policy(dev_name_.c_str(), dmabuf_mem_, allow_edgetpu_dmabuf_probe_);
+  }
+  uint64_t exec_start_calls() const { return exec_start_calls_; }
+  uint64_t fenced_refusals() const { return fenced_refusals_; }
+
+  /*
+   * Zero-copy fenced start of layer l. dep_fd (borrowed, may be -1) becomes an
+   * in-kernel dependency via ANeuralNetworksEvent_createFromSyncFenceFd.
+   * *out_done_fd receives an owned completion sync fence fd, or -1 when the
+   * driver completed the execution before returning (unfenced fallback).
+   * *block_us reports the wall time spent inside the
+   * ANeuralNetworksExecution_startComputeWithDependencies call only (identical
+   * interval with or without a dependency); dependency-event creation is
+   * reported separately in inf->dep_event_create_us.
+   */
+  bool start(uint32_t l, int dep_fd, int* out_done_fd, NnInflight* inf, double* block_us, bool* unfenced,
+             std::string* err) {
+    *out_done_fd = -1;
+    *unfenced = false;
+    *block_us = 0.0;
+    *inf = NnInflight{};
+    /* Refused before ANY NNAPI call (no execution, no event, no dispatch). */
+    if (const char* why = fenced_block_reason()) {
+      ++fenced_refusals_;
+      *err = std::string(why) + ": fenced execution with dmabuf_fd memory on " + dev_name_ +
+             " is refused before dispatch (it crashed the shared EdgeTPU HAL); use AHB memory or "
+             "--allow-edgetpu-dmabuf-fenced-probe";
+      return false;
+    }
+    if (!fenced_api_) {
+#if defined(__ANDROID__)
+      *err = "NNAPI fenced execution API unavailable";
+#else
+      *err = "NNAPI requires Android";
+#endif
+      return false;
+    }
+    void* ex = nullptr;
+    if (!acquire_exec(l, &ex, inf)) {
+      *err = "ANeuralNetworksExecution(zero-copy) setup failed";
+      return false;
+    }
+    const void* deps[1] = {nullptr};
+    uint32_t nd = 0u;
+    if (dep_fd >= 0) {
+      const auto td = std::chrono::steady_clock::now();
+      const int erc = event_from_fd_(dep_fd, &inf->dep_event);
+      const double dep_us = us_between(td, std::chrono::steady_clock::now());
+      if (erc != kNoError || !inf->dep_event) {
+        *err = "ANeuralNetworksEvent_createFromSyncFenceFd failed";
+        release(inf);
+        return false;
+      }
+      inf->dep_event_create_us = dep_us;
+      deps[0] = inf->dep_event;
+      nd = 1u;
+    }
+    /* Timer brackets exactly the submission call, so every arm reports the same interval. */
+    ++exec_start_calls_;
+    const auto t0 = std::chrono::steady_clock::now();
+    const int rc = exec_start_deps_(ex, nd ? deps : nullptr, nd, 0u, &inf->out_event);
+    *block_us = us_between(t0, std::chrono::steady_clock::now());
+    if (rc != kNoError || !inf->out_event) {
+      *err = "ANeuralNetworksExecution_startComputeWithDependencies failed (rc=" + std::to_string(rc) + ")";
+      release(inf);
+      return false;
+    }
+    int fd = -1;
+    if (event_get_fd_(inf->out_event, &fd) == kNoError && fd >= 0) {
+      *out_done_fd = fd;
+    } else {
+      /* Driver without fenced execution: the runtime finished the work synchronously. */
+      *unfenced = true;
+      const auto tw = std::chrono::steady_clock::now();
+      const int wrc = event_wait_ ? event_wait_(inf->out_event) : kNoError;
+      inf->unfenced_wait_us = us_between(tw, std::chrono::steady_clock::now());
+      if (wrc != kNoError) {
+        *err = "ANeuralNetworksEvent_wait reported an execution error";
+        release(inf);
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /* Frees hop objects; only call once the hop's completion has been observed. */
+  void release(NnInflight* inf) {
+    if (inf->out_event && event_free_) event_free_(inf->out_event);
+    if (inf->dep_event && event_free_) event_free_(inf->dep_event);
+    if (inf->execution && exec_free_) exec_free_(inf->execution);
+    *inf = NnInflight{};
+  }
+
+  /* Blocks until a started hop finished (error-path drain before release()). */
+  void wait_done(NnInflight* inf) {
+    if (inf->out_event && event_wait_) (void)event_wait_(inf->out_event);
+  }
+
+  /*
+   * Execution status of a hop whose completion fence was already observed. A
+   * sync fence can signal while the NNAPI completion callback reports a failed
+   * execution; ANeuralNetworksEvent_free() would silently drop that status, so
+   * every fenced hop must pass this check before release().
+   */
+  bool check_done(NnInflight* inf, std::string* err) {
+    if (!inf->out_event) return true;
+    if (!event_wait_) {
+      *err = "ANeuralNetworksEvent_wait unavailable: cannot verify NNAPI execution status";
+      return false;
+    }
+    const int rc = event_wait_(inf->out_event);
+    if (rc != kNoError) {
+      *err = "ANeuralNetworksEvent_wait reported an execution error (rc=" + std::to_string(rc) + ")";
+      return false;
+    }
+    return true;
+  }
+
+  static double us_between(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+    return static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count()) / 1e3;
+  }
+
 
 #if defined(__ANDROID__)
   /* want: "auto" (best ACCELERATOR, google-edgetpu first) or a device-name substring. */
@@ -276,108 +445,6 @@ class NnEdgeTpu {
     return ok;
   }
 
-  /*
-   * Zero-copy fenced start of layer l. dep_fd (borrowed, may be -1) becomes an
-   * in-kernel dependency via ANeuralNetworksEvent_createFromSyncFenceFd.
-   * *out_done_fd receives an owned completion sync fence fd, or -1 when the
-   * driver completed the execution before returning (unfenced fallback).
-   * *block_us reports the wall time spent inside the start call.
-   */
-  bool start(uint32_t l, int dep_fd, int* out_done_fd, NnInflight* inf, double* block_us, bool* unfenced,
-             std::string* err) {
-    *out_done_fd = -1;
-    *unfenced = false;
-    *block_us = 0.0;
-    *inf = NnInflight{};
-    Layer& ly = layers_[l];
-    if (!fenced_api_) {
-      *err = "NNAPI fenced execution API unavailable";
-      return false;
-    }
-    void* ex = ly.zc_exec;
-    if (!ex) {
-      if (!make_exec(l, false, &ex)) {
-        *err = "ANeuralNetworksExecution(zero-copy) setup failed";
-        return false;
-      }
-      inf->execution = ex;
-    }
-    const auto t0 = std::chrono::steady_clock::now();
-    const void* deps[1] = {nullptr};
-    uint32_t nd = 0u;
-    if (dep_fd >= 0) {
-      if (event_from_fd_(dep_fd, &inf->dep_event) != kNoError || !inf->dep_event) {
-        *err = "ANeuralNetworksEvent_createFromSyncFenceFd failed";
-        release(inf);
-        return false;
-      }
-      deps[0] = inf->dep_event;
-      nd = 1u;
-    }
-    const int rc = exec_start_deps_(ex, nd ? deps : nullptr, nd, 0u, &inf->out_event);
-    *block_us = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                        std::chrono::steady_clock::now() - t0)
-                                        .count()) /
-                1e3;
-    if (rc != kNoError || !inf->out_event) {
-      *err = "ANeuralNetworksExecution_startComputeWithDependencies failed (rc=" + std::to_string(rc) + ")";
-      release(inf);
-      return false;
-    }
-    int fd = -1;
-    if (event_get_fd_(inf->out_event, &fd) == kNoError && fd >= 0) {
-      *out_done_fd = fd;
-    } else {
-      /* Driver without fenced execution: the runtime finished the work synchronously. */
-      *unfenced = true;
-      const auto tw = std::chrono::steady_clock::now();
-      const int wrc = event_wait_ ? event_wait_(inf->out_event) : kNoError;
-      inf->unfenced_wait_us = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                      std::chrono::steady_clock::now() - tw)
-                                                      .count()) /
-                              1e3;
-      if (wrc != kNoError) {
-        *err = "ANeuralNetworksEvent_wait reported an execution error";
-        release(inf);
-        return false;
-      }
-    }
-    return true;
-  }
-
-  /* Frees hop objects; only call once the hop's completion has been observed. */
-  void release(NnInflight* inf) {
-    if (inf->out_event && event_free_) event_free_(inf->out_event);
-    if (inf->dep_event && event_free_) event_free_(inf->dep_event);
-    if (inf->execution && exec_free_) exec_free_(inf->execution);
-    *inf = NnInflight{};
-  }
-
-  /* Blocks until a started hop finished (error-path drain before release()). */
-  void wait_done(NnInflight* inf) {
-    if (inf->out_event && event_wait_) (void)event_wait_(inf->out_event);
-  }
-
-  /*
-   * Execution status of a hop whose completion fence was already observed. A
-   * sync fence can signal while the NNAPI completion callback reports a failed
-   * execution; ANeuralNetworksEvent_free() would silently drop that status, so
-   * every fenced hop must pass this check before release().
-   */
-  bool check_done(NnInflight* inf, std::string* err) {
-    if (!inf->out_event) return true;
-    if (!event_wait_) {
-      *err = "ANeuralNetworksEvent_wait unavailable: cannot verify NNAPI execution status";
-      return false;
-    }
-    const int rc = event_wait_(inf->out_event);
-    if (rc != kNoError) {
-      *err = "ANeuralNetworksEvent_wait reported an execution error (rc=" + std::to_string(rc) + ")";
-      return false;
-    }
-    return true;
-  }
-
   /* Frees executions/compilations/models (memories must be freed before shutdown()). */
   void free_layers() {
     for (Layer& ly : layers_) free_layer(&ly);
@@ -398,7 +465,6 @@ class NnEdgeTpu {
   }
 
  private:
-  static constexpr int32_t kNoError = 0;
   static constexpr int32_t kInt32 = 1;
   static constexpr int32_t kTensorInt32 = 4;
   static constexpr int32_t kTensorQuant8Asymm = 5;
@@ -423,6 +489,19 @@ class NnEdgeTpu {
     void*                comp = nullptr;
     void*                zc_exec = nullptr;
   };
+
+  /* Zero-copy execution of layer l: the reusable one, or a per-hop execution owned by inf. */
+  bool acquire_exec(uint32_t l, void** out, NnInflight* inf) {
+    *out = nullptr;
+    if (l >= layers_.size()) return false;
+    if (layers_[l].zc_exec) {
+      *out = layers_[l].zc_exec;
+      return true;
+    }
+    if (!make_exec(l, false, out)) return false;
+    inf->execution = *out;
+    return true;
+  }
 
   bool make_exec(size_t l, bool reusable, void** out) {
     *out = nullptr;
@@ -473,18 +552,12 @@ class NnEdgeTpu {
   int (*comp_finish_)(void*) = nullptr;
   void (*comp_free_)(void*) = nullptr;
   int (*exec_create_)(void*, void**) = nullptr;
-  void (*exec_free_)(void*) = nullptr;
   int (*exec_set_reusable_)(void*, bool) = nullptr;
   int (*exec_set_in_)(void*, int32_t, const OperandType*, const void*, size_t) = nullptr;
   int (*exec_set_out_)(void*, int32_t, const OperandType*, void*, size_t) = nullptr;
   int (*exec_set_in_mem_)(void*, int32_t, const OperandType*, const void*, size_t, size_t) = nullptr;
   int (*exec_set_out_mem_)(void*, int32_t, const OperandType*, const void*, size_t, size_t) = nullptr;
   int (*exec_compute_)(void*) = nullptr;
-  int (*exec_start_deps_)(void*, const void* const*, uint32_t, uint64_t, void**) = nullptr;
-  int (*event_from_fd_)(int, void**) = nullptr;
-  int (*event_get_fd_)(const void*, int*) = nullptr;
-  int (*event_wait_)(void*) = nullptr;
-  void (*event_free_)(void*) = nullptr;
 #else  /* !__ANDROID__ */
   bool init(const char*, std::string* err) {
     *err = "NNAPI requires Android";
@@ -511,22 +584,57 @@ class NnEdgeTpu {
     *err = "NNAPI requires Android";
     return false;
   }
-  bool start(uint32_t, int, int* out_done_fd, NnInflight* inf, double* block_us, bool* unfenced, std::string* err) {
-    *out_done_fd = -1;
-    *inf = NnInflight{};
-    *block_us = 0.0;
-    *unfenced = false;
-    *err = "NNAPI requires Android";
-    return false;
-  }
-  void release(NnInflight* inf) { *inf = NnInflight{}; }
-  void wait_done(NnInflight*) {}
-  bool check_done(NnInflight*, std::string*) { return true; }
   void free_layers() {}
   void shutdown() { ready_ = false; }
 
+  /*
+   * Host-only test seam: drives the shared start()/check_done()/release() path
+   * with mock NNAPI entry points (tests/test_token_loop_riif.cpp). Never
+   * compiled into the Android bench.
+   */
+  struct TestHooks {
+    int (*exec_start_deps)(void*, const void* const*, uint32_t, uint64_t, void**) = nullptr;
+    int (*event_from_fd)(int, void**) = nullptr;
+    int (*event_get_fd)(const void*, int*) = nullptr;
+    int (*event_wait)(void*) = nullptr;
+    void (*event_free)(void*) = nullptr;
+    void (*exec_free)(void*) = nullptr;
+    void* exec = nullptr; /* reusable zero-copy execution handle returned for every layer */
+  };
+  void install_test_hooks(const char* device_name, const TestHooks& h) {
+    dev_name_ = device_name ? device_name : "";
+    exec_start_deps_ = h.exec_start_deps;
+    event_from_fd_ = h.event_from_fd;
+    event_get_fd_ = h.event_get_fd;
+    event_wait_ = h.event_wait;
+    event_free_ = h.event_free;
+    exec_free_ = h.exec_free;
+    test_exec_ = h.exec;
+    fenced_api_ = exec_start_deps_ && event_from_fd_ && event_get_fd_ && event_free_;
+    reusable_ = true;
+    ready_ = true;
+  }
+
  private:
+  bool acquire_exec(uint32_t, void** out, NnInflight*) {
+    *out = test_exec_;
+    return test_exec_ != nullptr;
+  }
+  void* test_exec_ = nullptr;
 #endif
+
+ private:
+  static constexpr int32_t kNoError = 0;
+  int (*exec_start_deps_)(void*, const void* const*, uint32_t, uint64_t, void**) = nullptr;
+  int (*event_from_fd_)(int, void**) = nullptr;
+  int (*event_get_fd_)(const void*, int*) = nullptr;
+  int (*event_wait_)(void*) = nullptr;
+  void (*event_free_)(void*) = nullptr;
+  void (*exec_free_)(void*) = nullptr;
+  bool        dmabuf_mem_ = false;
+  bool        allow_edgetpu_dmabuf_probe_ = false;
+  uint64_t    exec_start_calls_ = 0u;
+  uint64_t    fenced_refusals_ = 0u;
   bool        ready_ = false;
   bool        reusable_ = false;
   bool        fenced_api_ = false;

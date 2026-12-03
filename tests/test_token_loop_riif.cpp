@@ -3,11 +3,14 @@
  * software IIF fence semantics, graceful /dev/iif runtime detection,
  * /proc/self/status context-switch parsing, ODPM energy parsing/deltas and
  * nearest-rank percentiles / parity, the --require-iif gate, the NNAPI IIF
- * bridge gate and non-finite JSON diagnostics.
+ * bridge gate, non-finite JSON diagnostics, the sync_file handoff status check
+ * (SYNC_IOC_FILE_INFO.status, incl. a live errored /dev/iif bridge) and the
+ * NNAPI EdgeTPU x dmabuf_fd fenced-dispatch guard / submission timer (mock).
  *
  * Copyright 2026 FreeSilicon Contributors
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "volcanic_nnapi_edgetpu.h"
 #include "volcanic_token_loop_util.h"
 
 #include <algorithm>
@@ -22,6 +25,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -432,6 +436,247 @@ static void test_json_escape() {
   for (char ch : j) CHECK(static_cast<unsigned char>(ch) >= 0x20u);
 }
 
+/*
+ * sync_file handoff verdict: a readable producer fence is consumed only when
+ * SYNC_IOC_FILE_INFO reports status == 1. Errored fences (status < 0, e.g.
+ * -EIO or -ECANCELED from an errored /dev/iif bridge) and unsignaled ones fail.
+ */
+static void test_sync_handoff_verdict() {
+  CHECK(FS_SYNC_IOC_FILE_INFO == 0xc0383e04UL);
+  const char* why = nullptr;
+  CHECK(sync_handoff_verdict(1, POLLIN, 0, 1, SYNC_FD_KERNEL_SYNC_FILE, &why) && std::strcmp(why, "ok") == 0);
+  CHECK(!sync_handoff_verdict(1, POLLIN, 0, -EIO, SYNC_FD_KERNEL_SYNC_FILE, &why));
+  CHECK(std::strcmp(why, "fence_error_status") == 0);
+  CHECK(!sync_handoff_verdict(1, POLLIN, 0, -ECANCELED, SYNC_FD_KERNEL_SYNC_FILE, &why));
+  CHECK(std::strcmp(why, "fence_error_status") == 0);
+  /* Errors are rejected even in mock mode when the fd is a real sync_file. */
+  CHECK(!sync_handoff_verdict(1, POLLIN, 0, -EIO, SYNC_FD_MOCK_NON_SYNC_FILE, &why));
+  CHECK(!sync_handoff_verdict(1, POLLIN, 0, 0, SYNC_FD_KERNEL_SYNC_FILE, &why));
+  CHECK(std::strcmp(why, "fence_unsignaled_status") == 0);
+  CHECK(!sync_handoff_verdict(1, POLLIN | POLLERR, 0, 1, SYNC_FD_KERNEL_SYNC_FILE, &why));
+  CHECK(std::strcmp(why, "poll_err_or_nval") == 0);
+  CHECK(!sync_handoff_verdict(1, POLLNVAL, 0, 1, SYNC_FD_KERNEL_SYNC_FILE, &why));
+  CHECK(!sync_handoff_verdict(0, 0, 0, 1, SYNC_FD_KERNEL_SYNC_FILE, &why) && std::strcmp(why, "timeout") == 0);
+  CHECK(!sync_handoff_verdict(-1, 0, 0, 1, SYNC_FD_KERNEL_SYNC_FILE, &why));
+  CHECK(!sync_handoff_verdict(1, 0, 0, 1, SYNC_FD_KERNEL_SYNC_FILE, &why));
+  /* ENOTTY/EINVAL (not a sync_file): accepted only for mock stand-in fds. */
+  CHECK(!sync_handoff_verdict(1, POLLIN, ENOTTY, 0, SYNC_FD_KERNEL_SYNC_FILE, &why));
+  CHECK(std::strcmp(why, "not_a_sync_file") == 0);
+  CHECK(!sync_handoff_verdict(1, POLLIN, EINVAL, 0, SYNC_FD_KERNEL_SYNC_FILE, &why));
+  CHECK(sync_handoff_verdict(1, POLLIN, ENOTTY, 0, SYNC_FD_MOCK_NON_SYNC_FILE, &why));
+  CHECK(sync_handoff_verdict(1, POLLIN, EINVAL, 0, SYNC_FD_MOCK_NON_SYNC_FILE, &why));
+  CHECK(!sync_handoff_verdict(1, POLLIN, EBADF, 0, SYNC_FD_MOCK_NON_SYNC_FILE, &why));
+  CHECK(std::strcmp(why, "sync_file_info_failed") == 0);
+  CHECK(sync_fd_wait_handoff(-1, 0, SYNC_FD_KERNEL_SYNC_FILE, &why) && std::strcmp(why, "ok_no_fence") == 0);
+#if defined(__linux__)
+  /* Readable pipe: not a sync_file -> rejected for kernel handoffs, accepted as a mock stand-in. */
+  int pfd[2] = {-1, -1};
+  CHECK(pipe(pfd) == 0);
+  if (pfd[0] >= 0) {
+    CHECK(!sync_fd_wait_handoff(pfd[0], 0, SYNC_FD_KERNEL_SYNC_FILE, &why) && std::strcmp(why, "timeout") == 0);
+    const char b = 1;
+    CHECK(write(pfd[1], &b, 1) == 1);
+    /*
+     * A pipe answers SYNC_IOC_FILE_INFO with ENOTTY, except under Android SELinux
+     * ioctl allowlisting (uid shell), which denies it with EACCES. Either way a
+     * kernel handoff fails closed; only ENOTTY/EINVAL count as a mock stand-in.
+     */
+    int32_t st = 0;
+    const int qe = sync_file_query_status(pfd[0], &st);
+    const bool not_sync_file = (qe == ENOTTY || qe == EINVAL);
+    CHECK(qe != 0);
+    CHECK(!sync_fd_wait_handoff(pfd[0], 100, SYNC_FD_KERNEL_SYNC_FILE, &why));
+    CHECK(std::strcmp(why, not_sync_file ? "not_a_sync_file" : "sync_file_info_failed") == 0);
+    CHECK(sync_fd_wait_handoff(pfd[0], 100, SYNC_FD_MOCK_NON_SYNC_FILE, &why) == not_sync_file);
+    std::printf("test_sync_handoff_verdict: pipe SYNC_IOC_FILE_INFO errno=%d -> kernel handoff rejected, mock %s\n", qe,
+                not_sync_file ? "accepted" : "rejected (fail closed)");
+    close(pfd[0]);
+    close(pfd[1]);
+  }
+#endif
+}
+
+/*
+ * Live (root on Tensor G5/G6): an IIF fence bridged to a sync_file with
+ * FS_IIF_FENCE_BRIDGE_DMA and signaled WITH an error becomes readable (POLLIN),
+ * but SYNC_IOC_FILE_INFO reports status < 0, so the handoff must be rejected.
+ * A cleanly signaled bridge reports status == 1 and is accepted.
+ */
+static void test_iif_errored_bridge_rejected() {
+#if defined(__linux__)
+  const int dfd = open("/dev/iif", O_RDWR | O_CLOEXEC);
+  if (dfd < 0) {
+    std::printf("test_iif_errored_bridge_rejected: /dev/iif not openable (errno %d), live check skipped\n", errno);
+    return;
+  }
+  IifFences f;
+  f.init_kernel(dfd, iif_default_abi()); /* f owns dfd */
+  for (int round = 0; round < 2; ++round) {
+    const bool errored = (round == 0);
+    int h = -1, bfd = -1;
+    if (f.create(FS_IIF_IP_AP, 1u, &h) != IIF_OK || f.submit_signaler(h) != IIF_OK) {
+      std::printf("test_iif_errored_bridge_rejected: IIF create/submit failed (errno %d), skipped\n", f.last_errno());
+      if (h >= 0) f.destroy(h);
+      return;
+    }
+    if (f.bridge_sync_file(h, &bfd) != IIF_OK) {
+      std::printf("test_iif_errored_bridge_rejected: no FS_IIF_FENCE_BRIDGE_DMA (errno %d), skipped\n",
+                  f.last_errno());
+      (void)f.signal(h, 0);
+      f.destroy(h);
+      return;
+    }
+    CHECK(IifFences::fd_is_sync_file(bfd));
+    const int32_t sig_err = errored ? -EIO : 0;
+    CHECK(f.signal(h, sig_err) == IIF_OK);
+    struct pollfd p{};
+    p.fd = bfd;
+    p.events = POLLIN;
+    const int prc = poll(&p, 1, 1000);
+    const char* why = nullptr;
+    int32_t status = 0;
+    const bool ok = sync_fd_wait_handoff(bfd, 1000, SYNC_FD_KERNEL_SYNC_FILE, &why, &status);
+    std::printf("test_iif_errored_bridge_rejected: signal(error=%d) -> poll rc=%d revents=0x%x, "
+                "SYNC_IOC_FILE_INFO.status=%d, handoff %s (%s)\n",
+                static_cast<int>(sig_err), prc, static_cast<unsigned>(p.revents), static_cast<int>(status),
+                ok ? "accepted" : "rejected", why ? why : "?");
+    if (errored) {
+      CHECK(prc == 1 && (p.revents & POLLIN) != 0); /* readable despite the error: POLLIN alone is not success */
+      CHECK(status < 0);
+      CHECK(!ok);
+      CHECK(std::strcmp(why, "fence_error_status") == 0);
+    } else {
+      CHECK(status == 1);
+      CHECK(ok);
+    }
+    close(bfd);
+    (void)f.wait(h, 1000u);
+    f.destroy(h);
+  }
+#endif
+}
+
+#if !defined(__ANDROID__)
+/* ---- NNAPI fenced-start mock (host seam of NnEdgeTpu) ---- */
+static int g_nn_start_calls = 0, g_nn_dep_calls = 0, g_nn_free_calls = 0;
+static int g_nn_dep_sleep_us = 0;
+static int g_nn_out_event_tag = 0, g_nn_dep_event_tag = 0, g_nn_exec_tag = 0;
+static int mock_exec_start(void*, const void* const*, uint32_t, uint64_t, void** out_event) {
+  ++g_nn_start_calls;
+  *out_event = &g_nn_out_event_tag;
+  return 0;
+}
+static int mock_event_from_fd(int, void** ev) {
+  ++g_nn_dep_calls;
+  if (g_nn_dep_sleep_us > 0) usleep(static_cast<useconds_t>(g_nn_dep_sleep_us));
+  *ev = &g_nn_dep_event_tag;
+  return 0;
+}
+static int mock_event_get_fd(const void*, int* fd) {
+  *fd = -1; /* unfenced completion: no fd to leak */
+  return 0;
+}
+static int mock_event_wait(void*) { return 0; }
+static void mock_event_free(void*) { ++g_nn_free_calls; }
+static void mock_exec_free(void*) {}
+
+static void install_mock(NnEdgeTpu* nn, const char* dev) {
+  NnEdgeTpu::TestHooks h;
+  h.exec_start_deps = mock_exec_start;
+  h.event_from_fd = mock_event_from_fd;
+  h.event_get_fd = mock_event_get_fd;
+  h.event_wait = mock_event_wait;
+  h.event_free = mock_event_free;
+  h.exec_free = mock_exec_free;
+  h.exec = &g_nn_exec_tag;
+  nn->install_test_hooks(dev, h);
+}
+#endif
+
+/*
+ * google-edgetpu x dmabuf_fd x fenced execution is refused before dispatch:
+ * no dependency event, no ANeuralNetworksExecution_startComputeWithDependencies.
+ */
+static void test_nnapi_edgetpu_dmabuf_fenced_guard() {
+  CHECK(nnapi_device_is_edgetpu("google-edgetpu"));
+  CHECK(nnapi_device_is_edgetpu("Google-EdgeTPU"));
+  CHECK(!nnapi_device_is_edgetpu("qti-dsp") && !nnapi_device_is_edgetpu(nullptr));
+  CHECK(std::strcmp(nnapi_fenced_dmabuf_block_reason("google-edgetpu", true, false), FS_NN_FENCED_DMABUF_BLOCKED) == 0);
+  CHECK(nnapi_fenced_dmabuf_block_reason("google-edgetpu", false, false) == nullptr); /* AHB */
+  CHECK(nnapi_fenced_dmabuf_block_reason("google-edgetpu", true, true) == nullptr);   /* debug probe */
+  CHECK(nnapi_fenced_dmabuf_block_reason("qti-dsp", true, false) == nullptr);
+  CHECK(std::strcmp(nnapi_fenced_dmabuf_policy("google-edgetpu", true, false), "blocked_edgetpu_before_dispatch") == 0);
+  CHECK(std::strcmp(nnapi_fenced_dmabuf_policy("google-edgetpu", true, true), "allowed_edgetpu_debug_probe") == 0);
+  CHECK(std::strcmp(nnapi_fenced_dmabuf_policy("google-edgetpu", false, false), "not_applicable_ahb") == 0);
+#if !defined(__ANDROID__)
+  {
+    NnEdgeTpu nn;
+    install_mock(&nn, "google-edgetpu");
+    nn.set_fenced_memory(true, false);
+    g_nn_start_calls = g_nn_dep_calls = 0;
+    int out_fd = 7;
+    NnInflight inf;
+    double bus = -1.0;
+    bool unf = true;
+    std::string err;
+    CHECK(!nn.start(0u, -1, &out_fd, &inf, &bus, &unf, &err));
+    CHECK(err.find(FS_NN_FENCED_DMABUF_BLOCKED) != std::string::npos);
+    CHECK(out_fd == -1 && bus == 0.0 && !unf && inf.out_event == nullptr && inf.dep_event == nullptr);
+    /* With a dependency fd (r_iif): still refused before ANeuralNetworksEvent_createFromSyncFenceFd. */
+    err.clear();
+    CHECK(!nn.start(1u, 0, &out_fd, &inf, &bus, &unf, &err));
+    CHECK(g_nn_start_calls == 0 && g_nn_dep_calls == 0);
+    CHECK(nn.exec_start_calls() == 0u && nn.fenced_refusals() == 2u);
+    CHECK(std::strcmp(nn.fenced_block_reason(), FS_NN_FENCED_DMABUF_BLOCKED) == 0);
+  }
+  {
+    /* Same device with AHB memory, or with the explicit debug probe: dispatched. */
+    for (int k = 0; k < 2; ++k) {
+      NnEdgeTpu nn;
+      install_mock(&nn, "google-edgetpu");
+      nn.set_fenced_memory(k == 1, k == 1);
+      g_nn_start_calls = g_nn_dep_calls = g_nn_free_calls = 0;
+      int out_fd = -1;
+      NnInflight inf;
+      double bus = 0.0;
+      bool unf = false;
+      std::string err;
+      CHECK(nn.start(0u, -1, &out_fd, &inf, &bus, &unf, &err));
+      CHECK(g_nn_start_calls == 1 && nn.exec_start_calls() == 1u && nn.fenced_refusals() == 0u);
+      CHECK(nn.check_done(&inf, &err));
+      nn.release(&inf);
+      CHECK(g_nn_free_calls == 1);
+    }
+  }
+  {
+    /*
+     * Timer placement: dependency-event creation (made slow here) is reported in
+     * dep_event_create_us and excluded from block_us, which brackets only
+     * startComputeWithDependencies (instant in the mock).
+     */
+    NnEdgeTpu nn;
+    install_mock(&nn, "google-edgetpu");
+    nn.set_fenced_memory(false, false);
+    g_nn_start_calls = g_nn_dep_calls = g_nn_free_calls = 0;
+    g_nn_dep_sleep_us = 30000;
+    int out_fd = -1;
+    NnInflight inf;
+    double bus = 0.0;
+    bool unf = false;
+    std::string err;
+    CHECK(nn.start(0u, 0, &out_fd, &inf, &bus, &unf, &err));
+    g_nn_dep_sleep_us = 0;
+    CHECK(g_nn_dep_calls == 1 && g_nn_start_calls == 1);
+    CHECK(inf.dep_event_create_us >= 25000.0);
+    CHECK(bus < 20000.0 && bus < inf.dep_event_create_us);
+    std::printf("test_nnapi_edgetpu_dmabuf_fenced_guard: dep_event_create_us=%.1f block_us=%.1f\n",
+                inf.dep_event_create_us, bus);
+    nn.release(&inf);
+    CHECK(g_nn_free_calls == 2); /* out_event + dep_event */
+  }
+#endif
+}
+
 int main(int argc, char** argv) {
   if (argc > 1 && std::strcmp(argv[1], "--emit-hostile-probe-json") == 0) {
     std::printf("%s\n", hostile_probe_json().c_str()); /* strict python3 json check in CTest */
@@ -454,6 +699,9 @@ int main(int argc, char** argv) {
   test_iif_raw_without_bridge();
   test_json_finite_or_null();
   test_json_escape();
+  test_sync_handoff_verdict();
+  test_iif_errored_bridge_rejected();
+  test_nnapi_edgetpu_dmabuf_fenced_guard();
   if (g_failures != 0) {
     std::fprintf(stderr, "test_token_loop_riif: %d failure(s)\n", g_failures);
     return 1;
