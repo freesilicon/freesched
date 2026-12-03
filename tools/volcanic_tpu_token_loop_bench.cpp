@@ -783,7 +783,7 @@ struct VkRunner {
   uint32_t         vendor_id = 0u;
   bool             has_sem_fd = false;
   bool             has_qf_foreign = false;             /* VK_EXT_queue_family_foreign enabled */
-  uint32_t         ext_qf = VK_QUEUE_FAMILY_EXTERNAL;  /* owner of tensors shared with the TPU */
+  uint32_t         ext_qf = VK_QUEUE_FAMILY_IGNORED;   /* owner of tensors shared with the TPU (see init) */
   uint64_t         ownership_barriers = 0u;            /* recorded release + acquire buffer barriers */
 
   VkCommandPool         cmd_pool = VK_NULL_HANDLE;
@@ -895,9 +895,11 @@ struct VkRunner {
       dev_exts.push_back("VK_KHR_external_semaphore_fd");
     }
     /*
-     * DMA-BUFs shared with the EdgeTPU are owned by a non-Vulkan device:
-     * VK_QUEUE_FAMILY_FOREIGN_EXT when VK_EXT_queue_family_foreign is present,
-     * else VK_QUEUE_FAMILY_EXTERNAL (VK_KHR_external_memory).
+     * DMA-BUFs shared with the EdgeTPU are owned by a non-Vulkan device, which only
+     * VK_QUEUE_FAMILY_FOREIGN_EXT (VK_EXT_queue_family_foreign) can represent.
+     * VK_QUEUE_FAMILY_EXTERNAL is limited to the same physical device and driver,
+     * so it is NOT a valid fallback: without the extension the accelerator
+     * backends (openbuenos, nnapi) report themselves unavailable in select_tpu().
      */
     if (has_qf_foreign) dev_exts.push_back("VK_EXT_queue_family_foreign");
     const float prio = 1.0f;
@@ -916,7 +918,13 @@ struct VkRunner {
       *err = "vkCreateDevice failed";
       return false;
     }
-    ext_qf = has_qf_foreign ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_EXTERNAL;
+    /*
+     * Without foreign ownership the only remaining consumer is the CPU-emulated
+     * TPU (--tpu-backend cpu), which touches the DMA-BUFs from the host only
+     * (DMA_BUF_IOCTL_SYNC + HOST-stage barriers). The tensors then stay owned by
+     * the compute queue family and no queue-family transfer is recorded.
+     */
+    ext_qf = has_qf_foreign ? VK_QUEUE_FAMILY_FOREIGN_EXT : qf;
 #define FS_TL_LOAD_D(fn) fn = reinterpret_cast<PFN_##fn>(vkGetDeviceProcAddr(device, #fn));
     FS_TL_VK_DEVICE_FNS(FS_TL_LOAD_D)
 #undef FS_TL_LOAD_D
@@ -1163,7 +1171,7 @@ struct VkRunner {
       b.offset = 0u;
       b.size = VK_WHOLE_SIZE;
     }
-    if (m == 0u) return;
+    if (m == 0u || ext_qf == qf) return; /* host-only CPU backend: no ownership transfer */
     vkCmdPipelineBarrier(cb, acquire ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          acquire ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0u,
                          0u, nullptr, m, bmb, 0u, nullptr);
@@ -1306,7 +1314,13 @@ struct VkRunner {
                  bool allow_poll, TokenCounters* c) {
     if (export_fd) *export_fd = -1;
     VkSemaphore wait_sem = VK_NULL_HANDLE;
-    const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    /*
+     * Every recorded command buffer starts with a foreign -> compute queue-family
+     * ownership acquire of the TPU-written tensors. Legacy (non-sync2) acquires run
+     * outside the defined pipeline stages, so a COMPUTE_SHADER wait would let the
+     * acquire execute before the EdgeTPU signal. Block all commands instead.
+     */
+    const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     if (wait_fd >= 0) {
       bool imported = false;
       if (has_sem_fd && imp != VK_NULL_HANDLE) {
@@ -1424,7 +1438,7 @@ class LiveExecutor : public Executor {
   const std::string& nn_mem_fallback() const { return mem_fallback_reason_; }
   const std::string& staged_mem_mode() const { return staged_mem_mode_; }
   const std::string& staged_mem_fallback() const { return staged_fallback_reason_; }
-  const char* vk_ext_qf_name() const { return vk_.has_qf_foreign ? "foreign_ext" : "external"; }
+  const char* vk_ext_qf_name() const { return vk_.has_qf_foreign ? "foreign_ext" : "none_host_only"; }
   uint64_t vk_ownership_barriers() const { return vk_.ownership_barriers; }
   bool nn_reusable() const { return nn_.reusable(); }
   bool nn_fenced() const { return nn_.fenced_api(); }
@@ -1692,6 +1706,18 @@ class LiveExecutor : public Executor {
     if (req_ == "cpu") {
       tpu_ = TPU_CPU;
       return true;
+    }
+    /*
+     * Zero-copy GPU<->EdgeTPU sharing needs VK_QUEUE_FAMILY_FOREIGN_EXT ownership
+     * transfers; VK_QUEUE_FAMILY_EXTERNAL cannot name the EdgeTPU, so the shared
+     * tensor contents would be undefined. Refuse the accelerator path cleanly.
+     */
+    if (!vk_.has_qf_foreign) {
+      (void)heap;
+      (void)dive;
+      *err = std::string("VK_EXT_queue_family_foreign unsupported by '") + vk_.device_name +
+             "': GPU<->EdgeTPU zero-copy accelerator path unavailable (try --tpu-backend cpu)";
+      return false;
     }
     if (req_ == "openbuenos" || req_ == "auto") {
       std::string ob_err;
@@ -2228,20 +2254,28 @@ class LiveExecutor : public Executor {
     }
 #endif
     (void)pp;
+    (void)c; /* only the libopenbuenos path and the fenced CPU path below use the counters */
     if (staged) {
+      /* host_staged: the caller already counted the stage_in_ / stage_out_ copies. */
       cpu_tpu_w8a16(wf, stage_in_.data(), stage_out_.data(), d, &scratch_);
       return true;
     }
-    /* CPU-emulated TPU on the shared DMA-BUFs (needs CPU cache maintenance). */
+    /*
+     * CPU-emulated TPU on the fenced arms: the shared DMA-BUF is copied into
+     * stage_in_ and the result copied back from stage_out_ (with CPU cache
+     * maintenance), i.e. the same two host copies per layer as host_staged.
+     */
     if (!cpu_read(p_->ctx, mid, stage_in_.data(), d * sizeof(float), &c->cpu_dma_syncs)) {
       *err = "cpu-tpu mid read failed";
       return false;
     }
+    c->inter_ip_host_copies += 1u;
     cpu_tpu_w8a16(wf, stage_in_.data(), stage_out_.data(), d, &scratch_);
     if (!cpu_write(p_->ctx, out, stage_out_.data(), d * sizeof(float), &c->cpu_dma_syncs)) {
       *err = "cpu-tpu out write failed";
       return false;
     }
+    c->inter_ip_host_copies += 1u;
     return true;
   }
 

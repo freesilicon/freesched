@@ -16,8 +16,8 @@
     "ndk": "r27 (27.3)",
     "platform": "android-35",
     "build_type": "Release",
-    "sha256": "73e955fe0c634552719b7bc03a4c39078a31db5d8eac49e51dc2674708333dcc",
-    "source": "built from the review-repair commit that adds this receipt (parent 7e2fb44554b385e212078025323796ccd0a7ed83)"
+    "sha256": "6404c5f79154c3400e46a9a304896426f6111ac8c21c95612df46f383d705537",
+    "source": "built from the Generation 2 review-repair commit that adds this receipt (parent 966644e2179058c98cbc14da483c74b25ce1bda0)"
   },
   "run_context": {
     "uid": "root (ODPM energy_value and /dev/iif require it; uid shell gets EACCES on both)",
@@ -89,10 +89,10 @@
       "tokens": 64,
       "arm": "host_staged",
       "pass": true,
-      "tok_per_s": 45.868022,
-      "ms_per_tok_p50": 21.40776,
-      "ms_per_tok_p99": 26.245834,
-      "voluntary_ctxt_switches_per_tok": 25.0781,
+      "tok_per_s": 45.825797,
+      "ms_per_tok_p50": 21.165963,
+      "ms_per_tok_p99": 27.78875,
+      "voluntary_ctxt_switches_per_tok": 25.0625,
       "userspace_fence_polls_per_tok": 0.0,
       "userspace_wakeups_per_tok": 0.0,
       "inter_ip_host_copies_per_tok": 24.0,
@@ -102,9 +102,9 @@
       "nnapi_event_checks_per_tok": 0.0,
       "cos": 0.999396411,
       "cos_min_tok": 0.999128363,
-      "j_per_tok_gpu": 0.001358625,
-      "j_per_tok_tpu": 0.00103132812,
-      "j_per_tok_vsys": 0.0891877656,
+      "j_per_tok_gpu": 0.0012560625,
+      "j_per_tok_tpu": 0.00098303125,
+      "j_per_tok_vsys": 0.084956375,
       "hot_loop_map_count": 0,
       "hot_loop_unmap_count": 0
     },
@@ -114,10 +114,10 @@
       "tokens": 64,
       "arm": "sync_file_poll",
       "pass": true,
-      "tok_per_s": 54.215605,
-      "ms_per_tok_p50": 18.108672,
-      "ms_per_tok_p99": 22.202083,
-      "voluntary_ctxt_switches_per_tok": 49.2344,
+      "tok_per_s": 54.214165,
+      "ms_per_tok_p50": 18.069854,
+      "ms_per_tok_p99": 23.454182,
+      "voluntary_ctxt_switches_per_tok": 49.0156,
       "userspace_fence_polls_per_tok": 24.0,
       "userspace_wakeups_per_tok": 24.0,
       "inter_ip_host_copies_per_tok": 0.0,
@@ -127,9 +127,9 @@
       "nnapi_event_checks_per_tok": 12.0,
       "cos": 0.999396411,
       "cos_min_tok": 0.999128363,
-      "j_per_tok_gpu": 0.00125379687,
-      "j_per_tok_tpu": 0.00092696875,
-      "j_per_tok_vsys": 0.0751802031,
+      "j_per_tok_gpu": 0.00124579687,
+      "j_per_tok_tpu": 0.00093359375,
+      "j_per_tok_vsys": 0.0761378125,
       "hot_loop_map_count": 0,
       "hot_loop_unmap_count": 0
     },
@@ -139,10 +139,10 @@
       "tokens": 64,
       "arm": "r_iif",
       "pass": true,
-      "tok_per_s": 83.369392,
-      "ms_per_tok_p50": 11.778151,
-      "ms_per_tok_p99": 12.913021,
-      "voluntary_ctxt_switches_per_tok": 25.125,
+      "tok_per_s": 84.291298,
+      "ms_per_tok_p50": 11.650026,
+      "ms_per_tok_p99": 13.26065,
+      "voluntary_ctxt_switches_per_tok": 22.6562,
       "userspace_fence_polls_per_tok": 0.0,
       "userspace_wakeups_per_tok": 0.0,
       "inter_ip_host_copies_per_tok": 0.0,
@@ -152,9 +152,9 @@
       "nnapi_event_checks_per_tok": 12.0,
       "cos": 0.999396411,
       "cos_min_tok": 0.999128363,
-      "j_per_tok_gpu": 0.00100795312,
-      "j_per_tok_tpu": 0.000688453125,
-      "j_per_tok_vsys": 0.0516435938,
+      "j_per_tok_gpu": 0.00102034375,
+      "j_per_tok_tpu": 0.0007335625,
+      "j_per_tok_vsys": 0.0522992812,
       "hot_loop_map_count": 0,
       "hot_loop_unmap_count": 0
     },
@@ -164,9 +164,9 @@
       "tokens": 64,
       "arm": "host_staged",
       "pass": true,
-      "tok_per_s": 33.490763,
-      "ms_per_tok_p50": 29.108889,
-      "ms_per_tok_p99": 36.594115,
+      "tok_per_s": 32.535981,
+      "ms_per_tok_p50": 31.016771,
+      "ms_per_tok_p99": 34.705182,
       "voluntary_ctxt_switches_per_tok": 25.1094,
       "userspace_fence_polls_per_tok": 0.0,
       "userspace_wakeups_per_tok": 0.0,
@@ -177,9 +177,9 @@
       "nnapi_event_checks_per_tok": 0.0,
       "cos": 0.999312121,
       "cos_min_tok": 0.999042695,
-      "j_per_tok_gpu": 0.00321234375,
-      "j_per_tok_tpu": 0.00150420312,
-      "j_per_tok_vsys": 0.127435844,
+      "j_per_tok_gpu": 0.00322742187,
+      "j_per_tok_tpu": 0.00142751562,
+      "j_per_tok_vsys": 0.130366734,
       "hot_loop_map_count": 0,
       "hot_loop_unmap_count": 0
     },
@@ -189,10 +189,10 @@
       "tokens": 64,
       "arm": "sync_file_poll",
       "pass": true,
-      "tok_per_s": 41.488182,
-      "ms_per_tok_p50": 23.492161,
-      "ms_per_tok_p99": 29.374166,
-      "voluntary_ctxt_switches_per_tok": 49.4844,
+      "tok_per_s": 42.252143,
+      "ms_per_tok_p50": 23.360755,
+      "ms_per_tok_p99": 28.445728,
+      "voluntary_ctxt_switches_per_tok": 48.9688,
       "userspace_fence_polls_per_tok": 24.0,
       "userspace_wakeups_per_tok": 24.0,
       "inter_ip_host_copies_per_tok": 0.0,
@@ -202,9 +202,9 @@
       "nnapi_event_checks_per_tok": 12.0,
       "cos": 0.999312121,
       "cos_min_tok": 0.999042695,
-      "j_per_tok_gpu": 0.0030390625,
-      "j_per_tok_tpu": 0.00129704688,
-      "j_per_tok_vsys": 0.106121328,
+      "j_per_tok_gpu": 0.00311414062,
+      "j_per_tok_tpu": 0.00128425,
+      "j_per_tok_vsys": 0.105150937,
       "hot_loop_map_count": 0,
       "hot_loop_unmap_count": 0
     },
@@ -214,10 +214,10 @@
       "tokens": 64,
       "arm": "r_iif",
       "pass": true,
-      "tok_per_s": 58.621014,
-      "ms_per_tok_p50": 16.74875,
-      "ms_per_tok_p99": 18.806953,
-      "voluntary_ctxt_switches_per_tok": 30.6562,
+      "tok_per_s": 57.130727,
+      "ms_per_tok_p50": 17.250469,
+      "ms_per_tok_p99": 18.833375,
+      "voluntary_ctxt_switches_per_tok": 27.1094,
       "userspace_fence_polls_per_tok": 0.0,
       "userspace_wakeups_per_tok": 0.0,
       "inter_ip_host_copies_per_tok": 0.0,
@@ -227,9 +227,9 @@
       "nnapi_event_checks_per_tok": 12.0,
       "cos": 0.999312121,
       "cos_min_tok": 0.999042695,
-      "j_per_tok_gpu": 0.00285298438,
-      "j_per_tok_tpu": 0.00102240625,
-      "j_per_tok_vsys": 0.0808138594,
+      "j_per_tok_gpu": 0.00274015625,
+      "j_per_tok_tpu": 0.00104804687,
+      "j_per_tok_vsys": 0.0825779219,
       "hot_loop_map_count": 0,
       "hot_loop_unmap_count": 0
     },
@@ -239,10 +239,10 @@
       "tokens": 64,
       "arm": "host_staged",
       "pass": true,
-      "tok_per_s": 10.775972,
-      "ms_per_tok_p50": 92.81426,
-      "ms_per_tok_p99": 101.550494,
-      "voluntary_ctxt_switches_per_tok": 26.3125,
+      "tok_per_s": 10.853043,
+      "ms_per_tok_p50": 91.566327,
+      "ms_per_tok_p99": 101.472639,
+      "voluntary_ctxt_switches_per_tok": 26.375,
       "userspace_fence_polls_per_tok": 0.0,
       "userspace_wakeups_per_tok": 0.0,
       "inter_ip_host_copies_per_tok": 24.0,
@@ -252,9 +252,9 @@
       "nnapi_event_checks_per_tok": 0.0,
       "cos": 0.999263834,
       "cos_min_tok": 0.999076329,
-      "j_per_tok_gpu": 0.0183370625,
-      "j_per_tok_tpu": 0.00464582813,
-      "j_per_tok_vsys": 0.416353906,
+      "j_per_tok_gpu": 0.0184492187,
+      "j_per_tok_tpu": 0.0046053125,
+      "j_per_tok_vsys": 0.418262828,
       "hot_loop_map_count": 0,
       "hot_loop_unmap_count": 0
     },
@@ -264,10 +264,10 @@
       "tokens": 64,
       "arm": "sync_file_poll",
       "pass": true,
-      "tok_per_s": 12.077336,
-      "ms_per_tok_p50": 81.532229,
-      "ms_per_tok_p99": 106.781196,
-      "voluntary_ctxt_switches_per_tok": 45.6406,
+      "tok_per_s": 11.871832,
+      "ms_per_tok_p50": 83.572056,
+      "ms_per_tok_p99": 93.877307,
+      "voluntary_ctxt_switches_per_tok": 46.0,
       "userspace_fence_polls_per_tok": 24.0,
       "userspace_wakeups_per_tok": 24.0,
       "inter_ip_host_copies_per_tok": 0.0,
@@ -277,9 +277,9 @@
       "nnapi_event_checks_per_tok": 12.0,
       "cos": 0.999263834,
       "cos_min_tok": 0.999076329,
-      "j_per_tok_gpu": 0.0180885156,
-      "j_per_tok_tpu": 0.004279625,
-      "j_per_tok_vsys": 0.379986234,
+      "j_per_tok_gpu": 0.0181163906,
+      "j_per_tok_tpu": 0.00425167187,
+      "j_per_tok_vsys": 0.384285016,
       "hot_loop_map_count": 0,
       "hot_loop_unmap_count": 0
     },
@@ -289,10 +289,10 @@
       "tokens": 64,
       "arm": "r_iif",
       "pass": true,
-      "tok_per_s": 13.305199,
-      "ms_per_tok_p50": 74.587941,
-      "ms_per_tok_p99": 84.45478,
-      "voluntary_ctxt_switches_per_tok": 46.8438,
+      "tok_per_s": 13.186891,
+      "ms_per_tok_p50": 74.845416,
+      "ms_per_tok_p99": 88.535547,
+      "voluntary_ctxt_switches_per_tok": 44.6094,
       "userspace_fence_polls_per_tok": 0.0,
       "userspace_wakeups_per_tok": 0.0,
       "inter_ip_host_copies_per_tok": 0.0,
@@ -302,9 +302,9 @@
       "nnapi_event_checks_per_tok": 12.0,
       "cos": 0.999263834,
       "cos_min_tok": 0.999076329,
-      "j_per_tok_gpu": 0.0178145156,
-      "j_per_tok_tpu": 0.0039658125,
-      "j_per_tok_vsys": 0.351540844,
+      "j_per_tok_gpu": 0.0179138594,
+      "j_per_tok_tpu": 0.00392714062,
+      "j_per_tok_vsys": 0.354022578,
       "hot_loop_map_count": 0,
       "hot_loop_unmap_count": 0
     }
@@ -366,7 +366,7 @@
       "requirement_met": true
     }
   },
-  "host_asan_ubsan": "test_token_loop_riif + mock bench (W8A16 and QUANT8, --require-iif): clean",
+  "host_asan_ubsan": "ctest under -fsanitize=address,undefined: all 9 token-loop tests (test_token_loop_riif + mock bench W8A16/QUANT8, --require-iif) clean; 49/51 overall, the 2 failures (test_c11_abi, test_freesched) are a pre-existing UBSan enum load in src/fs_topology.cpp:557, untouched by this PR",
   "supplementary_runs": [
     {
       "file": "neg-swfallback-require-iif-L4-T8-d512.json",
@@ -384,14 +384,39 @@
     {
       "file": "w8a16-cpu-tpu-L12-T16-d512.json",
       "command": "--live --tpu-backend cpu --layers 12 --tokens 16 --warmup 2 --d 512 --require-iif --json",
-      "expected": "W8A16 sync_file_poll polls both hops in userspace (2L = 24 polls/token, 24 sync_file exports/token)",
+      "expected": "W8A16 sync_file_poll polls both hops in userspace (2L = 24 polls/token, 24 sync_file exports/token); every arm performs and counts the same two host copies per layer through stage_in_/stage_out_ (2L = 24 inter_ip_host_copies/token), because the CPU-emulated TPU stage copies the shared tensor",
       "observed": {
         "exit_code": 0,
         "pass": true,
+        "vk_shared_tensor_ownership": {
+          "queue_family": "foreign_ext",
+          "release_acquire_barriers_recorded": 48
+        },
+        "host_staged": {
+          "inter_ip_host_copies_per_tok": 24.0,
+          "userspace_fence_polls_per_tok": 0.0,
+          "sync_files_exported_per_tok": 0.0,
+          "sync_files_imported_per_tok": 0.0,
+          "iif_fences_per_tok": 0.0,
+          "tok_per_s": 33.229824,
+          "cos": 0.999999876
+        },
         "sync_file_poll": {
+          "inter_ip_host_copies_per_tok": 24.0,
           "userspace_fence_polls_per_tok": 24.0,
           "sync_files_exported_per_tok": 24.0,
           "sync_files_imported_per_tok": 0.0,
+          "iif_fences_per_tok": 0.0,
+          "tok_per_s": 28.559456,
+          "cos": 0.999999876
+        },
+        "r_iif": {
+          "inter_ip_host_copies_per_tok": 24.0,
+          "userspace_fence_polls_per_tok": 36.0,
+          "sync_files_exported_per_tok": 12.0,
+          "sync_files_imported_per_tok": 0.0,
+          "iif_fences_per_tok": 24.0,
+          "tok_per_s": 24.474022,
           "cos": 0.999999876
         }
       }
@@ -404,7 +429,7 @@
     },
     {
       "id": "queue-family-ownership-transfer",
-      "change": "VkBufferMemoryBarrier release (qf -> VK_QUEUE_FAMILY_FOREIGN_EXT, or VK_QUEUE_FAMILY_EXTERNAL without VK_EXT_queue_family_foreign) after the last GPU access and acquire (foreign -> qf) before the first GPU access of every GPU<->EdgeTPU tensor",
+      "change": "VkBufferMemoryBarrier release (qf -> VK_QUEUE_FAMILY_FOREIGN_EXT) after the last GPU access and acquire (VK_QUEUE_FAMILY_FOREIGN_EXT -> qf) before the first GPU access of every GPU<->EdgeTPU tensor. Generation 2: no VK_QUEUE_FAMILY_EXTERNAL fallback (see require-foreign-queue-family)",
       "observed": "queue_family=foreign_ext, 96 barriers recorded at L=12, all arms pass parity, no Vulkan/GPU errors in logcat or kernel log"
     },
     {
@@ -423,6 +448,37 @@
     {
       "id": "w8a16-sync-file-poll",
       "change": "W8A16 sync_file_poll polls the exported GPU SYNC_FD and the TPU DMA-BUF sync_file (DMA_BUF_IOCTL_EXPORT_SYNC_FILE on the pinned slot fd) in userspace before the next stage; a failed export fails the hop"
+    },
+    {
+      "id": "no-openbuenos-unused-parameter",
+      "generation": 2,
+      "change": "LiveExecutor::run_tpu marks its TokenCounters parameter (void)c so builds with Vulkan headers and without FREESCHED_HAVE_LIBOPENBUENOS stay -Wextra -Werror clean",
+      "observed": "android-arm64 build without libopenbuenos PASS; at the parent head it also compiled because the fenced CPU path still used c, so the attribute is defensive"
+    },
+    {
+      "id": "ownership-acquire-wait-stage",
+      "generation": 2,
+      "change": "every vkQueueSubmit wait semaphore (all recorded command buffers begin with a foreign -> qf ownership acquire of TPU-written tensors) uses VK_PIPELINE_STAGE_ALL_COMMANDS_BIT instead of COMPUTE_SHADER_BIT, so the legacy acquire cannot run before the EdgeTPU fence signals",
+      "observed": "all 9 sweep cells pass parity (cos 0.999264-0.999396), r_iif 13 imported sync_files/token, no throughput regression beyond run-to-run noise"
+    },
+    {
+      "id": "require-foreign-queue-family",
+      "generation": 2,
+      "change": "the VK_QUEUE_FAMILY_EXTERNAL fallback is removed; without VK_EXT_queue_family_foreign the openbuenos/nnapi accelerator backends fail select_tpu with \"VK_EXT_queue_family_foreign unsupported ... GPU<->EdgeTPU zero-copy accelerator path unavailable\". --tpu-backend cpu stays available: the CPU-emulated TPU touches the DMA-BUFs only from the host (DMA_BUF_IOCTL_SYNC + HOST-stage barriers), so tensors remain owned by the compute queue family and no transfer is recorded (vk_shared_tensor_ownership.queue_family = none_host_only)",
+      "observed": "PowerVR exposes VK_EXT_queue_family_foreign: queue_family=foreign_ext, 96 barriers at L=12 (48 for the W8A16 run)"
+    },
+    {
+      "id": "cpu-backend-host-copy-count",
+      "generation": 2,
+      "change": "with --live --tpu-backend cpu, the fenced arms count the stage_in_ read and stage_out_ write copies (+2 per layer) in inter_ip_host_copies",
+      "observed": "W8A16 run: inter_ip_host_copies_per_tok = 24 (2L) for host_staged, sync_file_poll and r_iif (was 0 for the fenced arms)"
     }
-  ]
+  ],
+  "compile_matrix": {
+    "flags": "-Wall -Wextra -Werror (CMake target flags) + -Wunused-parameter -Wunused-variable -Wunused-but-set-variable",
+    "android_arm64_with_libopenbuenos": "cmake build PASS (proof binary)",
+    "android_arm64_without_libopenbuenos": "cmake build of volcanic_tpu_token_loop_bench PASS (Vulkan headers on, FREESCHED_HAVE_LIBOPENBUENOS off)",
+    "linux_non_android_vulkan_syntax": "clang++ -fsyntax-only PASS with and without FREESCHED_HAVE_LIBOPENBUENOS (__ANDROID__ undefined)",
+    "macos_host": "cmake build PASS (FS_TL_HAVE_VULKAN=0) + -fsyntax-only with FREESCHED_HAVE_LIBOPENBUENOS PASS"
+  }
 }
