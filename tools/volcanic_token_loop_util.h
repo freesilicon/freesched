@@ -406,6 +406,18 @@ inline const char* iif_backend_name(IifBackendKind k) {
   }
 }
 
+/*
+ * --require-iif gate. Met only when the r_iif arm ran AND actually created IIF
+ * fences (r_iif_fences = the arm's measured TokenCounters::iif_fences). On live
+ * silicon those fences must come from the kernel /dev/iif backend: a live
+ * --iif-sw-fallback run whose zero-copy chain used plain sync fences (0 kernel
+ * IIF fences) must not pass. Mock runs exercise the software emulator by design.
+ */
+inline bool iif_requirement_met(bool live, bool r_iif_ran, IifBackendKind backend, uint64_t r_iif_fences) {
+  if (!r_iif_ran || r_iif_fences == 0u) return false;
+  return live ? backend == FS_IIF_BACKEND_KERNEL : backend != FS_IIF_BACKEND_NONE;
+}
+
 /* Return codes of IifFences operations (0 == OK). */
 enum IifRc {
   IIF_OK          = 0,

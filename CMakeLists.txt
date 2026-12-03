@@ -247,6 +247,9 @@ if (FREESCHED_BUILD_TESTS)
   add_test(NAME volcanic_tpu_token_loop_bench_rejects_bad_dims
     COMMAND volcanic_tpu_token_loop_bench --mock --d 500 --json)
   set_tests_properties(volcanic_tpu_token_loop_bench_rejects_bad_dims PROPERTIES WILL_FAIL TRUE)
+  add_test(NAME volcanic_tpu_token_loop_bench_require_iif_needs_riif
+    COMMAND volcanic_tpu_token_loop_bench --mock --layers 2 --tokens 2 --d 512 --arms sync_file_poll --require-iif --json)
+  set_tests_properties(volcanic_tpu_token_loop_bench_require_iif_needs_riif PROPERTIES WILL_FAIL TRUE)
   add_executable(test_token_loop_riif tests/test_token_loop_riif.cpp)
   target_include_directories(test_token_loop_riif PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
   target_compile_features(test_token_loop_riif PRIVATE cxx_std_17)

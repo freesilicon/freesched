@@ -2,7 +2,7 @@
  * test_token_loop_riif - Host unit tests for the token-loop benchmark helpers:
  * software IIF fence semantics, graceful /dev/iif runtime detection,
  * /proc/self/status context-switch parsing, ODPM energy parsing/deltas and
- * nearest-rank percentiles / parity.
+ * nearest-rank percentiles / parity and the --require-iif gate.
  *
  * Copyright 2026 FreeSilicon Contributors
  * SPDX-License-Identifier: Apache-2.0
@@ -308,6 +308,25 @@ static void test_stats() {
   }
 }
 
+/*
+ * --require-iif must be backed by measured IIF use: a live --iif-sw-fallback
+ * run (software backend, plain sync-fence NNAPI chain, 0 kernel IIF fences)
+ * must not satisfy it, nor may a kernel backend whose r_iif arm created none.
+ */
+static void test_require_iif_gate() {
+  CHECK(iif_requirement_met(true, true, FS_IIF_BACKEND_KERNEL, 64u));
+  CHECK(!iif_requirement_met(true, true, FS_IIF_BACKEND_KERNEL, 0u));
+  CHECK(!iif_requirement_met(true, true, FS_IIF_BACKEND_SW_EMULATED, 0u));
+  CHECK(!iif_requirement_met(true, true, FS_IIF_BACKEND_SW_EMULATED, 768u));
+  CHECK(!iif_requirement_met(true, false, FS_IIF_BACKEND_KERNEL, 0u));
+  CHECK(!iif_requirement_met(true, true, FS_IIF_BACKEND_NONE, 0u));
+  /* Mock: the software emulator is the IIF under test, but fences must still be used. */
+  CHECK(iif_requirement_met(false, true, FS_IIF_BACKEND_SW_EMULATED, 16u));
+  CHECK(!iif_requirement_met(false, true, FS_IIF_BACKEND_SW_EMULATED, 0u));
+  CHECK(!iif_requirement_met(false, false, FS_IIF_BACKEND_SW_EMULATED, 16u));
+  CHECK(!iif_requirement_met(false, true, FS_IIF_BACKEND_NONE, 16u));
+}
+
 int main() {
   test_sw_iif_semantics();
   test_iif_uapi_constants();
@@ -318,6 +337,7 @@ int main() {
   test_proc_status_parse();
   test_odpm();
   test_stats();
+  test_require_iif_gate();
   if (g_failures != 0) {
     std::fprintf(stderr, "test_token_loop_riif: %d failure(s)\n", g_failures);
     return 1;

@@ -351,6 +351,26 @@ class NnEdgeTpu {
     if (inf->out_event && event_wait_) (void)event_wait_(inf->out_event);
   }
 
+  /*
+   * Execution status of a hop whose completion fence was already observed. A
+   * sync fence can signal while the NNAPI completion callback reports a failed
+   * execution; ANeuralNetworksEvent_free() would silently drop that status, so
+   * every fenced hop must pass this check before release().
+   */
+  bool check_done(NnInflight* inf, std::string* err) {
+    if (!inf->out_event) return true;
+    if (!event_wait_) {
+      *err = "ANeuralNetworksEvent_wait unavailable: cannot verify NNAPI execution status";
+      return false;
+    }
+    const int rc = event_wait_(inf->out_event);
+    if (rc != kNoError) {
+      *err = "ANeuralNetworksEvent_wait reported an execution error (rc=" + std::to_string(rc) + ")";
+      return false;
+    }
+    return true;
+  }
+
   /* Frees executions/compilations/models (memories must be freed before shutdown()). */
   void free_layers() {
     for (Layer& ly : layers_) free_layer(&ly);
@@ -494,6 +514,7 @@ class NnEdgeTpu {
   }
   void release(NnInflight* inf) { *inf = NnInflight{}; }
   void wait_done(NnInflight*) {}
+  bool check_done(NnInflight*, std::string*) { return true; }
   void free_layers() {}
   void shutdown() { ready_ = false; }
 
