@@ -51,27 +51,34 @@ jobs:
           make clean
 
       - name: Build arm64-v8a Prefab AAR
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            export FREESCHED_VERSION="${{ inputs.version || '0.2.0' }}"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            FREESCHED_VERSION="${INPUT_VERSION:-0.2.0}"
           else
-            export FREESCHED_VERSION="${GITHUB_REF_NAME#v}"
+            FREESCHED_VERSION="${GITHUB_REF_NAME#v}"
           fi
+          export FREESCHED_VERSION
           gradle -p android-aar assembleRelease --no-daemon
 
       - name: Publish AAR to Maven Central (when secrets configured)
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
           MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
           MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
           GPG_KEY_ID: ${{ vars.GPG_KEY_ID }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            export FREESCHED_VERSION="${{ inputs.version || '0.2.0' }}"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            FREESCHED_VERSION="${INPUT_VERSION:-0.2.0}"
           else
-            export FREESCHED_VERSION="${GITHUB_REF_NAME#v}"
+            FREESCHED_VERSION="${GITHUB_REF_NAME#v}"
           fi
+          export FREESCHED_VERSION
           if [ -n "${MAVEN_CENTRAL_USERNAME:-}" ] && [ -n "${MAVEN_CENTRAL_PASSWORD:-}" ]; then
             gradle -p android-aar publishReleasePublicationToMavenCentralRepository --no-daemon
           else
