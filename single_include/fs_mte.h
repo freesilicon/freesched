@@ -28,6 +28,10 @@
 #ifndef FREESCHED_SINGLE_FS_MTE_H
 #define FREESCHED_SINGLE_FS_MTE_H
 
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>

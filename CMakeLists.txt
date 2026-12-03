@@ -599,6 +599,9 @@ if (FREESCHED_BUILD_TESTS)
 
   add_executable(test_stb_headers tests/test_stb_headers.c)
   target_include_directories(test_stb_headers PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/single_include)
+  if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(test_stb_headers PRIVATE _POSIX_C_SOURCE=200809L)
+  endif()
   set_target_properties(test_stb_headers PROPERTIES
     C_STANDARD 11
     C_STANDARD_REQUIRED ON

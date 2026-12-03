@@ -23,10 +23,16 @@
  *   #include "fs_contpte_heap.h"
  *
  * Compatible with C11 (-std=c11 -Wall -Wextra -Werror -Wpedantic) and C++17.
+ * On Linux/glibc in strict -std=c11 mode, define -D_POSIX_C_SOURCE=200809L
+ * (or include this header before any libc headers) so O_CLOEXEC is exposed.
  */
 
 #ifndef FREESCHED_SINGLE_FS_CONTPTE_HEAP_H
 #define FREESCHED_SINGLE_FS_CONTPTE_HEAP_H
+
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 
 #include <stdbool.h>
 #include <stddef.h>

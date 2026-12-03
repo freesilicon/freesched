@@ -10,8 +10,10 @@ INCS := -I$(THIS_DIR)/include -I$(THIS_DIR)/src
 CFLAGS   := -std=c11 -O2 -Wall -Wextra -Werror -pedantic -I$(THIS_DIR)/include
 CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti $(INCS)
 LDFLAGS  := -lm -lpthread
+STB_POSIX_FLAGS :=
 ifeq ($(shell uname -s),Linux)
 LDFLAGS  += -ldl
+STB_POSIX_FLAGS := -D_POSIX_C_SOURCE=200809L
 endif
 
 OPENBUENOS_DIR ?=
@@ -378,7 +380,7 @@ $(PROBE_BIN): $(THIS_DIR)/tools/fs_probe.cpp $(LIB) $(HDRS)
 
 $(STB_C_BIN): $(THIS_DIR)/tests/test_stb_headers.c $(THIS_DIR)/single_include/fs_mte.h $(THIS_DIR)/single_include/fs_contpte_heap.h
 	@mkdir -p $(dir $@)
-	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -I$(THIS_DIR)/single_include $< -o $@ $(LDFLAGS)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic $(STB_POSIX_FLAGS) -I$(THIS_DIR)/single_include $< -o $@ $(LDFLAGS)
 
 $(STB_CPP_SRC): $(THIS_DIR)/single_include/fs_mte.h $(THIS_DIR)/single_include/fs_contpte_heap.h
 	@mkdir -p $(dir $@)
@@ -499,7 +501,7 @@ sanitize:
 	$(HOST_CXX) $(CXXFLAGS) -O1 -g -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer -DFS_GOV_EXPERIMENTAL=1 -c $(THIS_DIR)/src/fs_dmabuf_contpte.cpp -o $(BUILD_DIR)/san/fs_dmabuf_contpte_exp.o
 	$(HOST_CXX) $(CXXFLAGS) -O1 -g -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer -DFS_GOV_EXPERIMENTAL=1 -c $(THIS_DIR)/src/fs_governor.cpp -o $(BUILD_DIR)/san/fs_governor_exp.o
 	$(HOST_CXX) $(CXXFLAGS) -O1 -g -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer -DFS_GOV_EXPERIMENTAL=1 $(THIS_DIR)/tests/test_freesched_patch.cpp $(BUILD_DIR)/san/fs_mte_exp.o $(BUILD_DIR)/san/fs_dmabuf_contpte_exp.o $(BUILD_DIR)/san/fs_governor_exp.o -o $(BUILD_DIR)/san/test_freesched_patch_exp $(LDFLAGS)
-	$(HOST_CC) -std=c11 -O1 -g -Wall -Wextra -Werror -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer -I$(THIS_DIR)/single_include $(THIS_DIR)/tests/test_stb_headers.c -o $(BUILD_DIR)/san/test_stb_headers $(LDFLAGS)
+	$(HOST_CC) -std=c11 -O1 -g -Wall -Wextra -Werror -Wpedantic $(STB_POSIX_FLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -I$(THIS_DIR)/single_include $(THIS_DIR)/tests/test_stb_headers.c -o $(BUILD_DIR)/san/test_stb_headers $(LDFLAGS)
 	$(HOST_CXX) $(CXXFLAGS) -O1 -g -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer $(THIS_DIR)/tools/fs_probe.cpp $(BUILD_DIR)/san/fs_mte.o $(BUILD_DIR)/san/fs_dmabuf_contpte.o $(BUILD_DIR)/san/fs_governor.o -o $(BUILD_DIR)/san/fs_probe $(LDFLAGS)
 	$(BUILD_DIR)/san/test_freesched_patch
 	$(BUILD_DIR)/san/test_freesched_patch_exp

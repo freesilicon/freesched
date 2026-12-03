@@ -145,7 +145,7 @@ See [`SUPPORTED.md`](SUPPORTED.md) for the platform support matrix and safety co
   - Strictly gated behind BOTH compile-time `-DFS_GOV_EXPERIMENTAL=1` AND runtime `cfg.experimental_opt_in = true` (`ADPF` headroom curve + `83.33 ms` coalescing, `1 Hz` ARR idle scheduler hints, `LMKD <= 7.5 GiB` pinned admission + `O_DIRECT` guard, and `SVE2-PMULL` / `NEON-AES-CTR` cluster dispatcher).
 - **`fs_probe`** ([`tools/fs_probe.cpp`](tools/fs_probe.cpp)): Emits structured JSON diagnostics (`os`, `arch`, `mte`, `dmabuf_contpte`, `selinux_probe`, `governor_experimental`).
 - **Android Prefab AAR (`io.github.freesilicon:freesched-android`)**: Enable `buildFeatures { prefab = true }`, depend on `implementation("io.github.freesilicon:freesched-android:0.2.0")`, and consume `freesched::freesched` in CMake via `find_package(freesched REQUIRED CONFIG)`.
-- **Single-Header `stb` Libraries**: Drop `single_include/fs_mte.h` (`#define FS_MTE_IMPLEMENTATION`) or `single_include/fs_contpte_heap.h` (`#define FS_CONTPTE_HEAP_IMPLEMENTATION`) directly into C11 or C++17 projects.
+- **Single-Header `stb` Libraries**: Drop `single_include/fs_mte.h` (`#define FS_MTE_IMPLEMENTATION`) or `single_include/fs_contpte_heap.h` (`#define FS_CONTPTE_HEAP_IMPLEMENTATION`) directly into C11 or C++17 projects (on Linux/glibc in strict `-std=c11` mode, pass `-D_POSIX_C_SOURCE=200809L` or include before any libc header so `O_CLOEXEC` is exposed).
 
 ## License
 

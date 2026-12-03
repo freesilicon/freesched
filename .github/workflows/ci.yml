@@ -52,7 +52,9 @@ jobs:
 
       - name: Standalone C11 and C++17 single-header compile tests
         run: |
-          clang -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -Isingle_include tests/test_stb_headers.c -o /tmp/test_stb_c -lm
+          EXTRA_C_DEFS=""
+          if [ "$(uname -s)" = "Linux" ]; then EXTRA_C_DEFS="-D_POSIX_C_SOURCE=200809L"; fi
+          clang -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic $EXTRA_C_DEFS -Isingle_include tests/test_stb_headers.c -o /tmp/test_stb_c -lm
           /tmp/test_stb_c
           clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Wpedantic -fno-exceptions -fno-rtti -x c++ -Isingle_include -c -o /tmp/test_stb_cpp.o - <<< '#define FS_MTE_IMPLEMENTATION
           #include "fs_mte.h"
