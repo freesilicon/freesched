@@ -10,6 +10,9 @@ add_library(freesched SHARED
   fs_jni.cpp
   ${FS_ROOT}/src/fs_topology.cpp
   ${FS_ROOT}/src/fs_dmabuf.cpp
+  ${FS_ROOT}/src/fs_dmabuf_contpte.cpp
+  ${FS_ROOT}/src/fs_mte.c
+  ${FS_ROOT}/src/fs_governor.cpp
   ${FS_ROOT}/src/fs_router.cpp
   ${FS_ROOT}/src/fs_executor.cpp
   ${FS_ROOT}/src/fs_backend_openbuenos.cpp

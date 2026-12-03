@@ -15,6 +15,7 @@
  *     allow_mock_fallback == 1 so macOS/Linux CI verifies full parity offline.
  */
 #include "fs_internal.h"
+#include "freesched/fs_mte.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -373,13 +374,15 @@ static void fs_ob_ensure_immutable_locked(fs_openbuenos_state* st, const fs_dmab
       (buf->flags & FS_BUF_IMMUTABLE_WEIGHT) == 0u || !buf->host_ptr || buf->size == 0u) {
     return;
   }
-  const uint64_t ver = (buf->generation > 0u) ? buf->generation : 1u;
+  const uint64_t ver           = (buf->generation > 0u) ? buf->generation : 1u;
+  const void*    untagged_base = fs_mte_untag_ptr(buf->host_ptr);
   for (fs_ob_immutable_reg& reg : st->imm_regs) {
-    if (reg.base == buf->host_ptr && reg.size == buf->size) {
+    if (fs_mte_untag_ptr(reg.base) == untagged_base && reg.size == buf->size) {
       if (reg.version == ver) {
         return;
       }
       if (st->api.reg_immutable(st->ob_ctx, buf->host_ptr, buf->size, ver) == 0) {
+        reg.base    = buf->host_ptr;
         reg.version = ver;
       }
       return;
@@ -394,9 +397,10 @@ static void fs_ob_unreg_immutable_locked(fs_openbuenos_state* st, const fs_dmabu
   if (!st || !buf || !st->ob_ctx || !st->api.unreg_immutable || !buf->host_ptr) {
     return;
   }
+  const void* untagged_base = fs_mte_untag_ptr(buf->host_ptr);
   for (size_t i = 0u; i < st->imm_regs.size(); ++i) {
-    if (st->imm_regs[i].base == buf->host_ptr && st->imm_regs[i].size == buf->size) {
-      (void)st->api.unreg_immutable(st->ob_ctx, buf->host_ptr, buf->size);
+    if (fs_mte_untag_ptr(st->imm_regs[i].base) == untagged_base && st->imm_regs[i].size == buf->size) {
+      (void)st->api.unreg_immutable(st->ob_ctx, st->imm_regs[i].base, buf->size);
       st->imm_regs[i] = st->imm_regs.back();
       st->imm_regs.pop_back();
       break;

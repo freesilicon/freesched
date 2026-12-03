@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 name: freesched CI
 
 on:
@@ -31,18 +32,34 @@ jobs:
       - name: Build & test with CMake + Ninja
         if: runner.os == 'Linux'
         run: |
-          cmake -S . -B build-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DFS_GOV_EXPERIMENTAL=OFF
           cmake --build build-cmake -j"$(nproc)"
           FREESCHED_MOCK=1 ctest --test-dir build-cmake --output-on-failure
           FREESCHED_MOCK=1 ./build-cmake/bench_heterogeneous
           ./build-cmake/freesched_dmabuf_smoke --profile laguna --json
           ./build-cmake/pocketcoder-run --bench-synthetic --iters 20
+          ./build-cmake/fs_probe > /dev/null
+          cmake -S . -B build-cmake-exp -G Ninja -DCMAKE_BUILD_TYPE=Release -DFS_GOV_EXPERIMENTAL=ON
+          cmake --build build-cmake-exp -j"$(nproc)" --target test_freesched_patch fs_probe
+          ./build-cmake-exp/test_freesched_patch
 
-      - name: Build, test & benchmark with Make
+      - name: Build, test & benchmark with Make (plus ASan+UBSan)
         run: |
           make clean
           make verify
+          make sanitize
           ./twin/freesilicon-twin self-test
+
+      - name: Standalone C11 and C++17 single-header compile tests
+        run: |
+          EXTRA_C_DEFS=""
+          if [ "$(uname -s)" = "Linux" ]; then EXTRA_C_DEFS="-D_POSIX_C_SOURCE=200809L"; fi
+          clang -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic $EXTRA_C_DEFS -Isingle_include tests/test_stb_headers.c -o /tmp/test_stb_c -lm
+          /tmp/test_stb_c
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Wpedantic -fno-exceptions -fno-rtti -x c++ -Isingle_include -c -o /tmp/test_stb_cpp.o - <<< '#define FS_MTE_IMPLEMENTATION
+          #include "fs_mte.h"
+          #define FS_CONTPTE_HEAP_IMPLEMENTATION
+          #include "fs_contpte_heap.h"'
 
   python-sdk:
     name: Python SDK, Wheel Build & Isolated Venv Check (${{ matrix.os }})
