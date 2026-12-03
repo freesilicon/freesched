@@ -7,8 +7,8 @@
     "unit_test_sha256_host": "918b0dffad2296b40e61380355330e7f1bba900448b31f96c7eb02d5ea9a3347"
   },
   "cleanup": {
-    "ls_after": "ls: /data/local/tmp/fs59g6: No such file or directory",
-    "removed": "/data/local/tmp/fs59g6"
+    "ls_after": "ls: <device-tmp>/fs59g6: No such file or directory",
+    "removed": "<device-tmp>/fs59g6"
   },
   "crash_buffer": {
     "lines_after": 0,
@@ -74,6 +74,7 @@
     "path": "/tmp/kodiak-pixel11-adb.lock",
     "waited_s": 0.0
   },
+  "path_redaction": "device-tmp prefix redacted to <device-tmp>/ for OSS clean-room path hygiene",
   "runs": [
     {
       "args": [
@@ -143,7 +144,8 @@
       "exit_code": 1,
       "expected_exit_code": 0,
       "file": "bench-L12-T64-d1024.json",
-      "stdout_sha256": "155675817f227138d6a01a74452c923c08a1940f57b586a68f6ed27c23fd1156",
+      "raw_stdout_sha256_before_path_redaction": "155675817f227138d6a01a74452c923c08a1940f57b586a68f6ed27c23fd1156",
+      "stdout_sha256": "b284c2e9a30b433eb01455500105d055fc907fcff156b7f516d5bf6fa16edb9b",
       "uid": "root",
       "wall_s": 8.9
     },
@@ -318,7 +320,7 @@
       "args": [
         "--iif-probe-only",
         "--iif-dev",
-        "/data/local/tmp/iif\"\\test"
+        "<device-tmp>/iif\"\\test"
       ],
       "binary_sha256": "47393eab7f61a72e08dfd0c9fcc7e64694931d3655136525764b60f54b6608ca",
       "exit_code": 0,

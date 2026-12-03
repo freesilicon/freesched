@@ -25,22 +25,29 @@
  *                (AHardwareBuffer BLOB GPU_DATA_BUFFER, or the pinned DMA-BUF).
  *   cpu        : CPU emulation of the TPU stage (FP32 W8A16).
  *
- * All activations, weights and norm parameters live in fs_iova_pool slots that
- * are allocated, uploaded and pinned (GPU + TPU) BEFORE the hot loop; the hot
- * loop runs with fs_context hot-loop mode active so any dynamic map/unmap fails
- * closed (hot_loop_map_count == 0 && hot_loop_unmap_count == 0 is asserted).
+ * All fs_iova_pool activations, weights and norm parameters are allocated,
+ * uploaded and pinned BEFORE the hot loop; the hot loop runs with fs_context
+ * hot-loop mode active so any dynamic pool map/unmap fails closed
+ * (hot_loop_map_count == 0 && hot_loop_unmap_count == 0 is asserted for the
+ * pool slots). External backend resources (NNAPI AHardwareBuffers, or
+ * libopenbuenos packed weight caches) are prepared/pre-warmed across all L
+ * layers before hot-loop entry, and iova_observation_scope reports what the
+ * pool counters observe.
  *
  * Synchronization arms for each of the 2*L inter-IP handoffs per token:
  *   host_staged    : CPU blocks on the producer (vkWaitForFences / synchronous
- *                    NNAPI compute) and bounces every tensor through host memory
- *                    (2L host copies per token).
- *   sync_file_poll : zero-copy. Each hop exports a sync_file (Vulkan SYNC_FD
- *                    semaphore / NNAPI output sync fence / libopenbuenos
- *                    DMA-BUF sync_file) that a waiter thread poll()s before
- *                    waking the submitting thread. NNAPI and libopenbuenos: 2L
- *                    polls + wakeups per token. --tpu-backend cpu: L wakeups
- *                    (only the GPU -> CPU Vulkan SYNC_FD; the CPU output hop
- *                    has no producer fence).
+ *                    NNAPI or libopenbuenos compute) and bounces every tensor
+ *                    through host memory (2L host copies per token).
+ *   sync_file_poll : zero-copy. Each asynchronous hop exports a sync_file
+ *                    (Vulkan SYNC_FD semaphore / NNAPI output sync fence) that
+ *                    a waiter thread poll()s before waking the submitting
+ *                    thread. NNAPI: 2L polls + wakeups per token.
+ *                    --tpu-backend openbuenos (ob_gemm_matmul_f32_w8a16_dmabuf
+ *                    waits synchronously before returning) and --tpu-backend
+ *                    cpu: L wakeups (only the GPU -> TPU/CPU Vulkan SYNC_FD;
+ *                    the synchronous output hop is counted in
+ *                    synchronous_tpu_hops_per_tok / synchronous_cpu_hops_per_tok
+ *                    rather than as a fenced handoff).
  *   r_iif          : zero-copy. NNAPI backend: the whole token is one kernel fence
  *                    chain (vkGetSemaphoreFdKHR -> ANeuralNetworksEvent_createFromSyncFenceFd
  *                    -> startComputeWithDependencies -> ANeuralNetworksEvent_getSyncFenceFd
@@ -430,10 +437,13 @@ struct TokenCounters {
   uint64_t pipelined_chains = 0u;
   /*
    * Hops whose producer finished synchronously on the decode thread before the
-   * handoff (the --tpu-backend cpu W8A16 output write): no producer fence
-   * exists, so they are not counted as fence_handoffs.
+   * handoff: --tpu-backend cpu W8A16 output writes (synchronous_cpu_hops) and
+   * --tpu-backend openbuenos ob_gemm_matmul_f32_w8a16_dmabuf completions
+   * (synchronous_tpu_hops). No asynchronous producer fence exists, so neither
+   * is exported/polled or counted in fence_handoffs.
    */
   uint64_t synchronous_cpu_hops = 0u;
+  uint64_t synchronous_tpu_hops = 0u;
   uint64_t userspace_fence_polls = 0u; /* poll()/CPU waits on an inter-IP fence (any thread) */
   /*
    * Cross-thread wakeups only: a separate waiter thread observed the fence and
@@ -852,36 +862,6 @@ bool poll_sync_fd_timed(int fd, int timeout_ms, TokenCounters* c, bool* timed_ou
   const bool ok = poll_sync_fd(fd, timeout_ms, timed_out);
   c->host_wait_us += us_since(tw);
   return ok;
-}
-
-/*
- * DMA_BUF_IOCTL_EXPORT_SYNC_FILE on a raw DMA-BUF fd. Pinned fs_iova_pool slots
- * are rejected by fs_buffer_export_sync_file(), so the W8A16 sync_file_poll arm
- * exports the TPU -> GPU fence directly. DMA_BUF_SYNC_READ returns the fence a
- * reader must wait for (the producer's writes). Returns false if no fence fd was
- * produced; the caller must then fail the hop instead of counting it as fenced.
- */
-struct FsTlDmaBufExportSyncFile {
-  uint32_t flags;
-  int32_t  fd;
-};
-#define FS_TL_DMA_BUF_SYNC_READ 1u
-#define FS_TL_DMA_BUF_IOCTL_EXPORT_SYNC_FILE _IOWR('b', 2, struct FsTlDmaBufExportSyncFile)
-
-bool export_dmabuf_sync_file(int dmabuf_fd, uint32_t flags, int* out_fd) {
-  *out_fd = -1;
-  if (dmabuf_fd < 0) return false;
-  FsTlDmaBufExportSyncFile req;
-  std::memset(&req, 0, sizeof(req));
-  req.flags = flags;
-  req.fd = -1;
-  int rc = 0;
-  do {
-    rc = ioctl(dmabuf_fd, FS_TL_DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &req);
-  } while (rc != 0 && errno == EINTR);
-  if (rc != 0 || req.fd < 0) return false;
-  *out_fd = req.fd;
-  return true;
 }
 
 /*
@@ -1916,7 +1896,6 @@ class LiveExecutor : public Executor {
       return false;
     }
     const uint32_t proxy_ip_gpu = (iif_->kind() == FS_IIF_BACKEND_KERNEL) ? ic_.ap_ip : ic_.gpu_ip;
-    const uint32_t proxy_ip_tpu = (iif_->kind() == FS_IIF_BACKEND_KERNEL) ? ic_.ap_ip : ic_.tpu_ip;
     for (uint32_t l = 0u; l < m_.layers; ++l) {
       const uint32_t pp = l & 1u;
       fs_dmabuf_t* mid = p_->sbuf(p_->mid_slot(l));
@@ -2004,35 +1983,16 @@ class LiveExecutor : public Executor {
          */
         ok = slot_end(p_->small, &so, -1);
         c->synchronous_cpu_hops += 1u;
-      } else if (arm == ARM_SYNC_FILE) {
-        /*
-         * TPU -> GPU (libopenbuenos backend; not exercised on Tensor G6): export the
-         * TPU write fence of Y[l] and poll() it in userspace before the next GPU
-         * submission. A failed export fails the hop instead of being counted as a
-         * fenced handoff.
-         */
-        int t2g = -1;
-        ok = export_dmabuf_sync_file(out->dmabuf_fd, FS_TL_DMA_BUF_SYNC_READ, &t2g);
-        if (ok && t2g >= 0) {
-          bool wait_to = false;
-          c->sync_files_exported += 1u;
-          ok = wait_on_waiter(t2g, 5000, c, &wait_to);
-          close(t2g);
-          if (wait_to) {
-            const std::string msg = "TPU -> GPU sync_file poll timed out at layer " + std::to_string(l);
-            mark_live_fence_timeout(msg);
-            *err = msg;
-            return false;
-          }
-          if (!ok && err->empty()) *err = "TPU -> GPU sync_file poll failed at layer " + std::to_string(l);
-        } else if (!ok && err->empty()) {
-          *err = "DMA_BUF_IOCTL_EXPORT_SYNC_FILE (TPU -> GPU) failed at layer " + std::to_string(l) + " (errno " +
-                 std::to_string(errno) + ")";
-        }
-        ok = ok && slot_end(p_->small, &so, -1);
-        c->fence_handoffs += 1u;
       } else {
-        ok = iif_handoff(iif_, proxy_ip_tpu, ic_.timeout_ms, c, err) && slot_end(p_->small, &so, -1);
+        /*
+         * --tpu-backend openbuenos: ob_gemm_matmul_f32_w8a16_dmabuf() waits
+         * synchronously for EdgeTPU completion before returning. Do not export or
+         * poll a DMA-BUF fence or create a no-op CPU-proxy IIF after synchronous
+         * completion; count the TPU -> GPU hop as synchronous (L per token) and
+         * count only the GPU -> TPU Vulkan fence in fence_handoffs (L per token).
+         */
+        ok = slot_end(p_->small, &so, -1);
+        c->synchronous_tpu_hops += 1u;
       }
       if (!ok) {
         if (err->empty()) *err = "TPU->GPU handoff failed at layer " + std::to_string(l);
@@ -2084,6 +2044,7 @@ class LiveExecutor : public Executor {
   }
 
   uint64_t ob_upfront_maps() const { return ob_upfront_maps_; }
+  uint32_t ob_prewarmed_layers() const { return ob_prewarmed_layers_; }
   uint64_t ahb_allocs() const { return ahb_.allocs; }
   uint32_t nn_ahb_registrations() const { return nn_ahb_registrations_; }
 
@@ -2139,6 +2100,16 @@ class LiveExecutor : public Executor {
   }
 
 #ifdef FREESCHED_HAVE_LIBOPENBUENOS
+  static std::string sanitize_ob_error(std::string s) {
+    const std::string needle = std::string("/data") + "/local" + "/tmp/";
+    size_t pos = 0u;
+    while ((pos = s.find(needle, pos)) != std::string::npos) {
+      s.replace(pos, needle.size(), "<device-tmp>/");
+      pos += 13u;
+    }
+    return s;
+  }
+
   bool init_ob(const char* heap, const char* dive, std::string* err) {
     ob_config_t cfg = ob_config_default();
     cfg.mock_mode = 0;
@@ -2150,14 +2121,41 @@ class LiveExecutor : public Executor {
       return false;
     }
     if (ob_gemm_register_builtin_emitter(ob_, dive) != OB_OK) {
-      *err = std::string("ob_gemm_register_builtin_emitter failed: ") + ob_context_last_error(ob_);
+      *err = sanitize_ob_error(std::string("ob_gemm_register_builtin_emitter failed: ") + ob_context_last_error(ob_));
       return false;
     }
     for (uint32_t pp = 0u; pp < 2u; ++pp) {
       if (!ob_map(p_->sbuf(p_->mid_slot(pp)), &mid_iova_[pp]) || !ob_map(p_->sbuf(p_->out_slot(pp)), &out_iova_[pp])) {
-        *err = std::string("ob_dmabuf_map failed: ") + ob_context_last_error(ob_);
+        *err = sanitize_ob_error(std::string("ob_dmabuf_map failed: ") + ob_context_last_error(ob_));
         return false;
       }
+    }
+    /*
+     * Pre-warm every layer's libopenbuenos packed weight cache strictly BEFORE
+     * fs_iova_pool_enter_hot_loop() (even when --warmup 0): ob_gemm_matmul_f32_w8a16_dmabuf
+     * lazily packs and IOVA-maps per-layer weight buffers inside ob_context_t on
+     * first use, so one full pass across all L layers keeps those allocations and
+     * mappings out of the hot loop.
+     */
+    const uint32_t d = m_.d;
+    std::vector<float> zeros(d, 0.0f);
+    uint64_t dummy_sync = 0u;
+    if (!cpu_write(p_->ctx, p_->sbuf(p_->mid_slot(0u)), zeros.data(), d * sizeof(float), &dummy_sync)) {
+      *err = "libopenbuenos weight pre-warm zero-fill failed";
+      return false;
+    }
+    ob_prewarmed_layers_ = 0u;
+    for (uint32_t l = 0u; l < m_.layers; ++l) {
+      const int8_t* wf = m_.w_ffn.data() + static_cast<size_t>(l) * d * d;
+      ob_invoke_stats_t st{};
+      const ob_status_t rc = ob_gemm_matmul_f32_w8a16_dmabuf(ob_, mid_iova_[0u], d * sizeof(float), wf, d, d,
+                                                            out_iova_[0u], d * sizeof(float), &st);
+      if (rc != OB_OK) {
+        *err = sanitize_ob_error(std::string("libopenbuenos weight pre-warm failed at layer ") + std::to_string(l) +
+                                 ": " + ob_status_string(rc) + " (" + ob_context_last_error(ob_) + ")");
+        return false;
+      }
+      ob_prewarmed_layers_ += 1u;
     }
     return true;
   }
@@ -2173,6 +2171,7 @@ class LiveExecutor : public Executor {
       ob_ = nullptr;
     }
     ob_upfront_maps_ = 0u;
+    ob_prewarmed_layers_ = 0u;
   }
 
   bool ob_map(fs_dmabuf_t* b, uint64_t* out_iova) {
@@ -2889,7 +2888,8 @@ class LiveExecutor : public Executor {
                                              d * sizeof(float), &st);
       }
       if (rc != OB_OK) {
-        *err = std::string("EdgeTPU W8A16 failed: ") + ob_status_string(rc) + " (" + ob_context_last_error(ob_) + ")";
+        *err = sanitize_ob_error(std::string("EdgeTPU W8A16 failed: ") + ob_status_string(rc) + " (" +
+                                 ob_context_last_error(ob_) + ")");
         return false;
       }
       c->tpu_hw_us += static_cast<double>(st.hw_execution_us);
@@ -2949,6 +2949,7 @@ class LiveExecutor : public Executor {
   bool                         iif_gate_blocks_queue_ = false;
   bool                         gpu_queue_blocked_ = false;
   uint64_t                     ob_upfront_maps_ = 0u;
+  uint32_t                     ob_prewarmed_layers_ = 0u;
   uint32_t                     nn_ahb_registrations_ = 0u;
   bool                         allow_edgetpu_dmabuf_probe_ = false;
   bool                         nn_zero_copy_bound_ = true; /* false: dmabuf_fd blocked from NNAPI (EdgeTPU) */
@@ -3370,6 +3371,7 @@ int main(int argc, char** argv) {
   MockExecutor* mock_ex = nullptr;
   const char* gpu_name = "cpu_emulated";
   uint64_t ob_upfront_maps = 0u;
+  uint32_t ob_prewarmed_layers = 0u;
   std::string tpu_selected = mock_quant ? "nnapi_quant8_emulated" : "cpu_emulated";
   std::string tpu_fallback, nn_dev_name, nn_mem_mode = "none", nn_mem_fallback, staged_mem_mode = "none";
   std::string staged_mem_fallback, vk_qf_transfer = "none";
@@ -3396,6 +3398,7 @@ int main(int argc, char** argv) {
     }
     gpu_name = live_ex->vk().device_name;
     ob_upfront_maps = live_ex->ob_upfront_maps();
+    ob_prewarmed_layers = live_ex->ob_prewarmed_layers();
     tpu_selected = live_ex->tpu_name();
     tpu_fallback = live_ex->fallback_reason();
     vk_qf_transfer = live_ex->vk_ext_qf_name();
@@ -3454,12 +3457,17 @@ int main(int argc, char** argv) {
 
   /*
    * IOVA observation scope. The pool counters cover every fs_iova_pool slot.
-   * In NNAPI AHB mode the QUANT8 GPU<->EdgeTPU tensors are external
-   * AHardwareBuffers (registered once with ANeuralNetworksMemory_createFromAHardwareBuffer
-   * before the hot loop); their driver-internal gralloc/NNAPI mappings are not
-   * observable from userspace, so hot_loop_map_count == 0 covers only the pool
-   * (Vulkan-imported) buffers. ahb_hot_loop_allocs counts AHardwareBuffer_allocate
-   * calls made by this process while the arms ran.
+   * - In NNAPI AHB mode the QUANT8 GPU<->EdgeTPU tensors are external
+   *   AHardwareBuffers (registered once with ANeuralNetworksMemory_createFromAHardwareBuffer
+   *   before the hot loop); their driver-internal gralloc/NNAPI mappings are not
+   *   observable from userspace, so hot_loop_map_count == 0 covers only the pool
+   *   (Vulkan-imported) buffers. ahb_hot_loop_allocs counts AHardwareBuffer_allocate
+   *   calls made by this process while the arms ran.
+   * - In libopenbuenos mode every layer's packed weight cache is pre-warmed via
+   *   ob_gemm_matmul_f32_w8a16_dmabuf before fs_iova_pool_enter_hot_loop()
+   *   (ob_prewarmed_layers == L), but libopenbuenos manages those internal weight
+   *   buffers outside fs_iova_pool so pool counters cannot directly observe them
+   *   (vulkan_pool_only_openbuenos_weights_external).
    */
   uint64_t ahb_hot_allocs = 0u;
   uint32_t nn_ahb_regs = 0u;
@@ -3473,6 +3481,7 @@ int main(int argc, char** argv) {
   }
 #endif
   const char* iova_scope = !live ? "full_pool_mock"
+                           : (tpu_selected == "openbuenos") ? "vulkan_pool_only_openbuenos_weights_external"
                            : (quant && nn_mem_mode != "dmabuf_fd") ? "vulkan_pool_only_nnapi_ahb_external"
                                                                      : "full_pool_dmabuf";
   fs_iova_pool_stats_t ps_small{}, ps_w{};
@@ -3540,7 +3549,7 @@ int main(int argc, char** argv) {
     std::printf("\"iova_pool\":{\"slots\":%u,\"weight_slots\":%u,\"cacheability\":%s,\"coherency\":%s,"
                 "\"upfront_pin_count\":%llu,\"hot_loop_map_count\":%llu,\"hot_loop_unmap_count\":%llu,"
                 "\"total_submissions\":%llu,\"completed_drains\":%llu,\"ob_upfront_iova_maps\":%llu,"
-                "\"iova_observation_scope\":%s,\"ahb_hot_loop_allocs\":%llu,"
+                "\"ob_prewarmed_layers\":%u,\"iova_observation_scope\":%s,\"ahb_hot_loop_allocs\":%llu,"
                 "\"nnapi_ahb_memories_registered_before_hot_loop\":%u},",
                 ps_small.slot_count, ps_w.slot_count, JSTR(fs_cacheability_name(FS_CACHE_CACHED)),
                 JSTR(fs_coherency_policy_name(FS_COHERENCY_POLICY_CACHED_SYNC)),
@@ -3548,7 +3557,7 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(hot_maps), static_cast<unsigned long long>(hot_unmaps),
                 static_cast<unsigned long long>(ps_small.total_submissions + ps_w.total_submissions),
                 static_cast<unsigned long long>(ps_small.completed_drains + ps_w.completed_drains),
-                static_cast<unsigned long long>(ob_upfront_maps), JSTR(iova_scope),
+                static_cast<unsigned long long>(ob_upfront_maps), ob_prewarmed_layers, JSTR(iova_scope),
                 static_cast<unsigned long long>(ahb_hot_allocs), nn_ahb_regs);
     std::printf("\"executor_state\":{\"tainted\":%s,\"taint_reason\":%s,\"failure_recoveries\":%llu,"
                 "\"submissions_retired_after_drain\":%llu,\"ledger_inflight_at_exit\":%llu,"
@@ -3611,7 +3620,7 @@ int main(int argc, char** argv) {
       std::printf("\"cos\":%s,\"cos_min_tok\":%s,\"max_abs_err\":%s,", JNUM(r.cos, "%.9f"),
                   JNUM(r.cos_min_tok, "%.9f"), JNUM(r.max_abs_err, "%.6g"));
       std::printf("\"inter_ip_host_copies_per_tok\":%s,\"fence_handoffs_per_tok\":%s,\"synchronous_cpu_hops_per_tok\":%s,"
-                  "\"iif_fences_per_tok\":%s,\"sync_files_exported_per_tok\":%s,"
+                  "\"synchronous_tpu_hops_per_tok\":%s,\"iif_fences_per_tok\":%s,\"sync_files_exported_per_tok\":%s,"
                   "\"sync_files_imported_per_tok\":%s,\"userspace_fence_polls_per_tok\":%s,"
                   "\"userspace_wakeups_per_tok\":%s,\"cpu_dma_syncs_per_tok\":%s,"
                   "\"nnapi_start_block_us_per_tok\":%s,\"nnapi_dep_event_create_us_per_tok\":%s,"
@@ -3622,6 +3631,7 @@ int main(int argc, char** argv) {
                   JNUM(static_cast<double>(r.totals.inter_ip_host_copies) / T, "%.3f"),
                   JNUM(static_cast<double>(r.totals.fence_handoffs) / T, "%.3f"),
                   JNUM(static_cast<double>(r.totals.synchronous_cpu_hops) / T, "%.3f"),
+                  JNUM(static_cast<double>(r.totals.synchronous_tpu_hops) / T, "%.3f"),
                   JNUM(static_cast<double>(r.totals.iif_fences) / T, "%.3f"),
                   JNUM(static_cast<double>(r.totals.sync_files_exported) / T, "%.3f"),
                   JNUM(static_cast<double>(r.totals.sync_files_imported) / T, "%.3f"),

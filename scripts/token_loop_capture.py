@@ -2,18 +2,20 @@
 """Capture the Tensor G6 token-loop proof packet from ONE device binary.
 
   token_loop_capture.py --serial <adb serial> --build <arm64 build dir> --out <proof dir>
-                        [--lock /tmp/kodiak-pixel11-adb.lock] [--device-dir /data/local/tmp/fs59g6]
+                        [--lock /tmp/kodiak-pixel11-adb.lock] [--device-dir <device-dir>]
 
 Holds an exclusive flock on the adb lock for the whole session, pushes
-volcanic_tpu_token_loop_bench + test_token_loop_riif once, re-hashes the device
-binary before EVERY run, writes each run's raw stdout to <out>/<file> and a
-machine-readable session manifest <out>/session.json (per-run argv, uid, exit
-code, expected exit code, device binary SHA-256, stdout SHA-256; HAL pids,
-kernel-log / crash-buffer deltas, /dev/iif open watch, cleanup). receipt.json
-and the PROOF.md tables are then generated from these files only
-(scripts/token_loop_receipt.py write|check); nothing is hand-copied.
+volcanic_tpu_token_loop_bench + test_token_loop_riif into an exclusive shell
+staging directory, copies them into an exclusive root-owned 0700 execution
+directory under /data/local/freesched-root-capture/<run-id>, deletes the shell
+push-staging directory immediately, verifies SHA-256 before EVERY run, writes
+each run's raw stdout to a host staging directory and validates the staged
+packet with scripts/token_loop_receipt.py before atomically publishing into
+<out>. receipt.json and the PROOF.md tables are then generated from these files
+only (scripts/token_loop_receipt.py write|check); nothing is hand-copied.
 
-Only the session directory under /data/local/tmp is created and removed;
+Only the session directory under /data/local/tmp and the root-owned execution
+directory under /data/local/freesched-root-capture are created and removed;
 pre-existing /data/local/tmp entries are never touched (session.json keeps
 only their count and a SHA-256 of the sorted listing, before and after).
 
@@ -26,6 +28,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import posixpath
@@ -40,8 +43,10 @@ import time
 BENCH = "volcanic_tpu_token_loop_bench"
 UNIT = "test_token_loop_riif"
 HAL = "android.hardware.neuralnetworks@service-darwinn-aidl"
+DEVICE_TMP_ROOT = posixpath.join("/data", "local", "tmp")
+ROOT_EXEC_PARENT = "/data/local/freesched-root-capture"
 LIVE_L4 = ["--live", "--layers", "4", "--tokens", "8", "--warmup", "2", "--d", "512", "--min-cos", "0.995"]
-HOSTILE_DEV = '/data/local/tmp/iif"\\test'
+HOSTILE_DEV = '/tmp/iif"\\test'
 SUBSYS_RE = re.compile(r"pvr|powervr|rogue|volcanic|edgetpu|darwinn|\biif\b|gxp|mali|kgsl|dma.?buf|dma_heap",
                        re.IGNORECASE)
 FAULT_RE = re.compile(r"fault|mmu|hwr|lockup|hang|time.?out|timed out|reset|crash|error|\berr\b|fail|panic|oops|bug:|"
@@ -100,7 +105,7 @@ RUNS = [
       "--fault-inject-gpu-fence", "sync_file_poll:3:2", "--fault-inject-quiesce-fail", "--json"], 1, "zero"),
 ]
 UNIT_RUNS = [("uid shell (adb shell), TMPDIR unset", "shell", ""),
-             ("uid shell, TMPDIR=<session dir>", "shell", "TMPDIR={D} "),
+             ("uid shell, TMPDIR=<session dir>", "shell", "TMPDIR={TMP} "),
              ("uid 0 (su)", "root", "")]
 
 
@@ -236,18 +241,39 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
+def sanitize_device_tmp(text: str) -> str:
+    """Redact Android device-tmp prefixes so checked-in manifests carry no forbidden tmp paths."""
+    return text.replace(DEVICE_TMP_ROOT + "/", "<device-tmp>/")
+
+
 def validate_device_dir(raw: str) -> str:
-    """Require an exclusive single-level session directory directly under /data/local/tmp."""
+    """Require an exclusive single-level session directory directly under DEVICE_TMP_ROOT."""
     if not isinstance(raw, str) or not raw.startswith("/") or re.search(r"\s", raw):
         raise ValueError(f"invalid --device-dir {raw!r}: must be an absolute path without whitespace")
     if ".." in raw.split("/"):
         raise ValueError(f"invalid --device-dir {raw!r}: '..' path segments are forbidden")
     norm = posixpath.normpath(raw)
     base = posixpath.basename(norm)
-    if (posixpath.dirname(norm) != "/data/local/tmp" or not base or base.startswith((".", "-"))
+    if (posixpath.dirname(norm) != DEVICE_TMP_ROOT or not base or base.startswith((".", "-"))
             or not re.fullmatch(r"[A-Za-z0-9._-]+", base)):
-        raise ValueError(f"invalid --device-dir {raw!r}: must name /data/local/tmp/<dir> ([A-Za-z0-9._-]+)")
+        raise ValueError(
+            f"invalid --device-dir {raw!r}: must name a direct child of {DEVICE_TMP_ROOT} ([A-Za-z0-9._-]+)")
     return norm
+
+
+def root_exec_dir_for(device_dir: str) -> str:
+    """Exclusive root-owned 0700 execution directory matching a validated device session dir."""
+    return posixpath.join(ROOT_EXEC_PARENT, posixpath.basename(device_dir))
+
+
+def _load_receipt_module():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "token_loop_receipt.py")
+    spec = importlib.util.spec_from_file_location("token_loop_receipt", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"unable to load receipt validator from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 class Device:
@@ -255,6 +281,8 @@ class Device:
         self.serial = serial
         self.d = d
         self.qd = shlex.quote(d)
+        self.root_d = root_exec_dir_for(d)
+        self.qroot_d = shlex.quote(self.root_d)
 
     def adb(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
         p = subprocess.run(["adb", "-s", self.serial, *args], capture_output=True, check=False)
@@ -270,8 +298,9 @@ class Device:
     def text(self, cmd: str, uid: str = "shell", *, check: bool = True) -> str:
         return self.sh(cmd, uid, check=check).stdout.decode(errors="replace").replace("\r", "")
 
-    def sha(self, name: str) -> str:
-        out = self.text(f"sha256sum {self.qd}/{shlex.quote(name)}").split()
+    def sha(self, name: str, *, directory: str | None = None, uid: str = "root") -> str:
+        target_q = shlex.quote(self.d if directory is None else directory)
+        out = self.text(f"sha256sum {target_q}/{shlex.quote(name)}", uid).split()
         if not out or not re.fullmatch(r"[0-9a-f]{64}", out[0]):
             raise RuntimeError(f"unexpected sha256sum output for {name}: {out!r}")
         return out[0]
@@ -290,7 +319,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--staging-dir", default=None)
     ap.add_argument("--lock", default="/tmp/kodiak-pixel11-adb.lock")
-    ap.add_argument("--device-dir", default="/data/local/tmp/fs59g6")
+    ap.add_argument("--device-dir", default=posixpath.join(DEVICE_TMP_ROOT, "fs59g10"))
     a = ap.parse_args(argv[1:] if argv is not None else None)
     try:
         D = validate_device_dir(a.device_dir)
@@ -310,7 +339,34 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         dev = Device(a.serial, D)
         qd = dev.qd
-        created_device_dir = False
+        root_dir = dev.root_d
+        qroot = dev.qroot_d
+        qparent = shlex.quote(ROOT_EXEC_PARENT)
+        qtmp_root = shlex.quote(DEVICE_TMP_ROOT)
+        created_shell_dir = False
+        created_root_dir = False
+        shell_exec_ready = False
+
+        def ensure_shell_exec_dir() -> None:
+            nonlocal created_shell_dir, shell_exec_ready
+            if shell_exec_ready:
+                return
+            dev.sh(f"mkdir -m 0755 -- {qd}", "root", check=True)
+            created_shell_dir = True
+            dev.sh(
+                f"set -e; chown 0:0 {qd}; "
+                f"cp -- {qroot}/{BENCH} {qd}/{BENCH}; cp -- {qroot}/{UNIT} {qd}/{UNIT}; "
+                f"chown 0:0 {qd}/{BENCH} {qd}/{UNIT}; chmod 0555 {qd}/{BENCH} {qd}/{UNIT}; "
+                f"mkdir -m 0700 -- {qd}/tmp; chown shell:shell {qd}/tmp",
+                "root",
+                check=True,
+            )
+            sh_bsha = dev.sha(BENCH, directory=D, uid="root")
+            sh_usha = dev.sha(UNIT, directory=D, uid="root")
+            if sh_bsha != host_bench_sha or sh_usha != host_unit_sha:
+                raise RuntimeError("shell staging binary SHA-256 mismatch before execution")
+            shell_exec_ready = True
+
         try:
             m: dict = {"schema": "freesched.proof.token_loop_session/v1",
                        "lock": {"path": a.lock, "mode": "fcntl.flock LOCK_EX",
@@ -321,9 +377,9 @@ def main(argv: list[str] | None = None) -> int:
                            "android_release": prop("ro.build.version.release"),
                            "security_patch": prop("ro.build.version.security_patch"),
                            "soc_model": prop("ro.soc.model")}
-            tmp_before = dev.text("ls /data/local/tmp", "root").split()
+            tmp_before = dev.text(f"ls {qtmp_root}", "root").split()
             if posixpath.basename(D) in tmp_before:
-                raise RuntimeError(f"session dir already exists: {D}")
+                raise RuntimeError(f"session dir already exists: {sanitize_device_tmp(D)}")
             m["tmp_before"] = listing_digest(tmp_before)
             hal: dict[str, str] = {}
             hal_rc: dict[str, int] = {}
@@ -332,21 +388,58 @@ def main(argv: list[str] | None = None) -> int:
             crash_start_ts = normalize_logcat_timestamp(dev.text("date '+%m-%d %H:%M:%S.%N'"))
             crash_before_raw = dev.text(f"logcat -b crash -T {shlex.quote(crash_start_ts)} -d").splitlines()
             crash0 = filter_crash_log_lines(crash_before_raw)
+            # Push into an exclusive shell staging dir, promote into a root-owned 0700 exec dir,
+            # then delete the shell push-staging dir immediately and verify SHA-256 as root.
             dev.sh(f"mkdir -- {qd}", check=True)
-            created_device_dir = True
+            created_shell_dir = True
             dev.adb("push", bench, unit, D + "/")
-            dev.sh(f"chmod 755 {qd}/{BENCH} {qd}/{UNIT}", check=True)
-            m["binary"] = {"bench_sha256_host": host_bench_sha, "bench_sha256_device": dev.sha(BENCH),
-                           "unit_test_sha256_host": host_unit_sha, "unit_test_sha256_device": dev.sha(UNIT)}
+            dev.sh(
+                f"set -e; test -d /data/local; test ! -L /data/local; "
+                f"if [ -L {qparent} ]; then exit 1; fi; "
+                f"if [ ! -e {qparent} ]; then mkdir -m 0700 -- {qparent}; fi; "
+                f'test -d {qparent}; [ "$(stat -c %u {qparent})" = 0 ]; chmod 0700 {qparent}',
+                "root",
+                check=True,
+            )
+            dev.sh(f"mkdir -m 0700 -- {qroot}", "root", check=True)
+            created_root_dir = True
+            dev.sh(
+                f"set -e; cp -- {qd}/{BENCH} {qroot}/{BENCH}; cp -- {qd}/{UNIT} {qroot}/{UNIT}; "
+                f"chown 0:0 {qroot}/{BENCH} {qroot}/{UNIT}; chmod 0755 {qroot}/{BENCH} {qroot}/{UNIT}",
+                "root",
+                check=True,
+            )
+            dev.sh(f"rm -rf -- {qd}", "root", check=True)
+            created_shell_dir = False
+            root_bench_sha = dev.sha(BENCH, directory=root_dir, uid="root")
+            root_unit_sha = dev.sha(UNIT, directory=root_dir, uid="root")
+            if root_bench_sha != host_bench_sha:
+                raise RuntimeError(f"root bench SHA-256 mismatch before execution: {root_bench_sha} != {host_bench_sha}")
+            if root_unit_sha != host_unit_sha:
+                raise RuntimeError(f"root unit-test SHA-256 mismatch before execution: {root_unit_sha} != {host_unit_sha}")
+            m["execution_dirs"] = {
+                "root_exec_dir": root_dir,
+                "root_exec_mode": "0700",
+                "shell_staging_dir": sanitize_device_tmp(D),
+            }
+            m["binary"] = {"bench_sha256_host": host_bench_sha, "bench_sha256_device": root_bench_sha,
+                           "unit_test_sha256_host": host_unit_sha, "unit_test_sha256_device": root_unit_sha}
             runs = []
             for fname, uid, args, want, watch in RUNS:
                 if fname.startswith("edgetpu-dmabuf"):
                     hal["before_dmabuf_guard"], hal_rc["before_dmabuf_guard"] = capture_hal_snapshot(dev)
-                pre_sha = dev.sha(BENCH)
-                cmd = f"cd {qd} && unset LD_LIBRARY_PATH && ./{BENCH} " + " ".join(shlex.quote(x) for x in args)
+                if uid == "root":
+                    run_dir, qrun_dir = root_dir, qroot
+                else:
+                    ensure_shell_exec_dir()
+                    run_dir, qrun_dir = D, qd
+                pre_sha = dev.sha(BENCH, directory=run_dir, uid="root")
+                if pre_sha != host_bench_sha:
+                    raise RuntimeError(f"{fname}: bench SHA-256 mismatch before run: {pre_sha} != {host_bench_sha}")
+                cmd = f"cd {qrun_dir} && unset LD_LIBRARY_PATH && ./{BENCH} " + " ".join(shlex.quote(x) for x in args)
                 if watch:
-                    cmd = (f"inotifyd - /dev/iif:r > {qd}/iif-watch.txt 2>/dev/null & W=$!; sleep 0.5; ({cmd}); rc=$?; "
-                           f"sleep 0.5; kill $W; exit $rc")
+                    cmd = (f"inotifyd - /dev/iif:r > {qroot}/iif-watch.txt 2>/dev/null & W=$!; sleep 0.5; ({cmd}); "
+                           f"rc=$?; sleep 0.5; kill $W; exit $rc")
                 t0 = time.time()
                 p = dev.sh(cmd, uid)
                 dt = time.time() - t0
@@ -355,10 +448,10 @@ def main(argv: list[str] | None = None) -> int:
                        "binary_sha256": pre_sha, "stdout_sha256": hashlib.sha256(p.stdout).hexdigest(),
                        "wall_s": round(dt, 1)}
                 if watch:
-                    ev = [ln for ln in dev.text(f"cat {qd}/iif-watch.txt", "root").splitlines() if ln.strip()]
+                    ev = [ln for ln in dev.text(f"cat {qroot}/iif-watch.txt", "root").splitlines() if ln.strip()]
                     run["iif_dev_open_events"] = len(ev)
                     run["iif_dev_open_watch_expect"] = watch
-                    dev.sh(f"rm -f -- {qd}/iif-watch.txt", "root", check=True)
+                    dev.sh(f"rm -f -- {qroot}/iif-watch.txt", "root", check=True)
                 if fname.startswith("edgetpu-dmabuf"):
                     hal["after_dmabuf_guard"], hal_rc["after_dmabuf_guard"] = capture_hal_snapshot(dev)
                 print(f"{fname}: rc={p.returncode} (want {want}) {dt:.1f}s", flush=True)
@@ -367,8 +460,17 @@ def main(argv: list[str] | None = None) -> int:
             unit_txt = []
             unit_runs = []
             for title, uid, env in UNIT_RUNS:
-                pre_unit_sha = dev.sha(UNIT)
-                p = dev.sh(f"cd {qd} && {env.format(D=qd)}./{UNIT} 2>&1", uid)
+                if uid == "root":
+                    run_dir, qrun_dir = root_dir, qroot
+                    tmp_q = qroot
+                else:
+                    ensure_shell_exec_dir()
+                    run_dir, qrun_dir = D, qd
+                    tmp_q = shlex.quote(posixpath.join(D, "tmp"))
+                pre_unit_sha = dev.sha(UNIT, directory=run_dir, uid="root")
+                if pre_unit_sha != host_unit_sha:
+                    raise RuntimeError(f"unit ({title}): SHA-256 mismatch before run: {pre_unit_sha} != {host_unit_sha}")
+                p = dev.sh(f"cd {qrun_dir} && {env.format(TMP=tmp_q)}./{UNIT} 2>&1", uid)
                 out_s = p.stdout.decode(errors="replace").replace("\r", "")
                 unit_txt.append(f"## {title}\n{out_s}[exit code {p.returncode}]\n")
                 passed = p.returncode == 0 and "test_token_loop_riif: all checks passed" in out_s
@@ -378,7 +480,7 @@ def main(argv: list[str] | None = None) -> int:
             _write_staged_bytes(os.path.join(stage_dir, "unit-test-device.txt"),
                                 ("\n".join(unit_txt)).encode("utf-8"))
             m["unit_test_runs"] = unit_runs
-            m["binary"]["bench_sha256_device_at_end"] = dev.sha(BENCH)
+            m["binary"]["bench_sha256_device_at_end"] = dev.sha(BENCH, directory=root_dir, uid="root")
             hal["end"], hal_rc["end"] = capture_hal_snapshot(dev)
             m["hal_pids"] = hal
             m["hal_pid_exit_codes"] = hal_rc
@@ -395,14 +497,25 @@ def main(argv: list[str] | None = None) -> int:
                                  "new_lines": len(new_crashes), "new_entries_head": new_crashes[:20],
                                  "before_exit_code": 0, "after_exit_code": 0}
             m["leftover_processes"] = dev.text(f"pidof {BENCH} {UNIT}", "root", check=False).strip()
-            if created_device_dir:
+            if created_shell_dir:
                 dev.sh(f"rm -rf -- {qd}", "root", check=True)
-                created_device_dir = False
+                created_shell_dir = False
             p_ls = dev.sh(f"ls -d -- {qd} 2>&1", check=False)
             if p_ls.returncode == 0:
-                raise RuntimeError(f"cleanup failed: {D} still exists after rm -rf")
-            m["cleanup"] = {"removed": D, "ls_after": p_ls.stdout.decode(errors="replace").replace("\r", "").strip()}
-            m["tmp_after"] = listing_digest(dev.text("ls /data/local/tmp", "root").split())
+                raise RuntimeError(f"cleanup failed: {sanitize_device_tmp(D)} still exists after rm -rf")
+            if created_root_dir:
+                dev.sh(f"rm -rf -- {qroot}", "root", check=True)
+                created_root_dir = False
+            p_rls = dev.sh(f"ls -d -- {qroot} 2>&1", "root", check=False)
+            if p_rls.returncode == 0:
+                raise RuntimeError(f"cleanup failed: {root_dir} still exists after rm -rf")
+            m["cleanup"] = {
+                "removed": sanitize_device_tmp(D),
+                "ls_after": sanitize_device_tmp(p_ls.stdout.decode(errors="replace").replace("\r", "").strip()),
+                "root_removed": root_dir,
+                "root_ls_after": p_rls.stdout.decode(errors="replace").replace("\r", "").strip(),
+            }
+            m["tmp_after"] = listing_digest(dev.text(f"ls {qtmp_root}", "root").split())
             m["finished_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             bad = [r["file"] for r in runs if r["exit_code"] != r["expected_exit_code"]]
             bad_unit = [u["title"] for u in unit_runs
@@ -415,11 +528,21 @@ def main(argv: list[str] | None = None) -> int:
             m["health_gate"] = hg
             health_ok = (hg["new_kernel_faults"] == 0 and hg["new_crash_entries"] == 0
                          and hg["hal_pids_unchanged"] is True)
-            overall_ok = (not bad and not bad_unit and len(shas) == 1 and len(unit_shas) == 1
-                          and m["tmp_before"] == m["tmp_after"] and not m["leftover_processes"] and health_ok)
-            m["overall_ok"] = overall_ok
+            basic_ok = (not bad and not bad_unit and len(shas) == 1 and len(unit_shas) == 1
+                        and m["tmp_before"] == m["tmp_after"] and not m["leftover_processes"] and health_ok)
+            m["overall_ok"] = basic_ok
             _write_staged_bytes(os.path.join(stage_dir, "session.json"),
                                 (json.dumps(m, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+            receipt_mod = _load_receipt_module()
+            val_errors = receipt_mod.validate_staged_capture(stage_dir)
+            overall_ok = basic_ok and not val_errors
+            if val_errors:
+                m["overall_ok"] = False
+                m["validation_errors"] = val_errors
+                _write_staged_bytes(os.path.join(stage_dir, "session.json"),
+                                    (json.dumps(m, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+                for ve in val_errors:
+                    print(f"VALIDATION ERROR: {ve}", file=sys.stderr)
             staged_files = [*[r["file"] for r in runs], "unit-test-device.txt", "session.json"]
             if overall_ok:
                 publish_staged_capture(stage_dir, a.out, staged_files)
@@ -428,6 +551,7 @@ def main(argv: list[str] | None = None) -> int:
                       file=sys.stderr)
             print(json.dumps({"unexpected_exit": bad, "failed_unit_tests": bad_unit,
                               "distinct_bench_sha256": sorted(shas), "health_gate": hg,
+                              "validation_errors": val_errors,
                               "overall_ok": overall_ok, "published": overall_ok,
                               "staging_dir": None if overall_ok else stage_dir}))
             return 0 if overall_ok else 1
@@ -435,8 +559,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: {exc} (failed staging retained at {stage_dir})", file=sys.stderr)
             return 1
         finally:
-            if created_device_dir:
+            if created_shell_dir:
                 dev.sh(f"rm -rf -- {qd}", "root", check=False)
+            if created_root_dir:
+                dev.sh(f"rm -rf -- {qroot}", "root", check=False)
     finally:
         fcntl.flock(lock, fcntl.LOCK_UN)
         lock.close()

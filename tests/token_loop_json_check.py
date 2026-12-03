@@ -42,6 +42,7 @@ import importlib.util
 import io
 import json
 import os
+import posixpath
 import shutil
 import subprocess
 import sys
@@ -229,11 +230,25 @@ def _check_scripts(proof_dir: str) -> int:
                 f.write(b"fake-unit-binary\n")
             return bdir, cap.sha256_file(bench_p), cap.sha256_file(unit_p)
 
+        def _load_valid_run_payloads(self) -> dict[str, bytes]:
+            payloads: dict[str, bytes] = {}
+            for fname, _uid, _args, _want, _watch in cap.RUNS:
+                src = os.path.join(proof_dir, fname)
+                with open(src, "rb") as f:
+                    raw = f.read()
+                if fname == "iif-probe-only-hostile-dev.json":
+                    doc = json.loads(raw.decode("utf-8"))
+                    doc["dev"] = cap.HOSTILE_DEV
+                    raw = (json.dumps(doc) + "\n").encode("utf-8")
+                payloads[fname] = raw
+            return payloads
+
         def _run_capture_mocked(
             self,
-            device_dir: str = "/data/local/tmp/fs59test",
+            device_dir: str | None = None,
             existing_tmp: tuple[str, ...] = ("other_file",),
             mkdir_rc: int = 0,
+            root_mkdir_rc: int = 0,
             push_rc: int = 0,
             dmesg_rcs: tuple[int, int] = (0, 0),
             crash_rcs: tuple[int, int] = (0, 0),
@@ -250,8 +265,13 @@ def _check_scripts(proof_dir: str) -> int:
             date_rc: int = 0,
             date_out: bytes = b"12-03 18:02:00.123456789\n",
             prepopulate_out: dict[str, bytes] | None = None,
+            run_stdout_overrides: dict[str, bytes] | None = None,
+            watch_event_overrides: dict[str, bytes] | None = None,
+            tamper_sha_after_n: int | None = None,
             extra_cli: tuple[str, ...] = (),
         ) -> tuple[int, str, list[list[str]], dict]:
+            if device_dir is None:
+                device_dir = posixpath.join(cap.DEVICE_TMP_ROOT, "fs59test")
             td = tempfile.mkdtemp()
             self.addCleanup(shutil.rmtree, td, True)
             bdir, bsha, usha = self._make_fake_build(td)
@@ -262,8 +282,14 @@ def _check_scripts(proof_dir: str) -> int:
                     with open(os.path.join(out_dir, fn), "wb") as f:
                         f.write(data)
             lock_p = os.path.join(td, "adb.lock")
+            payloads = self._load_valid_run_payloads()
+            if run_stdout_overrides:
+                payloads.update(run_stdout_overrides)
             calls: list[list[str]] = []
-            state = {"dmesg": 0, "crash": 0, "unit": 0, "dir_exists": False}
+            state = {"dmesg": 0, "crash": 0, "unit": 0, "shell_dir_exists": False, "root_dir_exists": False,
+                     "sha_calls": 0, "last_fname": ""}
+            tmp_root = cap.DEVICE_TMP_ROOT
+            root_parent = cap.ROOT_EXEC_PARENT
 
             def fake_run(cmd, capture_output=True, check=False, **_kw):
                 calls.append(list(cmd))
@@ -272,13 +298,12 @@ def _check_scripts(proof_dir: str) -> int:
                     return subprocess.CompletedProcess(cmd, push_rc, b"", b"push err" if push_rc else b"")
                 assert cmd[3] == "shell"
                 sh = cmd[4]
-                inner = sh
-                if sh.startswith("su -c "):
-                    inner = sh[len("su -c "):].strip("'")
+                is_root = sh.startswith("su -c ")
+                inner = sh[len("su -c "):].strip("'") if is_root else sh
                 if inner.startswith("getprop "):
                     return subprocess.CompletedProcess(cmd, 0, b"val\n", b"")
-                if inner == "ls /data/local/tmp":
-                    ents = list(existing_tmp) + (["fs59test"] if state["dir_exists"] else [])
+                if inner == f"ls {tmp_root}":
+                    ents = list(existing_tmp) + (["fs59test"] if state["shell_dir_exists"] else [])
                     return subprocess.CompletedProcess(cmd, 0, ("\n".join(ents) + "\n").encode(), b"")
                 if inner.startswith("pidof " + cap.BENCH):
                     return subprocess.CompletedProcess(cmd, 1, b"", b"")
@@ -306,27 +331,40 @@ def _check_scripts(proof_dir: str) -> int:
                     if idx >= 1 and rc == 0:
                         body += crash_after_extra
                     return subprocess.CompletedProcess(cmd, rc, body, b"err")
+                if inner.startswith("set -e; test -d /data/local;"):
+                    return subprocess.CompletedProcess(cmd, 0, b"", b"")
+                if inner.startswith("set -e; cp -- ") or inner.startswith("set -e; chown 0:0 "):
+                    return subprocess.CompletedProcess(cmd, 0, b"", b"")
                 if inner.startswith("mkdir "):
+                    if root_parent in inner:
+                        if root_mkdir_rc == 0:
+                            state["root_dir_exists"] = True
+                        return subprocess.CompletedProcess(
+                            cmd, root_mkdir_rc, b"", b"File exists" if root_mkdir_rc else b"")
                     if mkdir_rc == 0:
-                        state["dir_exists"] = True
+                        state["shell_dir_exists"] = True
                     return subprocess.CompletedProcess(cmd, mkdir_rc, b"", b"File exists" if mkdir_rc else b"")
                 if inner.startswith("chmod "):
                     return subprocess.CompletedProcess(cmd, 0, b"", b"")
                 if inner.startswith("sha256sum "):
-                    sha = usha if cap.UNIT in inner else bsha
+                    state["sha_calls"] += 1
+                    if tamper_sha_after_n is not None and state["sha_calls"] >= tamper_sha_after_n:
+                        sha = "0" * 64
+                    else:
+                        sha = usha if cap.UNIT in inner else bsha
                     return subprocess.CompletedProcess(cmd, 0, f"{sha}  bin\n".encode(), b"")
                 if f"./{cap.BENCH} " in inner:
-                    want = 0
-                    for _fn, _u, rargs, rwant, _w in cap.RUNS:
-                        if all(x in inner for x in rargs[:3]) and ("--fault-inject" in inner) == ("--fault-inject-gpu-fence" in rargs):
-                            pass
-                    # Match exact run by call count across RUNS
                     run_idx = state.get("bench_idx", 0)
                     state["bench_idx"] = run_idx + 1
-                    _, _, _, want, _ = cap.RUNS[run_idx]
-                    return subprocess.CompletedProcess(cmd, want, b"{\"pass\":true}\n", b"")
+                    fname, _, _, want, _ = cap.RUNS[run_idx]
+                    state["last_fname"] = fname
+                    return subprocess.CompletedProcess(cmd, want, payloads[fname], b"")
                 if inner.startswith("cat ") and "iif-watch.txt" in inner:
-                    ev = b"r /dev/iif\n" if state.get("bench_idx", 0) == 10 else b""
+                    last_fn = state.get("last_fname", "")
+                    if watch_event_overrides and last_fn in watch_event_overrides:
+                        ev = watch_event_overrides[last_fn]
+                    else:
+                        ev = b"r /dev/iif\n" if last_fn == "iif-probe-only.json" else b""
                     return subprocess.CompletedProcess(cmd, 0, ev, b"")
                 if inner.startswith("rm -f") and "iif-watch.txt" in inner:
                     return subprocess.CompletedProcess(cmd, 0, b"", b"")
@@ -336,11 +374,19 @@ def _check_scripts(proof_dir: str) -> int:
                     urc, uout = unit_outcomes[uidx]
                     return subprocess.CompletedProcess(cmd, urc, uout.encode(), b"")
                 if inner.startswith("rm -rf "):
-                    state["dir_exists"] = False
+                    if root_parent in inner:
+                        state["root_dir_exists"] = False
+                    else:
+                        state["shell_dir_exists"] = False
                     return subprocess.CompletedProcess(cmd, 0, b"", b"")
                 if inner.startswith("ls -d "):
-                    if state["dir_exists"]:
-                        return subprocess.CompletedProcess(cmd, 0, b"/data/local/tmp/fs59test\n", b"")
+                    if root_parent in inner:
+                        if state["root_dir_exists"]:
+                            return subprocess.CompletedProcess(cmd, 0, f"{root_parent}/fs59test\n".encode(), b"")
+                        return subprocess.CompletedProcess(cmd, 1, b"ls: No such file or directory\n", b"")
+                    if state["shell_dir_exists"]:
+                        return subprocess.CompletedProcess(
+                            cmd, 0, (posixpath.join(tmp_root, "fs59test") + "\n").encode(), b"")
                     return subprocess.CompletedProcess(cmd, 1, b"ls: No such file or directory\n", b"")
                 raise AssertionError(f"unhandled adb shell cmd: {sh!r} (inner={inner!r})")
 
@@ -355,36 +401,39 @@ def _check_scripts(proof_dir: str) -> int:
             return rc, out_dir, calls, summary
 
         def test_device_dir_validation_and_exclusive_cleanup(self) -> None:
-            self.assertEqual(cap.validate_device_dir("/data/local/tmp/fs59g7"), "/data/local/tmp/fs59g7")
-            self.assertEqual(cap.validate_device_dir("/data/local/tmp/fs59g7/"), "/data/local/tmp/fs59g7")
+            root = cap.DEVICE_TMP_ROOT
+            g7 = posixpath.join(root, "fs59g7")
+            test_dir = posixpath.join(root, "fs59test")
+            self.assertEqual(cap.validate_device_dir(g7), g7)
+            self.assertEqual(cap.validate_device_dir(g7 + "/"), g7)
             for bad in (
                 "",
                 "fs59g7",
-                "data/local/tmp/fs59g7",
-                "/data/local/tmp",
-                "/data/local/tmp/",
-                "/data/local/tmp/.",
-                "/data/local/tmp/..",
-                "/data/local/tmp/a/../b",
-                "/data/local/tmp/../tmp/fs59g7",
-                "/data/local/tmp/nested/dir",
+                root.lstrip("/") + "/fs59g7",
+                root,
+                root + "/",
+                root + "/.",
+                root + "/..",
+                root + "/a/../b",
+                root + "/../tmp/fs59g7",
+                root + "/nested/dir",
                 "/sdcard/fs59g7",
-                "//data/local/tmp/fs59g7",
-                "/data/local/tmp/bad space",
-                "/data/local/tmp/bad;rm",
-                "/data/local/tmp/$var",
-                "/data/local/tmp/.hidden",
-                "/data/local/tmp/-rf",
+                "/" + root + "/fs59g7",
+                root + "/bad space",
+                root + "/bad;rm",
+                root + "/$var",
+                root + "/.hidden",
+                root + "/-rf",
             ):
                 with self.assertRaises(ValueError, msg=bad):
                     cap.validate_device_dir(bad)
             # Invalid --device-dir exits 2 before touching adb.
-            rc, _, calls, _ = self._run_capture_mocked(device_dir="/data/local/tmp/")
+            rc, _, calls, _ = self._run_capture_mocked(device_dir=root + "/")
             self.assertEqual(rc, 2)
             self.assertEqual(calls, [])
             # Trailing slash on an already-existing dir: rejected before mkdir/push, never rm -rf'd.
             rc, out_dir, calls, _ = self._run_capture_mocked(
-                device_dir="/data/local/tmp/existing/", existing_tmp=("existing",))
+                device_dir=posixpath.join(root, "existing") + "/", existing_tmp=("existing",))
             self.assertEqual(rc, 1)
             self.assertFalse(os.path.exists(os.path.join(out_dir, "session.json")))
             flat = [" ".join(c) for c in calls]
@@ -392,7 +441,7 @@ def _check_scripts(proof_dir: str) -> int:
             self.assertFalse(any(" push " in c for c in flat), flat)
             self.assertFalse(any("rm -rf" in c for c in flat), flat)
             # Exclusive mkdir (no -p) failing on race: aborts before push and never runs rm -rf.
-            rc, out_dir, calls, _ = self._run_capture_mocked(device_dir="/data/local/tmp/fs59test/", mkdir_rc=1)
+            rc, out_dir, calls, _ = self._run_capture_mocked(device_dir=test_dir + "/", mkdir_rc=1)
             self.assertEqual(rc, 1)
             flat = [" ".join(c) for c in calls]
             mkdir_cmds = [c for c in flat if "mkdir" in c]
@@ -401,14 +450,97 @@ def _check_scripts(proof_dir: str) -> int:
             self.assertFalse(any(" push " in c for c in flat), flat)
             self.assertFalse(any("rm -rf" in c for c in flat), flat)
             # Once exclusive mkdir succeeds, a later failure DOES clean up the newly created dir.
-            rc, _, calls, _ = self._run_capture_mocked(device_dir="/data/local/tmp/fs59test/", mkdir_rc=0, push_rc=1)
+            rc, _, calls, _ = self._run_capture_mocked(device_dir=test_dir + "/", mkdir_rc=0, push_rc=1)
             self.assertEqual(rc, 1)
             flat = [" ".join(c) for c in calls]
-            self.assertTrue(any("rm -rf -- /data/local/tmp/fs59test" in c for c in flat), flat)
+            self.assertTrue(any(f"rm -rf -- {test_dir}" in c for c in flat), flat)
+
+        def test_privileged_binaries_run_only_from_root_0700_dir(self) -> None:
+            root = cap.DEVICE_TMP_ROOT
+            test_dir = posixpath.join(root, "fs59test")
+            root_exec = cap.root_exec_dir_for(test_dir)
+            rc, out_dir, calls, summary = self._run_capture_mocked(device_dir=test_dir)
+            self.assertEqual(rc, 0, summary)
+            self.assertTrue(summary["published"])
+            flat = [" ".join(c) for c in calls]
+            # 1. Exclusive mkdir -m 0700 (no -p) under /data/local/freesched-root-capture/<run-id>.
+            root_mkdir_idx = next(i for i, c in enumerate(flat) if f"mkdir -m 0700 -- {root_exec}" in c)
+            self.assertIn("su -c", flat[root_mkdir_idx])
+            self.assertNotIn("-p", flat[root_mkdir_idx])
+            # 2. Shell push-staging dir deleted BEFORE first sha256sum and BEFORE any binary execution.
+            first_rm_shell_idx = next(i for i, c in enumerate(flat) if f"rm -rf -- {test_dir}" in c)
+            first_sha_idx = next(i for i, c in enumerate(flat) if "sha256sum" in c)
+            first_bench_idx = next(i for i, c in enumerate(flat) if f"./{cap.BENCH}" in c)
+            self.assertLess(root_mkdir_idx, first_rm_shell_idx)
+            self.assertLess(first_rm_shell_idx, first_sha_idx)
+            self.assertLess(first_sha_idx, first_bench_idx)
+            # 3. Every privileged su bench/unit/inotifyd command runs ONLY from root_exec, never from test_dir.
+            su_execs = [c for c in flat if "su -c" in c and (f"./{cap.BENCH}" in c or f"./{cap.UNIT}" in c or "inotifyd" in c)]
+            self.assertTrue(len(su_execs) >= 13, su_execs)
+            for c in su_execs:
+                self.assertIn(root_exec, c)
+                self.assertNotIn(test_dir, c)
+            # 4. Both root_exec and test_dir cleaned up, and session.json contains zero forbidden device-tmp prefix.
+            self.assertTrue(any(f"rm -rf -- {root_exec}" in c for c in flat), flat)
+            with open(os.path.join(out_dir, "session.json"), encoding="utf-8") as f:
+                sess_text = f.read()
+            self.assertNotIn(root + "/", sess_text)
+            # 5. Tampered binary hash on device aborts BEFORE running the bench.
+            rc_tamper, out_tamper, calls_tamper, _ = self._run_capture_mocked(tamper_sha_after_n=1)
+            self.assertEqual(rc_tamper, 1)
+            self.assertFalse(os.path.exists(os.path.join(out_tamper, "session.json")))
+            self.assertFalse(any(f"./{cap.BENCH}" in " ".join(c) for c in calls_tamper))
+
+        def test_staged_capture_rejects_invalid_proof_outcomes_before_publish(self) -> None:
+            prev = {
+                "session.json": b'{"previous": true}\n',
+                "neg-nobridge-require-iif-L4-T8-d512.json": b'{"old_neg": 1}\n',
+                "PROOF.md": b"# existing proof\n",
+            }
+            # 1. Negative run exits with expected code 1, but reports requirement_met=true -> must NOT publish!
+            with open(os.path.join(proof_dir, "neg-nobridge-require-iif-L4-T8-d512.json"), encoding="utf-8") as f:
+                bad_neg = json.load(f)
+            bad_neg["iif"]["requirement_met"] = True
+            rc, out_dir, _, summary = self._run_capture_mocked(
+                prepopulate_out=prev,
+                run_stdout_overrides={"neg-nobridge-require-iif-L4-T8-d512.json": (json.dumps(bad_neg) + "\n").encode()},
+            )
+            self.assertEqual(rc, 1)
+            self.assertFalse(summary["published"])
+            self.assertTrue(any("require-iif gate not the failure cause" in e for e in summary.get("validation_errors", [])), summary)
+            for fn, expected_bytes in prev.items():
+                with open(os.path.join(out_dir, fn), "rb") as f:
+                    self.assertEqual(f.read(), expected_bytes, fn)
+            # 2. IIF watch positive control sees 0 events -> must NOT publish!
+            rc2, out_dir2, _, summary2 = self._run_capture_mocked(
+                prepopulate_out=prev,
+                watch_event_overrides={"iif-probe-only.json": b""},
+            )
+            self.assertEqual(rc2, 1)
+            self.assertFalse(summary2["published"])
+            self.assertTrue(any("open watch positive control" in e for e in summary2.get("validation_errors", [])), summary2)
+            for fn, expected_bytes in prev.items():
+                with open(os.path.join(out_dir2, fn), "rb") as f:
+                    self.assertEqual(f.read(), expected_bytes, fn)
+            # 3. Positive run exits 0 but reports pass=false -> must NOT publish!
+            with open(os.path.join(proof_dir, "smoke-L4-T8-d512.json"), encoding="utf-8") as f:
+                bad_smoke = json.load(f)
+            bad_smoke["pass"] = False
+            rc3, out_dir3, _, summary3 = self._run_capture_mocked(
+                prepopulate_out=prev,
+                run_stdout_overrides={"smoke-L4-T8-d512.json": (json.dumps(bad_smoke) + "\n").encode()},
+            )
+            self.assertEqual(rc3, 1)
+            self.assertFalse(summary3["published"])
+            for fn, expected_bytes in prev.items():
+                with open(os.path.join(out_dir3, fn), "rb") as f:
+                    self.assertEqual(f.read(), expected_bytes, fn)
 
         def test_device_log_failures_fail_health_capture(self) -> None:
+            test_dir = posixpath.join(cap.DEVICE_TMP_ROOT, "fs59test")
+            root_exec = cap.root_exec_dir_for(test_dir)
             # Device.text() itself must raise on non-zero exit rather than returning empty text.
-            dev = cap.Device("FAKE", "/data/local/tmp/fs59test")
+            dev = cap.Device("FAKE", test_dir)
             with mock.patch.object(cap.subprocess, "run",
                                    return_value=subprocess.CompletedProcess(["adb"], 1, b"", b"permission denied")):
                 with self.assertRaises(RuntimeError):
@@ -425,7 +557,7 @@ def _check_scripts(proof_dir: str) -> int:
                 self.assertEqual(rc, 1, (dmesg_rcs, crash_rcs, date_rc))
                 self.assertFalse(os.path.exists(os.path.join(out_dir, "session.json")))
                 flat = [" ".join(c) for c in calls]
-                self.assertEqual(any("rm -rf -- /data/local/tmp/fs59test" in c for c in flat), expect_rm)
+                self.assertEqual(any(f"rm -rf -- {root_exec}" in c for c in flat), expect_rm)
 
         def test_staged_capture_preserves_previous_outputs_until_overall_ok(self) -> None:
             prev = {
@@ -770,6 +902,132 @@ def _check_scripts(proof_dir: str) -> int:
                              custom)
             with self.assertRaises(RuntimeError):
                 rec.resolve_ndk_cxx(os.path.join(td, "missing-ndk"), platform_name="linux", machine="x86_64")
+
+        def test_archived_failure_without_json_is_preserved(self) -> None:
+            td = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, td, True)
+            pdir = os.path.join(td, "proof")
+            shutil.copytree(proof_dir, pdir)
+            arch = os.path.join(pdir, "observed-failures", "session-crash-nojson")
+            os.makedirs(arch)
+            empty_bytes = b""
+            partial_bytes = b'{"pass":false,"arms":['
+            empty_sha = hashlib.sha256(empty_bytes).hexdigest()
+            partial_sha = hashlib.sha256(partial_bytes).hexdigest()
+            with open(os.path.join(arch, "bench-L12-T64-d512.json"), "wb") as f:
+                f.write(empty_bytes)
+            with open(os.path.join(arch, "bench-L12-T64-d1024.json"), "wb") as f:
+                f.write(partial_bytes)
+            bsha = "a" * 64
+            sess = {
+                "started_utc": "2026-12-03T10:00:00Z",
+                "binary": {
+                    "bench_sha256_host": bsha,
+                    "bench_sha256_device": bsha,
+                    "bench_sha256_device_at_end": bsha,
+                },
+                "runs": [
+                    {
+                        "file": "bench-L12-T64-d512.json",
+                        "uid": "root",
+                        "args": ["--live", "--d", "512", "--json"],
+                        "exit_code": -11,
+                        "expected_exit_code": 0,
+                        "binary_sha256": bsha,
+                        "stdout_sha256": empty_sha,
+                    },
+                    {
+                        "file": "bench-L12-T64-d1024.json",
+                        "uid": "root",
+                        "args": ["--live", "--d", "1024", "--json"],
+                        "exit_code": 139,
+                        "expected_exit_code": 0,
+                        "binary_sha256": bsha,
+                        "stdout_sha256": partial_sha,
+                    },
+                ],
+            }
+            with open(os.path.join(arch, "session.json"), "w", encoding="utf-8") as f:
+                json.dump(sess, f)
+            err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                self.assertEqual(rec.cmd_write(pdir), 0, err.getvalue())
+                self.assertEqual(rec.cmd_check(pdir), 0, err.getvalue())
+            with open(os.path.join(pdir, "receipt.json"), encoding="utf-8") as f:
+                receipt = json.load(f)
+            crashes = [x for x in receipt["observed_failures"] if x["dir"] == "observed-failures/session-crash-nojson"]
+            self.assertEqual(len(crashes), 2, crashes)
+            by_file = {x["file"]: x for x in crashes}
+            self.assertIs(by_file["bench-L12-T64-d512.json"]["json_parsed"], False)
+            self.assertEqual(by_file["bench-L12-T64-d512.json"]["exit_code"], -11)
+            self.assertEqual(by_file["bench-L12-T64-d512.json"]["stdout_bytes"], 0)
+            self.assertTrue(by_file["bench-L12-T64-d512.json"]["json_parse_error"])
+            self.assertIs(by_file["bench-L12-T64-d1024.json"]["json_parsed"], False)
+            self.assertEqual(by_file["bench-L12-T64-d1024.json"]["exit_code"], 139)
+            self.assertEqual(by_file["bench-L12-T64-d1024.json"]["stdout_bytes"], len(partial_bytes))
+            self.assertTrue(by_file["bench-L12-T64-d1024.json"]["json_parse_error"])
+            # Tampering with the raw non-JSON crash file must still fail SHA-256 verification.
+            with open(os.path.join(arch, "bench-L12-T64-d512.json"), "wb") as f:
+                f.write(b"tampered")
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(rec.cmd_check(pdir), 1)
+
+        def test_asan_ubsan_verification_rejects_uninstrumented_builds(self) -> None:
+            td = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, td, True)
+            repo_dir = os.path.join(td, "repo")
+            os.makedirs(repo_dir)
+
+            def mk_build(name: str, cxx_flags: str, create_bins: bool = True) -> str:
+                bdir = os.path.join(td, name)
+                os.makedirs(bdir, exist_ok=True)
+                lines = [
+                    f"CMAKE_HOME_DIRECTORY:INTERNAL={repo_dir}",
+                    "CMAKE_BUILD_TYPE:STRING=Debug",
+                    f"CMAKE_CXX_FLAGS:STRING={cxx_flags}",
+                    f"CMAKE_C_FLAGS:STRING={cxx_flags}",
+                ]
+                with open(os.path.join(bdir, "CMakeCache.txt"), "w", encoding="utf-8") as f:
+                    f.write("\n".join(lines) + "\n")
+                if create_bins:
+                    for tgt in ("volcanic_tpu_token_loop_bench", "test_token_loop_riif"):
+                        with open(os.path.join(bdir, tgt), "wb") as f:
+                            f.write(b"fake-bin")
+                return bdir
+
+            host_dir = mk_build("host", "-O3")
+            uninst_dir = mk_build("uninst", "-O2")
+            asan_only_dir = mk_build("asan-only", "-fsanitize=address")
+            full_dir = mk_build("asan-ubsan", "-fsanitize=address,undefined")
+
+            # 1. Passing --asan-build == --host-build must fail.
+            ok, msg = rec.verify_asan_ubsan_build_dir(host_dir, host_dir, repo_dir)
+            self.assertFalse(ok)
+            self.assertIn("same directory", msg)
+            # 2. Uninstrumented build dir must fail on CMakeCache.txt.
+            ok, msg = rec.verify_asan_ubsan_build_dir(uninst_dir, host_dir, repo_dir)
+            self.assertFalse(ok)
+            self.assertIn("missing -fsanitize flags", msg)
+            # 3. ASan-only build dir (missing undefined) must fail.
+            ok, msg = rec.verify_asan_ubsan_build_dir(asan_only_dir, host_dir, repo_dir)
+            self.assertFalse(ok)
+            self.assertIn("undefined", msg)
+            # 4. Cache claims ASan+UBSan, but binary symbols lack instrumentation -> must fail.
+            with mock.patch.object(rec.shutil, "which", side_effect=lambda x: "/usr/bin/nm" if x == "nm" else None):
+                with mock.patch.object(rec, "_run", return_value=(0, "U _malloc\nU _free\n")):
+                    ok, msg = rec.verify_asan_ubsan_build_dir(full_dir, host_dir, repo_dir)
+                    self.assertFalse(ok)
+                    self.assertIn("lacks sanitizer instrumentation", msg)
+                # 5. Binary has ASan only (missing UBSan handler) -> must fail.
+                with mock.patch.object(rec, "_run", return_value=(0, "U ___asan_init\n")):
+                    ok, msg = rec.verify_asan_ubsan_build_dir(full_dir, host_dir, repo_dir)
+                    self.assertFalse(ok)
+                    self.assertIn("ubsan=False", msg)
+                # 6. Binary has BOTH ASan and UBSan symbols -> must PASS.
+                with mock.patch.object(rec, "_run",
+                                       return_value=(0, "U ___asan_init\nU ___ubsan_handle_add_overflow\n")):
+                    ok, msg = rec.verify_asan_ubsan_build_dir(full_dir, host_dir, repo_dir)
+                    self.assertTrue(ok, msg)
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestTokenLoopScripts)
     res = unittest.TextTestRunner(stream=sys.stdout, verbosity=2).run(suite)

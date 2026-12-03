@@ -33,6 +33,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -52,8 +53,9 @@ EXPECT = {
     "w8a16-cpu-tpu-L12-T16-d512.json":
         "PASS: W8A16 with the CPU-emulated TPU. Only the GPU -> CPU hop has an asynchronous producer (Vulkan) "
         "fence: both fenced arms report fence_handoffs_per_tok = L and synchronous_cpu_hops_per_tok = L; every arm "
-        "counts 2L host copies. sync_file_poll waits through FdWaiter (L cross-thread wakeups/tok on the CPU "
-        "backend, 2L when libopenbuenos exports a TPU sync_file). r_iif skips poll when g2t == -1.",
+        "counts 2L host copies. sync_file_poll waits through FdWaiter (L cross-thread wakeups/tok on both the CPU "
+        "and synchronous libopenbuenos W8A16 backends; libopenbuenos reports synchronous_tpu_hops_per_tok = L). "
+        "r_iif skips poll when g2t == -1.",
     "neg-swfallback-require-iif-L4-T8-d512.json":
         "FAIL (exit 1): software IIF fallback with 0 kernel IIF fences must not satisfy --require-iif.",
     "nobridge-ungated-L4-T8-d512.json":
@@ -83,7 +85,8 @@ EXPECT = {
         "executor; r_iif is skipped (executor_tainted) before it runs; 0 IIF opens.",
 }
 ARM_KEYS = ("ran", "pass", "skip_reason", "error", "recovery", "tok_per_s", "cos", "fence_handoffs_per_tok",
-            "synchronous_cpu_hops_per_tok", "iif_fences_per_tok", "sync_files_exported_per_tok",
+            "synchronous_cpu_hops_per_tok", "synchronous_tpu_hops_per_tok", "iif_fences_per_tok",
+            "sync_files_exported_per_tok",
             "sync_files_imported_per_tok", "userspace_fence_polls_per_tok", "userspace_wakeups_per_tok",
             "inter_ip_host_copies_per_tok", "nnapi_event_checks_per_tok", "tpu_hw_us_per_tok",
             "nnapi_sync_call_us_per_tok")
@@ -121,14 +124,28 @@ def _check_plain_filename(fname: str, where: str) -> None:
         raise ValueError(f"{where}: invalid raw filename {fname!r}")
 
 
+def parse_unit_test_sections(unit_text: str) -> list[dict]:
+    sections = []
+    for block in unit_text.split("## ")[1:]:
+        title, _, body = block.partition("\n")
+        m = re.search(r"\[exit code (-?\d+)\]", body)
+        sections.append({"title": title.strip(), "exit_code": int(m.group(1)) if m else None,
+                         "all_checks_passed": "test_token_loop_riif: all checks passed" in body})
+    return sections
+
+
 class Packet:
-    def __init__(self, d):
+    def __init__(self, d, *, require_host: bool = True):
         self.d = d
         self.session = _load(os.path.join(d, "session.json"))
         for r in self.session["runs"]:
             _check_plain_filename(r["file"], "session.json")
         self.raw = {r["file"]: _load(os.path.join(d, r["file"])) for r in self.session["runs"]}
-        self.host = _load(os.path.join(d, "host-verification.json"))
+        host_path = os.path.join(d, "host-verification.json")
+        if require_host or os.path.isfile(host_path):
+            self.host = _load(host_path)
+        else:
+            self.host = None
         with open(os.path.join(d, "unit-test-device.txt"), encoding="utf-8") as f:
             self.unit = f.read()
         self.bench = {d_: self.raw[f"bench-L12-T64-d{d_}.json"] for d_ in SWEEP}
@@ -163,9 +180,22 @@ class Packet:
                     if _sha(path) != r["stdout_sha256"]:
                         raise ValueError(
                             f"observed-failures/{sub}/{r['file']}: SHA-256 differs from its session manifest")
-                    doc = _load(path)
-                    if unexpected or (r["expected_exit_code"] == 0 and doc.get("pass") is False):
-                        self.failures.append((sub, sess, r, path, doc))
+                    byte_count = os.path.getsize(path)
+                    doc = None
+                    json_parsed = False
+                    parse_error = None
+                    try:
+                        parsed = _load(path)
+                        if isinstance(parsed, dict):
+                            doc = parsed
+                            json_parsed = True
+                        else:
+                            parse_error = f"expected JSON object, got {type(parsed).__name__}"
+                    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+                        parse_error = str(exc)
+                    if unexpected or not json_parsed or (r["expected_exit_code"] == 0 and doc.get("pass") is False):
+                        meta = {"json_parsed": json_parsed, "byte_count": byte_count, "parse_error": parse_error}
+                        self.failures.append((sub, sess, r, path, doc, meta))
             for fn in sorted(os.listdir(sdir)):
                 if fn != "session.json" and fn not in listed_sub:
                     raise ValueError(f"observed-failures/{sub}/{fn}: raw file not listed in archived session.json")
@@ -240,24 +270,41 @@ class Packet:
                        "cleanup": s["cleanup"], "tmp_entries_before": s["tmp_before"]["count"],
                        "tmp_unchanged": s["tmp_before"] == s["tmp_after"], "lock": s["lock"],
                        "started_utc": s["started_utc"], "finished_utc": s["finished_utc"]}
-        sections = []
-        for block in self.unit.split("## ")[1:]:
-            title, _, body = block.partition("\n")
-            m = re.search(r"\[exit code (-?\d+)\]", body)
-            sections.append({"title": title.strip(), "exit_code": int(m.group(1)) if m else None,
-                             "all_checks_passed": "test_token_loop_riif: all checks passed" in body})
+        sections = parse_unit_test_sections(self.unit)
         g["on_device_unit_test"] = {"transcript": "unit-test-device.txt", "sections": sections}
         g["host_verification"] = self.host
-        g["observed_failures"] = [
-            {"dir": f"observed-failures/{sub}", "file": r["file"], "session_started_utc": sess["started_utc"],
-             "args": r["args"], "uid": r["uid"], "exit_code": r["exit_code"],
-             "expected_exit_code": r["expected_exit_code"], "binary_sha256": r["binary_sha256"],
-             "stdout_sha256": r["stdout_sha256"],
-             "session_unexpected_exits": [x["file"] for x in sess["runs"] if x["exit_code"] != x["expected_exit_code"]],
-             "pass": doc["pass"], "executor_state": doc["executor_state"],
-             "arms": {a["arm"]: {k: a[k] for k in ("ran", "pass", "cos", "cos_min_tok", "max_abs_err", "error")
-                                 if k in a} for a in doc["arms"]}}
-            for sub, sess, r, path, doc in self.failures]
+        obs_failures = []
+        for sub, sess, r, path, doc, meta in self.failures:
+            entry = {
+                "dir": f"observed-failures/{sub}",
+                "file": r["file"],
+                "session_started_utc": sess["started_utc"],
+                "args": r["args"],
+                "uid": r["uid"],
+                "exit_code": r["exit_code"],
+                "expected_exit_code": r["expected_exit_code"],
+                "binary_sha256": r["binary_sha256"],
+                "stdout_sha256": r["stdout_sha256"],
+                "session_unexpected_exits": [x["file"] for x in sess["runs"]
+                                             if x["exit_code"] != x["expected_exit_code"]],
+                "json_parsed": meta["json_parsed"],
+            }
+            if meta["json_parsed"] and isinstance(doc, dict) and "arms" in doc:
+                entry["pass"] = doc.get("pass")
+                entry["executor_state"] = doc.get("executor_state")
+                entry["arms"] = {
+                    a["arm"]: {k: a[k] for k in ("ran", "pass", "cos", "cos_min_tok", "max_abs_err", "error")
+                               if k in a}
+                    for a in doc["arms"]
+                }
+            else:
+                entry["stdout_bytes"] = meta["byte_count"]
+                entry["json_parse_error"] = meta["parse_error"] or "missing arms array"
+                entry["pass"] = False
+                entry["executor_state"] = None
+                entry["arms"] = {}
+            obs_failures.append(entry)
+        g["observed_failures"] = obs_failures
         return g
 
     # ------------------------------------------------------------------ PROOF.md blocks
@@ -383,8 +430,11 @@ class Packet:
                if h["crash_buffer"].get("start_timestamp")
                else f". Crash buffer: {h['crash_buffer']['new_lines']} new lines.\n")
             + f"- Leftover bench/test processes: {j(h['leftover_processes'])}. Session directory "
-            f"`{h['cleanup']['removed']}` removed (`{h['cleanup']['ls_after']}`); the "
-            f"{h['tmp_entries_before']} pre-existing `/data/local/tmp` entries are unchanged: "
+            f"`{h['cleanup']['removed']}` removed (`{h['cleanup']['ls_after']}`)"
+            + (f"; root execution directory `{h['cleanup']['root_removed']}` removed "
+               f"(`{h['cleanup']['root_ls_after']}`)"
+               if h["cleanup"].get("root_removed") else "")
+            + f"; the {h['tmp_entries_before']} pre-existing `/data/local/tmp` entries are unchanged: "
             f"{j(h['tmp_unchanged'])}.\n")
         ut = [f"- {x['title']}: exit {x['exit_code']}, all checks passed = {j(x['all_checks_passed'])}"
               for x in g["on_device_unit_test"]["sections"]]
@@ -396,14 +446,19 @@ class Packet:
         out["host"] = "\n".join(hr) + "\n"
         fl = []
         for f in g["observed_failures"]:
-            arms_s = "; ".join(f"`{k}` pass = {j(v['pass'])}, cos = {j(v.get('cos'))}, cos_min_tok = "
-                               f"{j(v.get('cos_min_tok'))}, max_abs_err = {j(v.get('max_abs_err'))}"
-                               for k, v in f["arms"].items())
             same = "same " if f["binary_sha256"] == bn["sha256"] else "archived "
+            if f.get("json_parsed", True) and f.get("arms"):
+                arms_s = "; ".join(f"`{k}` pass = {j(v['pass'])}, cos = {j(v.get('cos'))}, cos_min_tok = "
+                                   f"{j(v.get('cos_min_tok'))}, max_abs_err = {j(v.get('max_abs_err'))}"
+                                   for k, v in f["arms"].items())
+                detail = f"{arms_s}; `executor_state` = {j(f['executor_state'])}"
+            else:
+                detail = (f"no valid JSON (`json_parsed` = false, `stdout_bytes` = {f.get('stdout_bytes', 0)}, "
+                          f"`json_parse_error` = {j(f.get('json_parse_error'))})")
             fl.append(f"- `{f['dir']}/{f['file']}` (session {f['session_started_utc']}, {same}bench SHA-256 "
                       f"`{f['binary_sha256']}`, exit {f['exit_code']}, expected {f['expected_exit_code']}; unexpected "
                       f"exits in that session: {', '.join(f'`{x}`' for x in f['session_unexpected_exits'])}): "
-                      f"{arms_s}; `executor_state` = {j(f['executor_state'])}.")
+                      f"{detail}.")
         out["observed_failures"] = ("\n".join(fl) if fl else "- none") + "\n"
         return out
 
@@ -558,27 +613,61 @@ def negative_run_errors(fname: str, doc: dict) -> list[str]:
     return errors
 
 
-def validate_capture(p: Packet, d: str) -> list[str]:
-    """Hashes, exit codes, unit tests, health, and negative-run reasons. Does not touch proof files."""
+def validate_capture(p: Packet, d: str, *, check_overall_ok: bool = True) -> list[str]:
+    """Hashes, exit codes, unit tests, health, and structured run outcomes. Does not touch proof files."""
     errors: list[str] = []
     s = p.session
+    seen_files = {r["file"] for r in s["runs"]}
+    missing_runs = sorted(set(EXPECT) - seen_files)
+    if missing_runs:
+        errors.append(f"session.json missing expected runs: {missing_runs}")
     for r in s["runs"]:
-        if _sha(os.path.join(d, r["file"])) != r["stdout_sha256"]:
-            errors.append(f"{r['file']}: SHA-256 differs from the captured stdout")
+        fname = r["file"]
+        doc = p.raw[fname]
+        if _sha(os.path.join(d, fname)) != r["stdout_sha256"]:
+            errors.append(f"{fname}: SHA-256 differs from the captured stdout")
         if r["exit_code"] != r["expected_exit_code"]:
-            errors.append(f"{r['file']}: exit {r['exit_code']} != expected {r['expected_exit_code']}")
-        if r.get("iif_dev_open_watch_expect") == "zero" and r["iif_dev_open_events"] != 0:
-            errors.append(f"{r['file']}: /dev/iif opened during a --mock run")
-        if r.get("iif_dev_open_watch_expect") == "nonzero" and r["iif_dev_open_events"] == 0:
-            errors.append(f"{r['file']}: open watch positive control saw nothing")
-        if r["file"] in (
+            errors.append(f"{fname}: exit {r['exit_code']} != expected {r['expected_exit_code']}")
+        watch_expect = r.get("iif_dev_open_watch_expect")
+        if watch_expect == "zero":
+            if r.get("iif_dev_open_events") != 0:
+                errors.append(f"{fname}: /dev/iif opened during a --mock run")
+        elif watch_expect == "nonzero":
+            ev = r.get("iif_dev_open_events")
+            if not isinstance(ev, int) or ev <= 0:
+                errors.append(f"{fname}: open watch positive control saw nothing")
+        if fname in (
             "neg-swfallback-require-iif-L4-T8-d512.json",
             "neg-nobridge-require-iif-L4-T8-d512.json",
             "edgetpu-dmabuf-fenced-blocked-L4-T8-d512.json",
             "mock-root-fault-recovery-L4-T8-d512.json",
             "mock-root-fault-tainted-L4-T8-d512.json",
         ):
-            errors.extend(negative_run_errors(r["file"], p.raw[r["file"]]))
+            errors.extend(negative_run_errors(fname, doc))
+        elif fname == "iif-probe-only.json":
+            if doc.get("probed") is not True or doc.get("usable") is not True or doc.get("bridge_dma_ok") is not True:
+                errors.append(f"{fname}: probe did not confirm usable /dev/iif with bridge_dma_ok=true")
+        elif fname == "iif-probe-only-hostile-dev.json":
+            args = r.get("args") or []
+            want_dev = args[args.index("--iif-dev") + 1] if "--iif-dev" in args and args.index("--iif-dev") + 1 < len(args) else None
+            if doc.get("probed") is not True or doc.get("usable") is not False:
+                errors.append(f"{fname}: hostile probe unexpected state: {doc}")
+            if want_dev is not None and doc.get("dev") != want_dev:
+                errors.append(f"{fname}: hostile probe dev {doc.get('dev')!r} != {want_dev!r}")
+        elif r["expected_exit_code"] == 0:
+            if not isinstance(doc, dict) or doc.get("pass") is not True:
+                errors.append(f"{fname}: expected pass=true, got {doc.get('pass') if isinstance(doc, dict) else type(doc).__name__!r}")
+            if "--require-iif" in (r.get("args") or []):
+                iif_obj = doc.get("iif") if isinstance(doc, dict) else None
+                if not isinstance(iif_obj, dict) or iif_obj.get("requirement_met") is not True:
+                    errors.append(f"{fname}: --require-iif run did not report iif.requirement_met=true")
+        if fname.startswith("mock-root-"):
+            iif_obj = doc.get("iif") if isinstance(doc, dict) else None
+            probe_obj = iif_obj.get("probe") if isinstance(iif_obj, dict) else None
+            if not isinstance(iif_obj, dict) or iif_obj.get("dev_open_calls") != 0:
+                errors.append(f"{fname}: --mock run reported dev_open_calls={iif_obj.get('dev_open_calls') if isinstance(iif_obj, dict) else None!r}")
+            if not isinstance(probe_obj, dict) or probe_obj.get("probed") is not False:
+                errors.append(f"{fname}: --mock run reported probe.probed != false")
     shas = {r["binary_sha256"] for r in s["runs"]} | {s["binary"][k] for k in (
         "bench_sha256_host", "bench_sha256_device", "bench_sha256_device_at_end")}
     if len(shas) != 1:
@@ -618,10 +707,14 @@ def validate_capture(p: Packet, d: str) -> list[str]:
     recorded = s.get("health_gate")
     if recorded is not None and recorded != hg:
         errors.append(f"session health_gate {recorded} does not match kernel/crash/hal snapshots {hg}")
-    if s.get("overall_ok") is not True:
+    if s.get("tmp_before") != s.get("tmp_after"):
+        errors.append("session.json tmp_before != tmp_after")
+    if s.get("leftover_processes"):
+        errors.append(f"session.json leftover_processes={s.get('leftover_processes')!r}")
+    if check_overall_ok and s.get("overall_ok") is not True:
         errors.append(f"session.json overall_ok is {s.get('overall_ok')!r}, expected True")
     ut_manifest = s.get("unit_test_runs", [])
-    ut_sections = p.generated()["on_device_unit_test"]["sections"]
+    ut_sections = parse_unit_test_sections(p.unit)
     if not ut_manifest or len(ut_manifest) != len(ut_sections):
         errors.append("unit_test_runs count differs from unit-test-device.txt sections")
     for ur, sec in zip(ut_manifest, ut_sections):
@@ -633,7 +726,7 @@ def validate_capture(p: Packet, d: str) -> list[str]:
             errors.append(f"unit test {sec['title']!r}: transcript disagrees with manifest or failed")
         if "binary_sha256" in ur and ur["binary_sha256"] != s["binary"]["unit_test_sha256_host"]:
             errors.append(f"unit test {ur.get('title')!r}: binary SHA-256 differs from host unit test binary")
-    for sub, sess, r, path, doc in p.failures:
+    for sub, sess, r, path, _doc, _meta in p.failures:
         if _sha(path) != r["stdout_sha256"]:
             errors.append(f"observed-failures/{sub}/{r['file']}: SHA-256 differs from its session manifest")
         if r["binary_sha256"] != sess["binary"]["bench_sha256_host"]:
@@ -643,6 +736,15 @@ def validate_capture(p: Packet, d: str) -> list[str]:
         if f.endswith(".json") and f not in listed | {"receipt.json", "session.json", "host-verification.json"}:
             errors.append(f"{f}: raw file not produced by the capture session")
     return errors
+
+
+def validate_staged_capture(stage_dir: str) -> list[str]:
+    """Validate a freshly staged capture directory before publishing into --out."""
+    try:
+        p = Packet(stage_dir, require_host=False)
+    except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        return [f"staged capture load failed: {exc}"]
+    return validate_capture(p, stage_dir, check_overall_ok=False)
 
 
 def _atomic_write(path: str, text: str) -> None:
@@ -863,6 +965,83 @@ def verify_arm64_matrix(a64_ob: str, a64_noob: str, ndk: str, repo: str) -> list
     return [("with", res_ob), ("without", res_no)]
 
 
+ASAN_SYM_RE = re.compile(r"(?:__asan_init|__asan_report_|libclang_rt\.asan|libasan\b)")
+UBSAN_SYM_RE = re.compile(r"(?:__ubsan_handle_|libclang_rt\.ubsan|libubsan\b)")
+
+
+def _extract_sanitizers_from_cache(cache: dict[str, str]) -> set[str]:
+    build_type = cache.get("CMAKE_BUILD_TYPE", "").upper()
+    keys = ["CMAKE_CXX_FLAGS", "CMAKE_C_FLAGS", "CMAKE_EXE_LINKER_FLAGS"]
+    if build_type:
+        keys.extend([f"CMAKE_CXX_FLAGS_{build_type}", f"CMAKE_C_FLAGS_{build_type}",
+                     f"CMAKE_EXE_LINKER_FLAGS_{build_type}"])
+    sans: set[str] = set()
+    for k in keys:
+        val = cache.get(k, "")
+        for m in re.finditer(r"-fsanitize=([A-Za-z0-9_,+-]+)", val):
+            for tok in m.group(1).split(","):
+                tok = tok.strip()
+                if tok:
+                    sans.add(tok)
+    return sans
+
+
+def inspect_binary_sanitizers(bin_path: str) -> tuple[bool, bool, str]:
+    """Inspect compiled binary symbols / linked libs for both ASan and UBSan instrumentation."""
+    if not os.path.isfile(bin_path):
+        return False, False, f"missing binary {bin_path}"
+    probes: list[list[str]] = []
+    if shutil.which("nm"):
+        probes.append(["nm", "-u", bin_path])
+        probes.append(["nm", bin_path])
+    if shutil.which("otool"):
+        probes.append(["otool", "-L", bin_path])
+    if shutil.which("readelf"):
+        probes.append(["readelf", "-Ws", bin_path])
+        probes.append(["readelf", "-d", bin_path])
+    if not probes:
+        return False, False, "no binary symbol inspector (nm/otool/readelf) available"
+    combined: list[str] = []
+    ran_ok = False
+    for cmd in probes:
+        rc, out = _run(cmd)
+        if rc == 0:
+            ran_ok = True
+            combined.append(out)
+    if not ran_ok:
+        return False, False, f"symbol inspection commands failed for {bin_path}"
+    blob = "\n".join(combined)
+    has_asan = bool(ASAN_SYM_RE.search(blob))
+    has_ubsan = bool(UBSAN_SYM_RE.search(blob))
+    return has_asan, has_ubsan, ""
+
+
+def verify_asan_ubsan_build_dir(asan_build: str, host_build: str, repo: str) -> tuple[bool, str]:
+    """Verify --asan-build is distinct from --host-build and compiled with both ASan and UBSan."""
+    if os.path.realpath(asan_build) == os.path.realpath(host_build):
+        return False, "FAIL: --asan-build resolves to the same directory as --host-build"
+    cache_p = os.path.join(asan_build, "CMakeCache.txt")
+    if not os.path.isfile(cache_p):
+        return False, f"FAIL: missing CMakeCache.txt in {asan_build}"
+    cache = parse_cmake_cache(cache_p)
+    home = cache.get("CMAKE_HOME_DIRECTORY", "")
+    if not home or os.path.realpath(home) != os.path.realpath(repo):
+        return False, f"FAIL: ASan CMakeCache CMAKE_HOME_DIRECTORY {home!r} does not match repo {repo!r}"
+    sans = _extract_sanitizers_from_cache(cache)
+    missing_flags = [s for s in ("address", "undefined") if s not in sans]
+    if missing_flags:
+        return False, f"FAIL: {cache_p} missing -fsanitize flags for {missing_flags} (found {sorted(sans)})"
+    for target in ("volcanic_tpu_token_loop_bench", "test_token_loop_riif"):
+        bp = os.path.join(asan_build, target)
+        has_asan, has_ubsan, err = inspect_binary_sanitizers(bp)
+        if err:
+            return False, f"FAIL: {target}: {err}"
+        if not has_asan or not has_ubsan:
+            return False, (f"FAIL: {target} lacks sanitizer instrumentation "
+                           f"(asan={has_asan}, ubsan={has_ubsan})")
+    return True, "ok"
+
+
 def cmd_host_verify(a):
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     checks = []
@@ -871,12 +1050,17 @@ def cmd_host_verify(a):
     checks.append({"check": "`ctest` (host, Release; all tests except this reconciliation test, which checks the "
                             "file it would be recorded in)", "result": f"{'PASS' if rc == 0 else 'FAIL'}, {ok}/{tot}"})
     if a.asan_build:
-        env = dict(os.environ, ASAN_OPTIONS="halt_on_error=1", UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1")
-        rc, out = _run(["ctest", "-R", "token_loop", "-E", "token_loop_proof_receipt_reconciled"], cwd=a.asan_build,
-                       env=env)
-        ok, tot = _ctest_summary(out)
-        checks.append({"check": "ASan + UBSan `ctest -R token_loop` (`halt_on_error=1`)",
-                       "result": f"{'PASS' if rc == 0 else 'FAIL'}, {ok}/{tot}"})
+        san_ok, san_msg = verify_asan_ubsan_build_dir(a.asan_build, a.host_build, repo)
+        if not san_ok:
+            checks.append({"check": "ASan + UBSan `ctest -R token_loop` (`halt_on_error=1`)",
+                           "result": san_msg})
+        else:
+            env = dict(os.environ, ASAN_OPTIONS="halt_on_error=1", UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1")
+            rc, out = _run(["ctest", "-R", "token_loop", "-E", "token_loop_proof_receipt_reconciled"],
+                           cwd=a.asan_build, env=env)
+            ok, tot = _ctest_summary(out)
+            checks.append({"check": "ASan + UBSan `ctest -R token_loop` (`halt_on_error=1`)",
+                           "result": f"{'PASS' if rc == 0 else 'FAIL'}, {ok}/{tot}"})
     rc, out = _run(["./scripts/clean-room-audit.sh"], cwd=repo)
     m = re.search(r"(\d+) error", out)
     checks.append({"check": "`./scripts/clean-room-audit.sh`",

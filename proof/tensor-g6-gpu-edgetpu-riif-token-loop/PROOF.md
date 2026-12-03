@@ -124,6 +124,10 @@ The live NNAPI path shares the QUANT8 GPU <-> EdgeTPU tensors as `AHardwareBuffe
 - In `dmabuf_fd` mode (`iova_observation_scope = "full_pool_dmabuf"`) the QUANT8 tensors are pool slots and the
   EdgeTPU submissions/drains are recorded on the actual `qmid` / `qout` slots. The `host_staged` bridge tensors are
   isolated `AHardwareBuffer`s in every mode (`nnapi.host_staged_mem = "isolated_ahb_blob"`) and are never pool slots.
+- On the `libopenbuenos` backend (`iova_observation_scope = "vulkan_pool_only_openbuenos_weights_external"`), every
+  layer's packed weight cache is pre-warmed via `ob_gemm_matmul_f32_w8a16_dmabuf` before
+  `fs_iova_pool_enter_hot_loop()` (`ob_prewarmed_layers = L`), while internal `libopenbuenos` weight buffers stay
+  outside `fs_iova_pool` observation.
 
 ## Timing Fields
 
@@ -148,9 +152,10 @@ call is `nnapi_sync_call_us_per_tok`, and that field is null on fenced arms.
 
 Only the GPU -> CPU hop has an asynchronous producer fence: both fenced arms report `fence_handoffs_per_tok = L` and
 `synchronous_cpu_hops_per_tok = L`, and every arm counts its 2L host copies per token. `sync_file_poll` waits on each
-real sync_file (`g2t != -1`, and `t2g != -1` when libopenbuenos exports one) on the `FdWaiter` thread: L cross-thread
-wakeups per token on the CPU backend and 2L on libopenbuenos. `r_iif` keeps inline waits and skips `poll` when the
-exported Vulkan SYNC_FD is already signaled (`g2t == -1`). Raw file `w8a16-cpu-tpu-L12-T16-d512.json`:
+real sync_file (`g2t != -1`) on the `FdWaiter` thread: L cross-thread wakeups per token on both the CPU backend and
+the synchronous `libopenbuenos` W8A16 backend (which reports `synchronous_tpu_hops_per_tok = L` and
+`fence_handoffs_per_tok = L`). `r_iif` keeps inline waits and skips `poll` when the exported Vulkan SYNC_FD is already
+signaled (`g2t == -1`). Raw file `w8a16-cpu-tpu-L12-T16-d512.json`:
 
 <!-- GENERATED:w8a16 -->
 | arm | tok/s | fence handoffs/tok | synchronous CPU hops/tok | polls/tok | wakeups/tok | SYNC_FD exports/tok | IIF fences/tok | host copies/tok | cos |
@@ -546,6 +551,33 @@ Completed QUANT8 slot drains in `dmabuf_fd` mode remain unverified on silicon.
 48. **[P2] NNAPI completion polling is counted once in `host_wait_us`.** In live NNAPI `sync_file_poll`, the
     `check_done` / `wait_done` timer now starts after `wait_on_waiter()` returns so the TPU completion poll is not
     double-counted.
+
+## Review Repairs (Generation 10 autoreview)
+
+49. **[P2] Privileged capture runs only from a root-controlled directory.** `scripts/token_loop_capture.py` pushes
+    into an exclusive shell staging directory, copies the binaries into an exclusive root-owned private directory
+    under `/data/local/freesched-root-capture/<run-id>` (no `-p`), immediately removes the shell push-staging
+    directory, verifies SHA-256 as root before execution, and runs every `su` bench, unit test and `inotifyd` watch
+    exclusively from that root directory. Unprivileged `shell` runs execute from a root-owned read-execute directory
+    copied from the verified root binaries.
+50. **[P2] Staged captures run full receipt validation before publish.** Before replacing `--out`, capture invokes
+    `token_loop_receipt.validate_staged_capture()` on the staging directory (hashes, health gate, unit tests, IIF
+    open watches, positive and negative structured outcomes) and publishes only when validation returns zero errors.
+51. **[P3] Archived failures without valid JSON are preserved.** The `observed-failures/` loader verifies the raw
+    file's SHA-256 first and handles empty or partial non-JSON stdout gracefully (`json_parsed = false`, exit code,
+    byte count and parse error) instead of failing `write` or `check`.
+52. **[P3] Host-verify proves ASan and UBSan instrumentation.** `verify_asan_ubsan_build_dir()` requires
+    `--asan-build` to be distinct from `--host-build`, checks `CMakeCache.txt` for both `address` and `undefined`
+    sanitizer flags, and inspects the compiled test binaries for both ASan and UBSan runtime symbols before recording
+    an ASan + UBSan pass.
+53. **[P2] Synchronous `libopenbuenos` TPU completion is not counted as a fenced handoff.** Because
+    `ob_gemm_matmul_f32_w8a16_dmabuf()` waits synchronously before returning, the `libopenbuenos` W8A16 path no
+    longer exports or polls a DMA-BUF fence (or creates a no-op proxy IIF) after it; both fenced arms report
+    `synchronous_tpu_hops_per_tok = L` and `fence_handoffs_per_tok = L` (GPU -> TPU only).
+54. **[P2] `libopenbuenos` weight caches are pre-warmed before hot-loop entry.** `init_ob()` runs one
+    `ob_gemm_matmul_f32_w8a16_dmabuf()` pass across all L layers before `fs_iova_pool_enter_hot_loop()` (even when
+    `--warmup` is zero), records `ob_prewarmed_layers`, and reports
+    `iova_observation_scope = "vulkan_pool_only_openbuenos_weights_external"`.
 
 ## Health Gate
 
