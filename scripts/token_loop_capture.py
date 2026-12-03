@@ -275,6 +275,44 @@ def shell_tmp_dir_for(session_dir: str) -> str:
     return posixpath.join(session_dir, "shell-tmp")
 
 
+def shell_exec_setup_cmd(qroot: str, qshell: str, qshell_tmp: str) -> str:
+    """Label shell-exec and an empty root-owned shell-tmp, then hand shell-tmp to shell.
+
+    `chcon -h` runs while root still owns every path. shell-tmp is chowned to shell only
+    after that non-recursive label succeeds. shell-exec and its 0555 binaries stay root:root.
+    """
+    ctx = "u:object_r:shell_data_file:s0"
+    label = "chcon -h " + ctx
+    return (
+        f"set -e; mkdir -m 0755 -- {qshell}; chown 0:0 {qshell}; "
+        f"cp -- {qroot}/{BENCH} {qshell}/{BENCH}; cp -- {qroot}/{UNIT} {qshell}/{UNIT}; "
+        f"chown 0:0 {qshell}/{BENCH} {qshell}/{UNIT}; chmod 0555 {qshell}/{BENCH} {qshell}/{UNIT}; "
+        f"mkdir -m 0700 -- {qshell_tmp}; chown 0:0 {qshell_tmp}; "
+        f"{label} {qshell}; {label} {qshell}/{BENCH}; {label} {qshell}/{UNIT}; {label} {qshell_tmp}; "
+        f"chown shell:shell {qshell_tmp}"
+    )
+
+
+def watched_bench_cmd(qroot: str, bench_cmd: str) -> str:
+    """Run inotifyd around a bench command and fail if the watcher dies or writes stderr."""
+    txt = f"{qroot}/iif-watch.txt"
+    err = f"{qroot}/iif-watch.err"
+    status = f"{qroot}/iif-watch.status"
+    fail = f"printf '%s\\n' 'watcher_active: false' > {status}; exit 1"
+    return (
+        "set -e; "
+        f"inotifyd - /dev/iif:r > {txt} 2> {err} & WPID=$!; "
+        "sleep 0.1; "
+        f"if ! kill -0 \"$WPID\" 2>/dev/null || [ -s {err} ]; then {fail}; fi; "
+        "set +e; "
+        f"({bench_cmd}); rc=$?; set -e; "
+        "sleep 0.1; "
+        f"if ! kill -0 \"$WPID\" 2>/dev/null || [ -s {err} ]; then {fail}; fi; "
+        f"printf '%s\\n' 'watcher_active: true' > {status}; "
+        "kill \"$WPID\"; exit $rc"
+    )
+
+
 def _load_receipt_module():
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "token_loop_receipt.py")
     spec = importlib.util.spec_from_file_location("token_loop_receipt", path)
@@ -382,15 +420,7 @@ def main(argv: list[str] | None = None) -> int:
                 return
             # Both shell-exec and shell-tmp live directly under the root-owned 0711 session_dir;
             # su never touches any shell-writable parent directory.
-            dev.sh(
-                f"set -e; mkdir -m 0755 -- {qshell}; chown 0:0 {qshell}; "
-                f"cp -- {qroot}/{BENCH} {qshell}/{BENCH}; cp -- {qroot}/{UNIT} {qshell}/{UNIT}; "
-                f"chown 0:0 {qshell}/{BENCH} {qshell}/{UNIT}; chmod 0555 {qshell}/{BENCH} {qshell}/{UNIT}; "
-                f"mkdir -m 0700 -- {qshell_tmp}; chown shell:shell {qshell_tmp}; "
-                f"chcon -R u:object_r:shell_data_file:s0 {qshell} {qshell_tmp}",
-                "root",
-                check=True,
-            )
+            dev.sh(shell_exec_setup_cmd(qroot, qshell, qshell_tmp), "root", check=True)
             sh_bsha = dev.sha(BENCH, directory=shell_dir, uid="root")
             sh_usha = dev.sha(UNIT, directory=shell_dir, uid="root")
             if sh_bsha != host_bench_sha or sh_usha != host_unit_sha:
@@ -464,8 +494,7 @@ def main(argv: list[str] | None = None) -> int:
                     raise RuntimeError(f"{fname}: bench SHA-256 mismatch before run: {pre_sha} != {host_bench_sha}")
                 cmd = f"cd {qrun_dir} && unset LD_LIBRARY_PATH && ./{BENCH} " + " ".join(shlex.quote(x) for x in args)
                 if watch:
-                    cmd = (f"inotifyd - /dev/iif:r > {qroot}/iif-watch.txt 2>/dev/null & W=$!; sleep 0.5; ({cmd}); "
-                           f"rc=$?; sleep 0.5; kill $W; exit $rc")
+                    cmd = watched_bench_cmd(qroot, cmd)
                 t0 = time.time()
                 p = dev.sh(cmd, uid)
                 dt = time.time() - t0
@@ -474,10 +503,16 @@ def main(argv: list[str] | None = None) -> int:
                        "binary_sha256": pre_sha, "stdout_sha256": hashlib.sha256(p.stdout).hexdigest(),
                        "wall_s": round(dt, 1)}
                 if watch:
+                    status = dev.text(f"cat {qroot}/iif-watch.status", "root").strip()
+                    run["watcher_active"] = status == "watcher_active: true"
                     ev = [ln for ln in dev.text(f"cat {qroot}/iif-watch.txt", "root").splitlines() if ln.strip()]
                     run["iif_dev_open_events"] = len(ev)
                     run["iif_dev_open_watch_expect"] = watch
-                    dev.sh(f"rm -f -- {qroot}/iif-watch.txt", "root", check=True)
+                    dev.sh(
+                        f"rm -f -- {qroot}/iif-watch.txt {qroot}/iif-watch.err {qroot}/iif-watch.status",
+                        "root",
+                        check=True,
+                    )
                 if fname.startswith("edgetpu-dmabuf"):
                     hal["after_dmabuf_guard"], hal_rc["after_dmabuf_guard"] = capture_hal_snapshot(dev)
                 print(f"{fname}: rc={p.returncode} (want {want}) {dt:.1f}s", flush=True)

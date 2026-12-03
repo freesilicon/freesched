@@ -238,10 +238,19 @@ inline CtxSwitchSample sample_ctx_switches(const char* proc_status_path = "/proc
  * ========================================================================= */
 
 struct OdpmRail {
-  std::string device; /* e.g. "iio:device0" */
   std::string name;   /* rail name between [] */
-  int64_t     energy; /* raw accumulated energy counter (default unit: microjoules) */
+  int64_t     energy = 0; /* raw accumulated energy counter (default unit: microjoules) */
 };
+
+/* One IIO device's energy_value sample. timestamp_ms is the leading `t=<ms>` line. */
+struct OdpmReading {
+  std::string device; /* e.g. "iio:device0" */
+  uint64_t    timestamp_ms = 0;
+  bool        has_timestamp = false;
+  std::vector<OdpmRail> rails;
+};
+
+using OdpmSnapshot = std::vector<OdpmReading>;
 
 enum OdpmClass { ODPM_CLASS_OTHER = 0, ODPM_CLASS_GPU = 1, ODPM_CLASS_TPU = 2 };
 
@@ -253,19 +262,46 @@ inline OdpmClass odpm_classify(const std::string& rail_name) {
   return ODPM_CLASS_OTHER;
 }
 
+/* First line of energy_value: `t=<uint64>` device snapshot time in milliseconds. */
+inline bool parse_odpm_snapshot_timestamp(const std::string& line, uint64_t* ts) {
+  if (!ts || line.size() < 3u || line[0] != 't' || line[1] != '=') return false;
+  const char* num = line.c_str() + 2;
+  char* endp = nullptr;
+  errno = 0;
+  const unsigned long long v = std::strtoull(num, &endp, 10);
+  if (endp == num || *endp != '\0' || errno == ERANGE) return false;
+  *ts = static_cast<uint64_t>(v);
+  return true;
+}
+
 /*
- * Parses energy_value text. Accepted channel line shape:
+ * Parses energy_value text into one device reading.
+ * The first line may be `t=<ms>` and is retained as OdpmReading::timestamp_ms.
+ * Accepted channel line shape:
  *   CH<n>(T=<timestamp>)[<RAIL_NAME>], <energy>
- * Any other line (e.g. a leading "t=<ms>" timestamp) is ignored.
  */
-inline int parse_odpm_energy_text(const char* text, const char* device, std::vector<OdpmRail>* out) {
+inline int parse_odpm_energy_text(const char* text, const char* device, OdpmReading* out) {
   if (!text || !out) return 0;
+  out->device = device ? device : "";
+  out->timestamp_ms = 0;
+  out->has_timestamp = false;
+  out->rails.clear();
   int added = 0;
+  bool first = true;
   const char* line = text;
   while (*line != '\0') {
     const char* nl = std::strchr(line, '\n');
     const size_t len = nl ? static_cast<size_t>(nl - line) : std::strlen(line);
     std::string l(line, len);
+    if (!l.empty() && l.back() == '\r') l.pop_back();
+    if (first) {
+      first = false;
+      uint64_t ts = 0;
+      if (parse_odpm_snapshot_timestamp(l, &ts)) {
+        out->timestamp_ms = ts;
+        out->has_timestamp = true;
+      }
+    }
     if (l.size() > 2u && l[0] == 'C' && l[1] == 'H') {
       const size_t lb = l.find('[');
       const size_t rb = (lb == std::string::npos) ? std::string::npos : l.find(']', lb + 1u);
@@ -277,10 +313,9 @@ inline int parse_odpm_energy_text(const char* text, const char* device, std::vec
           const long long v = std::strtoll(num, &endp, 10);
           if (endp != num) {
             OdpmRail r;
-            r.device = device ? device : "";
             r.name = l.substr(lb + 1u, rb - lb - 1u);
             r.energy = static_cast<int64_t>(v);
-            out->push_back(r);
+            out->rails.push_back(r);
             ++added;
           }
         }
@@ -293,7 +328,7 @@ inline int parse_odpm_energy_text(const char* text, const char* device, std::vec
 }
 
 /* Reads <iio_root>/iio:device<N>/energy_value for every IIO device. */
-inline int odpm_read_all(const char* iio_root, std::vector<OdpmRail>* out) {
+inline int odpm_read_all(const char* iio_root, OdpmSnapshot* out) {
   out->clear();
   if (!iio_root) return 0;
   DIR* d = opendir(iio_root);
@@ -308,7 +343,11 @@ inline int odpm_read_all(const char* iio_root, std::vector<OdpmRail>* out) {
   std::string text;
   for (const std::string& dev : devs) {
     const std::string p = std::string(iio_root) + "/" + dev + "/energy_value";
-    if (read_small_file(p.c_str(), &text)) total += parse_odpm_energy_text(text.c_str(), dev.c_str(), out);
+    OdpmReading reading;
+    if (read_small_file(p.c_str(), &text)) {
+      total += parse_odpm_energy_text(text.c_str(), dev.c_str(), &reading);
+      out->push_back(reading);
+    }
   }
   return total;
 }
@@ -323,31 +362,61 @@ struct OdpmDelta {
   int    tpu_rails;
 };
 
-inline OdpmDelta odpm_delta(const std::vector<OdpmRail>& before, const std::vector<OdpmRail>& after,
-                            double unit_to_joule) {
+inline OdpmDelta odpm_delta(const OdpmSnapshot& before, const OdpmSnapshot& after, double unit_to_joule) {
   OdpmDelta dl{};
-  for (const OdpmRail& a : after) {
-    for (const OdpmRail& b : before) {
-      if (a.device == b.device && a.name == b.name) {
-        const double j = static_cast<double>(a.energy - b.energy) * unit_to_joule;
-        dl.total_j += j;
-        dl.rails += 1;
-        switch (odpm_classify(a.name)) {
-          case ODPM_CLASS_GPU:
-            dl.gpu_j += j;
-            dl.gpu_rails += 1;
-            break;
-          case ODPM_CLASS_TPU:
-            dl.tpu_j += j;
-            dl.tpu_rails += 1;
-            break;
-          default:
-            break;
-        }
+  bool any_stale = false, gpu_stale = false, tpu_stale = false;
+  for (const OdpmReading& a : after) {
+    const OdpmReading* bdev = nullptr;
+    for (const OdpmReading& b : before) {
+      if (a.device == b.device) {
+        bdev = &b;
         break;
       }
     }
+    if (!bdev) continue;
+    /* A repeated or missing `t=` means the driver handed back a cached sample. */
+    const bool stale = !a.has_timestamp || !bdev->has_timestamp || a.timestamp_ms <= bdev->timestamp_ms;
+    for (const OdpmRail& ar : a.rails) {
+      const OdpmRail* br = nullptr;
+      for (const OdpmRail& b : bdev->rails) {
+        if (ar.name == b.name) {
+          br = &b;
+          break;
+        }
+      }
+      if (!br) continue;
+      dl.rails += 1;
+      const OdpmClass cls = odpm_classify(ar.name);
+      if (stale) {
+        any_stale = true;
+        if (cls == ODPM_CLASS_GPU) {
+          gpu_stale = true;
+          dl.gpu_rails += 1;
+        } else if (cls == ODPM_CLASS_TPU) {
+          tpu_stale = true;
+          dl.tpu_rails += 1;
+        }
+        continue;
+      }
+      const double j = static_cast<double>(ar.energy - br->energy) * unit_to_joule;
+      dl.total_j += j;
+      switch (cls) {
+        case ODPM_CLASS_GPU:
+          dl.gpu_j += j;
+          dl.gpu_rails += 1;
+          break;
+        case ODPM_CLASS_TPU:
+          dl.tpu_j += j;
+          dl.tpu_rails += 1;
+          break;
+        default:
+          break;
+      }
+    }
   }
+  if (gpu_stale) dl.gpu_j = std::numeric_limits<double>::quiet_NaN();
+  if (tpu_stale) dl.tpu_j = std::numeric_limits<double>::quiet_NaN();
+  if (any_stale) dl.total_j = std::numeric_limits<double>::quiet_NaN();
   dl.available = dl.rails > 0;
   return dl;
 }

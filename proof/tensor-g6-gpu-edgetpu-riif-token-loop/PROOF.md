@@ -35,7 +35,10 @@ listed under "Supplementary Runs" plus `bench-L12-T64-d{512,1024,2048}.json`.
 - Bench binary SHA-256 `fb2ec747986855006a00f04ee534a288c1ccbc3e00290d703e185d179f44f31f` (host build tree, after streaming to device, before every one of the 15 runs and at the end of the session: 1 distinct value). Unit test SHA-256 `772f75d4ea167fd93304d8fa1301cfa240a04de56763c7ddaba3ba72762872eb`.
 - Device: Pixel 11 Pro XL (`kodiak`, Tensor G6), Android 17, security patch 2026-06-05. Session 2026-12-03T21:05:24Z -> 2026-12-03T21:06:27Z under `fcntl.flock LOCK_EX` on `/tmp/kodiak-pixel11-adb.lock`.
 <!-- /GENERATED:binary -->
-- Command (per `d`): `unset LD_LIBRARY_PATH; volcanic_tpu_token_loop_bench --live --layers 12 --tokens 64 --warmup 4 --d <d> --min-cos 0.995 --require-iif --json`.
+<!-- GENERATED:repro -->
+- Command (per `d`): `unset LD_LIBRARY_PATH; volcanic_tpu_token_loop_bench --live --tpu-backend nnapi --layers 12 --tokens 64 --warmup 4 --d <d> --min-cos 0.995 --require-iif --json`.
+- Build/backend: `--tpu-backend nnapi` was explicitly requested (not an automatic fallback).
+<!-- /GENERATED:repro -->
 - Run as root: ODPM `energy_value` rails and `/dev/iif` are both `EACCES` for uid `shell` (the bench then runs `r_iif` without the IIF gate and reports `iif=none(EACCES)`). `LD_LIBRARY_PATH` stays unset so the APEX NNAPI and Vulkan linker namespaces resolve normally. No flash writes; only a session directory under `/data/local/tmp` was used and removed.
 - Energy: ODPM `energy_value` deltas over the measured tokens (1 unit = 1 uJ, the default `--odpm-unit-j`); GPU, EdgeTPU and VSYS rails reported per token.
 - Context switches: `/proc/self/status` `voluntary_ctxt_switches` deltas of the decode thread per token.

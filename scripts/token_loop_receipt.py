@@ -41,6 +41,14 @@ import tempfile
 
 ARMS = ("host_staged", "sync_file_poll", "r_iif")
 SWEEP = (512, 1024, 2048)
+# Filename -> (layers, tokens, d_model) configured for that capture.
+FILE_DIMS = {
+    "smoke-L4-T8-d512.json": (4, 8, 512),
+    "bench-L12-T64-d512.json": (12, 64, 512),
+    "bench-L12-T64-d1024.json": (12, 64, 1024),
+    "bench-L12-T64-d2048.json": (12, 64, 2048),
+    "w8a16-cpu-tpu-L12-T16-d512.json": (12, 16, 512),
+}
 GEN_KEYS = ("device", "binary", "runs", "iif_probe", "nnapi", "vk_shared_tensor_ownership", "iova_pool",
             "executor_state", "iif_requirement", "arms_max_abs_diff", "all_pass", "min_cos_gate", "results",
             "supplementary_runs", "iif_open_watch", "health", "on_device_unit_test", "host_verification",
@@ -320,6 +328,7 @@ class Packet:
             f"- Device: {s['device']['model']} (`{s['device']['product']}`, {s['device']['soc_model']}), Android "
             f"{s['device']['android_release']}, security patch {s['device']['security_patch']}. Session "
             f"{s['started_utc']} -> {s['finished_utc']} under `{s['lock']['mode']}` on `{s['lock']['path']}`.\n")
+        out["repro"] = repro_command_block(self.run("bench-L12-T64-d512.json")["args"])
         rows = ["| d | arm | tok/s | ms/tok p50 | ms/tok p99 | vol. ctx-sw/tok | userspace polls/tok | "
                 "cross-thread wakeups/tok | host copies/tok | IIF fences/tok | imported sync_files/tok | "
                 "NNAPI event checks/tok | cos | GPU J/tok | EdgeTPU J/tok | VSYS J/tok |",
@@ -463,6 +472,42 @@ class Packet:
                       f"{detail}.")
         out["observed_failures"] = ("\n".join(fl) if fl else "- none") + "\n"
         return out
+
+
+def repro_command_block(args: list) -> str:
+    """Sweep reproduction command. `--tpu-backend nnapi` is an explicit request, not a fallback."""
+    if not _has_cli_flag_value(args, "--tpu-backend", "nnapi"):
+        raise ValueError(f"sweep reproduction command must explicitly request --tpu-backend nnapi (got {args!r})")
+    shown: list[str] = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--d" and i + 1 < len(args):
+            shown.extend(["--d", "<d>"])
+            i += 2
+            continue
+        shown.append(str(args[i]))
+        i += 1
+    body = "unset LD_LIBRARY_PATH; volcanic_tpu_token_loop_bench " + " ".join(shown)
+    return (
+        "- Command (per `d`): `" + body + "`.\n"
+        "- Build/backend: `--tpu-backend nnapi` was explicitly requested (not an automatic fallback).\n"
+    )
+
+
+def dimension_errors(fname: str, doc: object) -> list[str]:
+    """Reported layers/tokens/d_model must match the dimensions encoded in the filename."""
+    want = FILE_DIMS.get(fname)
+    if want is None:
+        return []
+    if not isinstance(doc, dict):
+        return [f"{fname}: missing JSON object for dimension check"]
+    layers, tokens, d_model = want
+    errors = []
+    for key, exp in (("layers", layers), ("tokens", tokens), ("d_model", d_model)):
+        got = doc.get(key)
+        if got != exp:
+            errors.append(f"{fname}: reported {key}={got!r} != configured {exp}")
+    return errors
 
 
 def render_proof(text, blocks):
@@ -698,6 +743,8 @@ def validate_capture(p: Packet, d: str, *, check_overall_ok: bool = True) -> lis
         if r["exit_code"] != r["expected_exit_code"]:
             errors.append(f"{fname}: exit {r['exit_code']} != expected {r['expected_exit_code']}")
         watch_expect = r.get("iif_dev_open_watch_expect")
+        if watch_expect in ("zero", "nonzero") and r.get("watcher_active") is not True:
+            errors.append(f"{fname}: watcher_active must be true (got {r.get('watcher_active')!r})")
         if watch_expect == "zero":
             if r.get("iif_dev_open_events") != 0:
                 errors.append(f"{fname}: /dev/iif opened during a --mock run")
@@ -705,6 +752,7 @@ def validate_capture(p: Packet, d: str, *, check_overall_ok: bool = True) -> lis
             ev = r.get("iif_dev_open_events")
             if not isinstance(ev, int) or ev <= 0:
                 errors.append(f"{fname}: open watch positive control saw nothing")
+        errors.extend(dimension_errors(fname, doc))
         if fname in (
             "neg-swfallback-require-iif-L4-T8-d512.json",
             "neg-nobridge-require-iif-L4-T8-d512.json",
@@ -1192,6 +1240,10 @@ def verify_asan_ubsan_build_dir(asan_build: str, host_build: str, repo: str) -> 
         ok_cf, err_cf = _verify_target_compile_flags(asan_build, target)
         if not ok_cf:
             return False, err_cf
+    rc, out = _run(["cmake", "--build", asan_build])
+    if rc != 0:
+        return False, "FAIL: cmake --build failed: " + out.strip()[-200:]
+    for target in SANITIZER_TARGETS:
         bp = os.path.join(asan_build, target)
         has_asan, has_ubsan, err = inspect_binary_sanitizers(bp)
         if err:
@@ -1202,13 +1254,35 @@ def verify_asan_ubsan_build_dir(asan_build: str, host_build: str, repo: str) -> 
     return True, "ok"
 
 
+def prepare_host_build(host_build: str, repo: str) -> tuple[bool, str]:
+    """Require this repo's Release cache, then rebuild before ctest records a pass."""
+    cache_p = os.path.join(host_build, "CMakeCache.txt")
+    if not os.path.isfile(cache_p):
+        return False, f"FAIL: missing CMakeCache.txt in {host_build}"
+    cache = parse_cmake_cache(cache_p)
+    home = cache.get("CMAKE_HOME_DIRECTORY", "")
+    if not home or os.path.realpath(home) != os.path.realpath(repo):
+        return False, f"FAIL: CMakeCache CMAKE_HOME_DIRECTORY {home!r} does not match repo {repo!r}"
+    build_type = cache.get("CMAKE_BUILD_TYPE", "")
+    if build_type != "Release":
+        return False, f"FAIL: --host-build CMAKE_BUILD_TYPE is {build_type!r}, expected 'Release'"
+    rc, out = _run(["cmake", "--build", host_build])
+    if rc != 0:
+        return False, "FAIL: cmake --build failed: " + out.strip()[-200:]
+    return True, "ok"
+
+
 def cmd_host_verify(a):
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     checks = []
-    rc, out = _run(["ctest", "-E", "token_loop_proof_receipt_reconciled"], cwd=a.host_build)
-    ok, tot = _ctest_summary(out)
-    checks.append({"check": "`ctest` (host, Release; all tests except this reconciliation test, which checks the "
-                            "file it would be recorded in)", "result": f"{'PASS' if rc == 0 else 'FAIL'}, {ok}/{tot}"})
+    host_ok, host_msg = prepare_host_build(a.host_build, repo)
+    if not host_ok:
+        checks.append({"check": "`--host-build` CMake cache + rebuild before `ctest`", "result": host_msg})
+    else:
+        rc, out = _run(["ctest", "-E", "token_loop_proof_receipt_reconciled"], cwd=a.host_build)
+        ok, tot = _ctest_summary(out)
+        checks.append({"check": "`ctest` (host, Release; all tests except this reconciliation test, which checks the "
+                                "file it would be recorded in)", "result": f"{'PASS' if rc == 0 else 'FAIL'}, {ok}/{tot}"})
     if a.asan_build:
         san_ok, san_msg = verify_asan_ubsan_build_dir(a.asan_build, a.host_build, repo)
         if not san_ok:

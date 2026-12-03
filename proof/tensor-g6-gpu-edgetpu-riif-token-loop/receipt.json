@@ -7,7 +7,7 @@
     "ndk": "r27 (27.3)",
     "platform": "android-35",
     "build_type": "Release",
-    "libopenbuenos": "linked statically (freetpu 760147d5, scratch android-arm64 build); the TPU backend falls back to NNAPI because the RV64 DIVE interpreter is not staged on the device (tpu_backend_fallback in every live JSON)",
+    "libopenbuenos": "linked statically (freetpu 760147d5, scratch android-arm64 build); the live sweep explicitly requested --tpu-backend nnapi (tpu_backend_requested is nnapi), not an automatic NNAPI fallback",
     "source": "the Generation 10 review-repair commit; the bench and unit-test sources were frozen before the device session"
   },
   "run_context": {
@@ -603,6 +603,7 @@
       "file": "iif-probe-only.json",
       "iif_dev_open_events": 1,
       "iif_dev_open_watch_expect": "nonzero",
+      "watcher_active": true,
       "stdout_sha256": "b047c2033a418ffaae42a981b869e84814792505c366cdd178f1c162f1adf11e",
       "uid": "root",
       "wall_s": 1.3
@@ -666,6 +667,7 @@
       "file": "mock-root-L4-T8-d512.json",
       "iif_dev_open_events": 0,
       "iif_dev_open_watch_expect": "zero",
+      "watcher_active": true,
       "stdout_sha256": "970fb40bcb90618dc85293eda51441f09306d44d3fc2041758893e2af99c0169",
       "uid": "root",
       "wall_s": 1.7
@@ -694,6 +696,7 @@
       "file": "mock-root-fault-recovery-L4-T8-d512.json",
       "iif_dev_open_events": 0,
       "iif_dev_open_watch_expect": "zero",
+      "watcher_active": true,
       "stdout_sha256": "f67075e21773a76c0cbeee9f9b789bdaeeae78aa8e9ac47966e8afbaf7c08ec5",
       "uid": "root",
       "wall_s": 1.5
@@ -722,6 +725,7 @@
       "file": "mock-root-fault-tainted-L4-T8-d512.json",
       "iif_dev_open_events": 0,
       "iif_dev_open_watch_expect": "zero",
+      "watcher_active": true,
       "stdout_sha256": "8cbc76ecb6c8804ac633583a490770424401f6620add9eb09b805f9ef5ab56eb",
       "uid": "root",
       "wall_s": 1.4

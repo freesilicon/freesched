@@ -3034,7 +3034,7 @@ void run_arm(Executor* ex, Arm arm, const Model& m, const RunConfig& rc, const s
   }
   r->outputs.assign(static_cast<size_t>(rc.tokens) * d, 0.0f);
   const HotStats hot0 = context_hot_stats(pools->ctx);
-  std::vector<OdpmRail> e0, e1;
+  OdpmSnapshot e0, e1;
   odpm_read_all(rc.odpm_root, &e0);
   double vol = 0.0, nonvol = 0.0, allthr = 0.0;
   int from_proc = 1;
@@ -3090,11 +3090,12 @@ void run_arm(Executor* ex, Arm arm, const Model& m, const RunConfig& rc, const s
 #define JNUM(v, fmt) json_finite_or_null(static_cast<double>(v), fmt).c_str()
 
 void print_num_or_null(bool avail, double v) {
-  if (avail && std::isfinite(v)) {
-    std::printf("%.9g", v);
-  } else {
-    std::printf("null");
+  if (!avail) {
+    std::fputs("null", stdout);
+    return;
   }
+  const std::string encoded = json_finite_or_null(v);
+  std::fputs(encoded.c_str(), stdout);
 }
 
 void json_escape_print(const std::string& s) { std::fputs(json_escape(s).c_str(), stdout); }

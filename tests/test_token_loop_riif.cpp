@@ -249,7 +249,7 @@ static bool write_text(const std::string& path, const char* text) {
 }
 
 static void test_odpm() {
-  std::vector<OdpmRail> rails;
+  OdpmReading rails;
   const char* t0 =
       "t=1000\n"
       "CH0(T=1000)[S2S_VDD_G3D], 5000000\n"
@@ -257,7 +257,8 @@ static void test_odpm() {
       "CH2(T=1000)[VSYS_PWR_DISPLAY], 9000000\n"
       "garbage line\n";
   CHECK(parse_odpm_energy_text(t0, "iio:device0", &rails) == 3);
-  CHECK(rails.size() == 3u && rails[0].name == "S2S_VDD_G3D" && rails[1].energy == 2000000);
+  CHECK(rails.has_timestamp && rails.timestamp_ms == 1000u && rails.device == "iio:device0");
+  CHECK(rails.rails.size() == 3u && rails.rails[0].name == "S2S_VDD_G3D" && rails.rails[1].energy == 2000000);
   CHECK(odpm_classify("S2S_VDD_G3D") == ODPM_CLASS_GPU);
   CHECK(odpm_classify("vdd_gpu") == ODPM_CLASS_GPU);
   CHECK(odpm_classify("S6S_VDD_TPU") == ODPM_CLASS_TPU);
@@ -276,7 +277,7 @@ static void test_odpm() {
   CHECK(mkdir(d1.c_str(), 0700) == 0);
   CHECK(write_text(d0 + "/energy_value", "t=1\nCH0(T=1)[S2S_VDD_G3D], 1000000\nCH1(T=1)[S6S_VDD_TPU], 500000\n"));
   CHECK(write_text(d1 + "/energy_value", "t=1\nCH0(T=1)[VSYS_PWR_MODEM], 100\n"));
-  std::vector<OdpmRail> before, after;
+  OdpmSnapshot before, after;
   CHECK(odpm_read_all(root, &before) == 3);
   CHECK(write_text(d0 + "/energy_value", "t=2\nCH0(T=2)[S2S_VDD_G3D], 3000000\nCH1(T=2)[S6S_VDD_TPU], 1500000\n"));
   CHECK(write_text(d1 + "/energy_value", "t=2\nCH0(T=2)[VSYS_PWR_MODEM], 500100\n"));
@@ -293,9 +294,38 @@ static void test_odpm() {
   rmdir(d1.c_str());
   rmdir(root);
 
-  std::vector<OdpmRail> none;
+  OdpmSnapshot none;
   CHECK(odpm_read_all("/nonexistent-iio-root", &none) == 0);
   CHECK(!odpm_delta(none, none, 1e-6).available);
+
+  /* Equal `t=` is a cached ODPM sample: energy is unavailable, not a false 0 J delta. */
+  OdpmReading cached_before, cached_after, advanced;
+  const char* same_t =
+      "t=50\n"
+      "CH0(T=50)[S2S_VDD_G3D], 1000000\n"
+      "CH1(T=50)[S6S_VDD_TPU], 2000000\n";
+  const char* next_t =
+      "t=51\n"
+      "CH0(T=51)[S2S_VDD_G3D], 3000000\n"
+      "CH1(T=51)[S6S_VDD_TPU], 4000000\n";
+  CHECK(parse_odpm_energy_text(same_t, "iio:device0", &cached_before) == 2);
+  CHECK(parse_odpm_energy_text(same_t, "iio:device0", &cached_after) == 2);
+  CHECK(cached_before.timestamp_ms == cached_after.timestamp_ms);
+  const OdpmDelta stale = odpm_delta(OdpmSnapshot{cached_before}, OdpmSnapshot{cached_after}, 1e-6);
+  CHECK(stale.available);
+  CHECK(std::isnan(stale.gpu_j) && std::isnan(stale.tpu_j) && std::isnan(stale.total_j));
+  CHECK(json_finite_or_null(stale.gpu_j) == "null");
+  CHECK(json_finite_or_null(stale.tpu_j) == "null");
+  CHECK(json_finite_or_null(stale.total_j / 64.0) == "null");
+  CHECK(parse_odpm_energy_text(next_t, "iio:device0", &advanced) == 2);
+  CHECK(advanced.timestamp_ms == 51u);
+  const OdpmDelta fresh = odpm_delta(OdpmSnapshot{cached_before}, OdpmSnapshot{advanced}, 1e-6);
+  CHECK(fresh.available && !std::isnan(fresh.gpu_j) && !std::isnan(fresh.tpu_j) && !std::isnan(fresh.total_j));
+  /* +2e6 uJ and +2e6 uJ at 1 uJ = 1e-6 J -> 2 J and 2 J. */
+  CHECK(std::fabs(fresh.gpu_j - 2.0) < 1e-12);
+  CHECK(std::fabs(fresh.tpu_j - 2.0) < 1e-12);
+  CHECK(std::fabs(fresh.total_j - 4.0) < 1e-12);
+  CHECK(json_finite_or_null(fresh.total_j, "%.6f") == "4.000000");
 }
 
 static void test_stats() {

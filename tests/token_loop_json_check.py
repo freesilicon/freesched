@@ -356,6 +356,8 @@ def _check_scripts(proof_dir: str) -> int:
                     fname, _, _, want, _ = cap.RUNS[run_idx]
                     state["last_fname"] = fname
                     return subprocess.CompletedProcess(cmd, want, payloads[fname], b"")
+                if inner.startswith("cat ") and "iif-watch.status" in inner:
+                    return subprocess.CompletedProcess(cmd, 0, b"watcher_active: true\n", b"")
                 if inner.startswith("cat ") and "iif-watch.txt" in inner:
                     last_fn = state.get("last_fname", "")
                     if watch_event_overrides and last_fn in watch_event_overrides:
@@ -480,10 +482,36 @@ def _check_scripts(proof_dir: str) -> int:
                 self.assertIn(shell_exec, c)
                 self.assertNotIn(root_exec, c)
             self.assertTrue(any(f"TMPDIR={shell_tmp} " in c for c in shell_execs), shell_execs)
-            self.assertTrue(
-                any(f"chcon -R u:object_r:shell_data_file:s0 {shell_exec} {shell_tmp}" in c for c in flat),
-                flat,
-            )
+            setup = next(c for c in flat if f"mkdir -m 0755 -- {shell_exec}" in c and "chcon -h" in c)
+            self.assertNotIn("chcon -R", setup)
+            tmp_root_own = f"chown 0:0 {shell_tmp}"
+            tmp_chcon = f"chcon -h u:object_r:shell_data_file:s0 {shell_tmp}"
+            tmp_chown = f"chown shell:shell {shell_tmp}"
+            self.assertLess(setup.index(tmp_root_own), setup.index(tmp_chcon))
+            self.assertLess(setup.index(tmp_chcon), setup.index(tmp_chown))
+            for path in (shell_exec, f"{shell_exec}/{cap.BENCH}", f"{shell_exec}/{cap.UNIT}"):
+                self.assertIn(f"chcon -h u:object_r:shell_data_file:s0 {path}", setup)
+            self.assertNotIn(f"chown shell:shell {shell_exec}", setup)
+            watched = [c for c in flat if "inotifyd" in c and f"./{cap.BENCH}" in c]
+            self.assertGreaterEqual(len(watched), 4, watched)
+            for c in watched:
+                self.assertIn("iif-watch.err", c)
+                self.assertNotIn("iif-watch.txt 2>/dev/null", c)
+                self.assertIn("2> ", c.split("inotifyd", 1)[1].split("&", 1)[0])
+                bench_at = c.index(f"./{cap.BENCH}")
+                first_alive = c.index("kill -0")
+                second_alive = c.index("kill -0", first_alive + 1)
+                kill_at = c.rindex("kill ")
+                self.assertLess(first_alive, bench_at)
+                self.assertLess(bench_at, second_alive)
+                self.assertLess(second_alive, kill_at)
+                self.assertIn("watcher_active: false", c)
+                self.assertIn("sleep 0.1", c)
+            with open(os.path.join(out_dir, "session.json"), encoding="utf-8") as f:
+                sess = json.load(f)
+            for run in sess["runs"]:
+                if run.get("iif_dev_open_watch_expect") in ("zero", "nonzero"):
+                    self.assertIs(run.get("watcher_active"), True, run["file"])
             # 4c. The root unit-test invocation MUST explicitly set TMPDIR=<root_exec>.
             root_unit_execs = [c for c in flat if "su -c" in c and f"./{cap.UNIT}" in c]
             self.assertEqual(len(root_unit_execs), 1, root_unit_execs)
@@ -1136,6 +1164,88 @@ def _check_scripts(proof_dir: str) -> int:
                                        return_value=(0, "U ___asan_report_load4\nU ___ubsan_handle_add_overflow\n")):
                     ok, msg = rec.verify_asan_ubsan_build_dir(full_dir, host_dir, repo_dir)
                     self.assertTrue(ok, msg)
+                calls: list[list[str]] = []
+
+                def _record(cmd, cwd=None, env=None):
+                    calls.append(list(cmd))
+                    if cmd and cmd[0] == "cmake":
+                        return 0, "built"
+                    return 0, "U __asan_report_load4\nU __ubsan_handle_add_overflow\n"
+
+                with mock.patch.object(rec, "_run", side_effect=_record):
+                    ok, msg = rec.verify_asan_ubsan_build_dir(full_dir, host_dir, repo_dir)
+                    self.assertTrue(ok, msg)
+                build_i = next(i for i, c in enumerate(calls) if c[:2] == ["cmake", "--build"])
+                sym_i = next(i for i, c in enumerate(calls) if c and c[0] == "nm")
+                self.assertLess(build_i, sym_i)
+
+        def test_validate_capture_rejects_mismatched_d_model_and_dead_watcher(self) -> None:
+            td = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, td, True)
+            pdir = os.path.join(td, "proof")
+            shutil.copytree(proof_dir, pdir)
+            raw_p = os.path.join(pdir, "bench-L12-T64-d512.json")
+            with open(raw_p, encoding="utf-8") as f:
+                doc = json.load(f)
+            doc["d_model"] = 256
+            with open(raw_p, "w", encoding="utf-8") as f:
+                json.dump(doc, f)
+            err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                self.assertEqual(rec.cmd_check(pdir), 1)
+            self.assertIn("reported d_model=256", err.getvalue())
+
+            shutil.rmtree(pdir)
+            shutil.copytree(proof_dir, pdir)
+            sess_p = os.path.join(pdir, "session.json")
+            with open(sess_p, encoding="utf-8") as f:
+                sess = json.load(f)
+            for run in sess["runs"]:
+                if run.get("iif_dev_open_watch_expect") in ("zero", "nonzero"):
+                    run["watcher_active"] = run["file"] != "mock-root-L4-T8-d512.json"
+            with open(sess_p, "w", encoding="utf-8") as f:
+                json.dump(sess, f)
+            err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                self.assertEqual(rec.cmd_check(pdir), 1)
+            self.assertIn("mock-root-L4-T8-d512.json: watcher_active must be true", err.getvalue())
+
+        def test_host_verify_rebuilds_release_tree_before_ctest(self) -> None:
+            td = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, td, True)
+            repo = os.path.dirname(os.path.dirname(os.path.abspath(rec.__file__)))
+            host = os.path.join(td, "host")
+            os.makedirs(host)
+            with open(os.path.join(host, "CMakeCache.txt"), "w", encoding="utf-8") as f:
+                f.write(f"CMAKE_HOME_DIRECTORY:INTERNAL={repo}\nCMAKE_BUILD_TYPE:STRING=Debug\n")
+            ok, msg = rec.prepare_host_build(host, repo)
+            self.assertFalse(ok)
+            self.assertIn("expected 'Release'", msg)
+            with open(os.path.join(host, "CMakeCache.txt"), "w", encoding="utf-8") as f:
+                f.write("CMAKE_HOME_DIRECTORY:INTERNAL=/not/this/repo\nCMAKE_BUILD_TYPE:STRING=Release\n")
+            ok, msg = rec.prepare_host_build(host, repo)
+            self.assertFalse(ok)
+            self.assertIn("CMAKE_HOME_DIRECTORY", msg)
+            with open(os.path.join(host, "CMakeCache.txt"), "w", encoding="utf-8") as f:
+                f.write(f"CMAKE_HOME_DIRECTORY:INTERNAL={repo}\nCMAKE_BUILD_TYPE:STRING=Release\n")
+            calls: list[list[str]] = []
+
+            def _record(cmd, cwd=None, env=None):
+                calls.append(list(cmd))
+                if cmd and cmd[0] == "ctest":
+                    return 0, "100% tests passed out of 1\n"
+                return 0, "built"
+
+            proof = os.path.join(td, "proof")
+            os.makedirs(proof)
+            ns = rec.argparse.Namespace(host_build=host, asan_build=None, a64_ob=os.path.join(td, "missing-ob"),
+                                    a64_noob=os.path.join(td, "missing-noob"), ndk=os.path.join(td, "missing-ndk"),
+                                    ob_include=os.path.join(td, "ob"), ndk_cxx=None, proof_dir=proof)
+            with mock.patch.object(rec, "_run", side_effect=_record):
+                self.assertEqual(rec.cmd_host_verify(ns), 1)
+            build_i = next(i for i, c in enumerate(calls) if c[:2] == ["cmake", "--build"] and c[2] == host)
+            ctest_i = next(i for i, c in enumerate(calls) if c and c[0] == "ctest" and "-E" in c)
+            self.assertLess(build_i, ctest_i)
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestTokenLoopScripts)
     res = unittest.TextTestRunner(stream=sys.stdout, verbosity=2).run(suite)
