@@ -203,7 +203,7 @@ typedef enum fs_dtype {
   FS_DTYPE_I32  = 5
 } fs_dtype_t;
 
-/* Matches enum ob_activation in freetpu.h (formerly openbuenos.h) */
+/* Matches enum ob_activation in freetpu.h */
 typedef enum fs_activation {
   FS_ACT_NONE  = 0,
   FS_ACT_RELU  = 1,
@@ -514,20 +514,20 @@ typedef struct fs_backend_ops {
 } fs_backend_ops_t;
 
 /* Optional real backend adapter configurations (zero hard vendor deps) */
-typedef struct fs_openbuenos_config {
-  uint32_t    struct_size;         /* Optional: sizeof(fs_openbuenos_config_t) or 0 */
-  const char* library_path;        /* NULL -> probe libfreetpu.so (fallback libopenbuenos.so) / host fallback */
+typedef struct fs_freetpu_config {
+  uint32_t    struct_size;         /* Optional: sizeof(fs_freetpu_config_t) or 0 */
+  const char* library_path;        /* NULL -> probe libfreetpu.so / host fallback */
   const char* device_path;         /* NULL -> "/dev/edgetpu-soc" */
   const char* dma_heap_path;       /* NULL -> "/dev/dma_heap/system" */
   int         allow_mock_fallback; /* 1 = run exact host reference if TPU/lib absent */
   uint8_t     perf_mode;           /* 0..5 DVFS tier matching ob_config_t::perf_mode */
   uint8_t     reserved[3];
-  const char* dive_interp_path;    /* NULL -> OPENBUENOS_DIVE_INTERP_PATH / firmware probe */
+  const char* dive_interp_path;    /* NULL -> FREETPU_DIVE_INTERP_PATH / firmware probe */
   int         enable_freetile;     /* 1 = enable FreeTile BUENOS_A0 VLIW emitter (default 1) */
-  uint32_t    weight_cache_mb;     /* 0 = auto / OPENBUENOS_WEIGHT_CACHE_MB env */
-} fs_openbuenos_config_t;
+  uint32_t    weight_cache_mb;     /* 0 = auto / FREETPU_WEIGHT_CACHE_MB env */
+} fs_freetpu_config_t;
 
-typedef struct fs_openbuenos_profile {
+typedef struct fs_freetpu_profile {
   int      hw_active;
   int      emitter_active;
   int      freetile_active;
@@ -543,7 +543,7 @@ typedef struct fs_openbuenos_profile {
   uint64_t weight_cache_bytes;
   uint64_t weight_cache_peak_bytes;
   uint64_t weight_cache_budget_bytes;
-} fs_openbuenos_profile_t;
+} fs_freetpu_profile_t;
 
 typedef struct fs_vulkan_dmabuf_config {
   uint32_t    struct_size;           /* Optional: sizeof(fs_vulkan_dmabuf_config_t) or 0 */
@@ -637,15 +637,15 @@ fs_status_t            fs_context_register_backend(fs_context_t*           ctx,
                                                    const fs_backend_ops_t* ops);
 
 /* Optional hardware backend adapter seams (dynamic/zero hard vendor deps) */
-fs_openbuenos_config_t    fs_openbuenos_config_default(void);
+fs_freetpu_config_t       fs_freetpu_config_default(void);
 fs_vulkan_dmabuf_config_t fs_vulkan_dmabuf_config_default(void);
 
-fs_status_t fs_backend_register_openbuenos(fs_context_t*                 ctx,
-                                           const fs_openbuenos_config_t* cfg);
-fs_status_t fs_backend_openbuenos_prepack_op(fs_context_t*       ctx,
-                                             const fs_op_desc_t* op);
-fs_status_t fs_backend_openbuenos_get_profile(const fs_context_t*      ctx,
-                                              fs_openbuenos_profile_t* out_profile);
+fs_status_t fs_backend_register_freetpu(fs_context_t*              ctx,
+                                        const fs_freetpu_config_t* cfg);
+fs_status_t fs_backend_freetpu_prepack_op(fs_context_t*       ctx,
+                                          const fs_op_desc_t* op);
+fs_status_t fs_backend_freetpu_get_profile(const fs_context_t*   ctx,
+                                           fs_freetpu_profile_t* out_profile);
 fs_status_t fs_backend_register_vulkan_dmabuf(fs_context_t*                    ctx,
                                               const fs_vulkan_dmabuf_config_t* cfg);
 fs_status_t fs_backend_vulkan_dmabuf_get_profile(const fs_context_t*         ctx,

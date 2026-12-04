@@ -114,11 +114,11 @@ int main(int argc, char** argv) {
   }
 
   if (!is_iq9075) {
-    fs_openbuenos_config_t ob_cfg = fs_openbuenos_config_default();
-    ob_cfg.dma_heap_path          = heap_path;
-    ob_cfg.allow_mock_fallback    = 1;
-    if (fs_backend_register_openbuenos(ctx, &ob_cfg) != FS_OK) {
-      std::fprintf(stderr, "fs_backend_register_openbuenos failed: %s\n", fs_context_last_error(ctx));
+    fs_freetpu_config_t ob_cfg = fs_freetpu_config_default();
+    ob_cfg.dma_heap_path       = heap_path;
+    ob_cfg.allow_mock_fallback = 1;
+    if (fs_backend_register_freetpu(ctx, &ob_cfg) != FS_OK) {
+      std::fprintf(stderr, "fs_backend_register_freetpu failed: %s\n", fs_context_last_error(ctx));
       fs_context_destroy(ctx);
       return 1;
     }

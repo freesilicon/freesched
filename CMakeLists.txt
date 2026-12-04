@@ -8,16 +8,11 @@ option(FS_GOV_EXPERIMENTAL "Enable experimental ADPF/ARR/LMKD/SVE2 governor modu
 option(FS_MTE_OPT_IN_UNSAFE_THREAD_DISABLE
        "Compile in opt-in unsafe prctl(PR_SET_TAGGED_ADDR_CTRL, 0) helper" OFF)
 set(FREESCHED_FREETPU_DIR "" CACHE PATH "Optional libfreetpu root (freesilicon/freetpu) for direct EdgeTPU/FreeTile linkage")
-set(FREESCHED_OPENBUENOS_DIR "" CACHE PATH "Legacy alias for FREESCHED_FREETPU_DIR")
 set(_FREESCHED_TPU_DIR "${FREESCHED_FREETPU_DIR}")
 if (NOT _FREESCHED_TPU_DIR AND DEFINED FREETPU_ROOT AND NOT "${FREETPU_ROOT}" STREQUAL "")
   set(_FREESCHED_TPU_DIR "${FREETPU_ROOT}")
 elseif (NOT _FREESCHED_TPU_DIR AND DEFINED FREETPU_DIR AND NOT "${FREETPU_DIR}" STREQUAL "")
   set(_FREESCHED_TPU_DIR "${FREETPU_DIR}")
-elseif (NOT _FREESCHED_TPU_DIR AND FREESCHED_OPENBUENOS_DIR AND NOT "${FREESCHED_OPENBUENOS_DIR}" STREQUAL "")
-  set(_FREESCHED_TPU_DIR "${FREESCHED_OPENBUENOS_DIR}")
-elseif (NOT _FREESCHED_TPU_DIR AND DEFINED OPENBUENOS_DIR AND NOT "${OPENBUENOS_DIR}" STREQUAL "")
-  set(_FREESCHED_TPU_DIR "${OPENBUENOS_DIR}")
 endif()
 
 add_library(freesched STATIC
@@ -25,7 +20,7 @@ add_library(freesched STATIC
   src/fs_dmabuf.cpp
   src/fs_router.cpp
   src/fs_executor.cpp
-  src/fs_backend_openbuenos.cpp
+  src/fs_backend_freetpu.cpp
   src/fs_backend_vulkan_dmabuf.cpp
   src/fs_vk_adreno_caps.c
   src/fs_vk_adreno_spirv_embed.c
@@ -96,38 +91,38 @@ elseif (APPLE)
 endif()
 
 if (_FREESCHED_TPU_DIR)
-  find_path(_FREESCHED_OB_INCLUDE
-    NAMES freetpu.h openbuenos.h
+  find_path(_FREESCHED_FREETPU_INCLUDE
+    NAMES freetpu.h
     PATHS
       "${_FREESCHED_TPU_DIR}/include"
       "${_FREESCHED_TPU_DIR}/libfreetpu/include"
       "${_FREESCHED_TPU_DIR}"
     NO_DEFAULT_PATH)
   if (APPLE)
-    set(_FREESCHED_OB_LIB_PATHS
+    set(_FREESCHED_FREETPU_LIB_PATHS
       "${_FREESCHED_TPU_DIR}/lib"
       "${_FREESCHED_TPU_DIR}/build/host"
       "${_FREESCHED_TPU_DIR}/build"
       "${_FREESCHED_TPU_DIR}")
   else()
-    set(_FREESCHED_OB_LIB_PATHS
+    set(_FREESCHED_FREETPU_LIB_PATHS
       "${_FREESCHED_TPU_DIR}/lib"
       "${_FREESCHED_TPU_DIR}/build/linux-arm64"
       "${_FREESCHED_TPU_DIR}/build/host"
       "${_FREESCHED_TPU_DIR}/build"
       "${_FREESCHED_TPU_DIR}")
   endif()
-  find_library(_FREESCHED_OB_LIB
-    NAMES freetpu openbuenos
-    PATHS ${_FREESCHED_OB_LIB_PATHS}
+  find_library(_FREESCHED_FREETPU_LIB
+    NAMES freetpu
+    PATHS ${_FREESCHED_FREETPU_LIB_PATHS}
     NO_DEFAULT_PATH)
-  if (_FREESCHED_OB_INCLUDE AND _FREESCHED_OB_LIB)
-    message(STATUS "freesched: linking static EdgeTPU library (${_FREESCHED_OB_LIB})")
-    target_compile_definitions(freesched PRIVATE FREESCHED_HAVE_LIBFREETPU=1 FREESCHED_HAVE_LIBOPENBUENOS=1)
-    target_include_directories(freesched PRIVATE "${_FREESCHED_OB_INCLUDE}")
-    target_link_libraries(freesched PUBLIC "${_FREESCHED_OB_LIB}")
+  if (_FREESCHED_FREETPU_INCLUDE AND _FREESCHED_FREETPU_LIB)
+    message(STATUS "freesched: linking static libfreetpu (${_FREESCHED_FREETPU_LIB})")
+    target_compile_definitions(freesched PRIVATE FREESCHED_HAVE_LIBFREETPU=1)
+    target_include_directories(freesched PRIVATE "${_FREESCHED_FREETPU_INCLUDE}")
+    target_link_libraries(freesched PUBLIC "${_FREESCHED_FREETPU_LIB}")
   else()
-    message(FATAL_ERROR "FREESCHED_FREETPU_DIR='${_FREESCHED_TPU_DIR}' missing freetpu.h/openbuenos.h or libfreetpu/libopenbuenos")
+    message(FATAL_ERROR "FREESCHED_FREETPU_DIR='${_FREESCHED_TPU_DIR}' missing freetpu.h or libfreetpu")
   endif()
 endif()
 
@@ -141,9 +136,9 @@ add_executable(volcanic_tpu_dmabuf_bench tools/volcanic_tpu_dmabuf_bench.cpp)
 target_link_libraries(volcanic_tpu_dmabuf_bench PRIVATE freesched)
 target_compile_features(volcanic_tpu_dmabuf_bench PRIVATE cxx_std_17)
 target_compile_options(volcanic_tpu_dmabuf_bench PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
-if (_FREESCHED_OB_INCLUDE AND _FREESCHED_OB_LIB)
-  target_compile_definitions(volcanic_tpu_dmabuf_bench PRIVATE FREESCHED_HAVE_LIBFREETPU=1 FREESCHED_HAVE_LIBOPENBUENOS=1)
-  target_include_directories(volcanic_tpu_dmabuf_bench PRIVATE "${_FREESCHED_OB_INCLUDE}")
+if (_FREESCHED_FREETPU_INCLUDE AND _FREESCHED_FREETPU_LIB)
+  target_compile_definitions(volcanic_tpu_dmabuf_bench PRIVATE FREESCHED_HAVE_LIBFREETPU=1)
+  target_include_directories(volcanic_tpu_dmabuf_bench PRIVATE "${_FREESCHED_FREETPU_INCLUDE}")
 endif()
 
 add_executable(volcanic_tpu_token_loop_bench tools/volcanic_tpu_token_loop_bench.cpp)
@@ -151,9 +146,9 @@ target_link_libraries(volcanic_tpu_token_loop_bench PRIVATE freesched)
 target_include_directories(volcanic_tpu_token_loop_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
 target_compile_features(volcanic_tpu_token_loop_bench PRIVATE cxx_std_17)
 target_compile_options(volcanic_tpu_token_loop_bench PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
-if (_FREESCHED_OB_INCLUDE AND _FREESCHED_OB_LIB)
-  target_compile_definitions(volcanic_tpu_token_loop_bench PRIVATE FREESCHED_HAVE_LIBFREETPU=1 FREESCHED_HAVE_LIBOPENBUENOS=1)
-  target_include_directories(volcanic_tpu_token_loop_bench PRIVATE "${_FREESCHED_OB_INCLUDE}")
+if (_FREESCHED_FREETPU_INCLUDE AND _FREESCHED_FREETPU_LIB)
+  target_compile_definitions(volcanic_tpu_token_loop_bench PRIVATE FREESCHED_HAVE_LIBFREETPU=1)
+  target_include_directories(volcanic_tpu_token_loop_bench PRIVATE "${_FREESCHED_FREETPU_INCLUDE}")
 endif()
 if (ANDROID)
   target_link_options(volcanic_tpu_token_loop_bench PRIVATE -static-libstdc++ -Wl,-z,max-page-size=16384)

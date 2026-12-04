@@ -1096,17 +1096,17 @@ def verify_arm64_build_dir(bdir: str, want_openbuenos: bool, ndk: str, repo: str
     ndk_refs = [cache.get(k, "") for k in ("ANDROID_NDK", "CMAKE_TOOLCHAIN_FILE", "CMAKE_CXX_COMPILER")]
     if not any(r and (os.path.realpath(r).startswith(ndk_real) or ndk_base in r) for r in ndk_refs):
         return False, f"FAIL: build dir {bdir} does not reference NDK {ndk_base!r}", None
-    ob_dir = cache.get("FREESCHED_OPENBUENOS_DIR", "")
-    ob_inc = cache.get("_FREESCHED_OB_INCLUDE", "")
-    ob_lib = cache.get("_FREESCHED_OB_LIB", "")
+    ob_dir = cache.get("FREESCHED_FREETPU_DIR", "")
+    ob_inc = cache.get("_FREESCHED_FREETPU_INCLUDE", "")
+    ob_lib = cache.get("_FREESCHED_FREETPU_LIB", "")
     has_ob = (bool(ob_dir) and bool(ob_inc) and not ob_inc.endswith("-NOTFOUND")
               and bool(ob_lib) and not ob_lib.endswith("-NOTFOUND"))
     if want_openbuenos and not has_ob:
-        return False, (f"FAIL: expected libopenbuenos enabled (FREESCHED_OPENBUENOS_DIR={ob_dir!r}, "
-                       f"_FREESCHED_OB_LIB={ob_lib!r})"), None
+        return False, (f"FAIL: expected libfreetpu enabled (FREESCHED_FREETPU_DIR={ob_dir!r}, "
+                       f"_FREESCHED_FREETPU_LIB={ob_lib!r})"), None
     if not want_openbuenos and (ob_dir or has_ob):
-        return False, (f"FAIL: expected libopenbuenos disabled, but FREESCHED_OPENBUENOS_DIR={ob_dir!r} "
-                       f"_FREESCHED_OB_LIB={ob_lib!r}"), None
+        return False, (f"FAIL: expected libfreetpu disabled, but FREESCHED_FREETPU_DIR={ob_dir!r} "
+                       f"_FREESCHED_FREETPU_LIB={ob_lib!r}"), None
     rc, out = _run(["cmake", "--build", bdir, "--target", "volcanic_tpu_token_loop_bench", "test_token_loop_riif"])
     if rc != 0:
         return False, "FAIL: cmake --build failed: " + out.strip()[-200:], None
@@ -1127,7 +1127,7 @@ def verify_arm64_matrix(a64_ob: str, a64_noob: str, ndk: str, repo: str) -> list
     ok_ob, res_ob, sha_ob = verify_arm64_build_dir(a64_ob, True, ndk, repo)
     ok_no, res_no, sha_no = verify_arm64_build_dir(a64_noob, False, ndk, repo)
     if ok_ob and ok_no and sha_ob == sha_no:
-        msg = f"FAIL: with/without libopenbuenos produced identical bench SHA-256 {sha_ob}"
+        msg = f"FAIL: with/without libfreetpu produced identical bench SHA-256 {sha_ob}"
         return [("with", msg), ("without", msg)]
     return [("with", res_ob), ("without", res_no)]
 
@@ -1301,7 +1301,7 @@ def cmd_host_verify(a):
                    "result": f"{'PASS' if rc == 0 else 'FAIL'}, {m.group(1) if m else '?'} errors"})
     a64_results = verify_arm64_matrix(a.a64_ob, a.a64_noob, a.ndk, repo)
     for label, result in a64_results:
-        checks.append({"check": f"`arm64-v8a` CMake build {label} `libopenbuenos` (NDK `{os.path.basename(a.ndk)}`, "
+        checks.append({"check": f"`arm64-v8a` CMake build {label} `libfreetpu` (NDK `{os.path.basename(a.ndk)}`, "
                                 "`-Wall -Wextra -Werror`)",
                        "result": result})
     try:
@@ -1313,8 +1313,8 @@ def cmd_host_verify(a):
             "-Wextra", "-Werror", "-Wunused-parameter", "-Wunused-variable", "-Wunused-but-set-variable",
             "-fno-exceptions", "-fno-rtti", f"-I{repo}/include", f"-I{repo}/tools"]
     variants = [("bench", [], "tools/volcanic_tpu_token_loop_bench.cpp"),
-                ("bench + `FREESCHED_HAVE_LIBOPENBUENOS`", ["-DFREESCHED_HAVE_LIBOPENBUENOS=1",
-                                                          f"-I{a.ob_include}"], "tools/volcanic_tpu_token_loop_bench.cpp"),
+                ("bench + `FREESCHED_HAVE_LIBFREETPU`", ["-DFREESCHED_HAVE_LIBFREETPU=1",
+                                                         f"-I{a.ob_include}"], "tools/volcanic_tpu_token_loop_bench.cpp"),
                 ("unit test", [], "tests/test_token_loop_riif.cpp")]
     for label, extra, src in variants:
         rc, out = _run([*base, *extra, os.path.join(repo, src)])

@@ -9,7 +9,7 @@
  *      Volcanic GPU, EdgeTPU, and CPU (linear layout, 128-byte aligned).
  *   2. Imports the EXACT SAME DMA-BUF file descriptors into BOTH:
  *        - PowerVR Volcanic Vulkan via VK_EXT_external_memory_dma_buf (dup CLOEXEC fd)
- *        - Tensor G5 EdgeTPU via libopenbuenos ob_dmabuf_map (36-bit IOVA, pinned once)
+ *        - Tensor G5 EdgeTPU via libfreetpu ob_dmabuf_map (36-bit IOVA, pinned once)
  *   3. Executes a 3-stage round-trip with 0 host copies and 0 hot-loop IOVA maps:
  *        Stage 1 (Volcanic GPU SPIR-V) : Prefill GEMM H[M, K] = X @ W_gpu^T -> DecodeIn[K]
  *        Stage 2 (EdgeTPU W8A16 IOVA)  : Decode MUL_MAT Y_raw[N] = FP16(DecodeIn) @ W_tpu^T
@@ -20,18 +20,8 @@
 #include "freesched.h"
 #include "volcanic_tpu_spirv.h"
 
-#if defined(FREESCHED_HAVE_LIBFREETPU) || defined(FREESCHED_HAVE_LIBOPENBUENOS)
-#if defined(__has_include)
-#if __has_include("freetpu.h")
+#ifdef FREESCHED_HAVE_LIBFREETPU
 #include "freetpu.h"
-#else
-#include "openbuenos.h"
-#endif
-#elif defined(FREESCHED_HAVE_LIBFREETPU)
-#include "freetpu.h"
-#else
-#include "openbuenos.h"
-#endif
 #endif
 
 #include <algorithm>
@@ -62,7 +52,7 @@
 
 namespace {
 
-#if FS_HAVE_VULKAN_HEADERS && defined(FREESCHED_HAVE_LIBOPENBUENOS)
+#if FS_HAVE_VULKAN_HEADERS && defined(FREESCHED_HAVE_LIBFREETPU)
 uint64_t now_ns() {
   const auto t = std::chrono::steady_clock::now().time_since_epoch();
   return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t).count());
@@ -167,7 +157,7 @@ ParityMetrics compute_parity(const float* got, const float* ref, size_t n) {
   return m;
 }
 
-#if FS_HAVE_VULKAN_HEADERS && defined(FREESCHED_HAVE_LIBOPENBUENOS)
+#if FS_HAVE_VULKAN_HEADERS && defined(FREESCHED_HAVE_LIBFREETPU)
 struct LatencyStats {
   double min_us;
   double p50_us;
@@ -1110,13 +1100,13 @@ int main(int argc, char** argv) {
     return pass ? 0 : 1;
   }
 
-#if !FS_HAVE_VULKAN_HEADERS || !defined(FREESCHED_HAVE_LIBOPENBUENOS)
+#if !FS_HAVE_VULKAN_HEADERS || !defined(FREESCHED_HAVE_LIBFREETPU)
   (void)vk_only;
   (void)dive_path;
   (void)preferred_driver;
   (void)warmup;
   (void)cpu_bracket_sync;
-  std::fprintf(stderr, "ERROR: --live requires Linux Vulkan headers AND FREESCHED_HAVE_LIBOPENBUENOS=1\n");
+  std::fprintf(stderr, "ERROR: --live requires Linux Vulkan headers AND FREESCHED_HAVE_LIBFREETPU=1\n");
   fs_context_destroy(fctx);
   return 1;
 #else
@@ -1273,7 +1263,7 @@ int main(int argc, char** argv) {
     return ok ? 0 : 1;
   }
 
-  /* 3. Initialize libopenbuenos EdgeTPU and map the EXACT SAME b_mid & b_tpu_out FDs ONCE! */
+  /* 3. Initialize libfreetpu EdgeTPU and map the EXACT SAME b_mid & b_tpu_out FDs ONCE! */
   ob_config_t ob_cfg = ob_config_default();
   ob_cfg.mock_mode = 0;
   ob_cfg.dma_heap_path = heap_path;

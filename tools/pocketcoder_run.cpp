@@ -262,7 +262,7 @@ int run_bench(const pc_run_options& opts) {
   pc_dspark_dedup_plan_t dplan{};
   pc_dspark_plan_experts(routed_dup4, 4u, 8u, 64u, mat.scales_bytes + mat.qs_bytes, &dplan);
 
-  /* Pre-baked DMA-BUF graph step check (uses Q4_0 payload for EdgeTPU/openbuenos contract) */
+  /* Pre-baked DMA-BUF graph step check (uses Q4_0 payload for EdgeTPU/libfreetpu contract) */
   pc_graph_config_t gcfg = pc_graph_config_default();
   gcfg.hidden_dim        = k_dim;
   gcfg.expert_ffn_dim    = n_dim;

@@ -1,5 +1,5 @@
 /*
- * Pre-baked zero-copy DMA-BUF graph + openbuenos EdgeTPU adapter wiring +
+ * Pre-baked zero-copy DMA-BUF graph + libfreetpu EdgeTPU adapter wiring +
  * DSpark (MAX_DUP=3/4) speculative expert deduplication planner.
  *
  * Copyright 2026 FreeSilicon Contributors
@@ -187,13 +187,13 @@ fs_status_t pc_graph_create(const pc_graph_config_t* cfg, pc_graph_t** out_graph
     return rc;
   }
 
-  /* Wire freesched's optional openbuenos EdgeTPU adapter (DIVE + FreeTile + mock fallback) */
-  fs_openbuenos_config_t ob_cfg = fs_openbuenos_config_default();
-  ob_cfg.allow_mock_fallback    = eff.require_tpu_hw ? 0 : 1;
-  ob_cfg.dive_interp_path       = eff.dive_interp_path;
-  ob_cfg.enable_freetile        = 1;
-  ob_cfg.perf_mode              = (eff.perf_mode <= 5u) ? eff.perf_mode : 5u;
-  rc = fs_backend_register_openbuenos(ctx, &ob_cfg);
+  /* Wire freesched's optional libfreetpu EdgeTPU adapter (DIVE + FreeTile + mock fallback) */
+  fs_freetpu_config_t ob_cfg = fs_freetpu_config_default();
+  ob_cfg.allow_mock_fallback = eff.require_tpu_hw ? 0 : 1;
+  ob_cfg.dive_interp_path    = eff.dive_interp_path;
+  ob_cfg.enable_freetile     = 1;
+  ob_cfg.perf_mode           = (eff.perf_mode <= 5u) ? eff.perf_mode : 5u;
+  rc = fs_backend_register_freetpu(ctx, &ob_cfg);
   if (rc != FS_OK) {
     fs_context_destroy(ctx);
     return rc;
@@ -238,7 +238,7 @@ fs_status_t pc_graph_create(const pc_graph_config_t* cfg, pc_graph_t** out_graph
     return FS_ERR_NO_MEMORY;
   }
 
-  /* Pre-bake heterogeneous execution plan: RMSNorm (CPU) -> Q4_0 GEMV (EdgeTPU/openbuenos) */
+  /* Pre-bake heterogeneous execution plan: RMSNorm (CPU) -> Q4_0 GEMV (EdgeTPU/libfreetpu) */
   std::memset(g->ops, 0, sizeof(g->ops));
   g->ops[0].op_id     = 0u;
   g->ops[0].type      = FS_OP_RMS_NORM;
@@ -328,9 +328,9 @@ static fs_status_t pc_fill_graph_stats(const pc_graph_t* graph,
   fs_telemetry_t tel;
   fs_context_get_telemetry(graph->ctx, &tel);
 
-  fs_openbuenos_profile_t ob_prof;
+  fs_freetpu_profile_t ob_prof;
   std::memset(&ob_prof, 0, sizeof(ob_prof));
-  (void)fs_backend_openbuenos_get_profile(graph->ctx, &ob_prof);
+  (void)fs_backend_freetpu_get_profile(graph->ctx, &ob_prof);
 
   std::memset(out_stats, 0, sizeof(*out_stats));
   out_stats->reconciled_zero_copy    = graph->reconciled.zero_copy_compatible;
@@ -382,7 +382,7 @@ fs_status_t pc_graph_bind_weights(pc_graph_t*  graph,
   }
 
   /* Register immutable region + prepack EdgeTPU ext[2] tiles & DIVE graphs upfront */
-  rc = fs_backend_openbuenos_prepack_op(graph->ctx, &graph->ops[1]);
+  rc = fs_backend_freetpu_prepack_op(graph->ctx, &graph->ops[1]);
   if (rc != FS_OK) {
     return rc;
   }

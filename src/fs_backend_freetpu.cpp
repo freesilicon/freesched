@@ -1,13 +1,13 @@
 /*
- * freesched optional FreeTPU (formerly OpenBuenos) EdgeTPU backend adapter seam.
+ * freesched optional FreeTPU EdgeTPU backend adapter seam.
  *
  * Copyright 2026 FreeSilicon Contributors
  * SPDX-License-Identifier: Apache-2.0
  *
  * Clean-room freesilicon/freetpu (libfreetpu + FreeTile) adapter:
- *   - Supports direct static libfreetpu linkage (FREESCHED_HAVE_LIBFREETPU=1 /
- *     legacy FREESCHED_HAVE_LIBOPENBUENOS=1, ideal for static ARM64 binaries)
- *     as well as dynamic dlopen/dlsym lookup (libfreetpu.so, fallback libopenbuenos.so).
+ *   - Supports direct static libfreetpu linkage (FREESCHED_HAVE_LIBFREETPU=1,
+ *     ideal for static ARM64 binaries) as well as dynamic dlopen/dlsym lookup
+ *     (libfreetpu.so).
  *   - Probes /dev/edgetpu-soc + EDGETPU_MAP_DMABUF (36-bit IOVA) on Linux.
  *   - Registers the clean-room DGC0/FreeTile emitter, immutable weight regions,
  *     and upfront quantized weight prepacking (zero runtime repack/eviction loop).
@@ -26,18 +26,8 @@
 #include <new>
 #include <vector>
 
-#if defined(FREESCHED_HAVE_LIBFREETPU) || defined(FREESCHED_HAVE_LIBOPENBUENOS)
-#if defined(__has_include)
-#if __has_include("freetpu.h")
+#ifdef FREESCHED_HAVE_LIBFREETPU
 #include "freetpu.h"
-#else
-#include "openbuenos.h"
-#endif
-#elif defined(FREESCHED_HAVE_LIBFREETPU)
-#include "freetpu.h"
-#else
-#include "openbuenos.h"
-#endif
 #endif
 
 #ifdef __linux__
@@ -65,7 +55,7 @@ static_assert(sizeof(fs_edgetpu_map_dmabuf_ioctl) == 40u, "edgetpu_map_dmabuf_io
 #define FS_EDGETPU_MAP_36BIT_IOVA    (1u << 3)
 #endif /* __linux__ */
 
-/* 1:1 ABI-compatible mirrors of libopenbuenos/include/openbuenos.h */
+/* 1:1 ABI-compatible mirrors of libfreetpu/include/freetpu.h */
 struct fs_ob_config {
   uint32_t    struct_size;
   int         mock_mode;
@@ -157,7 +147,7 @@ struct fs_ob_gemm_swiglu_quant_desc {
   uint8_t     reserved;
 };
 
-#ifdef FREESCHED_HAVE_LIBOPENBUENOS
+#ifdef FREESCHED_HAVE_LIBFREETPU
 static_assert(sizeof(fs_ob_config) == sizeof(ob_config_t), "ob_config_t ABI mismatch");
 static_assert(sizeof(fs_ob_invoke_stats) == sizeof(ob_invoke_stats_t), "ob_invoke_stats_t ABI mismatch");
 static_assert(sizeof(fs_ob_profile_stats) == sizeof(ob_profile_stats_t), "ob_profile_stats_t ABI mismatch");
@@ -186,7 +176,7 @@ struct fs_ob_api {
   int (*dmabuf_unmap)(void*, uint64_t);
 };
 
-#ifdef FREESCHED_HAVE_LIBOPENBUENOS
+#ifdef FREESCHED_HAVE_LIBFREETPU
 static int fs_wrap_ob_ctx_create(const fs_ob_config* c, void** out) {
   return static_cast<int>(ob_context_create(reinterpret_cast<const ob_config_t*>(c),
                                             reinterpret_cast<ob_context_t**>(out)));
@@ -264,7 +254,7 @@ static int fs_wrap_ob_dmabuf_map(void*     ctx,
 static int fs_wrap_ob_dmabuf_unmap(void* ctx, uint64_t iova) {
   return static_cast<int>(ob_dmabuf_unmap(static_cast<ob_context_t*>(ctx), iova));
 }
-#endif /* FREESCHED_HAVE_LIBOPENBUENOS */
+#endif /* FREESCHED_HAVE_LIBFREETPU */
 
 struct fs_ob_immutable_reg {
   const void* base;
@@ -272,8 +262,8 @@ struct fs_ob_immutable_reg {
   uint64_t    version;
 };
 
-struct fs_openbuenos_state {
-  fs_openbuenos_config_t           cfg;
+struct fs_freetpu_state {
+  fs_freetpu_config_t              cfg;
   int                              tpu_dev_fd;
   void*                            dl_handle;
   void*                            ob_ctx;
@@ -285,25 +275,25 @@ struct fs_openbuenos_state {
   std::vector<fs_ob_immutable_reg> imm_regs;
 };
 
-static fs_openbuenos_config_t fs_normalize_ob_cfg(const fs_openbuenos_config_t* cfg) {
-  fs_openbuenos_config_t out = fs_openbuenos_config_default();
+static fs_freetpu_config_t fs_normalize_freetpu_cfg(const fs_freetpu_config_t* cfg) {
+  fs_freetpu_config_t out = fs_freetpu_config_default();
   if (!cfg) {
     return out;
   }
-  if (cfg->struct_size == 0u || cfg->struct_size >= sizeof(fs_openbuenos_config_t)) {
+  if (cfg->struct_size == 0u || cfg->struct_size >= sizeof(fs_freetpu_config_t)) {
     out             = *cfg;
-    out.struct_size = static_cast<uint32_t>(sizeof(fs_openbuenos_config_t));
+    out.struct_size = static_cast<uint32_t>(sizeof(fs_freetpu_config_t));
     if (out.perf_mode == 0u) out.perf_mode = 5u;
     return out;
   }
-  const size_t copy_n = std::min<size_t>(cfg->struct_size, sizeof(fs_openbuenos_config_t));
+  const size_t copy_n = std::min<size_t>(cfg->struct_size, sizeof(fs_freetpu_config_t));
   std::memcpy(&out, cfg, copy_n);
-  out.struct_size = static_cast<uint32_t>(sizeof(fs_openbuenos_config_t));
+  out.struct_size = static_cast<uint32_t>(sizeof(fs_freetpu_config_t));
   if (out.perf_mode == 0u) out.perf_mode = 5u;
   return out;
 }
 
-static int fs_openbuenos_check_buf_compatible(const fs_dmabuf_t* buf) {
+static int fs_freetpu_check_buf_compatible(const fs_dmabuf_t* buf) {
   if (!buf) {
     return 1;
   }
@@ -326,9 +316,9 @@ static int fs_openbuenos_check_buf_compatible(const fs_dmabuf_t* buf) {
   return zc_ok;
 }
 
-static void fs_ob_resolve_api(fs_openbuenos_state* st, int allow_dlopen) {
+static void fs_freetpu_resolve_api(fs_freetpu_state* st, int allow_dlopen) {
   std::memset(&st->api, 0, sizeof(st->api));
-#ifdef FREESCHED_HAVE_LIBOPENBUENOS
+#ifdef FREESCHED_HAVE_LIBFREETPU
   (void)allow_dlopen;
   st->api.ctx_create          = fs_wrap_ob_ctx_create;
   st->api.ctx_destroy         = fs_wrap_ob_ctx_destroy;
@@ -348,15 +338,10 @@ static void fs_ob_resolve_api(fs_openbuenos_state* st, int allow_dlopen) {
 #elif defined(__linux__)
   void* sym_handle = nullptr;
   if (allow_dlopen) {
-    if (st->cfg.library_path && st->cfg.library_path[0] != '\0') {
-      st->dl_handle = dlopen(st->cfg.library_path, RTLD_LAZY | RTLD_LOCAL);
-    } else {
-      st->dl_handle = dlopen("libfreetpu.so", RTLD_LAZY | RTLD_LOCAL);
-      if (!st->dl_handle) {
-        st->dl_handle = dlopen("libopenbuenos.so", RTLD_LAZY | RTLD_LOCAL);
-      }
-    }
-    sym_handle = st->dl_handle ? st->dl_handle : RTLD_DEFAULT;
+    const char* lib_path =
+        (st->cfg.library_path && st->cfg.library_path[0] != '\0') ? st->cfg.library_path : "libfreetpu.so";
+    st->dl_handle = dlopen(lib_path, RTLD_LAZY | RTLD_LOCAL);
+    sym_handle    = st->dl_handle ? st->dl_handle : RTLD_DEFAULT;
   } else {
     sym_handle = RTLD_DEFAULT;
   }
@@ -385,7 +370,7 @@ static void fs_ob_resolve_api(fs_openbuenos_state* st, int allow_dlopen) {
 #endif
 }
 
-static void fs_ob_ensure_immutable_locked(fs_openbuenos_state* st, const fs_dmabuf_t* buf) {
+static void fs_ob_ensure_immutable_locked(fs_freetpu_state* st, const fs_dmabuf_t* buf) {
   if (!st || !buf || !st->ob_ctx || !st->api.reg_immutable ||
       (buf->flags & FS_BUF_IMMUTABLE_WEIGHT) == 0u || !buf->host_ptr || buf->size == 0u) {
     return;
@@ -409,7 +394,7 @@ static void fs_ob_ensure_immutable_locked(fs_openbuenos_state* st, const fs_dmab
   }
 }
 
-static void fs_ob_unreg_immutable_locked(fs_openbuenos_state* st, const fs_dmabuf_t* buf) {
+static void fs_ob_unreg_immutable_locked(fs_freetpu_state* st, const fs_dmabuf_t* buf) {
   if (!st || !buf || !st->ob_ctx || !st->api.unreg_immutable || !buf->host_ptr) {
     return;
   }
@@ -424,25 +409,25 @@ static void fs_ob_unreg_immutable_locked(fs_openbuenos_state* st, const fs_dmabu
   }
 }
 
-static fs_status_t fs_openbuenos_init(void* user_data, const fs_topology_t* topo) {
-  auto* st = static_cast<fs_openbuenos_state*>(user_data);
+static fs_status_t fs_freetpu_init(void* user_data, const fs_topology_t* topo) {
+  auto* st = static_cast<fs_freetpu_state*>(user_data);
   if (!st) {
     return FS_ERR_INVALID_ARG;
   }
 
-  const char* ob_mock_env  = std::getenv("OPENBUENOS_MOCK");
-  const int   env_mock     = (ob_mock_env && std::strcmp(ob_mock_env, "1") == 0) ? 1 : 0;
+  const char* ft_mock_env  = std::getenv("FREETPU_MOCK");
+  const int   env_mock     = (ft_mock_env && std::strcmp(ft_mock_env, "1") == 0) ? 1 : 0;
   const int   is_mock_topo = ((topo && (topo->global_caps & FS_CAP_MOCK) != 0u) || env_mock) ? 1 : 0;
 
   const char* dev_path =
       (st->cfg.device_path && st->cfg.device_path[0] != '\0') ? st->cfg.device_path : "/dev/edgetpu-soc";
 
-  fs_ob_resolve_api(st, !is_mock_topo);
+  fs_freetpu_resolve_api(st, !is_mock_topo);
 
   const char* dive_path =
       (st->cfg.dive_interp_path && st->cfg.dive_interp_path[0] != '\0')
           ? st->cfg.dive_interp_path
-          : std::getenv("OPENBUENOS_DIVE_INTERP_PATH");
+          : std::getenv("FREETPU_DIVE_INTERP_PATH");
   const int has_explicit_dive = (dive_path && dive_path[0] != '\0') ? 1 : 0;
 
   if (st->api.ctx_create && st->api.ctx_destroy) {
@@ -478,7 +463,7 @@ static fs_status_t fs_openbuenos_init(void* user_data, const fs_topology_t* topo
       }
 
       int ft_req = st->cfg.enable_freetile ? 1 : 0;
-      if (const char* ft_env = std::getenv("OPENBUENOS_FREETILE"); ft_env && ft_env[0] != '\0') {
+      if (const char* ft_env = std::getenv("FREETPU_FREETILE"); ft_env && ft_env[0] != '\0') {
         ft_req = (std::atoi(ft_env) != 0) ? 1 : 0;
       }
       if (st->api.set_freetile) {
@@ -523,8 +508,8 @@ static fs_status_t fs_openbuenos_init(void* user_data, const fs_topology_t* topo
   return FS_OK;
 }
 
-static void fs_openbuenos_shutdown(void* user_data) {
-  auto* st = static_cast<fs_openbuenos_state*>(user_data);
+static void fs_freetpu_shutdown(void* user_data) {
+  auto* st = static_cast<fs_freetpu_state*>(user_data);
   if (!st) {
     return;
   }
@@ -554,7 +539,7 @@ static void fs_openbuenos_shutdown(void* user_data) {
   delete st;
 }
 
-static int fs_openbuenos_supports(void* user_data, const fs_op_desc_t* op) {
+static int fs_freetpu_supports(void* user_data, const fs_op_desc_t* op) {
   (void)user_data;
   if (!op) {
     return 0;
@@ -576,14 +561,14 @@ static int fs_openbuenos_supports(void* user_data, const fs_op_desc_t* op) {
   }
 }
 
-static fs_status_t fs_openbuenos_import_dmabuf(void* user_data, fs_dmabuf_t* buf) {
-  auto* st = static_cast<fs_openbuenos_state*>(user_data);
+static fs_status_t fs_freetpu_import_dmabuf(void* user_data, fs_dmabuf_t* buf) {
+  auto* st = static_cast<fs_freetpu_state*>(user_data);
   if (!st || !buf) {
     return FS_ERR_INVALID_ARG;
   }
 
   /* Fail closed on incompatible tiled layouts (TPU requires linear DMA-BUF) */
-  if (!fs_openbuenos_check_buf_compatible(buf)) {
+  if (!fs_freetpu_check_buf_compatible(buf)) {
     return FS_ERR_UNSUPPORTED;
   }
 
@@ -644,8 +629,8 @@ static fs_status_t fs_openbuenos_import_dmabuf(void* user_data, fs_dmabuf_t* buf
   return FS_OK;
 }
 
-static void fs_openbuenos_release_dmabuf(void* user_data, fs_dmabuf_t* buf) {
-  auto* st = static_cast<fs_openbuenos_state*>(user_data);
+static void fs_freetpu_release_dmabuf(void* user_data, fs_dmabuf_t* buf) {
+  auto* st = static_cast<fs_freetpu_state*>(user_data);
   if (!st || !buf) {
     return;
   }
@@ -674,12 +659,12 @@ static void fs_openbuenos_release_dmabuf(void* user_data, fs_dmabuf_t* buf) {
   buf->tpu_iova = 0u;
 }
 
-static fs_status_t fs_openbuenos_execute(void*               user_data,
-                                         const fs_op_desc_t* op,
-                                         const fs_fence_t*   wait_fence,
-                                         fs_fence_t*         out_signal_fence,
-                                         uint64_t*           out_hw_us) {
-  auto* st = static_cast<fs_openbuenos_state*>(user_data);
+static fs_status_t fs_freetpu_execute(void*               user_data,
+                                      const fs_op_desc_t* op,
+                                      const fs_fence_t*   wait_fence,
+                                      fs_fence_t*         out_signal_fence,
+                                      uint64_t*           out_hw_us) {
+  auto* st = static_cast<fs_freetpu_state*>(user_data);
   if (!st || !op) {
     return FS_ERR_INVALID_ARG;
   }
@@ -692,8 +677,8 @@ static fs_status_t fs_openbuenos_execute(void*               user_data,
   }
 
   /* Fail closed if any active buffer is tiled */
-  if (!fs_openbuenos_check_buf_compatible(op->input_a) ||
-      !fs_openbuenos_check_buf_compatible(op->output)) {
+  if (!fs_freetpu_check_buf_compatible(op->input_a) ||
+      !fs_freetpu_check_buf_compatible(op->output)) {
     return FS_ERR_UNSUPPORTED;
   }
 
@@ -790,24 +775,24 @@ static fs_status_t fs_openbuenos_execute(void*               user_data,
   return FS_OK;
 }
 
-static fs_openbuenos_state* fs_lookup_openbuenos_state(const fs_context_t* ctx) {
+static fs_freetpu_state* fs_lookup_freetpu_state(const fs_context_t* ctx) {
   if (!ctx) {
     return nullptr;
   }
   const fs_backend_slot& slot = ctx->backends[FS_DEV_TPU];
   if (!slot.registered || !slot.ops.name ||
-      std::strcmp(slot.ops.name, "openbuenos_dmabuf") != 0) {
+      std::strcmp(slot.ops.name, "freetpu_dmabuf") != 0) {
     return nullptr;
   }
-  return static_cast<fs_openbuenos_state*>(slot.ops.user_data);
+  return static_cast<fs_freetpu_state*>(slot.ops.user_data);
 }
 
 extern "C" {
 
-fs_openbuenos_config_t fs_openbuenos_config_default(void) {
-  fs_openbuenos_config_t cfg;
+fs_freetpu_config_t fs_freetpu_config_default(void) {
+  fs_freetpu_config_t cfg;
   std::memset(&cfg, 0, sizeof(cfg));
-  cfg.struct_size         = static_cast<uint32_t>(sizeof(fs_openbuenos_config_t));
+  cfg.struct_size         = static_cast<uint32_t>(sizeof(fs_freetpu_config_t));
   cfg.library_path        = nullptr;
   cfg.device_path         = nullptr;
   cfg.dma_heap_path       = nullptr;
@@ -819,16 +804,16 @@ fs_openbuenos_config_t fs_openbuenos_config_default(void) {
   return cfg;
 }
 
-fs_status_t fs_backend_register_openbuenos(fs_context_t*                 ctx,
-                                           const fs_openbuenos_config_t* cfg) {
+fs_status_t fs_backend_register_freetpu(fs_context_t*              ctx,
+                                        const fs_freetpu_config_t* cfg) {
   if (!ctx) {
     return FS_ERR_INVALID_ARG;
   }
-  auto* st = new (std::nothrow) fs_openbuenos_state();
+  auto* st = new (std::nothrow) fs_freetpu_state();
   if (!st) {
     return FS_ERR_NO_MEMORY;
   }
-  st->cfg             = fs_normalize_ob_cfg(cfg);
+  st->cfg             = fs_normalize_freetpu_cfg(cfg);
   st->tpu_dev_fd      = -1;
   st->dl_handle       = nullptr;
   st->ob_ctx          = nullptr;
@@ -841,27 +826,27 @@ fs_status_t fs_backend_register_openbuenos(fs_context_t*                 ctx,
   std::memset(&ops, 0, sizeof(ops));
   ops.struct_size    = static_cast<uint32_t>(sizeof(fs_backend_ops_t));
   ops.dev            = FS_DEV_TPU;
-  ops.name           = "openbuenos_dmabuf";
+  ops.name           = "freetpu_dmabuf";
   ops.user_data      = st;
-  ops.init           = fs_openbuenos_init;
-  ops.shutdown       = fs_openbuenos_shutdown;
-  ops.supports_op    = fs_openbuenos_supports;
-  ops.import_dmabuf  = fs_openbuenos_import_dmabuf;
-  ops.release_dmabuf = fs_openbuenos_release_dmabuf;
-  ops.execute_op     = fs_openbuenos_execute;
+  ops.init           = fs_freetpu_init;
+  ops.shutdown       = fs_freetpu_shutdown;
+  ops.supports_op    = fs_freetpu_supports;
+  ops.import_dmabuf  = fs_freetpu_import_dmabuf;
+  ops.release_dmabuf = fs_freetpu_release_dmabuf;
+  ops.execute_op     = fs_freetpu_execute;
 
   fs_status_t rc = fs_context_register_backend(ctx, &ops);
   if (rc != FS_OK) {
-    fs_openbuenos_shutdown(st);
+    fs_freetpu_shutdown(st);
   }
   return rc;
 }
 
-fs_status_t fs_backend_openbuenos_prepack_op(fs_context_t* ctx, const fs_op_desc_t* op) {
+fs_status_t fs_backend_freetpu_prepack_op(fs_context_t* ctx, const fs_op_desc_t* op) {
   if (!ctx || !op) {
     return FS_ERR_INVALID_ARG;
   }
-  fs_openbuenos_state* st = fs_lookup_openbuenos_state(ctx);
+  fs_freetpu_state* st = fs_lookup_freetpu_state(ctx);
   if (!st) {
     return FS_OK;
   }
@@ -896,13 +881,13 @@ fs_status_t fs_backend_openbuenos_prepack_op(fs_context_t* ctx, const fs_op_desc
   return (rc == 0) ? FS_OK : FS_ERR_DEVICE;
 }
 
-fs_status_t fs_backend_openbuenos_get_profile(const fs_context_t*      ctx,
-                                              fs_openbuenos_profile_t* out_profile) {
+fs_status_t fs_backend_freetpu_get_profile(const fs_context_t*   ctx,
+                                           fs_freetpu_profile_t* out_profile) {
   if (!ctx || !out_profile) {
     return FS_ERR_INVALID_ARG;
   }
   std::memset(out_profile, 0, sizeof(*out_profile));
-  fs_openbuenos_state* st = fs_lookup_openbuenos_state(ctx);
+  fs_freetpu_state* st = fs_lookup_freetpu_state(ctx);
   if (!st) {
     return FS_ERR_NOT_FOUND;
   }

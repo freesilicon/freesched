@@ -14,7 +14,7 @@
 #include <vector>
 
 /* =========================================================================
- * IEEE-754 FP16 <-> FP32 & Quantized Block Math (1:1 with openbuenos / ggml)
+ * IEEE-754 FP16 <-> FP32 & Quantized Block Math (1:1 with freetpu.h / ggml)
  * ========================================================================= */
 
 static float fs_f16_to_f32_impl(uint16_t h) {

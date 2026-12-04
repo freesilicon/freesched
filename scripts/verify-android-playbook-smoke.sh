@@ -28,7 +28,7 @@ for needle in \
   "AThermal_getThermalHeadroom" "getThermalHeadroom" "getThermalStatus" "fs_thermal_calendar.h" \
   "spinlock" "FS_IO_PREAD_BUFFERED" \
   "/dev/edgetpu-soc" "/dev/dma_heap/system" "EDGETPU_MAP_DMABUF" \
-  "libopenbuenos" "DSpark" "SELinux" "lmkd" "FUSE" \
+  "libfreetpu" "DSpark" "SELinux" "lmkd" "FUSE" \
   "max-page-size=16384" "verify-android-16k-aar.sh" "audit-no-async-ring.sh" \
   "proof/sm8850-v81-hmx/PROOF.md" "proof/sm8850-v81-tiled-vla/PROOF.md" \
   "readelf -l" "readelf -d" "DT_NEEDED" \
