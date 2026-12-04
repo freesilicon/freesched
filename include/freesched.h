@@ -7,7 +7,7 @@
  * Frozen Pure C11 / C++17 Public ABI Header.
  *
  * Coordinates heterogeneous unified-memory execution across:
- *   - EdgeTPU (freesilicon/freetpu -> libopenbuenos, EDGETPU_MAP_DMABUF)
+ *   - EdgeTPU (freesilicon/freetpu -> libfreetpu, EDGETPU_MAP_DMABUF)
  *   - Vulkan GPU (freesilicon/freepvr -> PowerVR Volcanic, VK_KHR_external_memory_fd)
  *   - ARMv9 NEON / SME2 CPU (attention, RoPE, RMSNorm, control glue)
  *
@@ -69,7 +69,7 @@ typedef enum fs_status {
 
 typedef enum fs_dev {
   FS_DEV_NONE     = 0,
-  FS_DEV_TPU      = 1, /* EdgeTPU (libopenbuenos / buenos_a0 / malibu) */
+  FS_DEV_TPU      = 1, /* EdgeTPU (libfreetpu / buenos_a0 / malibu) */
   FS_DEV_GPU_VK   = 2, /* Vulkan GPU (PowerVR Volcanic DXT / CXTP) */
   FS_DEV_CPU_NEON = 3, /* ARMv9 NEON (or portable host CPU fallback) */
   FS_DEV_CPU_SME2 = 4, /* ARMv9 SME2 matrix-tile CPU extension */
@@ -191,7 +191,7 @@ typedef struct fs_topology {
 } fs_topology_t;
 
 /* =========================================================================
- * Quantization Blocks & Data Types (1:1 ABI alignment with openbuenos & ggml)
+ * Quantization Blocks & Data Types (1:1 ABI alignment with freetpu.h & ggml)
  * ========================================================================= */
 
 typedef enum fs_dtype {
@@ -203,7 +203,7 @@ typedef enum fs_dtype {
   FS_DTYPE_I32  = 5
 } fs_dtype_t;
 
-/* Matches enum ob_activation in openbuenos.h */
+/* Matches enum ob_activation in freetpu.h (formerly openbuenos.h) */
 typedef enum fs_activation {
   FS_ACT_NONE  = 0,
   FS_ACT_RELU  = 1,
@@ -492,7 +492,7 @@ typedef struct fs_config {
 /*
  * Pluggable accelerator backend vtable.
  *
- * Allows freesilicon/freetpu (libopenbuenos) and freesilicon/freepvr (Vulkan)
+ * Allows freesilicon/freetpu (libfreetpu) and freesilicon/freepvr (Vulkan)
  * to plug into freesched without introducing circular build dependencies.
  */
 typedef struct fs_backend_ops {
@@ -516,7 +516,7 @@ typedef struct fs_backend_ops {
 /* Optional real backend adapter configurations (zero hard vendor deps) */
 typedef struct fs_openbuenos_config {
   uint32_t    struct_size;         /* Optional: sizeof(fs_openbuenos_config_t) or 0 */
-  const char* library_path;        /* NULL -> probe libopenbuenos.so / host fallback */
+  const char* library_path;        /* NULL -> probe libfreetpu.so (fallback libopenbuenos.so) / host fallback */
   const char* device_path;         /* NULL -> "/dev/edgetpu-soc" */
   const char* dma_heap_path;       /* NULL -> "/dev/dma_heap/system" */
   int         allow_mock_fallback; /* 1 = run exact host reference if TPU/lib absent */

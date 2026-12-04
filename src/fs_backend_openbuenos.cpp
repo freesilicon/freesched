@@ -1,12 +1,13 @@
 /*
- * freesched optional OpenBuenos EdgeTPU backend adapter seam.
+ * freesched optional FreeTPU (formerly OpenBuenos) EdgeTPU backend adapter seam.
  *
  * Copyright 2026 FreeSilicon Contributors
  * SPDX-License-Identifier: Apache-2.0
  *
- * Clean-room freetpu (libopenbuenos + FreeTile) adapter:
- *   - Supports direct static libopenbuenos linkage (FREESCHED_HAVE_LIBOPENBUENOS=1,
- *     ideal for static ARM64 binaries) as well as dynamic dlopen/dlsym lookup.
+ * Clean-room freesilicon/freetpu (libfreetpu + FreeTile) adapter:
+ *   - Supports direct static libfreetpu linkage (FREESCHED_HAVE_LIBFREETPU=1 /
+ *     legacy FREESCHED_HAVE_LIBOPENBUENOS=1, ideal for static ARM64 binaries)
+ *     as well as dynamic dlopen/dlsym lookup (libfreetpu.so, fallback libopenbuenos.so).
  *   - Probes /dev/edgetpu-soc + EDGETPU_MAP_DMABUF (36-bit IOVA) on Linux.
  *   - Registers the clean-room DGC0/FreeTile emitter, immutable weight regions,
  *     and upfront quantized weight prepacking (zero runtime repack/eviction loop).
@@ -25,8 +26,18 @@
 #include <new>
 #include <vector>
 
-#ifdef FREESCHED_HAVE_LIBOPENBUENOS
+#if defined(FREESCHED_HAVE_LIBFREETPU) || defined(FREESCHED_HAVE_LIBOPENBUENOS)
+#if defined(__has_include)
+#if __has_include("freetpu.h")
+#include "freetpu.h"
+#else
 #include "openbuenos.h"
+#endif
+#elif defined(FREESCHED_HAVE_LIBFREETPU)
+#include "freetpu.h"
+#else
+#include "openbuenos.h"
+#endif
 #endif
 
 #ifdef __linux__
@@ -337,10 +348,15 @@ static void fs_ob_resolve_api(fs_openbuenos_state* st, int allow_dlopen) {
 #elif defined(__linux__)
   void* sym_handle = nullptr;
   if (allow_dlopen) {
-    const char* lib_path =
-        (st->cfg.library_path && st->cfg.library_path[0] != '\0') ? st->cfg.library_path : "libopenbuenos.so";
-    st->dl_handle = dlopen(lib_path, RTLD_LAZY | RTLD_LOCAL);
-    sym_handle    = st->dl_handle ? st->dl_handle : RTLD_DEFAULT;
+    if (st->cfg.library_path && st->cfg.library_path[0] != '\0') {
+      st->dl_handle = dlopen(st->cfg.library_path, RTLD_LAZY | RTLD_LOCAL);
+    } else {
+      st->dl_handle = dlopen("libfreetpu.so", RTLD_LAZY | RTLD_LOCAL);
+      if (!st->dl_handle) {
+        st->dl_handle = dlopen("libopenbuenos.so", RTLD_LAZY | RTLD_LOCAL);
+      }
+    }
+    sym_handle = st->dl_handle ? st->dl_handle : RTLD_DEFAULT;
   } else {
     sym_handle = RTLD_DEFAULT;
   }

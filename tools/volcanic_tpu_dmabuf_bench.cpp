@@ -20,8 +20,18 @@
 #include "freesched.h"
 #include "volcanic_tpu_spirv.h"
 
-#ifdef FREESCHED_HAVE_LIBOPENBUENOS
+#if defined(FREESCHED_HAVE_LIBFREETPU) || defined(FREESCHED_HAVE_LIBOPENBUENOS)
+#if defined(__has_include)
+#if __has_include("freetpu.h")
+#include "freetpu.h"
+#else
 #include "openbuenos.h"
+#endif
+#elif defined(FREESCHED_HAVE_LIBFREETPU)
+#include "freetpu.h"
+#else
+#include "openbuenos.h"
+#endif
 #endif
 
 #include <algorithm>

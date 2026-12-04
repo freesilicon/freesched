@@ -10,6 +10,7 @@ val freeschedVersion = (System.getenv("FREESCHED_VERSION") ?: "0.2.0").removePre
 android {
     namespace = "io.github.freesilicon.freesched"
     compileSdk = 35
+    ndkVersion = "27.0.12077973"
 
     defaultConfig {
         minSdk = 31
@@ -94,29 +95,18 @@ afterEvaluate {
 
         repositories {
             maven {
-                name = "MavenCentral"
-                val centralUrl = System.getenv("MAVEN_CENTRAL_URL")
-                    ?: "https://s01.oss.sonatype.org/service/local/staging/deploy/maven2/"
-                url = uri(centralUrl)
-                credentials {
-                    username = System.getenv("MAVEN_CENTRAL_USERNAME") ?: ""
-                    password = System.getenv("MAVEN_CENTRAL_PASSWORD") ?: ""
-                }
+                name = "LocalStaging"
+                url = uri(layout.buildDirectory.dir("staging-repo"))
             }
         }
     }
 
     signing {
-        val keyId = System.getenv("GPG_KEY_ID")
         val signingKey = System.getenv("GPG_PRIVATE_KEY")
         val signingPassword = System.getenv("GPG_PASSPHRASE")
         isRequired = !signingKey.isNullOrBlank()
         if (!signingKey.isNullOrBlank() && !signingPassword.isNullOrBlank()) {
-            if (!keyId.isNullOrBlank()) {
-                useInMemoryPgpKeys(keyId, signingKey, signingPassword)
-            } else {
-                useInMemoryPgpKeys(signingKey, signingPassword)
-            }
+            useInMemoryPgpKeys(signingKey, signingPassword)
             sign(publishing.publications["release"])
         }
     }
