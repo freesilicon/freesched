@@ -1,0 +1,44 @@
+#version 450
+/*
+ * Clean-room PowerVR Volcanic Vulkan 1.1+ FP32 -> QUANT8_ASYMM bridge shader.
+ * Copyright 2026 FreeSilicon Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Quantizes the FP32 attention projection A[l] into the uint8 NNAPI
+ * TENSOR_QUANT8_ASYMM layout consumed by the EdgeTPU 1x1 CONV_2D stage:
+ *
+ *   q[i] = clamp(roundEven(A[i] * inv_scale) + zero_point, 0, 255)
+ *
+ * Four consecutive bytes are packed little-endian into one uint so the shared
+ * zero-copy buffer is exactly N bytes of NHWC [1,1,1,N] uint8 data.
+ */
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufIn {
+  float A[];
+};
+layout(std430, set = 0, binding = 1) writeonly buffer BufQ {
+  uint Q[];
+};
+
+layout(push_constant) uniform PushConsts {
+  uint  N;
+  float inv_scale;
+  uint  zero_point;
+  uint  pad;
+} pc;
+
+uint q8(float v) {
+  float q = roundEven(v * pc.inv_scale) + float(pc.zero_point);
+  return uint(clamp(q, 0.0, 255.0));
+}
+
+void main() {
+  uint w = gl_GlobalInvocationID.x;
+  uint base = w * 4u;
+  if (base >= pc.N) {
+    return;
+  }
+  uint packed = q8(A[base]) | (q8(A[base + 1u]) << 8u) | (q8(A[base + 2u]) << 16u) | (q8(A[base + 3u]) << 24u);
+  Q[w] = packed;
+}

@@ -131,6 +131,19 @@ if (_FREESCHED_OB_INCLUDE AND _FREESCHED_OB_LIB)
   target_include_directories(volcanic_tpu_dmabuf_bench PRIVATE "${_FREESCHED_OB_INCLUDE}")
 endif()
 
+add_executable(volcanic_tpu_token_loop_bench tools/volcanic_tpu_token_loop_bench.cpp)
+target_link_libraries(volcanic_tpu_token_loop_bench PRIVATE freesched)
+target_include_directories(volcanic_tpu_token_loop_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+target_compile_features(volcanic_tpu_token_loop_bench PRIVATE cxx_std_17)
+target_compile_options(volcanic_tpu_token_loop_bench PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+if (_FREESCHED_OB_INCLUDE AND _FREESCHED_OB_LIB)
+  target_compile_definitions(volcanic_tpu_token_loop_bench PRIVATE FREESCHED_HAVE_LIBOPENBUENOS=1)
+  target_include_directories(volcanic_tpu_token_loop_bench PRIVATE "${_FREESCHED_OB_INCLUDE}")
+endif()
+if (ANDROID)
+  target_link_options(volcanic_tpu_token_loop_bench PRIVATE -static-libstdc++ -Wl,-z,max-page-size=16384)
+endif()
+
 add_executable(adreno663_vk_dmabuf_probe
   tools/adreno663_vk_dmabuf_probe.c
   src/fs_vk_adreno_caps.c
@@ -232,6 +245,117 @@ if (FREESCHED_BUILD_TESTS)
   if (FREESCHED_BUILD_TOOLS)
   add_test(NAME freesched_dmabuf_smoke COMMAND freesched_dmabuf_smoke --profile laguna --mock --json)
   add_test(NAME volcanic_tpu_dmabuf_bench_mock COMMAND volcanic_tpu_dmabuf_bench --mock --m-pre 4 --k 512 --n 512 --json)
+  # Token-loop bench tests rely on the exit code (0 only when the top-level
+  # result passes). Never use PASS_REGULAR_EXPRESSION here: it makes CTest
+  # ignore the exit code, and an unanchored "pass":true also matches nested arm
+  # objects. Content checks go through ctest_run_expect.cmake (exit 0 AND match).
+  set(_FS_RUN_EXPECT ${CMAKE_CURRENT_SOURCE_DIR}/tests/ctest_run_expect.cmake)
+  # CTest prefixes CMAKE_CROSSCOMPILING_EMULATOR (only when CMAKE_CROSSCOMPILING)
+  # to tests whose COMMAND names an executable target. Wrapped tests (cmake -P
+  # ctest_run_expect.cmake, python3 token_loop_json_check.py) launch
+  # $<TARGET_FILE:...> themselves, so the emulator and its arguments are passed
+  # through explicitly: '|'-joined as -DEMULATOR= for the CMake wrapper, and one
+  # --emulator-arg=<arg> per list element for the Python checker.
+  set(_FS_EMU "")
+  if (CMAKE_CROSSCOMPILING AND CMAKE_CROSSCOMPILING_EMULATOR)
+    set(_FS_EMU ${CMAKE_CROSSCOMPILING_EMULATOR})
+  endif()
+  string(JOIN "|" _FS_EMU_PIPE ${_FS_EMU})
+  set(_FS_EMU_PY "")
+  foreach(_fs_emu_arg IN LISTS _FS_EMU)
+    list(APPEND _FS_EMU_PY "--emulator-arg=${_fs_emu_arg}")
+  endforeach()
+  add_test(NAME volcanic_tpu_token_loop_bench_mock
+    COMMAND ${CMAKE_COMMAND}
+            "-DCMD=$<TARGET_FILE:volcanic_tpu_token_loop_bench>|--mock|--layers|12|--tokens|64|--d|512|--json"
+            "-DEXPECT_REGEX=^[{]\"pass\":true,\"mode\":\"mock\""
+            "-DEMULATOR=${_FS_EMU_PIPE}"
+            -P ${_FS_RUN_EXPECT})
+  add_test(NAME volcanic_tpu_token_loop_bench_mock_riif_d1024
+    COMMAND volcanic_tpu_token_loop_bench --mock --layers 4 --tokens 8 --d 1024 --arms sync_file,r_iif --require-iif --json)
+  add_test(NAME volcanic_tpu_token_loop_iif_probe_absent
+    COMMAND ${CMAKE_COMMAND}
+            "-DCMD=$<TARGET_FILE:volcanic_tpu_token_loop_bench>|--iif-probe-only|--iif-dev|/nonexistent-freesched-iif-node"
+            "-DEXPECT_REGEX=\"usable\":false.*\"bridge_dma_ok\":false.*\"abi\":\"google-iif-uapi\",\"ioctl_create\":\"0xc0086900\",\"ioctl_submit_signaler\":\"0x6981\",\"ioctl_signal\":\"0xc0086982\""
+            "-DEMULATOR=${_FS_EMU_PIPE}"
+            -P ${_FS_RUN_EXPECT})
+  add_test(NAME volcanic_tpu_token_loop_bench_mock_nnapi_quant8
+    COMMAND ${CMAKE_COMMAND}
+            "-DCMD=$<TARGET_FILE:volcanic_tpu_token_loop_bench>|--mock|--tpu-backend|nnapi|--layers|12|--tokens|32|--d|512|--json"
+            "-DEXPECT_REGEX=^[{]\"pass\":true,\"mode\":\"mock\",\"executor\":\"mock_cpu_nnapi_quant8\".*\"tpu_numerics\":\"quant8_asymm_conv1x1\""
+            "-DEMULATOR=${_FS_EMU_PIPE}"
+            -P ${_FS_RUN_EXPECT})
+  # d2048 smoke: exit code only (the bench exits 1 unless the top-level result passes).
+  add_test(NAME volcanic_tpu_token_loop_bench_mock_nnapi_quant8_d2048
+    COMMAND volcanic_tpu_token_loop_bench --mock --tpu-backend nnapi --layers 8 --tokens 4 --d 2048
+            --arms host_staged,sync_file_poll,r_iif --require-iif --json)
+  # Negative: both arms pass ("pass":true in nested arm objects) but --require-iif
+  # rejects the run without r_iif, so the top-level result and exit code fail.
+  add_test(NAME volcanic_tpu_token_loop_bench_mock_nnapi_quant8_d2048_require_iif_rejects
+    COMMAND volcanic_tpu_token_loop_bench --mock --tpu-backend nnapi --layers 8 --tokens 4 --d 2048
+            --arms host_staged,sync_file_poll --require-iif --json)
+  set_tests_properties(volcanic_tpu_token_loop_bench_mock_nnapi_quant8_d2048_require_iif_rejects
+    PROPERTIES WILL_FAIL TRUE)
+  add_test(NAME volcanic_tpu_token_loop_bench_rejects_bad_backend
+    COMMAND volcanic_tpu_token_loop_bench --mock --tpu-backend bogus --json)
+  set_tests_properties(volcanic_tpu_token_loop_bench_rejects_bad_backend PROPERTIES WILL_FAIL TRUE)
+  add_test(NAME volcanic_tpu_token_loop_bench_rejects_bad_dims
+    COMMAND volcanic_tpu_token_loop_bench --mock --d 500 --json)
+  set_tests_properties(volcanic_tpu_token_loop_bench_rejects_bad_dims PROPERTIES WILL_FAIL TRUE)
+  add_test(NAME volcanic_tpu_token_loop_bench_require_iif_needs_riif
+    COMMAND volcanic_tpu_token_loop_bench --mock --layers 2 --tokens 2 --d 512 --arms sync_file_poll --require-iif --json)
+  set_tests_properties(volcanic_tpu_token_loop_bench_require_iif_needs_riif PROPERTIES WILL_FAIL TRUE)
+  # Strict numeric CLI parsing: each malformed value must be rejected (exit 2, see the
+  # badargs Python check for the exact code). The first value carries U+2212 MINUS SIGN.
+  foreach(_fs_bad IN ITEMS "odpm_unicode_minus|--odpm-unit-j|1e−6" "odpm_zero|--odpm-unit-j|0"
+                           "odpm_nan|--odpm-unit-j|nan" "layers_trailing|--layers|12x")
+    string(REPLACE "|" ";" _fs_bad_l "${_fs_bad}")
+    list(GET _fs_bad_l 0 _fs_bad_name)
+    list(GET _fs_bad_l 1 _fs_bad_opt)
+    list(GET _fs_bad_l 2 _fs_bad_val)
+    add_test(NAME volcanic_tpu_token_loop_bench_rejects_${_fs_bad_name}
+      COMMAND volcanic_tpu_token_loop_bench --mock --layers 2 --tokens 2 ${_fs_bad_opt} ${_fs_bad_val} --json)
+    set_tests_properties(volcanic_tpu_token_loop_bench_rejects_${_fs_bad_name} PROPERTIES WILL_FAIL TRUE)
+  endforeach()
+  add_executable(test_token_loop_riif tests/test_token_loop_riif.cpp)
+  target_include_directories(test_token_loop_riif PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools
+                             ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_features(test_token_loop_riif PRIVATE cxx_std_17)
+  target_compile_options(test_token_loop_riif PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+  add_test(NAME test_token_loop_riif COMMAND test_token_loop_riif)
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if (Python3_FOUND)
+    # Strict JSON (inf/nan rejected): non-finite diagnostics become null, and the
+    # mock bench output parses with a true top-level pass.
+    add_test(NAME test_token_loop_riif_nonfinite_json
+      COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/token_loop_json_check.py ${_FS_EMU_PY} nonfinite
+              $<TARGET_FILE:test_token_loop_riif>)
+    add_test(NAME test_token_loop_riif_hostile_iif_dev_json
+      COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/token_loop_json_check.py ${_FS_EMU_PY} escape
+              $<TARGET_FILE:test_token_loop_riif>)
+    add_test(NAME volcanic_tpu_token_loop_iif_probe_hostile_dev_json
+      COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/token_loop_json_check.py ${_FS_EMU_PY} probe
+              $<TARGET_FILE:volcanic_tpu_token_loop_bench>)
+    add_test(NAME volcanic_tpu_token_loop_bench_failure_recovery
+      COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/token_loop_json_check.py ${_FS_EMU_PY} recover
+              $<TARGET_FILE:volcanic_tpu_token_loop_bench>)
+    add_test(NAME volcanic_tpu_token_loop_bench_mock_never_opens_iif
+      COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/token_loop_json_check.py ${_FS_EMU_PY} mockiif
+              $<TARGET_FILE:volcanic_tpu_token_loop_bench>)
+    add_test(NAME volcanic_tpu_token_loop_bench_strict_args_exit2
+      COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/token_loop_json_check.py ${_FS_EMU_PY} badargs
+              $<TARGET_FILE:volcanic_tpu_token_loop_bench>)
+    add_test(NAME token_loop_proof_scripts_unit
+      COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/token_loop_json_check.py scripts
+              ${CMAKE_CURRENT_SOURCE_DIR}/proof/tensor-g6-gpu-edgetpu-riif-token-loop)
+    add_test(NAME token_loop_proof_receipt_reconciled
+      COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/scripts/token_loop_receipt.py check
+              ${CMAKE_CURRENT_SOURCE_DIR}/proof/tensor-g6-gpu-edgetpu-riif-token-loop)
+    add_test(NAME volcanic_tpu_token_loop_bench_mock_json_valid
+      COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/token_loop_json_check.py ${_FS_EMU_PY} bench
+              $<TARGET_FILE:volcanic_tpu_token_loop_bench> --mock --tpu-backend nnapi --layers 4 --tokens 4 --d 512
+              --require-iif --json)
+  endif()
   add_test(NAME freesched_dmabuf_smoke_iq9075 COMMAND freesched_dmabuf_smoke --profile iq9075 --mock --json)
   add_test(NAME adreno663_vk_dmabuf_probe_mock COMMAND adreno663_vk_dmabuf_probe --mock --json)
   add_test(NAME pocketcoder_run_bench_synthetic COMMAND pocketcoder-run --bench-synthetic --iters 20)

@@ -1,0 +1,61 @@
+#version 450
+/*
+ * Clean-room PowerVR Volcanic Vulkan 1.1+ Residual + RMSNorm Decode Shader.
+ * Copyright 2026 FreeSilicon Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Consumes raw FP32 EdgeTPU W8A16 FFN output directly from a shared DMA-BUF
+ * SSBO, applies the per-channel INT8 dequant scale, adds the residual hidden
+ * state and RMS-normalizes the result in place:
+ *
+ *   v[i]  = Y_tpu[i] * Scale[i] + X[i]
+ *   X[i]  = v[i] * inversesqrt(mean(v^2) + eps) * Gamma[i]
+ *
+ * One 256-lane workgroup per token; each lane only ever reads and writes the
+ * indices i == lane (mod 256), so the in-place update is race-free.
+ */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufYTpu {
+  float Y_tpu[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer BufScale {
+  float Scale[];
+};
+layout(std430, set = 0, binding = 2) buffer BufX {
+  float X[];
+};
+layout(std430, set = 0, binding = 3) readonly buffer BufGamma {
+  float Gamma[];
+};
+
+layout(push_constant) uniform PushConsts {
+  uint  N;
+  float eps;
+} pc;
+
+shared float s_partial[256];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  float acc = 0.0;
+  for (uint i = tid; i < pc.N; i += 256u) {
+    float v = Y_tpu[i] * Scale[i] + X[i];
+    acc += v * v;
+  }
+  s_partial[tid] = acc;
+  memoryBarrierShared();
+  barrier();
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (tid < s) {
+      s_partial[tid] += s_partial[tid + s];
+    }
+    memoryBarrierShared();
+    barrier();
+  }
+  float inv_rms = inversesqrt(s_partial[0] / float(pc.N) + pc.eps);
+  for (uint i = tid; i < pc.N; i += 256u) {
+    float v = Y_tpu[i] * Scale[i] + X[i];
+    X[i] = v * inv_rms * Gamma[i];
+  }
+}

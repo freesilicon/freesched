@@ -1,0 +1,37 @@
+{
+  "schema": "freesched.proof.host_verification/v1",
+  "checks": [
+    {
+      "check": "`ctest` (host, Release; all tests except this reconciliation test, which checks the file it would be recorded in)",
+      "result": "PASS, 67/67"
+    },
+    {
+      "check": "ASan + UBSan `ctest -R token_loop` (`halt_on_error=1`)",
+      "result": "PASS, 22/22"
+    },
+    {
+      "check": "`./scripts/clean-room-audit.sh`",
+      "result": "PASS, 0 errors"
+    },
+    {
+      "check": "`arm64-v8a` CMake build with `libopenbuenos` (NDK `27.3.13750724`, `-Wall -Wextra -Werror`)",
+      "result": "PASS: bench `556171c5ae13db8c48135152058a301112fc50976c882dc28281b9ff97cee705`, unit test `c739635816221b9450e83b208a15ea2d821b782fb5abb19f8cf13b10993cbcf9`"
+    },
+    {
+      "check": "`arm64-v8a` CMake build without `libopenbuenos` (NDK `27.3.13750724`, `-Wall -Wextra -Werror`)",
+      "result": "PASS: bench `a0b03fcec656e1e089a9873c0c89b8421f6c504fff2e410715de086d9376902e`, unit test `6926645c9511c26f1fdd1677efa3ee62a3993823a01003677d64c910387f6dc4`"
+    },
+    {
+      "check": "Non-Android Linux `-fsyntax-only` (bench; NDK clang, `__ANDROID__` undefined)",
+      "result": "PASS"
+    },
+    {
+      "check": "Non-Android Linux `-fsyntax-only` (bench + `FREESCHED_HAVE_LIBOPENBUENOS`; NDK clang, `__ANDROID__` undefined)",
+      "result": "PASS"
+    },
+    {
+      "check": "Non-Android Linux `-fsyntax-only` (unit test; NDK clang, `__ANDROID__` undefined)",
+      "result": "PASS"
+    }
+  ]
+}

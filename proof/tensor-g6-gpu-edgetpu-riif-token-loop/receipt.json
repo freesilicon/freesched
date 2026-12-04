@@ -1,0 +1,2801 @@
+{
+  "schema": "freesched.proof.receipt/v1",
+  "proof": "tensor-g6-gpu-edgetpu-riif-token-loop",
+  "date": "2026-12-03",
+  "build": {
+    "target": "arm64-v8a",
+    "ndk": "r27 (27.3)",
+    "platform": "android-35",
+    "build_type": "Release",
+    "libopenbuenos": "linked statically (freetpu 760147d5, scratch android-arm64 build); the live sweep explicitly requested --tpu-backend nnapi (tpu_backend_requested is nnapi), not an automatic NNAPI fallback",
+    "source": "the Generation 10 review-repair commit; the bench and unit-test sources were frozen before the device session"
+  },
+  "run_context": {
+    "uid": "root for every live run except the two uid shell runs (ODPM energy_value and /dev/iif require root; uid shell gets EACCES on both)",
+    "LD_LIBRARY_PATH": "unset",
+    "flash_writes": "none",
+    "capture": "scripts/token_loop_capture.py (one exclusive adb lock for the whole session)"
+  },
+  "parity_reference": "cos is measured against reference_token(): an FP64 forward pass of the same weights with UNQUANTIZED float activations (it skips both QUANT8 activation steps, A[l] quantize and Y[l] requantize). The cos >= 0.995 gate therefore checks end-to-end agreement with the float-activation baseline INCLUDING the intended INT8 activation quantization error; it does not by itself validate the QUANT8 implementation bit-for-bit. arms_max_abs_diff = 0 (identical outputs of host_staged, sync_file_poll and r_iif) checks that the three handoff paths compute the same quantized result.",
+  "iova_observation_scope_note": "AHB mode (the live Tensor G6 path): iova_observation_scope = vulkan_pool_only_nnapi_ahb_external. hot_loop_map_count == 0 / hot_loop_unmap_count == 0 prove zero hot-loop maps/unmaps on the fs_iova_pool (Vulkan-imported) buffers. The four QUANT8 GPU<->EdgeTPU AHardwareBuffers are allocated and registered once with ANeuralNetworksMemory_createFromAHardwareBuffer before hot-loop entry (nnapi_ahb_memories_registered_before_hot_loop and ahb_hot_loop_allocs in the generated iova_pool key); their driver-internal gralloc/NNAPI mappings are outside userspace pool observation and are NOT covered by the map counters. Pool submissions/drains record only what touches pool slots: GPU writes of FP32 mid(l) and out(l) (dequant of Y); no synthetic EdgeTPU submission is attributed to FP32 slots. In dmabuf_fd mode (full_pool_dmabuf) the EdgeTPU submissions/drains are recorded on the actual QUANT8 qmid/qout pool slots. On the libopenbuenos backend (vulkan_pool_only_openbuenos_weights_external), every layer's packed weight cache is pre-warmed before fs_iova_pool_enter_hot_loop() (ob_prewarmed_layers = L) while internal libopenbuenos weight buffers remain outside fs_iova_pool observation.",
+  "dmabuf_fallback_observation": "Generation 5: fenced dmabuf_fd execution on google-edgetpu is now refused before dispatch (receipt edgetpu-dmabuf-fenced-blocked-L4-T8-d512.json). History, not a receipt: in a Generation 4 session (binary ba61746a...), --nnapi-mem dmabuf reached the first fenced EdgeTPU hop, which crashed the vendor NNAPI HAL (android.hardware.neuralnetworks@service-darwinn-aidl, SIGSEGV) and returned OP_FAILED (rc=5); init restarted the HAL. That dispatch is now only reachable with --allow-edgetpu-dmabuf-fenced-probe, which was not run. Completed QUANT8 slot drains in dmabuf_fd mode therefore remain unverified on silicon.",
+  "live_fixes": [
+    {
+      "id": "zero-copy-cpu-isolation",
+      "symptom": "with all three arms in one process, sync_file_poll and r_iif failed the parity gate by a wide margin whenever host_staged ran first; each zero-copy arm alone passed",
+      "diagnosis": "a CPU lock+read/write of a shared GPU<->EdgeTPU AHB tensor (correctly bracketed by AHardwareBuffer_lock/unlock) left cache state that later device-only handoffs observed as stale data; a lock-only invalidate cleared it, a lock+read did not",
+      "fix": "host_staged now copies through its own CPU-visible AHB bridge tensors and command buffers; the zero-copy tensors are never CPU-accessed (JSON nnapi.host_staged_mem = isolated_ahb_blob)"
+    },
+    {
+      "id": "iif-sync-file-bridge",
+      "symptom": "r_iif with the kernel IIF backend failed at layer 0 (GPU submit rejected the gate fence)",
+      "diagnosis": "the FS_IIF_CREATE_FENCE fd is anon_inode:iif_file; it is pollable but SYNC_IOC_FILE_INFO returns ENOTTY, so Vulkan SYNC_FD import rejects it. FS_IIF_FENCE_BRIDGE_DMA returns a new sync_file fd (one dma_fence on the IIF timeline) that signals when the IIF fence is signaled",
+      "fix": "IifFences::bridge_sync_file() validates the bridged fd with SYNC_IOC_FILE_INFO; r_iif imports the bridged sync_file; the probe reports fence_is_sync_file / bridge_sync_file_ok / bridge_signaled"
+    },
+    {
+      "id": "nnapi-runtime-resident",
+      "symptom": "SIGSEGV in a background thread (pthread_cond_clockwait returning into unmapped code) at process exit on every live NNAPI run",
+      "diagnosis": "dlclose(libneuralnetworks.so) unmapped code still used by NNAPI runtime worker threads",
+      "fix": "the NNAPI runtime library is never dlclose()d; 0 fatal signals across the sweep"
+    }
+  ],
+  "review_repairs": [
+    {
+      "id": "descriptor-pool-budget",
+      "change": "pool budgets 6 sets / 24 storage-buffer descriptors per layer (GEMV, RMSNorm, quant, dequant, isolated host_staged quant + dequant)"
+    },
+    {
+      "id": "queue-family-ownership-transfer",
+      "change": "VkBufferMemoryBarrier release (qf -> VK_QUEUE_FAMILY_FOREIGN_EXT) after the last GPU access and acquire (VK_QUEUE_FAMILY_FOREIGN_EXT -> qf) before the first GPU access of every GPU<->EdgeTPU tensor. Generation 2: no VK_QUEUE_FAMILY_EXTERNAL fallback (see require-foreign-queue-family)",
+      "verified_by": "generated receipt keys (results, iova_pool, supplementary_runs) and the raw files they are derived from"
+    },
+    {
+      "id": "require-iif-measured",
+      "change": "--require-iif requires r_iif to have run with measured IIF fences > 0, and live runs need the kernel /dev/iif backend; unit-tested in tests/test_token_loop_riif.cpp"
+    },
+    {
+      "id": "host-staged-fail-closed",
+      "change": "if the isolated staging tensors cannot be allocated/imported, host_staged is reported unavailable (host_staged_isolated_staging_unavailable); it never CPU-accesses the zero-copy tensors"
+    },
+    {
+      "id": "nnapi-event-status",
+      "change": "ANeuralNetworksEvent_wait status is checked for every fenced hop after poll() in sync_file_poll and at the token boundary in r_iif before ANeuralNetworksEvent_free",
+      "verified_by": "generated receipt keys (results, iova_pool, supplementary_runs) and the raw files they are derived from"
+    },
+    {
+      "id": "w8a16-sync-file-poll",
+      "change": "W8A16 sync_file_poll polls the exported GPU SYNC_FD and the TPU DMA-BUF sync_file (DMA_BUF_IOCTL_EXPORT_SYNC_FILE on the pinned slot fd) in userspace before the next stage; a failed export fails the hop"
+    },
+    {
+      "id": "no-openbuenos-unused-parameter",
+      "generation": 2,
+      "change": "LiveExecutor::run_tpu marks its TokenCounters parameter (void)c so builds with Vulkan headers and without FREESCHED_HAVE_LIBOPENBUENOS stay -Wextra -Werror clean",
+      "verified_by": "generated receipt keys (results, iova_pool, supplementary_runs) and the raw files they are derived from"
+    },
+    {
+      "id": "ownership-acquire-wait-stage",
+      "generation": 2,
+      "change": "every vkQueueSubmit wait semaphore (all recorded command buffers begin with a foreign -> qf ownership acquire of TPU-written tensors) uses VK_PIPELINE_STAGE_ALL_COMMANDS_BIT instead of COMPUTE_SHADER_BIT, so the legacy acquire cannot run before the EdgeTPU fence signals",
+      "verified_by": "generated receipt keys (results, iova_pool, supplementary_runs) and the raw files they are derived from"
+    },
+    {
+      "id": "require-foreign-queue-family",
+      "generation": 2,
+      "change": "the VK_QUEUE_FAMILY_EXTERNAL fallback is removed; without VK_EXT_queue_family_foreign the openbuenos/nnapi accelerator backends fail select_tpu with \"VK_EXT_queue_family_foreign unsupported ... GPU<->EdgeTPU zero-copy accelerator path unavailable\". --tpu-backend cpu stays available: the CPU-emulated TPU touches the DMA-BUFs only from the host (DMA_BUF_IOCTL_SYNC + HOST-stage barriers), so tensors remain owned by the compute queue family and no transfer is recorded (vk_shared_tensor_ownership.queue_family = none_host_only)",
+      "verified_by": "generated receipt keys (results, iova_pool, supplementary_runs) and the raw files they are derived from"
+    },
+    {
+      "id": "cpu-backend-host-copy-count",
+      "generation": 2,
+      "change": "with --live --tpu-backend cpu, the fenced arms count the stage_in_ read and stage_out_ write copies (+2 per layer) in inter_ip_host_copies",
+      "verified_by": "generated receipt keys (results, iova_pool, supplementary_runs) and the raw files they are derived from"
+    },
+    {
+      "id": "nnapi-gate-requires-bridge",
+      "generation": 3,
+      "change": "IifProbe records bridge_dma_ok (FS_IIF_FENCE_BRIDGE_DMA returned a sync_file AND it signaled on poll()) separately from raw /dev/iif usability. Raw kernel IIF stays available for CPU-proxy handoffs; the NNAPI arm enables its Vulkan IIF gate only when bridge_dma_ok, otherwise it runs the ungated sync-fence chain with 0 IIF fences (so --require-iif still rejects it). New --iif-ioctl-bridge override for live negative checks; unit-tested in tests/test_token_loop_riif.cpp",
+      "verified_by": "generated receipt keys (results, iova_pool, supplementary_runs) and the raw files they are derived from"
+    },
+    {
+      "id": "wakeup-accounting",
+      "generation": 3,
+      "change": "userspace_wakeups counts only cross-thread wakeups (the NNAPI sync_file_poll waiter thread). Inline poll()/waits on the submitting thread (CPU-proxy IIF handoffs, mock fence round trips, --tpu-backend cpu) count only in userspace_fence_polls",
+      "verified_by": "generated receipt keys (results, iova_pool, supplementary_runs) and the raw files they are derived from"
+    },
+    {
+      "id": "parity-reference-description",
+      "generation": 3,
+      "change": "PROOF.md and this receipt (parity_reference) state that cos is measured against an unquantized FP64 float-activation baseline and includes INT8 activation quantization error; arms_max_abs_diff checks cross-arm agreement"
+    },
+    {
+      "id": "ctest-exit-code",
+      "generation": 3,
+      "change": "token-loop CTest entries no longer use PASS_REGULAR_EXPRESSION (which makes CTest ignore the exit code). The d2048 smoke relies on the exit code; content checks run through tests/ctest_run_expect.cmake (exit 0 AND match). New negative test: d2048 without r_iif + --require-iif (nested arms pass, top-level fails) must fail",
+      "verified_by": "generated receipt keys (results, iova_pool, supplementary_runs) and the raw files they are derived from"
+    },
+    {
+      "id": "android-temp-dir",
+      "generation": 3,
+      "change": "unit-test fixtures use fs_temp_dir(): $TMPDIR, then /data/local/tmp when writable, then /tmp",
+      "verified_by": "generated receipt keys (results, iova_pool, supplementary_runs) and the raw files they are derived from"
+    },
+    {
+      "id": "json-non-finite-null",
+      "generation": 3,
+      "change": "every floating JSON field goes through json_finite_or_null(); inf/nan diagnostics are emitted as null while pass stays false. Covered by a unit test and a strict python3 json CTest (parse_constant rejects inf/nan)"
+    },
+    {
+      "id": "iova-proof-actual-nnapi-buffers",
+      "generation": 4,
+      "change": "pool submissions/drains are recorded on the slots each device actually touches: GPU writes FP32 mid(l) and out(l) (dequant of QUANT8 Y); the EdgeTPU reads/writes the QUANT8 qmid/qout tensors, recorded on their pool slots only in dmabuf_fd mode. In AHB mode no synthetic EdgeTPU submission is attributed to FP32 slots; JSON reports iova_observation_scope (vulkan_pool_only_nnapi_ahb_external | full_pool_dmabuf | full_pool_mock), ahb_hot_loop_allocs and nnapi_ahb_memories_registered_before_hot_loop. A failed NNAPI hop retires its QUANT8 slots once drained so the next arm does not inherit INFLIGHT slots",
+      "verified_by": "generated receipt keys (results, iova_pool, supplementary_runs) and the raw files they are derived from"
+    },
+    {
+      "id": "cpu-w8a16-output-hop-synchronous",
+      "generation": 4,
+      "change": "--tpu-backend cpu: the CPU write of Y[l] completes inside its DMA_BUF_IOCTL_SYNC bracket before the handoff, so the TPU -> GPU hop no longer exports/polls the DMA-BUF reservation fence (sync_file_poll) or creates a CPU-proxy IIF (r_iif); it counts as synchronous_cpu_hops instead of fence_handoffs",
+      "verified_by": "generated receipt keys (results, iova_pool, supplementary_runs) and the raw files they are derived from"
+    },
+    {
+      "id": "consistent-timing-fields",
+      "generation": 4,
+      "change": "sync_us_per_tok is replaced by host_wait_us_per_tok (poll()/waiter-thread wait, vkWaitForFences, vkQueueWaitIdle IIF-gate drain, ANeuralNetworksEvent_wait, /dev/iif wait ioctl; submission calls excluded) and dispatch_submit_us_per_tok (vkQueueSubmit + startComputeWithDependencies only), with identical definitions in every arm; the r_iif whole-chain duration moves to pipelined_chain_us_per_tok (null for arms without a pipelined chain)"
+    },
+    {
+      "id": "json-escape-all-strings",
+      "generation": 4,
+      "change": "every JSON string value (including --iif-dev in print_iif_probe_json, tpu_backend_requested and the probe reason) goes through fs_tokloop::json_escape(); covered by test_json_escape, a strict python3 JSON CTest of a hostile probe document, and a bench CTest running --iif-probe-only --iif-dev '/tmp/iif\"\\test'"
+    },
+    {
+      "id": "edgetpu-dmabuf-fenced-guard",
+      "generation": 5,
+      "finding": "[P2] Disable fenced DMA-BUF execution on the affected EdgeTPU driver (tools/volcanic_nnapi_edgetpu.h)",
+      "change": "nnapi_fenced_dmabuf_block_reason(device, dmabuf_mem, allow_probe): an EdgeTPU device (name contains 'edgetpu', case-insensitive) with dmabuf_fd shared memory is refused before ANY NNAPI call in NnEdgeTpu::start() (no execution, no dependency event, no startComputeWithDependencies) and LiveExecutor::arm_unavailable() skips sync_file_poll and r_iif with nnapi_fenced_dmabuf_unavailable_on_edgetpu. Both --nnapi-mem dmabuf and the automatic AHB -> dmabuf_fd fallback take this path: the pool DMA-BUFs are imported for the GPU only and never into NNAPI (no ANeuralNetworksMemory_createFromFd, no bind). --allow-edgetpu-dmabuf-fenced-probe (debug only) restores the old dispatch. JSON: nnapi.fenced_dmabuf_policy, allow_edgetpu_dmabuf_fenced_probe, fenced_dmabuf_refusals, exec_start_calls",
+      "tests": "test_nnapi_edgetpu_dmabuf_fenced_guard drives the shared start() path through a host NnEdgeTpu test seam with counting mock NNAPI entry points: google-edgetpu + dmabuf refuses with and without a dependency fd and never calls exec_start_deps_ or event_from_fd_; AHB memory and the debug probe dispatch exactly once",
+      "verified_by": "generated receipt keys (results, iova_pool, supplementary_runs) and the raw files they are derived from"
+    },
+    {
+      "id": "sync-file-status-check",
+      "generation": 5,
+      "finding": "[P3] Check sync-file status before consuming producer output (tools/volcanic_tpu_token_loop_bench.cpp)",
+      "change": "poll_sync_fd() and FdWaiter both call fs_tokloop::sync_fd_wait_handoff(): poll(POLLIN) without POLLERR/POLLNVAL, then SYNC_IOC_FILE_INFO (_IOWR('>', 4, struct sync_file_info) = 0xc0383e04; sync_file_info is 56 bytes on every ABI) must succeed with status == 1. status < 0 (fence error) and 0 (unsignaled) fail the hop; ENOTTY/EINVAL (not a sync_file) fail every live kernel handoff and are accepted only in SYNC_FD_MOCK_NON_SYNC_FILE mode for pipe/eventfd stand-ins",
+      "tests": "test_sync_handoff_verdict (pure verdict table incl. -EIO/-ECANCELED, POLLERR/POLLNVAL, timeout, ENOTTY/EINVAL kernel vs mock, pipe readiness); test_iif_errored_bridge_rejected (live, root)",
+      "verified_by": "generated receipt keys (results, iova_pool, supplementary_runs) and the raw files they are derived from"
+    },
+    {
+      "id": "nnapi-submit-timer",
+      "generation": 5,
+      "finding": "[P3] Start the NNAPI dispatch timer after dependency setup (tools/volcanic_nnapi_edgetpu.h)",
+      "change": "the startComputeWithDependencies timer now starts after ANeuralNetworksEvent_createFromSyncFenceFd, so nnapi_start_block_us_per_tok and dispatch_submit_us_per_tok time the identical submission call in sync_file_poll and r_iif; dependency-event creation is reported separately as nnapi_dep_event_create_us_per_tok",
+      "tests": "mock event_from_fd that sleeps 30 ms: dep_event_create_us reports about 30 ms and block_us stays far below it",
+      "verified_by": "generated receipt keys (results, iova_pool, supplementary_runs) and the raw files they are derived from"
+    },
+    {
+      "id": "ctest-crosscompiling-emulator",
+      "generation": 5,
+      "finding": "[P3] Use the configured emulator in wrapped CTest cases (CMakeLists.txt)",
+      "change": "when CMAKE_CROSSCOMPILING and CMAKE_CROSSCOMPILING_EMULATOR are set, the emulator list is passed '|'-joined as -DEMULATOR= to tests/ctest_run_expect.cmake (prepended to CMD) and as one --emulator-arg=<arg> per element to tests/token_loop_json_check.py (prepended to every launched target)",
+      "tests": "scratch configurations with CMAKE_SYSTEM_NAME=Darwin: '/usr/bin/env;--' 14/14 token-loop tests pass; a logging emulator '/bin/sh;log-emu.sh;--fs-marker' records 14 launches (all 3 cmake-wrapped, all 4 python-wrapped, all 7 direct); a rejecting emulator fails all 10 positive token-loop tests"
+    },
+    {
+      "id": "drain-before-next-arm",
+      "generation": 6,
+      "finding": "[P2] Drain failed GPU work before running the next arm (tools/volcanic_tpu_token_loop_bench.cpp)",
+      "change": "every fs_iova_pool submission is recorded in an executor ledger until its fence retires. When an arm fails (warmup, token or a successful arm that would leave work in flight), Executor::recover_after_failure() first proves every engine idle: vkDeviceWaitIdle must return VK_SUCCESS (live), every started NNAPI hop must have been waited and released, and no IIF fence may still be open. Only then are the leftover ledger submissions retired and every pool slot must be IDLE again. Otherwise the executor is tainted and run_arm() skips every later arm (skip_reason executor_tainted) before run_token() writes SLOT_X or any other buffer. JSON: executor_state {tainted, taint_reason, failure_recoveries, submissions_retired_after_drain, ledger_inflight_at_exit, pool_inflight_slots_at_exit} and per failed arm recovery = drained_retired | tainted",
+      "tests": "mock test seam --fault-inject-gpu-fence ARM:CALL:LAYER (fails a stage with its GPU slot left INFLIGHT, the shape of the live rejected-fence bug) and --fault-inject-quiesce-fail; CTest volcanic_tpu_token_loop_bench_failure_recovery: W8A16 and QUANT8 mocks, the next arms run and pass after drain+retire; a failed drain taints the executor and skips r_iif; the seam is rejected with --live (exit 2)",
+      "verified_by": "mock-root-fault-recovery-L4-T8-d512.json and mock-root-fault-tainted-L4-T8-d512.json (Pixel 11, root); executor_state of every live run"
+    },
+    {
+      "id": "mock-never-opens-iif",
+      "generation": 6,
+      "finding": "[P3] Keep mock runs out of the kernel IIF driver (tools/volcanic_tpu_token_loop_bench.cpp)",
+      "change": "iif_probe() runs only for --live and --iif-probe-only; --mock reports iif_probe_not_run(\"not_probed_mock\") (probe.probed = false) and uses only the software fence backend. iif_dev_open_calls() counts every open(2) of the IIF node and the JSON reports iif.dev_open_calls",
+      "tests": "test_iif_probe_not_run; CTest volcanic_tpu_token_loop_bench_mock_never_opens_iif (a mock run with --iif-dev naming an existing file reports 0 opens; --iif-probe-only on the same file still probes it)",
+      "verified_by": "mock-root-*.json as root on the Pixel 11 with an inotifyd open watch on /dev/iif (iif_open_watch: 0 events for every --mock run, the --iif-probe-only positive control sees the open)"
+    },
+    {
+      "id": "strict-cli-numbers",
+      "generation": 6,
+      "finding": "[P3] Validate the ODPM energy conversion factor (tools/volcanic_tpu_token_loop_bench.cpp)",
+      "change": "every numeric option goes through fs_tokloop::parse_strict_* (strtoull/strtoll/strtod with errno = 0, whole-argument parse, no leading whitespace or sign on unsigned values, ERANGE / NaN / Inf rejected, inclusive range). --odpm-unit-j must be finite and > 0, --min-cos finite in (0, 1], counts are decimal; any malformed value exits 2. The bench no longer calls atoi/atof/atol",
+      "tests": "test_strict_cli_parsing (incl. a U+2212 minus, 0, -0, nan, inf, ERANGE over/underflow, trailing bytes); CTest volcanic_tpu_token_loop_bench_strict_args_exit2 (exact exit code 2 for every malformed value) and WILL_FAIL cases for the U+2212 minus, 0 and nan conversion factors and --layers 12x",
+      "verified_by": "host-verification.json (ctest)"
+    },
+    {
+      "id": "receipt-generated-from-raw",
+      "generation": 6,
+      "finding": "[P3] Reconcile the W8A16 receipt with its raw result (proof/tensor-g6-gpu-edgetpu-riif-token-loop/receipt.json)",
+      "change": "all raw files were regenerated in one exclusive-lock session from one binary by scripts/token_loop_capture.py, which writes session.json (per-run argv, uid, exit code, expected exit code, device binary SHA-256 taken right before the run, stdout SHA-256). scripts/token_loop_receipt.py write generates every measured receipt key and every PROOF.md table from those files; check (CTest token_loop_proof_receipt_reconciled) fails on any stale value, hash mismatch, second binary, unexpected exit code or measured number in hand-written prose",
+      "tests": "CTest token_loop_proof_receipt_reconciled",
+      "verified_by": "session.json, receipt.json generated keys"
+    },
+    {
+      "id": "drain-libopenbuenos-on-quiesce",
+      "generation": 7,
+      "finding": "[P2] Drain libopenbuenos before reusing shared tensor slots (tools/volcanic_tpu_token_loop_bench.cpp)",
+      "change": "LiveExecutor::quiesce() calls ob_graph_wait_all(ob_, 0u) under FREESCHED_HAVE_LIBOPENBUENOS whenever ob_ != nullptr; any non-OB_OK status fails quiesce() and taints the executor before shared slots are retired",
+      "tests": "arm64-v8a and Linux/macOS compile matrix with and without FREESCHED_HAVE_LIBOPENBUENOS (-Wall -Wextra -Werror)"
+    },
+    {
+      "id": "exclusive-device-dir-cleanup",
+      "generation": 7,
+      "finding": "[P2] Require a newly created directory before recursive device cleanup (scripts/token_loop_capture.py)",
+      "change": "validate_device_dir() normalizes --device-dir with posixpath.normpath and requires a safe child directly under /data/local/tmp; creation uses exclusive mkdir -- without -p and enables rm -rf -- cleanup only after mkdir exits 0",
+      "tests": "CTest token_loop_proof_scripts_unit"
+    },
+    {
+      "id": "strict-health-log-reads",
+      "generation": 7,
+      "finding": "[P3] Fail the health capture when device logs cannot be read (scripts/token_loop_capture.py)",
+      "change": "Device.text() enforces exit-code checking by default; pre- and post-session dmesg and logcat -b crash -d read failures abort capture and session.json records their exit codes (checked by token_loop_receipt.py check)",
+      "tests": "CTest token_loop_proof_scripts_unit"
+    },
+    {
+      "id": "unit-test-exit-codes-in-capture",
+      "generation": 7,
+      "finding": "[P3] Fail capture when an on-device unit test exits unsuccessfully (scripts/token_loop_capture.py)",
+      "change": "session.json records each on-device unit test exit_code and all_checks_passed, overall_ok and the capture exit code require all unit tests to pass, and token_loop_receipt.py check reconciles them with unit-test-device.txt",
+      "tests": "CTest token_loop_proof_scripts_unit"
+    },
+    {
+      "id": "archived-unexpected-exit-raw-required",
+      "generation": 7,
+      "finding": "[P3] Require raw output for each recorded unexpected exit (scripts/token_loop_receipt.py)",
+      "change": "Packet requires every archived observed-failures/ manifest entry with an unexpected exit or failed pass state to have its raw file present on disk matching stdout_sha256 in both write and check; successful runs remain manifest-only",
+      "tests": "CTest token_loop_proof_scripts_unit"
+    },
+    {
+      "id": "staged-capture-preserve-previous",
+      "generation": 9,
+      "finding": "[P2] Preserve the previous capture until the new session finishes (scripts/token_loop_capture.py)",
+      "change": "Stage all raw run files, unit transcript and session.json in a fresh sibling staging directory outside --out; publish atomically with backup/rollback only when overall_ok is true, leaving previous --out untouched and retaining the staging directory on failure",
+      "tests": "CTest token_loop_proof_scripts_unit"
+    },
+    {
+      "id": "crash-buffer-logcat-cursor",
+      "generation": 9,
+      "finding": "[P3] Detect new crashes even when the crash buffer rolls over (scripts/token_loop_capture.py)",
+      "change": "Capture the device wall-clock cursor before the session and query logcat -b crash -T <start_ts> -d before and after, filtering header lines; token_loop_receipt.py check enforces cursor_mode=logcat_T, valid start_timestamp and zero exit codes",
+      "tests": "CTest token_loop_proof_scripts_unit"
+    },
+    {
+      "id": "hal-pid-snapshots-validated",
+      "generation": 9,
+      "finding": "[P3] Require valid HAL PID snapshots before passing the health gate (scripts/token_loop_capture.py)",
+      "change": "Record pidof exit codes and require all four snapshots to exit 0 and parse as non-empty positive integer PID lists in both token_loop_capture.py and token_loop_receipt.py check",
+      "tests": "CTest token_loop_proof_scripts_unit"
+    },
+    {
+      "id": "arm64-matrix-verified",
+      "generation": 9,
+      "finding": "[P3] Verify the arm64 configurations before recording build passes (scripts/token_loop_receipt.py)",
+      "change": "host-verify enforces distinct build directories, inspects CMakeCache.txt for repo root, Android arm64-v8a, NDK and opposite libopenbuenos configurations, runs cmake --build on both targets, checks ELF64 AArch64 headers and verifies distinct bench hashes",
+      "tests": "CTest token_loop_proof_scripts_unit"
+    },
+    {
+      "id": "bounded-nnapi-fence-timeout-recovery",
+      "generation": 9,
+      "finding": "[P2] Keep NNAPI fence timeout recovery bounded (tools/volcanic_tpu_token_loop_bench.cpp)",
+      "change": "Track fence wait timeouts from vkWaitForFences, wait_on_waiter and poll_sync_fd_timed; skip unbounded ANeuralNetworksEvent_wait, vkQueueWaitIdle and vkDeviceWaitIdle, taint immediately and keep unproven slots and NNAPI objects quarantined",
+      "tests": "CTest volcanic_tpu_token_loop_bench_failure_recovery and test_token_loop_riif"
+    },
+    {
+      "id": "nnapi-poll-counted-once",
+      "generation": 9,
+      "finding": "[P2] Count NNAPI completion polling once in host wait time (tools/volcanic_tpu_token_loop_bench.cpp)",
+      "change": "Start the check_done/wait_done timer after wait_on_waiter returns in live NNAPI sync_file_poll so host_wait_us counts the completion poll once",
+      "tests": "Live Tensor G6 re-capture and host/ASan ctest"
+    },
+    {
+      "id": "root-controlled-capture-exec-dir",
+      "generation": 10,
+      "finding": "[P2] Run privileged capture binaries from a root-controlled path (scripts/token_loop_capture.py)",
+      "change": "Copy pushed binaries into an exclusive root-owned private directory under /data/local/freesched-root-capture/<run-id> (no -p), delete the shell push-staging directory immediately, verify SHA-256 as root before execution, and run every su bench, unit test and inotifyd watch exclusively from that root directory; unprivileged shell runs execute from a root-owned read-execute directory copied from the verified root binaries",
+      "tests": "CTest token_loop_proof_scripts_unit and live Tensor G6 re-capture"
+    },
+    {
+      "id": "validate-staged-capture-before-publish",
+      "generation": 10,
+      "finding": "[P2] Validate proof outcomes before replacing the previous capture (scripts/token_loop_capture.py)",
+      "change": "Invoke token_loop_receipt.validate_staged_capture() on the staged directory (hashes, health gate, unit tests, IIF open watches, positive and negative structured outcomes) before publishing into --out",
+      "tests": "CTest token_loop_proof_scripts_unit"
+    },
+    {
+      "id": "preserve-archived-failures-without-json",
+      "generation": 10,
+      "finding": "[P3] Preserve archived failures that produced no JSON (scripts/token_loop_receipt.py)",
+      "change": "After SHA-256 verification, handle empty or partial non-JSON raw files in observed-failures/ by recording json_parsed = false, exit code, stdout byte count and parse error instead of failing write or check",
+      "tests": "CTest token_loop_proof_scripts_unit"
+    },
+    {
+      "id": "verify-asan-ubsan-instrumentation",
+      "generation": 10,
+      "finding": "[P3] Verify sanitizer instrumentation before recording an ASan and UBSan pass (scripts/token_loop_receipt.py)",
+      "change": "Require --asan-build != --host-build, verify both address and undefined flags in CMakeCache.txt, and inspect compiled bench and unit-test binaries for both ASan and UBSan symbols before recording a pass",
+      "tests": "CTest token_loop_proof_scripts_unit and host-verify"
+    },
+    {
+      "id": "libopenbuenos-synchronous-tpu-hop",
+      "generation": 10,
+      "finding": "[P2] Count libopenbuenos TPU completion as a synchronous hop (tools/volcanic_tpu_token_loop_bench.cpp)",
+      "change": "Stop exporting/polling a DMA-BUF fence or creating a proxy IIF after synchronous ob_gemm_matmul_f32_w8a16_dmabuf(); report synchronous_tpu_hops_per_tok = L and fence_handoffs_per_tok = L (GPU -> TPU only)",
+      "tests": "Host/ASan/arm64 compile matrix and live re-capture"
+    },
+    {
+      "id": "libopenbuenos-prewarm-weights-and-scope",
+      "generation": 10,
+      "finding": "[P2] Include libopenbuenos weight mappings in the hot-loop check (tools/volcanic_tpu_token_loop_bench.cpp)",
+      "change": "Pre-warm every layer's packed weight cache via ob_gemm_matmul_f32_w8a16_dmabuf() before fs_iova_pool_enter_hot_loop() (even when --warmup is zero), emit ob_prewarmed_layers and report iova_observation_scope = vulkan_pool_only_openbuenos_weights_external",
+      "tests": "Host/ASan/arm64 compile matrix and live re-capture"
+    }
+  ],
+  "device": {
+    "android_release": "17",
+    "model": "Pixel 11 Pro XL",
+    "product": "kodiak",
+    "security_patch": "2026-06-05",
+    "soc_model": "Tensor G6",
+    "gpu": "PowerVR C-Series CXTP-48-1536 MC1",
+    "tpu_nnapi_device": "google-edgetpu",
+    "iif_dev": "/dev/iif",
+    "iif_backend": "kernel",
+    "iif_signaler_ip": 3
+  },
+  "binary": {
+    "sha256": "556171c5ae13db8c48135152058a301112fc50976c882dc28281b9ff97cee705",
+    "unit_test_sha256": "c739635816221b9450e83b208a15ea2d821b782fb5abb19f8cf13b10993cbcf9",
+    "bench_sha256_device_after_push": "556171c5ae13db8c48135152058a301112fc50976c882dc28281b9ff97cee705",
+    "bench_sha256_device_at_end": "556171c5ae13db8c48135152058a301112fc50976c882dc28281b9ff97cee705",
+    "unit_test_sha256_device": "c739635816221b9450e83b208a15ea2d821b782fb5abb19f8cf13b10993cbcf9",
+    "distinct_bench_sha256_across_runs": [
+      "556171c5ae13db8c48135152058a301112fc50976c882dc28281b9ff97cee705"
+    ]
+  },
+  "runs": [
+    {
+      "args": [
+        "--live",
+        "--tpu-backend",
+        "nnapi",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--min-cos",
+        "0.995",
+        "--require-iif",
+        "--json"
+      ],
+      "binary_sha256": "556171c5ae13db8c48135152058a301112fc50976c882dc28281b9ff97cee705",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "file": "smoke-L4-T8-d512.json",
+      "stdout_sha256": "e1d1a9ce15119e4c8651bab6b4083d65c18a61339f536fb3040ea6b09da72938",
+      "uid": "root",
+      "wall_s": 1.3
+    },
+    {
+      "args": [
+        "--live",
+        "--tpu-backend",
+        "nnapi",
+        "--layers",
+        "12",
+        "--tokens",
+        "64",
+        "--warmup",
+        "4",
+        "--d",
+        "512",
+        "--min-cos",
+        "0.995",
+        "--require-iif",
+        "--json"
+      ],
+      "binary_sha256": "556171c5ae13db8c48135152058a301112fc50976c882dc28281b9ff97cee705",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "file": "bench-L12-T64-d512.json",
+      "stdout_sha256": "9c848616f8b672c6f93dd05918bce7e53e853e2ef0b9723eb7d8d2c9da46a4ec",
+      "uid": "root",
+      "wall_s": 6.8
+    },
+    {
+      "args": [
+        "--live",
+        "--tpu-backend",
+        "nnapi",
+        "--layers",
+        "12",
+        "--tokens",
+        "64",
+        "--warmup",
+        "4",
+        "--d",
+        "1024",
+        "--min-cos",
+        "0.995",
+        "--require-iif",
+        "--json"
+      ],
+      "binary_sha256": "556171c5ae13db8c48135152058a301112fc50976c882dc28281b9ff97cee705",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "file": "bench-L12-T64-d1024.json",
+      "stdout_sha256": "bffe3795bd6174fc4d40d07d21ed71e7f1652151eec7d8d1552659e08ee57000",
+      "uid": "root",
+      "wall_s": 8.8
+    },
+    {
+      "args": [
+        "--live",
+        "--tpu-backend",
+        "nnapi",
+        "--layers",
+        "12",
+        "--tokens",
+        "64",
+        "--warmup",
+        "4",
+        "--d",
+        "2048",
+        "--min-cos",
+        "0.995",
+        "--require-iif",
+        "--json"
+      ],
+      "binary_sha256": "556171c5ae13db8c48135152058a301112fc50976c882dc28281b9ff97cee705",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "file": "bench-L12-T64-d2048.json",
+      "stdout_sha256": "4bea06e429c88bb24bde770acdc4b2f96e68f2af774c7e0b11df927a3781f386",
+      "uid": "root",
+      "wall_s": 24.6
+    },
+    {
+      "args": [
+        "--live",
+        "--tpu-backend",
+        "cpu",
+        "--layers",
+        "12",
+        "--tokens",
+        "16",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--require-iif",
+        "--json"
+      ],
+      "binary_sha256": "556171c5ae13db8c48135152058a301112fc50976c882dc28281b9ff97cee705",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "file": "w8a16-cpu-tpu-L12-T16-d512.json",
+      "stdout_sha256": "59fc03c4b0d3e68e5da3c8c195901c16ada3409ec4a1de4e0483a93958de52ca",
+      "uid": "root",
+      "wall_s": 2.7
+    },
+    {
+      "args": [
+        "--live",
+        "--tpu-backend",
+        "nnapi",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--min-cos",
+        "0.995",
+        "--arms",
+        "r_iif",
+        "--iif-dev",
+        "/dev/nonexistent-iif",
+        "--iif-sw-fallback",
+        "--require-iif",
+        "--json"
+      ],
+      "binary_sha256": "556171c5ae13db8c48135152058a301112fc50976c882dc28281b9ff97cee705",
+      "exit_code": 1,
+      "expected_exit_code": 1,
+      "file": "neg-swfallback-require-iif-L4-T8-d512.json",
+      "stdout_sha256": "e1d42d79a184fe9fe70e3c08941f17b824b14155bd37e64287db6fd7f9a7f621",
+      "uid": "root",
+      "wall_s": 1.0
+    },
+    {
+      "args": [
+        "--live",
+        "--tpu-backend",
+        "nnapi",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--min-cos",
+        "0.995",
+        "--iif-ioctl-bridge",
+        "0x8004697f",
+        "--json"
+      ],
+      "binary_sha256": "556171c5ae13db8c48135152058a301112fc50976c882dc28281b9ff97cee705",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "file": "nobridge-ungated-L4-T8-d512.json",
+      "stdout_sha256": "72d0e38d2fe6901aa35eb73c044a87e233d2a81fc84baa95d4b91ddd1806701c",
+      "uid": "root",
+      "wall_s": 1.3
+    },
+    {
+      "args": [
+        "--live",
+        "--tpu-backend",
+        "nnapi",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--min-cos",
+        "0.995",
+        "--iif-ioctl-bridge",
+        "0x8004697f",
+        "--require-iif",
+        "--json"
+      ],
+      "binary_sha256": "556171c5ae13db8c48135152058a301112fc50976c882dc28281b9ff97cee705",
+      "exit_code": 1,
+      "expected_exit_code": 1,
+      "file": "neg-nobridge-require-iif-L4-T8-d512.json",
+      "stdout_sha256": "02960f6d761a4a7a81eaf8d5259ff5c1cf63e9a7dd5a66a67a39677e871d614d",
+      "uid": "root",
+      "wall_s": 1.3
+    },
+    {
+      "args": [
+        "--live",
+        "--tpu-backend",
+        "nnapi",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--min-cos",
+        "0.995",
+        "--nnapi-mem",
+        "dmabuf",
+        "--json"
+      ],
+      "binary_sha256": "556171c5ae13db8c48135152058a301112fc50976c882dc28281b9ff97cee705",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "file": "edgetpu-dmabuf-fenced-blocked-L4-T8-d512.json",
+      "stdout_sha256": "68ab62988066d0b81b47b0c2c24e80ac5e956989dee4f7b1ef29b1f7f4509486",
+      "uid": "root",
+      "wall_s": 1.0
+    },
+    {
+      "args": [
+        "--iif-probe-only"
+      ],
+      "binary_sha256": "556171c5ae13db8c48135152058a301112fc50976c882dc28281b9ff97cee705",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "file": "iif-probe-only.json",
+      "iif_dev_open_events": 1,
+      "iif_dev_open_watch_expect": "nonzero",
+      "stdout_sha256": "b047c2033a418ffaae42a981b869e84814792505c366cdd178f1c162f1adf11e",
+      "uid": "root",
+      "wall_s": 0.5,
+      "watcher_active": true
+    },
+    {
+      "args": [
+        "--iif-probe-only",
+        "--iif-dev",
+        "/tmp/iif\"\\test"
+      ],
+      "binary_sha256": "556171c5ae13db8c48135152058a301112fc50976c882dc28281b9ff97cee705",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "file": "iif-probe-only-hostile-dev.json",
+      "stdout_sha256": "c19ce112c420f7b39985d78eea3be61cb1eefee7eae57c1d782ee40fa04d431c",
+      "uid": "shell",
+      "wall_s": 0.1
+    },
+    {
+      "args": [
+        "--live",
+        "--tpu-backend",
+        "nnapi",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--min-cos",
+        "0.995",
+        "--json"
+      ],
+      "binary_sha256": "556171c5ae13db8c48135152058a301112fc50976c882dc28281b9ff97cee705",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "file": "smoke-shell-uid-L4-T8-d512.json",
+      "stdout_sha256": "7687ad91bcff5c17bdb02ba1c19897f205686cf5dc6dd76abf1b6ae5f0ad4d65",
+      "uid": "shell",
+      "wall_s": 1.3
+    },
+    {
+      "args": [
+        "--mock",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--require-iif",
+        "--json"
+      ],
+      "binary_sha256": "556171c5ae13db8c48135152058a301112fc50976c882dc28281b9ff97cee705",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "file": "mock-root-L4-T8-d512.json",
+      "iif_dev_open_events": 0,
+      "iif_dev_open_watch_expect": "zero",
+      "stdout_sha256": "b89b4f218bd2c961e2fb868b90e4fa5184eb8a9942467635755d8570dfe9718a",
+      "uid": "root",
+      "wall_s": 0.9,
+      "watcher_active": true
+    },
+    {
+      "args": [
+        "--mock",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--arms",
+        "sync_file_poll,r_iif",
+        "--fault-inject-gpu-fence",
+        "sync_file_poll:3:2",
+        "--require-iif",
+        "--json"
+      ],
+      "binary_sha256": "556171c5ae13db8c48135152058a301112fc50976c882dc28281b9ff97cee705",
+      "exit_code": 1,
+      "expected_exit_code": 1,
+      "file": "mock-root-fault-recovery-L4-T8-d512.json",
+      "iif_dev_open_events": 0,
+      "iif_dev_open_watch_expect": "zero",
+      "stdout_sha256": "f688992ce383a62b830a997fcd9d559c8acae1f1f02fd0b29bcaf9a249722817",
+      "uid": "root",
+      "wall_s": 0.6,
+      "watcher_active": true
+    },
+    {
+      "args": [
+        "--mock",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--arms",
+        "sync_file_poll,r_iif",
+        "--fault-inject-gpu-fence",
+        "sync_file_poll:3:2",
+        "--fault-inject-quiesce-fail",
+        "--json"
+      ],
+      "binary_sha256": "556171c5ae13db8c48135152058a301112fc50976c882dc28281b9ff97cee705",
+      "exit_code": 1,
+      "expected_exit_code": 1,
+      "file": "mock-root-fault-tainted-L4-T8-d512.json",
+      "iif_dev_open_events": 0,
+      "iif_dev_open_watch_expect": "zero",
+      "stdout_sha256": "8cbc76ecb6c8804ac633583a490770424401f6620add9eb09b805f9ef5ab56eb",
+      "uid": "root",
+      "wall_s": 0.5,
+      "watcher_active": true
+    }
+  ],
+  "iif_probe": {
+    "dev": "/dev/iif",
+    "probed": true,
+    "node_present": true,
+    "opened": true,
+    "create_ok": true,
+    "submit_ok": true,
+    "signal_ok": true,
+    "wait_ok": true,
+    "usable": true,
+    "open_errno": 0,
+    "create_errno": 0,
+    "submit_errno": 0,
+    "signal_errno": 0,
+    "wait_errno": 0,
+    "remaining_after_signal": 0,
+    "fence_is_sync_file": false,
+    "bridge_sync_file_ok": true,
+    "bridge_signaled": true,
+    "bridge_dma_ok": true,
+    "bridge_errno": 0,
+    "reason": "ok",
+    "abi": "google-iif-uapi",
+    "ioctl_create": "0xc0086900",
+    "ioctl_submit_signaler": "0x6981",
+    "ioctl_signal": "0xc0086982",
+    "ioctl_bridge_dma": "0x80046985",
+    "ioctl_signaler_done": "0x6986"
+  },
+  "nnapi": {
+    "512": {
+      "device": "google-edgetpu",
+      "device_feature_level": 1000008,
+      "shared_mem": "ahb_blob_gpu_data_buffer",
+      "shared_mem_fallback": "",
+      "host_staged_mem": "isolated_ahb_blob",
+      "host_staged_mem_fallback": "",
+      "reusable_executions": true,
+      "fenced_api": true,
+      "fenced_dmabuf_policy": "not_applicable_ahb",
+      "allow_edgetpu_dmabuf_fenced_probe": false,
+      "fenced_dmabuf_refusals": 0,
+      "exec_start_calls": 1632
+    },
+    "1024": {
+      "device": "google-edgetpu",
+      "device_feature_level": 1000008,
+      "shared_mem": "ahb_blob_gpu_data_buffer",
+      "shared_mem_fallback": "",
+      "host_staged_mem": "isolated_ahb_blob",
+      "host_staged_mem_fallback": "",
+      "reusable_executions": true,
+      "fenced_api": true,
+      "fenced_dmabuf_policy": "not_applicable_ahb",
+      "allow_edgetpu_dmabuf_fenced_probe": false,
+      "fenced_dmabuf_refusals": 0,
+      "exec_start_calls": 1632
+    },
+    "2048": {
+      "device": "google-edgetpu",
+      "device_feature_level": 1000008,
+      "shared_mem": "ahb_blob_gpu_data_buffer",
+      "shared_mem_fallback": "",
+      "host_staged_mem": "isolated_ahb_blob",
+      "host_staged_mem_fallback": "",
+      "reusable_executions": true,
+      "fenced_api": true,
+      "fenced_dmabuf_policy": "not_applicable_ahb",
+      "allow_edgetpu_dmabuf_fenced_probe": false,
+      "fenced_dmabuf_refusals": 0,
+      "exec_start_calls": 1632
+    }
+  },
+  "vk_shared_tensor_ownership": {
+    "512": {
+      "queue_family": "foreign_ext",
+      "release_acquire_barriers_recorded": 96
+    },
+    "1024": {
+      "queue_family": "foreign_ext",
+      "release_acquire_barriers_recorded": 96
+    },
+    "2048": {
+      "queue_family": "foreign_ext",
+      "release_acquire_barriers_recorded": 96
+    }
+  },
+  "iova_pool": {
+    "512": {
+      "slots": 34,
+      "weight_slots": 12,
+      "cacheability": "CACHED",
+      "coherency": "CACHED_SYNC",
+      "upfront_pin_count": 80,
+      "hot_loop_map_count": 0,
+      "hot_loop_unmap_count": 0,
+      "total_submissions": 3536,
+      "completed_drains": 3536,
+      "ob_upfront_iova_maps": 0,
+      "ob_prewarmed_layers": 0,
+      "iova_observation_scope": "vulkan_pool_only_nnapi_ahb_external",
+      "ahb_hot_loop_allocs": 0,
+      "nnapi_ahb_memories_registered_before_hot_loop": 4
+    },
+    "1024": {
+      "slots": 34,
+      "weight_slots": 12,
+      "cacheability": "CACHED",
+      "coherency": "CACHED_SYNC",
+      "upfront_pin_count": 80,
+      "hot_loop_map_count": 0,
+      "hot_loop_unmap_count": 0,
+      "total_submissions": 3536,
+      "completed_drains": 3536,
+      "ob_upfront_iova_maps": 0,
+      "ob_prewarmed_layers": 0,
+      "iova_observation_scope": "vulkan_pool_only_nnapi_ahb_external",
+      "ahb_hot_loop_allocs": 0,
+      "nnapi_ahb_memories_registered_before_hot_loop": 4
+    },
+    "2048": {
+      "slots": 34,
+      "weight_slots": 12,
+      "cacheability": "CACHED",
+      "coherency": "CACHED_SYNC",
+      "upfront_pin_count": 80,
+      "hot_loop_map_count": 0,
+      "hot_loop_unmap_count": 0,
+      "total_submissions": 3536,
+      "completed_drains": 3536,
+      "ob_upfront_iova_maps": 0,
+      "ob_prewarmed_layers": 0,
+      "iova_observation_scope": "vulkan_pool_only_nnapi_ahb_external",
+      "ahb_hot_loop_allocs": 0,
+      "nnapi_ahb_memories_registered_before_hot_loop": 4
+    }
+  },
+  "executor_state": {
+    "512": {
+      "tainted": false,
+      "taint_reason": "",
+      "failure_recoveries": 0,
+      "submissions_retired_after_drain": 0,
+      "ledger_inflight_at_exit": 0,
+      "pool_inflight_slots_at_exit": 0
+    },
+    "1024": {
+      "tainted": false,
+      "taint_reason": "",
+      "failure_recoveries": 0,
+      "submissions_retired_after_drain": 0,
+      "ledger_inflight_at_exit": 0,
+      "pool_inflight_slots_at_exit": 0
+    },
+    "2048": {
+      "tainted": false,
+      "taint_reason": "",
+      "failure_recoveries": 0,
+      "submissions_retired_after_drain": 0,
+      "ledger_inflight_at_exit": 0,
+      "pool_inflight_slots_at_exit": 0
+    }
+  },
+  "iif_requirement": {
+    "512": {
+      "backend": "kernel",
+      "signal_path": "ap_signaled_gate_imported_into_gpu_queue",
+      "gpu_gate": true,
+      "bridge_dma_ok": true,
+      "require_iif": true,
+      "requirement_met": true,
+      "dev_open_calls": 2
+    },
+    "1024": {
+      "backend": "kernel",
+      "signal_path": "ap_signaled_gate_imported_into_gpu_queue",
+      "gpu_gate": true,
+      "bridge_dma_ok": true,
+      "require_iif": true,
+      "requirement_met": true,
+      "dev_open_calls": 2
+    },
+    "2048": {
+      "backend": "kernel",
+      "signal_path": "ap_signaled_gate_imported_into_gpu_queue",
+      "gpu_gate": true,
+      "bridge_dma_ok": true,
+      "require_iif": true,
+      "requirement_met": true,
+      "dev_open_calls": 2
+    }
+  },
+  "arms_max_abs_diff": {
+    "512": 0,
+    "1024": 0,
+    "2048": 0
+  },
+  "all_pass": true,
+  "min_cos_gate": [
+    0.995
+  ],
+  "sync_fd_handoff_check": [
+    "poll_pollin_no_err_nval_and_sync_ioc_file_info_status_eq_1"
+  ],
+  "results": [
+    {
+      "d_model": 512,
+      "layers": 12,
+      "tokens": 64,
+      "warmup": 4,
+      "arm": "host_staged",
+      "ran": true,
+      "pass": true,
+      "tok_per_s": 35.766218,
+      "ms_per_tok_p50": 27.321051,
+      "ms_per_tok_p99": 32.869062,
+      "ms_per_tok_mean": 27.795048,
+      "j_per_tok_gpu": 0.00155890625,
+      "j_per_tok_tpu": 0.00121809375,
+      "j_per_tok_vsys": 0.109674187,
+      "odpm_rails": 32,
+      "cpu_ctx_switches_per_tok": 25.125,
+      "voluntary_ctxt_switches_per_tok": 25.0,
+      "nonvoluntary_ctxt_switches_per_tok": 0.125,
+      "ctx_switches_all_threads_per_tok": 25.9219,
+      "ctx_source": "proc_self_status",
+      "hot_loop_map_count": 0,
+      "hot_loop_unmap_count": 0,
+      "cos": 0.999396411,
+      "cos_min_tok": 0.999128363,
+      "max_abs_err": 0.153796,
+      "inter_ip_host_copies_per_tok": 24.0,
+      "fence_handoffs_per_tok": 0.0,
+      "synchronous_cpu_hops_per_tok": 0.0,
+      "synchronous_tpu_hops_per_tok": 0.0,
+      "iif_fences_per_tok": 0.0,
+      "sync_files_exported_per_tok": 0.0,
+      "sync_files_imported_per_tok": 0.0,
+      "userspace_fence_polls_per_tok": 0.0,
+      "userspace_wakeups_per_tok": 0.0,
+      "cpu_dma_syncs_per_tok": 52.0,
+      "nnapi_start_block_us_per_tok": 0.0,
+      "nnapi_dep_event_create_us_per_tok": 0.0,
+      "nnapi_unfenced_hops_per_tok": 0.0,
+      "nnapi_event_checks_per_tok": 0.0,
+      "host_wait_us_per_tok": 11535.667,
+      "dispatch_submit_us_per_tok": 701.375,
+      "pipelined_chain_us_per_tok": null,
+      "tpu_hw_us_per_tok": null,
+      "nnapi_sync_call_us_per_tok": 14849.754,
+      "expected_handoffs_per_tok": 24
+    },
+    {
+      "d_model": 512,
+      "layers": 12,
+      "tokens": 64,
+      "warmup": 4,
+      "arm": "sync_file_poll",
+      "ran": true,
+      "pass": true,
+      "tok_per_s": 53.302744,
+      "ms_per_tok_p50": 18.51337,
+      "ms_per_tok_p99": 22.315171,
+      "ms_per_tok_mean": 18.588934,
+      "j_per_tok_gpu": 0.001231125,
+      "j_per_tok_tpu": 0.00093884375,
+      "j_per_tok_vsys": 0.0763692656,
+      "odpm_rails": 32,
+      "cpu_ctx_switches_per_tok": 52.0938,
+      "voluntary_ctxt_switches_per_tok": 49.0156,
+      "nonvoluntary_ctxt_switches_per_tok": 3.0781,
+      "ctx_switches_all_threads_per_tok": 90.9375,
+      "ctx_source": "proc_self_status",
+      "hot_loop_map_count": 0,
+      "hot_loop_unmap_count": 0,
+      "cos": 0.999396411,
+      "cos_min_tok": 0.999128363,
+      "max_abs_err": 0.153796,
+      "inter_ip_host_copies_per_tok": 0.0,
+      "fence_handoffs_per_tok": 24.0,
+      "synchronous_cpu_hops_per_tok": 0.0,
+      "synchronous_tpu_hops_per_tok": 0.0,
+      "iif_fences_per_tok": 0.0,
+      "sync_files_exported_per_tok": 24.0,
+      "sync_files_imported_per_tok": 0.0,
+      "userspace_fence_polls_per_tok": 24.0,
+      "userspace_wakeups_per_tok": 24.0,
+      "cpu_dma_syncs_per_tok": 4.0,
+      "nnapi_start_block_us_per_tok": 8903.161,
+      "nnapi_dep_event_create_us_per_tok": 0.0,
+      "nnapi_unfenced_hops_per_tok": 0.0,
+      "nnapi_event_checks_per_tok": 12.0,
+      "host_wait_us_per_tok": 8251.997,
+      "dispatch_submit_us_per_tok": 9928.575,
+      "pipelined_chain_us_per_tok": null,
+      "tpu_hw_us_per_tok": null,
+      "nnapi_sync_call_us_per_tok": null,
+      "expected_handoffs_per_tok": 24
+    },
+    {
+      "d_model": 512,
+      "layers": 12,
+      "tokens": 64,
+      "warmup": 4,
+      "arm": "r_iif",
+      "ran": true,
+      "pass": true,
+      "tok_per_s": 56.785738,
+      "ms_per_tok_p50": 17.114938,
+      "ms_per_tok_p99": 21.663515,
+      "ms_per_tok_mean": 17.486363,
+      "j_per_tok_gpu": 0.0012400625,
+      "j_per_tok_tpu": 0.000886,
+      "j_per_tok_vsys": 0.0752817031,
+      "odpm_rails": 32,
+      "cpu_ctx_switches_per_tok": 36.5156,
+      "voluntary_ctxt_switches_per_tok": 19.9531,
+      "nonvoluntary_ctxt_switches_per_tok": 16.5625,
+      "ctx_switches_all_threads_per_tok": 38.1094,
+      "ctx_source": "proc_self_status",
+      "hot_loop_map_count": 0,
+      "hot_loop_unmap_count": 0,
+      "cos": 0.999396411,
+      "cos_min_tok": 0.999128363,
+      "max_abs_err": 0.153796,
+      "inter_ip_host_copies_per_tok": 0.0,
+      "fence_handoffs_per_tok": 24.0,
+      "synchronous_cpu_hops_per_tok": 0.0,
+      "synchronous_tpu_hops_per_tok": 0.0,
+      "iif_fences_per_tok": 1.0,
+      "sync_files_exported_per_tok": 24.0,
+      "sync_files_imported_per_tok": 13.0,
+      "userspace_fence_polls_per_tok": 0.0,
+      "userspace_wakeups_per_tok": 0.0,
+      "cpu_dma_syncs_per_tok": 4.0,
+      "nnapi_start_block_us_per_tok": 6767.988,
+      "nnapi_dep_event_create_us_per_tok": 16.904,
+      "nnapi_unfenced_hops_per_tok": 0.0,
+      "nnapi_event_checks_per_tok": 12.0,
+      "host_wait_us_per_tok": 3207.209,
+      "dispatch_submit_us_per_tok": 13841.45,
+      "pipelined_chain_us_per_tok": 17040.323,
+      "tpu_hw_us_per_tok": null,
+      "nnapi_sync_call_us_per_tok": null,
+      "expected_handoffs_per_tok": 24
+    },
+    {
+      "d_model": 1024,
+      "layers": 12,
+      "tokens": 64,
+      "warmup": 4,
+      "arm": "host_staged",
+      "ran": true,
+      "pass": true,
+      "tok_per_s": 28.934808,
+      "ms_per_tok_p50": 34.749688,
+      "ms_per_tok_p99": 38.490922,
+      "ms_per_tok_mean": 34.3844,
+      "j_per_tok_gpu": 0.00337757812,
+      "j_per_tok_tpu": 0.00168639062,
+      "j_per_tok_vsys": 0.146782047,
+      "odpm_rails": 32,
+      "cpu_ctx_switches_per_tok": 26.3125,
+      "voluntary_ctxt_switches_per_tok": 25.5938,
+      "nonvoluntary_ctxt_switches_per_tok": 0.7188,
+      "ctx_switches_all_threads_per_tok": 27.0156,
+      "ctx_source": "proc_self_status",
+      "hot_loop_map_count": 0,
+      "hot_loop_unmap_count": 0,
+      "cos": 0.999312121,
+      "cos_min_tok": 0.999042695,
+      "max_abs_err": 0.165879,
+      "inter_ip_host_copies_per_tok": 24.0,
+      "fence_handoffs_per_tok": 0.0,
+      "synchronous_cpu_hops_per_tok": 0.0,
+      "synchronous_tpu_hops_per_tok": 0.0,
+      "iif_fences_per_tok": 0.0,
+      "sync_files_exported_per_tok": 0.0,
+      "sync_files_imported_per_tok": 0.0,
+      "userspace_fence_polls_per_tok": 0.0,
+      "userspace_wakeups_per_tok": 0.0,
+      "cpu_dma_syncs_per_tok": 52.0,
+      "nnapi_start_block_us_per_tok": 0.0,
+      "nnapi_dep_event_create_us_per_tok": 0.0,
+      "nnapi_unfenced_hops_per_tok": 0.0,
+      "nnapi_event_checks_per_tok": 0.0,
+      "host_wait_us_per_tok": 16274.261,
+      "dispatch_submit_us_per_tok": 693.066,
+      "pipelined_chain_us_per_tok": null,
+      "tpu_hw_us_per_tok": null,
+      "nnapi_sync_call_us_per_tok": 16721.65,
+      "expected_handoffs_per_tok": 24
+    },
+    {
+      "d_model": 1024,
+      "layers": 12,
+      "tokens": 64,
+      "warmup": 4,
+      "arm": "sync_file_poll",
+      "ran": true,
+      "pass": true,
+      "tok_per_s": 41.193422,
+      "ms_per_tok_p50": 23.879411,
+      "ms_per_tok_p99": 28.569999,
+      "ms_per_tok_mean": 24.100255,
+      "j_per_tok_gpu": 0.00311964062,
+      "j_per_tok_tpu": 0.001272125,
+      "j_per_tok_vsys": 0.107609578,
+      "odpm_rails": 32,
+      "cpu_ctx_switches_per_tok": 51.9219,
+      "voluntary_ctxt_switches_per_tok": 48.9062,
+      "nonvoluntary_ctxt_switches_per_tok": 3.0156,
+      "ctx_switches_all_threads_per_tok": 90.8438,
+      "ctx_source": "proc_self_status",
+      "hot_loop_map_count": 0,
+      "hot_loop_unmap_count": 0,
+      "cos": 0.999312121,
+      "cos_min_tok": 0.999042695,
+      "max_abs_err": 0.165879,
+      "inter_ip_host_copies_per_tok": 0.0,
+      "fence_handoffs_per_tok": 24.0,
+      "synchronous_cpu_hops_per_tok": 0.0,
+      "synchronous_tpu_hops_per_tok": 0.0,
+      "iif_fences_per_tok": 0.0,
+      "sync_files_exported_per_tok": 24.0,
+      "sync_files_imported_per_tok": 0.0,
+      "userspace_fence_polls_per_tok": 24.0,
+      "userspace_wakeups_per_tok": 24.0,
+      "cpu_dma_syncs_per_tok": 4.0,
+      "nnapi_start_block_us_per_tok": 9111.11,
+      "nnapi_dep_event_create_us_per_tok": 0.0,
+      "nnapi_unfenced_hops_per_tok": 0.0,
+      "nnapi_event_checks_per_tok": 12.0,
+      "host_wait_us_per_tok": 13468.836,
+      "dispatch_submit_us_per_tok": 10209.799,
+      "pipelined_chain_us_per_tok": null,
+      "tpu_hw_us_per_tok": null,
+      "nnapi_sync_call_us_per_tok": null,
+      "expected_handoffs_per_tok": 24
+    },
+    {
+      "d_model": 1024,
+      "layers": 12,
+      "tokens": 64,
+      "warmup": 4,
+      "arm": "r_iif",
+      "ran": true,
+      "pass": true,
+      "tok_per_s": 45.415103,
+      "ms_per_tok_p50": 21.833828,
+      "ms_per_tok_p99": 27.679192,
+      "ms_per_tok_mean": 21.885905,
+      "j_per_tok_gpu": 0.00294203125,
+      "j_per_tok_tpu": 0.00117323438,
+      "j_per_tok_vsys": 0.0986188594,
+      "odpm_rails": 32,
+      "cpu_ctx_switches_per_tok": 40.0156,
+      "voluntary_ctxt_switches_per_tok": 23.0938,
+      "nonvoluntary_ctxt_switches_per_tok": 16.9219,
+      "ctx_switches_all_threads_per_tok": 41.6562,
+      "ctx_source": "proc_self_status",
+      "hot_loop_map_count": 0,
+      "hot_loop_unmap_count": 0,
+      "cos": 0.999312121,
+      "cos_min_tok": 0.999042695,
+      "max_abs_err": 0.165879,
+      "inter_ip_host_copies_per_tok": 0.0,
+      "fence_handoffs_per_tok": 24.0,
+      "synchronous_cpu_hops_per_tok": 0.0,
+      "synchronous_tpu_hops_per_tok": 0.0,
+      "iif_fences_per_tok": 1.0,
+      "sync_files_exported_per_tok": 24.0,
+      "sync_files_imported_per_tok": 13.0,
+      "userspace_fence_polls_per_tok": 0.0,
+      "userspace_wakeups_per_tok": 0.0,
+      "cpu_dma_syncs_per_tok": 4.0,
+      "nnapi_start_block_us_per_tok": 6919.222,
+      "nnapi_dep_event_create_us_per_tok": 17.975,
+      "nnapi_unfenced_hops_per_tok": 0.0,
+      "nnapi_event_checks_per_tok": 12.0,
+      "host_wait_us_per_tok": 6478.652,
+      "dispatch_submit_us_per_tok": 14917.961,
+      "pipelined_chain_us_per_tok": 21396.186,
+      "tpu_hw_us_per_tok": null,
+      "nnapi_sync_call_us_per_tok": null,
+      "expected_handoffs_per_tok": 24
+    },
+    {
+      "d_model": 2048,
+      "layers": 12,
+      "tokens": 64,
+      "warmup": 4,
+      "arm": "host_staged",
+      "ran": true,
+      "pass": true,
+      "tok_per_s": 10.49263,
+      "ms_per_tok_p50": 95.774816,
+      "ms_per_tok_p99": 106.042352,
+      "ms_per_tok_mean": 95.071838,
+      "j_per_tok_gpu": 0.0182789219,
+      "j_per_tok_tpu": 0.00464123437,
+      "j_per_tok_vsys": 0.419996125,
+      "odpm_rails": 32,
+      "cpu_ctx_switches_per_tok": 28.8281,
+      "voluntary_ctxt_switches_per_tok": 26.2812,
+      "nonvoluntary_ctxt_switches_per_tok": 2.5469,
+      "ctx_switches_all_threads_per_tok": 30.7188,
+      "ctx_source": "proc_self_status",
+      "hot_loop_map_count": 0,
+      "hot_loop_unmap_count": 0,
+      "cos": 0.999263834,
+      "cos_min_tok": 0.999076329,
+      "max_abs_err": 0.191573,
+      "inter_ip_host_copies_per_tok": 24.0,
+      "fence_handoffs_per_tok": 0.0,
+      "synchronous_cpu_hops_per_tok": 0.0,
+      "synchronous_tpu_hops_per_tok": 0.0,
+      "iif_fences_per_tok": 0.0,
+      "sync_files_exported_per_tok": 0.0,
+      "sync_files_imported_per_tok": 0.0,
+      "userspace_fence_polls_per_tok": 0.0,
+      "userspace_wakeups_per_tok": 0.0,
+      "cpu_dma_syncs_per_tok": 52.0,
+      "nnapi_start_block_us_per_tok": 0.0,
+      "nnapi_dep_event_create_us_per_tok": 0.0,
+      "nnapi_unfenced_hops_per_tok": 0.0,
+      "nnapi_event_checks_per_tok": 0.0,
+      "host_wait_us_per_tok": 66629.519,
+      "dispatch_submit_us_per_tok": 1223.696,
+      "pipelined_chain_us_per_tok": null,
+      "tpu_hw_us_per_tok": null,
+      "nnapi_sync_call_us_per_tok": 25844.419,
+      "expected_handoffs_per_tok": 24
+    },
+    {
+      "d_model": 2048,
+      "layers": 12,
+      "tokens": 64,
+      "warmup": 4,
+      "arm": "sync_file_poll",
+      "ran": true,
+      "pass": true,
+      "tok_per_s": 11.77054,
+      "ms_per_tok_p50": 84.330701,
+      "ms_per_tok_p99": 95.602603,
+      "ms_per_tok_mean": 84.730071,
+      "j_per_tok_gpu": 0.0179781719,
+      "j_per_tok_tpu": 0.00419584375,
+      "j_per_tok_vsys": 0.383372375,
+      "odpm_rails": 32,
+      "cpu_ctx_switches_per_tok": 52.2344,
+      "voluntary_ctxt_switches_per_tok": 46.0938,
+      "nonvoluntary_ctxt_switches_per_tok": 6.1406,
+      "ctx_switches_all_threads_per_tok": 96.625,
+      "ctx_source": "proc_self_status",
+      "hot_loop_map_count": 0,
+      "hot_loop_unmap_count": 0,
+      "cos": 0.999263834,
+      "cos_min_tok": 0.999076329,
+      "max_abs_err": 0.191573,
+      "inter_ip_host_copies_per_tok": 0.0,
+      "fence_handoffs_per_tok": 24.0,
+      "synchronous_cpu_hops_per_tok": 0.0,
+      "synchronous_tpu_hops_per_tok": 0.0,
+      "iif_fences_per_tok": 0.0,
+      "sync_files_exported_per_tok": 24.0,
+      "sync_files_imported_per_tok": 0.0,
+      "userspace_fence_polls_per_tok": 24.0,
+      "userspace_wakeups_per_tok": 24.0,
+      "cpu_dma_syncs_per_tok": 4.0,
+      "nnapi_start_block_us_per_tok": 13239.781,
+      "nnapi_dep_event_create_us_per_tok": 0.0,
+      "nnapi_unfenced_hops_per_tok": 0.0,
+      "nnapi_event_checks_per_tok": 12.0,
+      "host_wait_us_per_tok": 69793.019,
+      "dispatch_submit_us_per_tok": 14426.815,
+      "pipelined_chain_us_per_tok": null,
+      "tpu_hw_us_per_tok": null,
+      "nnapi_sync_call_us_per_tok": null,
+      "expected_handoffs_per_tok": 24
+    },
+    {
+      "d_model": 2048,
+      "layers": 12,
+      "tokens": 64,
+      "warmup": 4,
+      "arm": "r_iif",
+      "ran": true,
+      "pass": true,
+      "tok_per_s": 13.076028,
+      "ms_per_tok_p50": 76.1694,
+      "ms_per_tok_p99": 85.628775,
+      "ms_per_tok_mean": 76.269359,
+      "j_per_tok_gpu": 0.0177053437,
+      "j_per_tok_tpu": 0.003883875,
+      "j_per_tok_vsys": 0.354426047,
+      "odpm_rails": 32,
+      "cpu_ctx_switches_per_tok": 58.1406,
+      "voluntary_ctxt_switches_per_tok": 41.8594,
+      "nonvoluntary_ctxt_switches_per_tok": 16.2812,
+      "ctx_switches_all_threads_per_tok": 60.8906,
+      "ctx_source": "proc_self_status",
+      "hot_loop_map_count": 0,
+      "hot_loop_unmap_count": 0,
+      "cos": 0.999263834,
+      "cos_min_tok": 0.999076329,
+      "max_abs_err": 0.191573,
+      "inter_ip_host_copies_per_tok": 0.0,
+      "fence_handoffs_per_tok": 24.0,
+      "synchronous_cpu_hops_per_tok": 0.0,
+      "synchronous_tpu_hops_per_tok": 0.0,
+      "iif_fences_per_tok": 1.0,
+      "sync_files_exported_per_tok": 24.0,
+      "sync_files_imported_per_tok": 13.0,
+      "userspace_fence_polls_per_tok": 0.0,
+      "userspace_wakeups_per_tok": 0.0,
+      "cpu_dma_syncs_per_tok": 4.0,
+      "nnapi_start_block_us_per_tok": 9616.854,
+      "nnapi_dep_event_create_us_per_tok": 22.31,
+      "nnapi_unfenced_hops_per_tok": 0.0,
+      "nnapi_event_checks_per_tok": 12.0,
+      "host_wait_us_per_tok": 58565.004,
+      "dispatch_submit_us_per_tok": 17078.08,
+      "pipelined_chain_us_per_tok": 75603.246,
+      "tpu_hw_us_per_tok": null,
+      "nnapi_sync_call_us_per_tok": null,
+      "expected_handoffs_per_tok": 24
+    }
+  ],
+  "supplementary_runs": [
+    {
+      "file": "smoke-L4-T8-d512.json",
+      "args": [
+        "--live",
+        "--tpu-backend",
+        "nnapi",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--min-cos",
+        "0.995",
+        "--require-iif",
+        "--json"
+      ],
+      "expected": "PASS: live smoke of the sweep binary (all three arms, --require-iif).",
+      "observed": {
+        "uid": "root",
+        "exit_code": 0,
+        "expected_exit_code": 0,
+        "pass": true,
+        "mode": "live",
+        "executor": "live_vulkan_nnapi",
+        "tpu_backend": "nnapi",
+        "layers": 4,
+        "tokens": 8,
+        "d_model": 512,
+        "iif": {
+          "backend": "kernel",
+          "signal_path": "ap_signaled_gate_imported_into_gpu_queue",
+          "gpu_gate": true,
+          "bridge_dma_ok": true,
+          "signaler_ip": 3,
+          "require_iif": true,
+          "requirement_met": true,
+          "dev_open_calls": 2
+        },
+        "iif_probe": {
+          "probed": true,
+          "usable": true,
+          "bridge_dma_ok": true,
+          "bridge_errno": 0,
+          "reason": "ok"
+        },
+        "nnapi": {
+          "shared_mem": "ahb_blob_gpu_data_buffer",
+          "fenced_dmabuf_policy": "not_applicable_ahb",
+          "exec_start_calls": 80,
+          "fenced_dmabuf_refusals": 0
+        },
+        "iova_observation_scope": "vulkan_pool_only_nnapi_ahb_external",
+        "vk_shared_tensor_ownership": {
+          "queue_family": "foreign_ext",
+          "release_acquire_barriers_recorded": 32
+        },
+        "executor_state": {
+          "tainted": false,
+          "taint_reason": "",
+          "failure_recoveries": 0,
+          "submissions_retired_after_drain": 0,
+          "ledger_inflight_at_exit": 0,
+          "pool_inflight_slots_at_exit": 0
+        },
+        "arms_max_abs_diff": 0,
+        "arms": {
+          "host_staged": {
+            "ran": true,
+            "pass": true,
+            "tok_per_s": 96.863326,
+            "cos": 0.999846113,
+            "fence_handoffs_per_tok": 0.0,
+            "synchronous_cpu_hops_per_tok": 0.0,
+            "synchronous_tpu_hops_per_tok": 0.0,
+            "iif_fences_per_tok": 0.0,
+            "sync_files_exported_per_tok": 0.0,
+            "sync_files_imported_per_tok": 0.0,
+            "userspace_fence_polls_per_tok": 0.0,
+            "userspace_wakeups_per_tok": 0.0,
+            "inter_ip_host_copies_per_tok": 8.0,
+            "nnapi_event_checks_per_tok": 0.0,
+            "tpu_hw_us_per_tok": null,
+            "nnapi_sync_call_us_per_tok": 5564.388
+          },
+          "sync_file_poll": {
+            "ran": true,
+            "pass": true,
+            "tok_per_s": 140.299727,
+            "cos": 0.999846113,
+            "fence_handoffs_per_tok": 8.0,
+            "synchronous_cpu_hops_per_tok": 0.0,
+            "synchronous_tpu_hops_per_tok": 0.0,
+            "iif_fences_per_tok": 0.0,
+            "sync_files_exported_per_tok": 8.0,
+            "sync_files_imported_per_tok": 0.0,
+            "userspace_fence_polls_per_tok": 8.0,
+            "userspace_wakeups_per_tok": 8.0,
+            "inter_ip_host_copies_per_tok": 0.0,
+            "nnapi_event_checks_per_tok": 4.0,
+            "tpu_hw_us_per_tok": null,
+            "nnapi_sync_call_us_per_tok": null
+          },
+          "r_iif": {
+            "ran": true,
+            "pass": true,
+            "tok_per_s": 147.627679,
+            "cos": 0.999846113,
+            "fence_handoffs_per_tok": 8.0,
+            "synchronous_cpu_hops_per_tok": 0.0,
+            "synchronous_tpu_hops_per_tok": 0.0,
+            "iif_fences_per_tok": 1.0,
+            "sync_files_exported_per_tok": 8.0,
+            "sync_files_imported_per_tok": 5.0,
+            "userspace_fence_polls_per_tok": 0.0,
+            "userspace_wakeups_per_tok": 0.0,
+            "inter_ip_host_copies_per_tok": 0.0,
+            "nnapi_event_checks_per_tok": 4.0,
+            "tpu_hw_us_per_tok": null,
+            "nnapi_sync_call_us_per_tok": null
+          }
+        }
+      }
+    },
+    {
+      "file": "w8a16-cpu-tpu-L12-T16-d512.json",
+      "args": [
+        "--live",
+        "--tpu-backend",
+        "cpu",
+        "--layers",
+        "12",
+        "--tokens",
+        "16",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--require-iif",
+        "--json"
+      ],
+      "expected": "PASS: W8A16 with the CPU-emulated TPU. Only the GPU -> CPU hop has an asynchronous producer (Vulkan) fence: both fenced arms report fence_handoffs_per_tok = L and synchronous_cpu_hops_per_tok = L; every arm counts 2L host copies. sync_file_poll waits through FdWaiter (L cross-thread wakeups/tok on both the CPU and synchronous libopenbuenos W8A16 backends; libopenbuenos reports synchronous_tpu_hops_per_tok = L). r_iif skips poll when g2t == -1.",
+      "observed": {
+        "uid": "root",
+        "exit_code": 0,
+        "expected_exit_code": 0,
+        "pass": true,
+        "mode": "live",
+        "executor": "live_vulkan_cpu_tpu",
+        "tpu_backend": "cpu",
+        "layers": 12,
+        "tokens": 16,
+        "d_model": 512,
+        "iif": {
+          "backend": "kernel",
+          "signal_path": "cpu_proxy",
+          "gpu_gate": false,
+          "bridge_dma_ok": true,
+          "signaler_ip": 3,
+          "require_iif": true,
+          "requirement_met": true,
+          "dev_open_calls": 2
+        },
+        "iif_probe": {
+          "probed": true,
+          "usable": true,
+          "bridge_dma_ok": true,
+          "bridge_errno": 0,
+          "reason": "ok"
+        },
+        "nnapi": {
+          "shared_mem": "none",
+          "fenced_dmabuf_policy": "not_applicable",
+          "exec_start_calls": 0,
+          "fenced_dmabuf_refusals": 0
+        },
+        "iova_observation_scope": "full_pool_dmabuf",
+        "vk_shared_tensor_ownership": {
+          "queue_family": "foreign_ext",
+          "release_acquire_barriers_recorded": 48
+        },
+        "executor_state": {
+          "tainted": false,
+          "taint_reason": "",
+          "failure_recoveries": 0,
+          "submissions_retired_after_drain": 0,
+          "ledger_inflight_at_exit": 0,
+          "pool_inflight_slots_at_exit": 0
+        },
+        "arms_max_abs_diff": 0,
+        "arms": {
+          "host_staged": {
+            "ran": true,
+            "pass": true,
+            "tok_per_s": 21.745421,
+            "cos": 0.999999876,
+            "fence_handoffs_per_tok": 0.0,
+            "synchronous_cpu_hops_per_tok": 0.0,
+            "synchronous_tpu_hops_per_tok": 0.0,
+            "iif_fences_per_tok": 0.0,
+            "sync_files_exported_per_tok": 0.0,
+            "sync_files_imported_per_tok": 0.0,
+            "userspace_fence_polls_per_tok": 0.0,
+            "userspace_wakeups_per_tok": 0.0,
+            "inter_ip_host_copies_per_tok": 24.0,
+            "nnapi_event_checks_per_tok": 0.0,
+            "tpu_hw_us_per_tok": null,
+            "nnapi_sync_call_us_per_tok": null
+          },
+          "sync_file_poll": {
+            "ran": true,
+            "pass": true,
+            "tok_per_s": 24.46914,
+            "cos": 0.999999876,
+            "fence_handoffs_per_tok": 12.0,
+            "synchronous_cpu_hops_per_tok": 12.0,
+            "synchronous_tpu_hops_per_tok": 0.0,
+            "iif_fences_per_tok": 0.0,
+            "sync_files_exported_per_tok": 12.0,
+            "sync_files_imported_per_tok": 0.0,
+            "userspace_fence_polls_per_tok": 12.0,
+            "userspace_wakeups_per_tok": 12.0,
+            "inter_ip_host_copies_per_tok": 24.0,
+            "nnapi_event_checks_per_tok": 0.0,
+            "tpu_hw_us_per_tok": null,
+            "nnapi_sync_call_us_per_tok": null
+          },
+          "r_iif": {
+            "ran": true,
+            "pass": true,
+            "tok_per_s": 24.671081,
+            "cos": 0.999999876,
+            "fence_handoffs_per_tok": 12.0,
+            "synchronous_cpu_hops_per_tok": 12.0,
+            "synchronous_tpu_hops_per_tok": 0.0,
+            "iif_fences_per_tok": 12.0,
+            "sync_files_exported_per_tok": 12.0,
+            "sync_files_imported_per_tok": 0.0,
+            "userspace_fence_polls_per_tok": 24.0,
+            "userspace_wakeups_per_tok": 0.0,
+            "inter_ip_host_copies_per_tok": 24.0,
+            "nnapi_event_checks_per_tok": 0.0,
+            "tpu_hw_us_per_tok": null,
+            "nnapi_sync_call_us_per_tok": null
+          }
+        }
+      }
+    },
+    {
+      "file": "neg-swfallback-require-iif-L4-T8-d512.json",
+      "args": [
+        "--live",
+        "--tpu-backend",
+        "nnapi",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--min-cos",
+        "0.995",
+        "--arms",
+        "r_iif",
+        "--iif-dev",
+        "/dev/nonexistent-iif",
+        "--iif-sw-fallback",
+        "--require-iif",
+        "--json"
+      ],
+      "expected": "FAIL (exit 1): software IIF fallback with 0 kernel IIF fences must not satisfy --require-iif.",
+      "observed": {
+        "uid": "root",
+        "exit_code": 1,
+        "expected_exit_code": 1,
+        "pass": false,
+        "mode": "live",
+        "executor": "live_vulkan_nnapi",
+        "tpu_backend": "nnapi",
+        "layers": 4,
+        "tokens": 8,
+        "d_model": 512,
+        "iif": {
+          "backend": "sw_emulated",
+          "signal_path": "sw_emulated",
+          "gpu_gate": false,
+          "bridge_dma_ok": false,
+          "signaler_ip": 3,
+          "require_iif": true,
+          "requirement_met": false,
+          "dev_open_calls": 1
+        },
+        "iif_probe": {
+          "probed": true,
+          "usable": false,
+          "bridge_dma_ok": false,
+          "bridge_errno": 0,
+          "reason": "ENOENT"
+        },
+        "nnapi": {
+          "shared_mem": "ahb_blob_gpu_data_buffer",
+          "fenced_dmabuf_policy": "not_applicable_ahb",
+          "exec_start_calls": 40,
+          "fenced_dmabuf_refusals": 0
+        },
+        "iova_observation_scope": "vulkan_pool_only_nnapi_ahb_external",
+        "vk_shared_tensor_ownership": {
+          "queue_family": "foreign_ext",
+          "release_acquire_barriers_recorded": 32
+        },
+        "executor_state": {
+          "tainted": false,
+          "taint_reason": "",
+          "failure_recoveries": 0,
+          "submissions_retired_after_drain": 0,
+          "ledger_inflight_at_exit": 0,
+          "pool_inflight_slots_at_exit": 0
+        },
+        "arms_max_abs_diff": 0,
+        "arms": {
+          "host_staged": {
+            "ran": false,
+            "pass": false,
+            "skip_reason": "not_selected"
+          },
+          "sync_file_poll": {
+            "ran": false,
+            "pass": false,
+            "skip_reason": "not_selected"
+          },
+          "r_iif": {
+            "ran": true,
+            "pass": true,
+            "tok_per_s": 160.213869,
+            "cos": 0.999846113,
+            "fence_handoffs_per_tok": 8.0,
+            "synchronous_cpu_hops_per_tok": 0.0,
+            "synchronous_tpu_hops_per_tok": 0.0,
+            "iif_fences_per_tok": 0.0,
+            "sync_files_exported_per_tok": 8.0,
+            "sync_files_imported_per_tok": 4.0,
+            "userspace_fence_polls_per_tok": 0.0,
+            "userspace_wakeups_per_tok": 0.0,
+            "inter_ip_host_copies_per_tok": 0.0,
+            "nnapi_event_checks_per_tok": 4.0,
+            "tpu_hw_us_per_tok": null,
+            "nnapi_sync_call_us_per_tok": null
+          }
+        }
+      }
+    },
+    {
+      "file": "nobridge-ungated-L4-T8-d512.json",
+      "args": [
+        "--live",
+        "--tpu-backend",
+        "nnapi",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--min-cos",
+        "0.995",
+        "--iif-ioctl-bridge",
+        "0x8004697f",
+        "--json"
+      ],
+      "expected": "PASS without --require-iif: raw kernel /dev/iif works but the bridge request fails (bridge_dma_ok = false), so the NNAPI r_iif arm runs the ungated sync-fence chain (gpu_gate = false, 0 IIF fences).",
+      "observed": {
+        "uid": "root",
+        "exit_code": 0,
+        "expected_exit_code": 0,
+        "pass": true,
+        "mode": "live",
+        "executor": "live_vulkan_nnapi",
+        "tpu_backend": "nnapi",
+        "layers": 4,
+        "tokens": 8,
+        "d_model": 512,
+        "iif": {
+          "backend": "kernel",
+          "signal_path": "ungated_nnapi_sync_fence_chain_bridge_unavailable",
+          "gpu_gate": false,
+          "bridge_dma_ok": false,
+          "signaler_ip": 3,
+          "require_iif": false,
+          "requirement_met": false,
+          "dev_open_calls": 2
+        },
+        "iif_probe": {
+          "probed": true,
+          "usable": true,
+          "bridge_dma_ok": false,
+          "bridge_errno": 25,
+          "reason": "ok"
+        },
+        "nnapi": {
+          "shared_mem": "ahb_blob_gpu_data_buffer",
+          "fenced_dmabuf_policy": "not_applicable_ahb",
+          "exec_start_calls": 80,
+          "fenced_dmabuf_refusals": 0
+        },
+        "iova_observation_scope": "vulkan_pool_only_nnapi_ahb_external",
+        "vk_shared_tensor_ownership": {
+          "queue_family": "foreign_ext",
+          "release_acquire_barriers_recorded": 32
+        },
+        "executor_state": {
+          "tainted": false,
+          "taint_reason": "",
+          "failure_recoveries": 0,
+          "submissions_retired_after_drain": 0,
+          "ledger_inflight_at_exit": 0,
+          "pool_inflight_slots_at_exit": 0
+        },
+        "arms_max_abs_diff": 0,
+        "arms": {
+          "host_staged": {
+            "ran": true,
+            "pass": true,
+            "tok_per_s": 91.067204,
+            "cos": 0.999846113,
+            "fence_handoffs_per_tok": 0.0,
+            "synchronous_cpu_hops_per_tok": 0.0,
+            "synchronous_tpu_hops_per_tok": 0.0,
+            "iif_fences_per_tok": 0.0,
+            "sync_files_exported_per_tok": 0.0,
+            "sync_files_imported_per_tok": 0.0,
+            "userspace_fence_polls_per_tok": 0.0,
+            "userspace_wakeups_per_tok": 0.0,
+            "inter_ip_host_copies_per_tok": 8.0,
+            "nnapi_event_checks_per_tok": 0.0,
+            "tpu_hw_us_per_tok": null,
+            "nnapi_sync_call_us_per_tok": 6058.281
+          },
+          "sync_file_poll": {
+            "ran": true,
+            "pass": true,
+            "tok_per_s": 129.28379,
+            "cos": 0.999846113,
+            "fence_handoffs_per_tok": 8.0,
+            "synchronous_cpu_hops_per_tok": 0.0,
+            "synchronous_tpu_hops_per_tok": 0.0,
+            "iif_fences_per_tok": 0.0,
+            "sync_files_exported_per_tok": 8.0,
+            "sync_files_imported_per_tok": 0.0,
+            "userspace_fence_polls_per_tok": 8.0,
+            "userspace_wakeups_per_tok": 8.0,
+            "inter_ip_host_copies_per_tok": 0.0,
+            "nnapi_event_checks_per_tok": 4.0,
+            "tpu_hw_us_per_tok": null,
+            "nnapi_sync_call_us_per_tok": null
+          },
+          "r_iif": {
+            "ran": true,
+            "pass": true,
+            "tok_per_s": 162.664186,
+            "cos": 0.999846113,
+            "fence_handoffs_per_tok": 8.0,
+            "synchronous_cpu_hops_per_tok": 0.0,
+            "synchronous_tpu_hops_per_tok": 0.0,
+            "iif_fences_per_tok": 0.0,
+            "sync_files_exported_per_tok": 8.0,
+            "sync_files_imported_per_tok": 4.0,
+            "userspace_fence_polls_per_tok": 0.0,
+            "userspace_wakeups_per_tok": 0.0,
+            "inter_ip_host_copies_per_tok": 0.0,
+            "nnapi_event_checks_per_tok": 4.0,
+            "tpu_hw_us_per_tok": null,
+            "nnapi_sync_call_us_per_tok": null
+          }
+        }
+      }
+    },
+    {
+      "file": "neg-nobridge-require-iif-L4-T8-d512.json",
+      "args": [
+        "--live",
+        "--tpu-backend",
+        "nnapi",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--min-cos",
+        "0.995",
+        "--iif-ioctl-bridge",
+        "0x8004697f",
+        "--require-iif",
+        "--json"
+      ],
+      "expected": "FAIL (exit 1): the ungated chain records 0 IIF fences, so --require-iif rejects it.",
+      "observed": {
+        "uid": "root",
+        "exit_code": 1,
+        "expected_exit_code": 1,
+        "pass": false,
+        "mode": "live",
+        "executor": "live_vulkan_nnapi",
+        "tpu_backend": "nnapi",
+        "layers": 4,
+        "tokens": 8,
+        "d_model": 512,
+        "iif": {
+          "backend": "kernel",
+          "signal_path": "ungated_nnapi_sync_fence_chain_bridge_unavailable",
+          "gpu_gate": false,
+          "bridge_dma_ok": false,
+          "signaler_ip": 3,
+          "require_iif": true,
+          "requirement_met": false,
+          "dev_open_calls": 2
+        },
+        "iif_probe": {
+          "probed": true,
+          "usable": true,
+          "bridge_dma_ok": false,
+          "bridge_errno": 25,
+          "reason": "ok"
+        },
+        "nnapi": {
+          "shared_mem": "ahb_blob_gpu_data_buffer",
+          "fenced_dmabuf_policy": "not_applicable_ahb",
+          "exec_start_calls": 80,
+          "fenced_dmabuf_refusals": 0
+        },
+        "iova_observation_scope": "vulkan_pool_only_nnapi_ahb_external",
+        "vk_shared_tensor_ownership": {
+          "queue_family": "foreign_ext",
+          "release_acquire_barriers_recorded": 32
+        },
+        "executor_state": {
+          "tainted": false,
+          "taint_reason": "",
+          "failure_recoveries": 0,
+          "submissions_retired_after_drain": 0,
+          "ledger_inflight_at_exit": 0,
+          "pool_inflight_slots_at_exit": 0
+        },
+        "arms_max_abs_diff": 0,
+        "arms": {
+          "host_staged": {
+            "ran": true,
+            "pass": true,
+            "tok_per_s": 90.237623,
+            "cos": 0.999846113,
+            "fence_handoffs_per_tok": 0.0,
+            "synchronous_cpu_hops_per_tok": 0.0,
+            "synchronous_tpu_hops_per_tok": 0.0,
+            "iif_fences_per_tok": 0.0,
+            "sync_files_exported_per_tok": 0.0,
+            "sync_files_imported_per_tok": 0.0,
+            "userspace_fence_polls_per_tok": 0.0,
+            "userspace_wakeups_per_tok": 0.0,
+            "inter_ip_host_copies_per_tok": 8.0,
+            "nnapi_event_checks_per_tok": 0.0,
+            "tpu_hw_us_per_tok": null,
+            "nnapi_sync_call_us_per_tok": 6044.646
+          },
+          "sync_file_poll": {
+            "ran": true,
+            "pass": true,
+            "tok_per_s": 132.75828,
+            "cos": 0.999846113,
+            "fence_handoffs_per_tok": 8.0,
+            "synchronous_cpu_hops_per_tok": 0.0,
+            "synchronous_tpu_hops_per_tok": 0.0,
+            "iif_fences_per_tok": 0.0,
+            "sync_files_exported_per_tok": 8.0,
+            "sync_files_imported_per_tok": 0.0,
+            "userspace_fence_polls_per_tok": 8.0,
+            "userspace_wakeups_per_tok": 8.0,
+            "inter_ip_host_copies_per_tok": 0.0,
+            "nnapi_event_checks_per_tok": 4.0,
+            "tpu_hw_us_per_tok": null,
+            "nnapi_sync_call_us_per_tok": null
+          },
+          "r_iif": {
+            "ran": true,
+            "pass": true,
+            "tok_per_s": 157.229778,
+            "cos": 0.999846113,
+            "fence_handoffs_per_tok": 8.0,
+            "synchronous_cpu_hops_per_tok": 0.0,
+            "synchronous_tpu_hops_per_tok": 0.0,
+            "iif_fences_per_tok": 0.0,
+            "sync_files_exported_per_tok": 8.0,
+            "sync_files_imported_per_tok": 4.0,
+            "userspace_fence_polls_per_tok": 0.0,
+            "userspace_wakeups_per_tok": 0.0,
+            "inter_ip_host_copies_per_tok": 0.0,
+            "nnapi_event_checks_per_tok": 4.0,
+            "tpu_hw_us_per_tok": null,
+            "nnapi_sync_call_us_per_tok": null
+          }
+        }
+      }
+    },
+    {
+      "file": "edgetpu-dmabuf-fenced-blocked-L4-T8-d512.json",
+      "args": [
+        "--live",
+        "--tpu-backend",
+        "nnapi",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--min-cos",
+        "0.995",
+        "--nnapi-mem",
+        "dmabuf",
+        "--json"
+      ],
+      "expected": "PASS: google-edgetpu x dmabuf_fd x fenced execution is refused before dispatch; both fenced arms are skipped (nnapi_fenced_dmabuf_unavailable_on_edgetpu), exec_start_calls = 0, host_staged passes and the EdgeTPU HAL pids are unchanged.",
+      "observed": {
+        "uid": "root",
+        "exit_code": 0,
+        "expected_exit_code": 0,
+        "pass": true,
+        "mode": "live",
+        "executor": "live_vulkan_nnapi",
+        "tpu_backend": "nnapi",
+        "layers": 4,
+        "tokens": 8,
+        "d_model": 512,
+        "iif": {
+          "backend": "kernel",
+          "signal_path": "ap_signaled_gate_imported_into_gpu_queue",
+          "gpu_gate": true,
+          "bridge_dma_ok": true,
+          "signaler_ip": 3,
+          "require_iif": false,
+          "requirement_met": false,
+          "dev_open_calls": 2
+        },
+        "iif_probe": {
+          "probed": true,
+          "usable": true,
+          "bridge_dma_ok": true,
+          "bridge_errno": 0,
+          "reason": "ok"
+        },
+        "nnapi": {
+          "shared_mem": "dmabuf_fd",
+          "fenced_dmabuf_policy": "blocked_edgetpu_before_dispatch",
+          "exec_start_calls": 0,
+          "fenced_dmabuf_refusals": 0
+        },
+        "iova_observation_scope": "full_pool_dmabuf",
+        "vk_shared_tensor_ownership": {
+          "queue_family": "foreign_ext",
+          "release_acquire_barriers_recorded": 32
+        },
+        "executor_state": {
+          "tainted": false,
+          "taint_reason": "",
+          "failure_recoveries": 0,
+          "submissions_retired_after_drain": 0,
+          "ledger_inflight_at_exit": 0,
+          "pool_inflight_slots_at_exit": 0
+        },
+        "arms_max_abs_diff": 0,
+        "arms": {
+          "host_staged": {
+            "ran": true,
+            "pass": true,
+            "tok_per_s": 96.279542,
+            "cos": 0.999846113,
+            "fence_handoffs_per_tok": 0.0,
+            "synchronous_cpu_hops_per_tok": 0.0,
+            "synchronous_tpu_hops_per_tok": 0.0,
+            "iif_fences_per_tok": 0.0,
+            "sync_files_exported_per_tok": 0.0,
+            "sync_files_imported_per_tok": 0.0,
+            "userspace_fence_polls_per_tok": 0.0,
+            "userspace_wakeups_per_tok": 0.0,
+            "inter_ip_host_copies_per_tok": 8.0,
+            "nnapi_event_checks_per_tok": 0.0,
+            "tpu_hw_us_per_tok": null,
+            "nnapi_sync_call_us_per_tok": 5229.467
+          },
+          "sync_file_poll": {
+            "ran": false,
+            "pass": false,
+            "skip_reason": "nnapi_fenced_dmabuf_unavailable_on_edgetpu"
+          },
+          "r_iif": {
+            "ran": false,
+            "pass": false,
+            "skip_reason": "nnapi_fenced_dmabuf_unavailable_on_edgetpu"
+          }
+        }
+      }
+    },
+    {
+      "file": "iif-probe-only.json",
+      "args": [
+        "--iif-probe-only"
+      ],
+      "expected": "/dev/iif usable and the FS_IIF_FENCE_BRIDGE_DMA bridge signals (bridge_dma_ok = true); the open watch sees the probe open the node.",
+      "observed": {
+        "uid": "root",
+        "exit_code": 0,
+        "expected_exit_code": 0,
+        "probe": {
+          "dev": "/dev/iif",
+          "probed": true,
+          "node_present": true,
+          "opened": true,
+          "create_ok": true,
+          "submit_ok": true,
+          "signal_ok": true,
+          "wait_ok": true,
+          "usable": true,
+          "open_errno": 0,
+          "create_errno": 0,
+          "submit_errno": 0,
+          "signal_errno": 0,
+          "wait_errno": 0,
+          "remaining_after_signal": 0,
+          "fence_is_sync_file": false,
+          "bridge_sync_file_ok": true,
+          "bridge_signaled": true,
+          "bridge_dma_ok": true,
+          "bridge_errno": 0,
+          "reason": "ok",
+          "abi": "google-iif-uapi",
+          "ioctl_create": "0xc0086900",
+          "ioctl_submit_signaler": "0x6981",
+          "ioctl_signal": "0xc0086982",
+          "ioctl_bridge_dma": "0x80046985",
+          "ioctl_signaler_done": "0x6986"
+        },
+        "iif_dev_open_events": 1
+      }
+    },
+    {
+      "file": "iif-probe-only-hostile-dev.json",
+      "args": [
+        "--iif-probe-only",
+        "--iif-dev",
+        "/tmp/iif\"\\test"
+      ],
+      "expected": "Strict JSON: the caller-supplied path with a quote and a backslash decodes to exactly the argument; ENOENT.",
+      "observed": {
+        "uid": "shell",
+        "exit_code": 0,
+        "expected_exit_code": 0,
+        "probe": {
+          "dev": "/tmp/iif\"\\test",
+          "probed": true,
+          "node_present": false,
+          "opened": false,
+          "create_ok": false,
+          "submit_ok": false,
+          "signal_ok": false,
+          "wait_ok": false,
+          "usable": false,
+          "open_errno": 2,
+          "create_errno": 0,
+          "submit_errno": 0,
+          "signal_errno": 0,
+          "wait_errno": 0,
+          "remaining_after_signal": 0,
+          "fence_is_sync_file": false,
+          "bridge_sync_file_ok": false,
+          "bridge_signaled": false,
+          "bridge_dma_ok": false,
+          "bridge_errno": 0,
+          "reason": "ENOENT",
+          "abi": "google-iif-uapi",
+          "ioctl_create": "0xc0086900",
+          "ioctl_submit_signaler": "0x6981",
+          "ioctl_signal": "0xc0086982",
+          "ioctl_bridge_dma": "0x80046985",
+          "ioctl_signaler_done": "0x6986"
+        }
+      }
+    },
+    {
+      "file": "smoke-shell-uid-L4-T8-d512.json",
+      "args": [
+        "--live",
+        "--tpu-backend",
+        "nnapi",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--min-cos",
+        "0.995",
+        "--json"
+      ],
+      "expected": "PASS as uid shell: real sync_files answer SYNC_IOC_FILE_INFO, so the status-checked sync_file_poll arm passes; /dev/iif is EACCES, so r_iif runs ungated.",
+      "observed": {
+        "uid": "shell",
+        "exit_code": 0,
+        "expected_exit_code": 0,
+        "pass": true,
+        "mode": "live",
+        "executor": "live_vulkan_nnapi",
+        "tpu_backend": "nnapi",
+        "layers": 4,
+        "tokens": 8,
+        "d_model": 512,
+        "iif": {
+          "backend": "none",
+          "signal_path": "none",
+          "gpu_gate": false,
+          "bridge_dma_ok": false,
+          "signaler_ip": 3,
+          "require_iif": false,
+          "requirement_met": false,
+          "dev_open_calls": 1
+        },
+        "iif_probe": {
+          "probed": true,
+          "usable": false,
+          "bridge_dma_ok": false,
+          "bridge_errno": 0,
+          "reason": "EACCES"
+        },
+        "nnapi": {
+          "shared_mem": "ahb_blob_gpu_data_buffer",
+          "fenced_dmabuf_policy": "not_applicable_ahb",
+          "exec_start_calls": 80,
+          "fenced_dmabuf_refusals": 0
+        },
+        "iova_observation_scope": "vulkan_pool_only_nnapi_ahb_external",
+        "vk_shared_tensor_ownership": {
+          "queue_family": "foreign_ext",
+          "release_acquire_barriers_recorded": 32
+        },
+        "executor_state": {
+          "tainted": false,
+          "taint_reason": "",
+          "failure_recoveries": 0,
+          "submissions_retired_after_drain": 0,
+          "ledger_inflight_at_exit": 0,
+          "pool_inflight_slots_at_exit": 0
+        },
+        "arms_max_abs_diff": 0,
+        "arms": {
+          "host_staged": {
+            "ran": true,
+            "pass": true,
+            "tok_per_s": 108.499213,
+            "cos": 0.999846113,
+            "fence_handoffs_per_tok": 0.0,
+            "synchronous_cpu_hops_per_tok": 0.0,
+            "synchronous_tpu_hops_per_tok": 0.0,
+            "iif_fences_per_tok": 0.0,
+            "sync_files_exported_per_tok": 0.0,
+            "sync_files_imported_per_tok": 0.0,
+            "userspace_fence_polls_per_tok": 0.0,
+            "userspace_wakeups_per_tok": 0.0,
+            "inter_ip_host_copies_per_tok": 8.0,
+            "nnapi_event_checks_per_tok": 0.0,
+            "tpu_hw_us_per_tok": null,
+            "nnapi_sync_call_us_per_tok": 4562.479
+          },
+          "sync_file_poll": {
+            "ran": true,
+            "pass": true,
+            "tok_per_s": 148.465832,
+            "cos": 0.999846113,
+            "fence_handoffs_per_tok": 8.0,
+            "synchronous_cpu_hops_per_tok": 0.0,
+            "synchronous_tpu_hops_per_tok": 0.0,
+            "iif_fences_per_tok": 0.0,
+            "sync_files_exported_per_tok": 8.0,
+            "sync_files_imported_per_tok": 0.0,
+            "userspace_fence_polls_per_tok": 8.0,
+            "userspace_wakeups_per_tok": 8.0,
+            "inter_ip_host_copies_per_tok": 0.0,
+            "nnapi_event_checks_per_tok": 4.0,
+            "tpu_hw_us_per_tok": null,
+            "nnapi_sync_call_us_per_tok": null
+          },
+          "r_iif": {
+            "ran": true,
+            "pass": true,
+            "tok_per_s": 166.263187,
+            "cos": 0.999846113,
+            "fence_handoffs_per_tok": 8.0,
+            "synchronous_cpu_hops_per_tok": 0.0,
+            "synchronous_tpu_hops_per_tok": 0.0,
+            "iif_fences_per_tok": 0.0,
+            "sync_files_exported_per_tok": 8.0,
+            "sync_files_imported_per_tok": 4.0,
+            "userspace_fence_polls_per_tok": 0.0,
+            "userspace_wakeups_per_tok": 0.0,
+            "inter_ip_host_copies_per_tok": 0.0,
+            "nnapi_event_checks_per_tok": 4.0,
+            "tpu_hw_us_per_tok": null,
+            "nnapi_sync_call_us_per_tok": null
+          }
+        }
+      }
+    },
+    {
+      "file": "mock-root-L4-T8-d512.json",
+      "args": [
+        "--mock",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--require-iif",
+        "--json"
+      ],
+      "expected": "PASS as root: --mock uses only the software fence backend; the IIF node is never opened (dev_open_calls = 0, probe not run, 0 inotify open events on /dev/iif).",
+      "observed": {
+        "uid": "root",
+        "exit_code": 0,
+        "expected_exit_code": 0,
+        "pass": true,
+        "mode": "mock",
+        "executor": "mock_cpu",
+        "tpu_backend": "cpu_emulated",
+        "layers": 4,
+        "tokens": 8,
+        "d_model": 512,
+        "iif": {
+          "backend": "sw_emulated",
+          "signal_path": "sw_emulated",
+          "gpu_gate": false,
+          "bridge_dma_ok": false,
+          "signaler_ip": 3,
+          "require_iif": true,
+          "requirement_met": true,
+          "dev_open_calls": 0
+        },
+        "iif_probe": {
+          "probed": false,
+          "usable": false,
+          "bridge_dma_ok": false,
+          "bridge_errno": 0,
+          "reason": "not_probed_mock"
+        },
+        "nnapi": {
+          "shared_mem": "none",
+          "fenced_dmabuf_policy": "not_applicable",
+          "exec_start_calls": 0,
+          "fenced_dmabuf_refusals": 0
+        },
+        "iova_observation_scope": "full_pool_mock",
+        "vk_shared_tensor_ownership": {
+          "queue_family": "none",
+          "release_acquire_barriers_recorded": 0
+        },
+        "executor_state": {
+          "tainted": false,
+          "taint_reason": "",
+          "failure_recoveries": 0,
+          "submissions_retired_after_drain": 0,
+          "ledger_inflight_at_exit": 0,
+          "pool_inflight_slots_at_exit": 0
+        },
+        "arms_max_abs_diff": 0,
+        "arms": {
+          "host_staged": {
+            "ran": true,
+            "pass": true,
+            "tok_per_s": 112.714695,
+            "cos": 0.99999996,
+            "fence_handoffs_per_tok": 0.0,
+            "synchronous_cpu_hops_per_tok": 0.0,
+            "synchronous_tpu_hops_per_tok": 0.0,
+            "iif_fences_per_tok": 0.0,
+            "sync_files_exported_per_tok": 0.0,
+            "sync_files_imported_per_tok": 0.0,
+            "userspace_fence_polls_per_tok": 0.0,
+            "userspace_wakeups_per_tok": 0.0,
+            "inter_ip_host_copies_per_tok": 8.0,
+            "nnapi_event_checks_per_tok": 0.0,
+            "tpu_hw_us_per_tok": null,
+            "nnapi_sync_call_us_per_tok": null
+          },
+          "sync_file_poll": {
+            "ran": true,
+            "pass": true,
+            "tok_per_s": 99.762157,
+            "cos": 0.99999996,
+            "fence_handoffs_per_tok": 8.0,
+            "synchronous_cpu_hops_per_tok": 0.0,
+            "synchronous_tpu_hops_per_tok": 0.0,
+            "iif_fences_per_tok": 0.0,
+            "sync_files_exported_per_tok": 0.0,
+            "sync_files_imported_per_tok": 0.0,
+            "userspace_fence_polls_per_tok": 8.0,
+            "userspace_wakeups_per_tok": 0.0,
+            "inter_ip_host_copies_per_tok": 0.0,
+            "nnapi_event_checks_per_tok": 0.0,
+            "tpu_hw_us_per_tok": null,
+            "nnapi_sync_call_us_per_tok": null
+          },
+          "r_iif": {
+            "ran": true,
+            "pass": true,
+            "tok_per_s": 154.312537,
+            "cos": 0.99999996,
+            "fence_handoffs_per_tok": 8.0,
+            "synchronous_cpu_hops_per_tok": 0.0,
+            "synchronous_tpu_hops_per_tok": 0.0,
+            "iif_fences_per_tok": 8.0,
+            "sync_files_exported_per_tok": 0.0,
+            "sync_files_imported_per_tok": 0.0,
+            "userspace_fence_polls_per_tok": 0.0,
+            "userspace_wakeups_per_tok": 0.0,
+            "inter_ip_host_copies_per_tok": 0.0,
+            "nnapi_event_checks_per_tok": 0.0,
+            "tpu_hw_us_per_tok": null,
+            "nnapi_sync_call_us_per_tok": null
+          }
+        },
+        "iif_dev_open_events": 0
+      }
+    },
+    {
+      "file": "mock-root-fault-recovery-L4-T8-d512.json",
+      "args": [
+        "--mock",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--arms",
+        "sync_file_poll,r_iif",
+        "--fault-inject-gpu-fence",
+        "sync_file_poll:3:2",
+        "--require-iif",
+        "--json"
+      ],
+      "expected": "FAIL (exit 1) by design: an injected GPU fence failure leaves the sync_file_poll mid slot INFLIGHT; the executor drains and retires it (recovery = drained_retired) and r_iif then runs and passes; 0 IIF opens.",
+      "observed": {
+        "uid": "root",
+        "exit_code": 1,
+        "expected_exit_code": 1,
+        "pass": false,
+        "mode": "mock",
+        "executor": "mock_cpu",
+        "tpu_backend": "cpu_emulated",
+        "layers": 4,
+        "tokens": 8,
+        "d_model": 512,
+        "iif": {
+          "backend": "sw_emulated",
+          "signal_path": "sw_emulated",
+          "gpu_gate": false,
+          "bridge_dma_ok": false,
+          "signaler_ip": 3,
+          "require_iif": true,
+          "requirement_met": true,
+          "dev_open_calls": 0
+        },
+        "iif_probe": {
+          "probed": false,
+          "usable": false,
+          "bridge_dma_ok": false,
+          "bridge_errno": 0,
+          "reason": "not_probed_mock"
+        },
+        "nnapi": {
+          "shared_mem": "none",
+          "fenced_dmabuf_policy": "not_applicable",
+          "exec_start_calls": 0,
+          "fenced_dmabuf_refusals": 0
+        },
+        "iova_observation_scope": "full_pool_mock",
+        "vk_shared_tensor_ownership": {
+          "queue_family": "none",
+          "release_acquire_barriers_recorded": 0
+        },
+        "executor_state": {
+          "tainted": false,
+          "taint_reason": "",
+          "failure_recoveries": 1,
+          "submissions_retired_after_drain": 1,
+          "ledger_inflight_at_exit": 0,
+          "pool_inflight_slots_at_exit": 0
+        },
+        "arms_max_abs_diff": 0,
+        "arms": {
+          "host_staged": {
+            "ran": false,
+            "pass": false,
+            "skip_reason": "not_selected"
+          },
+          "sync_file_poll": {
+            "ran": false,
+            "pass": false,
+            "skip_reason": "error",
+            "error": "token 1: injected GPU fence failure at layer 2 (mid slot left INFLIGHT)",
+            "recovery": "drained_retired"
+          },
+          "r_iif": {
+            "ran": true,
+            "pass": true,
+            "tok_per_s": 122.671755,
+            "cos": 0.99999996,
+            "fence_handoffs_per_tok": 8.0,
+            "synchronous_cpu_hops_per_tok": 0.0,
+            "synchronous_tpu_hops_per_tok": 0.0,
+            "iif_fences_per_tok": 8.0,
+            "sync_files_exported_per_tok": 0.0,
+            "sync_files_imported_per_tok": 0.0,
+            "userspace_fence_polls_per_tok": 0.0,
+            "userspace_wakeups_per_tok": 0.0,
+            "inter_ip_host_copies_per_tok": 0.0,
+            "nnapi_event_checks_per_tok": 0.0,
+            "tpu_hw_us_per_tok": null,
+            "nnapi_sync_call_us_per_tok": null
+          }
+        },
+        "iif_dev_open_events": 0
+      }
+    },
+    {
+      "file": "mock-root-fault-tainted-L4-T8-d512.json",
+      "args": [
+        "--mock",
+        "--layers",
+        "4",
+        "--tokens",
+        "8",
+        "--warmup",
+        "2",
+        "--d",
+        "512",
+        "--arms",
+        "sync_file_poll,r_iif",
+        "--fault-inject-gpu-fence",
+        "sync_file_poll:3:2",
+        "--fault-inject-quiesce-fail",
+        "--json"
+      ],
+      "expected": "FAIL (exit 1) by design: the same failure with a drain that cannot prove the device idle taints the executor; r_iif is skipped (executor_tainted) before it runs; 0 IIF opens.",
+      "observed": {
+        "uid": "root",
+        "exit_code": 1,
+        "expected_exit_code": 1,
+        "pass": false,
+        "mode": "mock",
+        "executor": "mock_cpu",
+        "tpu_backend": "cpu_emulated",
+        "layers": 4,
+        "tokens": 8,
+        "d_model": 512,
+        "iif": {
+          "backend": "sw_emulated",
+          "signal_path": "sw_emulated",
+          "gpu_gate": false,
+          "bridge_dma_ok": false,
+          "signaler_ip": 3,
+          "require_iif": false,
+          "requirement_met": false,
+          "dev_open_calls": 0
+        },
+        "iif_probe": {
+          "probed": false,
+          "usable": false,
+          "bridge_dma_ok": false,
+          "bridge_errno": 0,
+          "reason": "not_probed_mock"
+        },
+        "nnapi": {
+          "shared_mem": "none",
+          "fenced_dmabuf_policy": "not_applicable",
+          "exec_start_calls": 0,
+          "fenced_dmabuf_refusals": 0
+        },
+        "iova_observation_scope": "full_pool_mock",
+        "vk_shared_tensor_ownership": {
+          "queue_family": "none",
+          "release_acquire_barriers_recorded": 0
+        },
+        "executor_state": {
+          "tainted": true,
+          "taint_reason": "engines not proven idle: injected quiesce failure (device idle cannot be proven)",
+          "failure_recoveries": 1,
+          "submissions_retired_after_drain": 0,
+          "ledger_inflight_at_exit": 1,
+          "pool_inflight_slots_at_exit": 1
+        },
+        "arms_max_abs_diff": 0,
+        "arms": {
+          "host_staged": {
+            "ran": false,
+            "pass": false,
+            "skip_reason": "not_selected"
+          },
+          "sync_file_poll": {
+            "ran": false,
+            "pass": false,
+            "skip_reason": "error",
+            "error": "token 1: injected GPU fence failure at layer 2 (mid slot left INFLIGHT) [executor tainted: engines not proven idle: injected quiesce failure (device idle cannot be proven)]",
+            "recovery": "tainted"
+          },
+          "r_iif": {
+            "ran": false,
+            "pass": false,
+            "skip_reason": "executor_tainted",
+            "error": "skipped: executor tainted by an earlier arm (engines not proven idle: injected quiesce failure (device idle cannot be proven))"
+          }
+        },
+        "iif_dev_open_events": 0
+      }
+    }
+  ],
+  "iif_open_watch": {
+    "iif-probe-only.json": {
+      "events": 1,
+      "expect": "nonzero"
+    },
+    "mock-root-L4-T8-d512.json": {
+      "events": 0,
+      "expect": "zero"
+    },
+    "mock-root-fault-recovery-L4-T8-d512.json": {
+      "events": 0,
+      "expect": "zero"
+    },
+    "mock-root-fault-tainted-L4-T8-d512.json": {
+      "events": 0,
+      "expect": "zero"
+    }
+  },
+  "health": {
+    "hal_pids": {
+      "after_dmabuf_guard": "9820 9829",
+      "before": "9820 9829",
+      "before_dmabuf_guard": "9820 9829",
+      "end": "9820 9829"
+    },
+    "hal_pid_exit_codes": {
+      "after_dmabuf_guard": 0,
+      "before": 0,
+      "before_dmabuf_guard": 0,
+      "end": 0
+    },
+    "kernel_log_new_lines": 1095,
+    "kernel_log_selinux_avc_denials": {
+      "u:r:gxp_logging:s0 -> u:object_r:traced_producer_socket:s0": 2,
+      "u:r:hal_camera_default:s0 -> u:object_r:traced_producer_socket:s0": 6,
+      "u:r:hal_health_default:s0 -> u:object_r:fwk_stats_service:s0": 4,
+      "u:r:hal_neuralnetworks_darwinn:s0 -> u:object_r:traced_producer_socket:s0": 2,
+      "u:r:mediacodec_google:s0 -> u:object_r:traced_producer_socket:s0": 2,
+      "u:r:shell:s0 -> u:object_r:iif_device:s0": 3,
+      "u:r:shell:s0 -> u:object_r:shell_data_file:s0": 1,
+      "u:r:shell:s0 -> u:object_r:sysfs_iio_devices:s0": 3,
+      "u:r:shell:s0 -> u:r:shell:s0": 2
+    },
+    "kernel_log_subsystem_fault_lines": [],
+    "kernel_log_generic_fault_lines": [],
+    "kernel_log_subsystem_info_lines": 352,
+    "crash_buffer": {
+      "after_exit_code": 0,
+      "before_exit_code": 0,
+      "cursor_mode": "logcat_T",
+      "lines_after": 0,
+      "lines_before": 0,
+      "new_entries_head": [],
+      "new_lines": 0,
+      "start_timestamp": "12-03 16:48:46.861"
+    },
+    "leftover_processes": "",
+    "cleanup": {
+      "ls_after": "ls: /data/local/freesched-root-capture/fs59g13: No such file or directory",
+      "removed": "/data/local/freesched-root-capture/fs59g13"
+    },
+    "tmp_entries_before": 15,
+    "tmp_unchanged": true,
+    "lock": {
+      "mode": "fcntl.flock LOCK_EX",
+      "path": "/tmp/kodiak-pixel11-adb.lock",
+      "waited_s": 0.0
+    },
+    "started_utc": "2026-12-03T21:48:44Z",
+    "finished_utc": "2026-12-03T21:49:44Z"
+  },
+  "on_device_unit_test": {
+    "transcript": "unit-test-device.txt",
+    "sections": [
+      {
+        "title": "uid shell (adb shell), TMPDIR unset",
+        "exit_code": 0,
+        "all_checks_passed": true
+      },
+      {
+        "title": "uid shell, TMPDIR=<session dir>",
+        "exit_code": 0,
+        "all_checks_passed": true
+      },
+      {
+        "title": "uid 0 (su)",
+        "exit_code": 0,
+        "all_checks_passed": true
+      }
+    ]
+  },
+  "host_verification": {
+    "schema": "freesched.proof.host_verification/v1",
+    "checks": [
+      {
+        "check": "`ctest` (host, Release; all tests except this reconciliation test, which checks the file it would be recorded in)",
+        "result": "PASS, 67/67"
+      },
+      {
+        "check": "ASan + UBSan `ctest -R token_loop` (`halt_on_error=1`)",
+        "result": "PASS, 22/22"
+      },
+      {
+        "check": "`./scripts/clean-room-audit.sh`",
+        "result": "PASS, 0 errors"
+      },
+      {
+        "check": "`arm64-v8a` CMake build with `libopenbuenos` (NDK `27.3.13750724`, `-Wall -Wextra -Werror`)",
+        "result": "PASS: bench `556171c5ae13db8c48135152058a301112fc50976c882dc28281b9ff97cee705`, unit test `c739635816221b9450e83b208a15ea2d821b782fb5abb19f8cf13b10993cbcf9`"
+      },
+      {
+        "check": "`arm64-v8a` CMake build without `libopenbuenos` (NDK `27.3.13750724`, `-Wall -Wextra -Werror`)",
+        "result": "PASS: bench `a0b03fcec656e1e089a9873c0c89b8421f6c504fff2e410715de086d9376902e`, unit test `6926645c9511c26f1fdd1677efa3ee62a3993823a01003677d64c910387f6dc4`"
+      },
+      {
+        "check": "Non-Android Linux `-fsyntax-only` (bench; NDK clang, `__ANDROID__` undefined)",
+        "result": "PASS"
+      },
+      {
+        "check": "Non-Android Linux `-fsyntax-only` (bench + `FREESCHED_HAVE_LIBOPENBUENOS`; NDK clang, `__ANDROID__` undefined)",
+        "result": "PASS"
+      },
+      {
+        "check": "Non-Android Linux `-fsyntax-only` (unit test; NDK clang, `__ANDROID__` undefined)",
+        "result": "PASS"
+      }
+    ]
+  },
+  "open_issues": [
+    {
+      "id": "intermittent-r_iif-parity",
+      "status": "open, not fixed by this PR",
+      "summary": "one d = 1024 sweep run in an earlier Generation 6 capture session on this branch completed r_iif without an error but failed the parity gate while host_staged and sync_file_poll in the same process passed; raw output and session manifest are kept under observed-failures/ (generated key observed_failures). Follow-up runs did not reproduce it. Suspected rare pre-existing race in the NNAPI fence chain / cache maintenance; the parity gate fails the run"
+    }
+  ],
+  "observed_failures": [
+    {
+      "dir": "observed-failures/session3-r_iif-d1024",
+      "file": "bench-L12-T64-d1024.json",
+      "session_started_utc": "2026-12-03T03:31:36Z",
+      "args": [
+        "--live",
+        "--layers",
+        "12",
+        "--tokens",
+        "64",
+        "--warmup",
+        "4",
+        "--d",
+        "1024",
+        "--min-cos",
+        "0.995",
+        "--require-iif",
+        "--json"
+      ],
+      "uid": "root",
+      "exit_code": 1,
+      "expected_exit_code": 0,
+      "binary_sha256": "47393eab7f61a72e08dfd0c9fcc7e64694931d3655136525764b60f54b6608ca",
+      "stdout_sha256": "b284c2e9a30b433eb01455500105d055fc907fcff156b7f516d5bf6fa16edb9b",
+      "session_unexpected_exits": [
+        "bench-L12-T64-d1024.json"
+      ],
+      "json_parsed": true,
+      "pass": false,
+      "executor_state": {
+        "tainted": false,
+        "taint_reason": "",
+        "failure_recoveries": 0,
+        "submissions_retired_after_drain": 0,
+        "ledger_inflight_at_exit": 0,
+        "pool_inflight_slots_at_exit": 0
+      },
+      "arms": {
+        "host_staged": {
+          "ran": true,
+          "pass": true,
+          "cos": 0.999312121,
+          "cos_min_tok": 0.999042695,
+          "max_abs_err": 0.165879
+        },
+        "sync_file_poll": {
+          "ran": true,
+          "pass": true,
+          "cos": 0.999312121,
+          "cos_min_tok": 0.999042695,
+          "max_abs_err": 0.165879
+        },
+        "r_iif": {
+          "ran": true,
+          "pass": false,
+          "cos": 0.923857635,
+          "cos_min_tok": 0.6395106,
+          "max_abs_err": 3.60791
+        }
+      }
+    }
+  ]
+}
