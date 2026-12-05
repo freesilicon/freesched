@@ -324,17 +324,17 @@ typedef struct pc_graph_stats {
   uint64_t dma_sync_calls;
   double   max_abs_err;
   double   nmse;
-  int      ob_hw_active;
-  int      ob_emitter_active;
-  int      ob_freetile_active;
-  uint64_t ob_calls;
-  uint64_t ob_tiles_dispatched;
-  uint64_t ob_hw_us;
-  uint64_t ob_w_hits;
-  uint64_t ob_w_misses;
-  uint64_t ob_w_evictions;
-  uint64_t ob_weight_pack_us;
-  uint64_t ob_weight_cache_bytes;
+  int      freetpu_hw_active;
+  int      freetpu_emitter_active;
+  int      freetpu_freetile_active;
+  uint64_t freetpu_calls;
+  uint64_t freetpu_tiles_dispatched;
+  uint64_t freetpu_hw_us;
+  uint64_t freetpu_w_hits;
+  uint64_t freetpu_w_misses;
+  uint64_t freetpu_w_evictions;
+  uint64_t freetpu_weight_pack_us;
+  uint64_t freetpu_weight_cache_bytes;
 } pc_graph_stats_t;
 
 typedef struct pc_graph pc_graph_t;

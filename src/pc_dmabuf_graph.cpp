@@ -344,17 +344,17 @@ static fs_status_t pc_fill_graph_stats(const pc_graph_t* graph,
   out_stats->dma_sync_calls          = tel.dma_sync_calls;
   out_stats->max_abs_err             = parity.max_abs_err;
   out_stats->nmse                    = parity.nmse;
-  out_stats->ob_hw_active            = ob_prof.hw_active;
-  out_stats->ob_emitter_active       = ob_prof.emitter_active;
-  out_stats->ob_freetile_active      = ob_prof.freetile_active;
-  out_stats->ob_calls                = ob_prof.calls;
-  out_stats->ob_tiles_dispatched     = ob_prof.tiles_dispatched;
-  out_stats->ob_hw_us                = ob_prof.hw_us;
-  out_stats->ob_w_hits               = ob_prof.weight_cache_hits;
-  out_stats->ob_w_misses             = ob_prof.weight_cache_misses;
-  out_stats->ob_w_evictions          = ob_prof.weight_cache_evictions;
-  out_stats->ob_weight_pack_us       = ob_prof.weight_pack_us;
-  out_stats->ob_weight_cache_bytes   = ob_prof.weight_cache_bytes;
+  out_stats->freetpu_hw_active          = ob_prof.hw_active;
+  out_stats->freetpu_emitter_active     = ob_prof.emitter_active;
+  out_stats->freetpu_freetile_active    = ob_prof.freetile_active;
+  out_stats->freetpu_calls              = ob_prof.calls;
+  out_stats->freetpu_tiles_dispatched   = ob_prof.tiles_dispatched;
+  out_stats->freetpu_hw_us              = ob_prof.hw_us;
+  out_stats->freetpu_w_hits             = ob_prof.weight_cache_hits;
+  out_stats->freetpu_w_misses           = ob_prof.weight_cache_misses;
+  out_stats->freetpu_w_evictions        = ob_prof.weight_cache_evictions;
+  out_stats->freetpu_weight_pack_us     = ob_prof.weight_pack_us;
+  out_stats->freetpu_weight_cache_bytes = ob_prof.weight_cache_bytes;
   return FS_OK;
 }
 

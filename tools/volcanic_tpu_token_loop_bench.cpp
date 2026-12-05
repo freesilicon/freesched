@@ -2122,29 +2122,29 @@ class LiveExecutor : public Executor {
   }
 
   bool init_ob(const char* heap, const char* dive, std::string* err) {
-    ob_config_t cfg = ob_config_default();
+    freetpu_config_t cfg = freetpu_config_default();
     cfg.mock_mode = 0;
     cfg.dma_heap_path = heap;
     cfg.perf_mode = 5u;
-    if (ob_context_create(&cfg, &ob_) != OB_OK || !ob_) {
-      *err = "ob_context_create failed (no Tensor G5 EdgeTPU node)";
+    if (freetpu_context_create(&cfg, &ob_) != FREETPU_OK || !ob_) {
+      *err = "freetpu_context_create failed (no Tensor G5 EdgeTPU node)";
       ob_ = nullptr;
       return false;
     }
-    if (ob_gemm_register_builtin_emitter(ob_, dive) != OB_OK) {
-      *err = sanitize_ob_error(std::string("ob_gemm_register_builtin_emitter failed: ") + ob_context_last_error(ob_));
+    if (freetpu_gemm_register_builtin_emitter(ob_, dive) != FREETPU_OK) {
+      *err = sanitize_ob_error(std::string("freetpu_gemm_register_builtin_emitter failed: ") + freetpu_context_last_error(ob_));
       return false;
     }
     for (uint32_t pp = 0u; pp < 2u; ++pp) {
       if (!ob_map(p_->sbuf(p_->mid_slot(pp)), &mid_iova_[pp]) || !ob_map(p_->sbuf(p_->out_slot(pp)), &out_iova_[pp])) {
-        *err = sanitize_ob_error(std::string("ob_dmabuf_map failed: ") + ob_context_last_error(ob_));
+        *err = sanitize_ob_error(std::string("freetpu_dmabuf_map failed: ") + freetpu_context_last_error(ob_));
         return false;
       }
     }
     /*
      * Pre-warm every layer's libfreetpu packed weight cache strictly BEFORE
-     * fs_iova_pool_enter_hot_loop() (even when --warmup 0): ob_gemm_matmul_f32_w8a16_dmabuf
-     * lazily packs and IOVA-maps per-layer weight buffers inside ob_context_t on
+     * fs_iova_pool_enter_hot_loop() (even when --warmup 0): freetpu_gemm_matmul_f32_w8a16_dmabuf
+     * lazily packs and IOVA-maps per-layer weight buffers inside freetpu_context_t on
      * first use, so one full pass across all L layers keeps those allocations and
      * mappings out of the hot loop.
      */
@@ -2158,12 +2158,12 @@ class LiveExecutor : public Executor {
     ob_prewarmed_layers_ = 0u;
     for (uint32_t l = 0u; l < m_.layers; ++l) {
       const int8_t* wf = m_.w_ffn.data() + static_cast<size_t>(l) * d * d;
-      ob_invoke_stats_t st{};
-      const ob_status_t rc = ob_gemm_matmul_f32_w8a16_dmabuf(ob_, mid_iova_[0u], d * sizeof(float), wf, d, d,
-                                                            out_iova_[0u], d * sizeof(float), &st);
-      if (rc != OB_OK) {
+      freetpu_invoke_stats_t st{};
+      const freetpu_status_t rc = freetpu_gemm_matmul_f32_w8a16_dmabuf(ob_, mid_iova_[0u], d * sizeof(float), wf, d, d,
+                                                                       out_iova_[0u], d * sizeof(float), &st);
+      if (rc != FREETPU_OK) {
         *err = sanitize_ob_error(std::string("libfreetpu weight pre-warm failed at layer ") + std::to_string(l) +
-                                 ": " + ob_status_string(rc) + " (" + ob_context_last_error(ob_) + ")");
+                                 ": " + freetpu_status_string(rc) + " (" + freetpu_context_last_error(ob_) + ")");
         return false;
       }
       ob_prewarmed_layers_ += 1u;
@@ -2174,11 +2174,11 @@ class LiveExecutor : public Executor {
   void shutdown_ob() {
     if (ob_) {
       for (uint32_t pp = 0u; pp < 2u; ++pp) {
-        if (mid_iova_[pp]) (void)ob_dmabuf_unmap(ob_, mid_iova_[pp]);
-        if (out_iova_[pp]) (void)ob_dmabuf_unmap(ob_, out_iova_[pp]);
+        if (mid_iova_[pp]) (void)freetpu_dmabuf_unmap(ob_, mid_iova_[pp]);
+        if (out_iova_[pp]) (void)freetpu_dmabuf_unmap(ob_, out_iova_[pp]);
         mid_iova_[pp] = out_iova_[pp] = 0u;
       }
-      ob_context_destroy(ob_);
+      freetpu_context_destroy(ob_);
       ob_ = nullptr;
     }
     ob_upfront_maps_ = 0u;
@@ -2189,7 +2189,7 @@ class LiveExecutor : public Executor {
     const off_t len = lseek(b->dmabuf_fd, 0, SEEK_END);
     const uint64_t sz = (len > 0 && static_cast<size_t>(len) >= b->size) ? static_cast<uint64_t>(len)
                                                                          : static_cast<uint64_t>(b->size);
-    if (ob_dmabuf_map(ob_, b->dmabuf_fd, 0u, sz, OB_BUF_BIDIRECTIONAL, out_iova) != OB_OK) return false;
+    if (freetpu_dmabuf_map(ob_, b->dmabuf_fd, 0u, sz, FREETPU_BUF_BIDIRECTIONAL, out_iova) != FREETPU_OK) return false;
     ob_upfront_maps_ += 1u;
     return true;
   }
@@ -2863,11 +2863,11 @@ class LiveExecutor : public Executor {
     }
 #ifdef FREESCHED_HAVE_LIBFREETPU
     if (ob_ != nullptr) {
-      const ob_status_t orc = ob_graph_wait_all(ob_, 0u);
-      if (orc != OB_OK) {
-        const char* st = ob_status_string(orc);
-        const char* last = ob_context_last_error(ob_);
-        *why += std::string(why->empty() ? "" : "; ") + "ob_graph_wait_all returned " + (st ? st : "error") +
+      const freetpu_status_t orc = freetpu_graph_wait_all(ob_, 0u);
+      if (orc != FREETPU_OK) {
+        const char* st = freetpu_status_string(orc);
+        const char* last = freetpu_context_last_error(ob_);
+        *why += std::string(why->empty() ? "" : "; ") + "freetpu_graph_wait_all returned " + (st ? st : "error") +
                 (last && last[0] ? std::string(" (") + last + ")" : std::string());
         ok = false;
       }
@@ -2890,17 +2890,17 @@ class LiveExecutor : public Executor {
     const uint32_t d = m_.d;
 #ifdef FREESCHED_HAVE_LIBFREETPU
     if (tpu_ == TPU_OB) {
-      ob_invoke_stats_t st{};
-      ob_status_t rc;
+      freetpu_invoke_stats_t st{};
+      freetpu_status_t rc;
       if (staged) {
-        rc = ob_gemm_matmul_f32_w8a16_tile(ob_, stage_in_.data(), wf, ones_.data(), d, d, stage_out_.data(), &st);
+        rc = freetpu_gemm_matmul_f32_w8a16_tile(ob_, stage_in_.data(), wf, ones_.data(), d, d, stage_out_.data(), &st);
       } else {
-        rc = ob_gemm_matmul_f32_w8a16_dmabuf(ob_, mid_iova_[pp], d * sizeof(float), wf, d, d, out_iova_[pp],
-                                             d * sizeof(float), &st);
+        rc = freetpu_gemm_matmul_f32_w8a16_dmabuf(ob_, mid_iova_[pp], d * sizeof(float), wf, d, d, out_iova_[pp],
+                                                  d * sizeof(float), &st);
       }
-      if (rc != OB_OK) {
-        *err = sanitize_ob_error(std::string("EdgeTPU W8A16 failed: ") + ob_status_string(rc) + " (" +
-                                 ob_context_last_error(ob_) + ")");
+      if (rc != FREETPU_OK) {
+        *err = sanitize_ob_error(std::string("EdgeTPU W8A16 failed: ") + freetpu_status_string(rc) + " (" +
+                                 freetpu_context_last_error(ob_) + ")");
         return false;
       }
       c->tpu_hw_us += static_cast<double>(st.hw_execution_us);
@@ -2966,9 +2966,9 @@ class LiveExecutor : public Executor {
   bool                         nn_zero_copy_bound_ = true; /* false: dmabuf_fd blocked from NNAPI (EdgeTPU) */
   uint64_t                     nn_outstanding_ = 0u;       /* started NNAPI hops not yet released */
 #ifdef FREESCHED_HAVE_LIBFREETPU
-  ob_context_t* ob_ = nullptr;
-  uint64_t      mid_iova_[2] = {0u, 0u};
-  uint64_t      out_iova_[2] = {0u, 0u};
+  freetpu_context_t* ob_ = nullptr;
+  uint64_t           mid_iova_[2] = {0u, 0u};
+  uint64_t           out_iova_[2] = {0u, 0u};
 #endif
 };
 #endif /* FS_TL_HAVE_VULKAN */
