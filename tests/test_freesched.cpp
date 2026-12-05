@@ -746,7 +746,7 @@ static fs_status_t custom_tpu_exec(void* ud, const fs_op_desc_t* op, const fs_fe
 }
 
 static bool test_custom_vtable_and_ggml_seam() {
-  /* 5a: Custom pluggable backend vtable (simulates libopenbuenos drop-in) */
+  /* 5a: Custom pluggable backend vtable (simulates libfreetpu drop-in) */
   fs_config_t cfg = fs_config_default();
   cfg.mock_mode   = 1;
   cfg.profile     = FS_PROFILE_PIXEL11_MALIBU;
@@ -759,7 +759,7 @@ static bool test_custom_vtable_and_ggml_seam() {
   std::memset(&ops, 0, sizeof(ops));
   ops.struct_size   = static_cast<uint32_t>(sizeof(fs_backend_ops_t));
   ops.dev           = FS_DEV_TPU;
-  ops.name          = "custom_openbuenos_plugin";
+  ops.name          = "custom_freetpu_plugin";
   ops.user_data     = &st;
   ops.supports_op   = custom_tpu_supports;
   ops.import_dmabuf = custom_tpu_import;
@@ -1014,7 +1014,7 @@ static bool test_dmabuf_reconcile_and_router_pricing() {
 }
 
 /* =========================================================================
- * Test 7: Real Linux DMA-BUF Sync/Fence Engine + OpenBuenos & Vulkan Adapters
+ * Test 7: Real Linux DMA-BUF Sync/Fence Engine + FreeTPU & Vulkan Adapters
  * ========================================================================= */
 static bool test_real_backend_adapters_and_dmabuf_sync() {
   fs_config_t cfg = fs_config_default();
@@ -1025,9 +1025,9 @@ static bool test_real_backend_adapters_and_dmabuf_sync() {
   CHECK(fs_context_create(&cfg, &ctx) == FS_OK);
 
   /* Register optional real backend adapters (with host fallback for offline CI) */
-  fs_openbuenos_config_t ob_cfg = fs_openbuenos_config_default();
-  ob_cfg.allow_mock_fallback    = 1;
-  CHECK(fs_backend_register_openbuenos(ctx, &ob_cfg) == FS_OK);
+  fs_freetpu_config_t ob_cfg = fs_freetpu_config_default();
+  ob_cfg.allow_mock_fallback = 1;
+  CHECK(fs_backend_register_freetpu(ctx, &ob_cfg) == FS_OK);
 
   fs_vulkan_dmabuf_config_t vk_cfg = fs_vulkan_dmabuf_config_default();
   vk_cfg.allow_mock_fallback       = 1;

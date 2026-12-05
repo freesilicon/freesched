@@ -8,7 +8,7 @@
  *   1. Direct mmap-backed GGUF reader with strict bounds & inkling2_loop checks
  *   2. 1024-token sliding-window KV ring buffer (40/48 looped visits)
  *   3. 16-byte SoA expert repacker (Q4_0, IQ4_NL, IQ4_XS) + ARM64 NEON/sdot GEMV
- *   4. Pre-baked zero-copy DMA-BUF execution graph + openbuenos & DSpark dedup
+ *   4. Pre-baked zero-copy DMA-BUF execution graph + libfreetpu & DSpark dedup
  */
 #ifndef POCKETCODER_RUNNER_H_
 #define POCKETCODER_RUNNER_H_
@@ -363,7 +363,7 @@ fs_status_t pc_graph_step_bound(pc_graph_t*       graph,
 /*
  * Executes one pre-baked heterogeneous layer step:
  *   RMSNorm (CPU_NEON/SME2) -> zero-copy DMA-BUF handoff ->
- *   DECODE_GEMV (EdgeTPU/openbuenos) -> Parity check vs reference
+ *   DECODE_GEMV (EdgeTPU/libfreetpu) -> Parity check vs reference
  */
 fs_status_t pc_graph_run_prebaked_step(pc_graph_t*       graph,
                                        const float*      x_in,

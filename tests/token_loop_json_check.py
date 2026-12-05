@@ -833,9 +833,9 @@ def _check_scripts(proof_dir: str) -> int:
                 ]
                 if with_ob:
                     lines.extend([
-                        f"FREESCHED_OPENBUENOS_DIR:PATH={td}/ob",
-                        f"_FREESCHED_OB_INCLUDE:PATH={td}/ob/include",
-                        f"_FREESCHED_OB_LIB:FILEPATH={td}/ob/libopenbuenos.a",
+                        f"FREESCHED_FREETPU_DIR:PATH={td}/ft",
+                        f"_FREESCHED_FREETPU_INCLUDE:PATH={td}/ft/include",
+                        f"_FREESCHED_FREETPU_LIB:FILEPATH={td}/ft/libfreetpu.a",
                     ])
                 with open(os.path.join(bdir, "CMakeCache.txt"), "w", encoding="utf-8") as f:
                     f.write("\n".join(lines) + "\n")
@@ -848,13 +848,13 @@ def _check_scripts(proof_dir: str) -> int:
             ob_dir = mk_build("a64-ob", True, bench_tag=b"with-ob")
             noob_dir = mk_build("a64-noob", False, bench_tag=b"without-ob")
             with mock.patch.object(rec, "_run", return_value=(0, "ok")):
-                # 1. Valid distinct dirs with opposite libopenbuenos settings PASS.
+                # 1. Valid distinct dirs with opposite libfreetpu settings PASS.
                 rows = rec.verify_arm64_matrix(ob_dir, noob_dir, ndk_dir, repo_dir)
                 self.assertTrue(all(r.startswith("PASS:") for _, r in rows), rows)
                 # 2. Passing the same dir for both MUST FAIL.
                 rows = rec.verify_arm64_matrix(ob_dir, ob_dir, ndk_dir, repo_dir)
                 self.assertTrue(all(r.startswith("FAIL:") for _, r in rows), rows)
-                # 3. Swapped dirs (wrong libopenbuenos config in each) MUST FAIL.
+                # 3. Swapped dirs (wrong libfreetpu config in each) MUST FAIL.
                 rows = rec.verify_arm64_matrix(noob_dir, ob_dir, ndk_dir, repo_dir)
                 self.assertTrue(all(r.startswith("FAIL:") for _, r in rows), rows)
                 # 4. Identical bench SHA-256 across with/without MUST FAIL.

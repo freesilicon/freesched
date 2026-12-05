@@ -16,14 +16,16 @@ LDFLAGS  += -ldl
 STB_POSIX_FLAGS := -D_POSIX_C_SOURCE=200809L
 endif
 
-OPENBUENOS_DIR ?=
-ifneq ($(OPENBUENOS_DIR),)
-OB_LIB := $(firstword $(wildcard $(OPENBUENOS_DIR)/build/host/libopenbuenos.a $(OPENBUENOS_DIR)/build/linux-arm64/libopenbuenos.a $(OPENBUENOS_DIR)/build/libopenbuenos.a))
-ifeq ($(OB_LIB),)
-$(error OPENBUENOS_DIR=$(OPENBUENOS_DIR) specified but libopenbuenos.a not found)
+FREETPU_ROOT   ?=
+FREETPU_DIR    ?=
+TPU_DIR        := $(or $(FREETPU_ROOT),$(FREETPU_DIR))
+ifneq ($(TPU_DIR),)
+FREETPU_LIB := $(firstword $(wildcard $(TPU_DIR)/lib/libfreetpu.a $(TPU_DIR)/build/host/libfreetpu.a $(TPU_DIR)/build/linux-arm64/libfreetpu.a $(TPU_DIR)/build/libfreetpu.a $(TPU_DIR)/libfreetpu.a))
+ifeq ($(FREETPU_LIB),)
+$(error FREETPU_ROOT=$(TPU_DIR) specified but libfreetpu.a not found)
 endif
-CXXFLAGS += -DFREESCHED_HAVE_LIBOPENBUENOS=1 -I$(OPENBUENOS_DIR)/include
-LDFLAGS  := $(OB_LIB) $(LDFLAGS)
+CXXFLAGS += -DFREESCHED_HAVE_LIBFREETPU=1 -I$(TPU_DIR)/include $(if $(wildcard $(TPU_DIR)/libfreetpu/include),-I$(TPU_DIR)/libfreetpu/include)
+LDFLAGS  := $(FREETPU_LIB) $(LDFLAGS)
 endif
 
 SRCS := \
@@ -31,7 +33,7 @@ SRCS := \
 	$(THIS_DIR)/src/fs_dmabuf.cpp \
 	$(THIS_DIR)/src/fs_router.cpp \
 	$(THIS_DIR)/src/fs_executor.cpp \
-	$(THIS_DIR)/src/fs_backend_openbuenos.cpp \
+	$(THIS_DIR)/src/fs_backend_freetpu.cpp \
 	$(THIS_DIR)/src/fs_backend_vulkan_dmabuf.cpp \
 	$(THIS_DIR)/src/ggml_freesilicon.cpp \
 	$(THIS_DIR)/src/pc_gguf.cpp \

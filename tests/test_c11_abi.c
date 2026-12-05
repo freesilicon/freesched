@@ -21,8 +21,8 @@
 
 _Static_assert(sizeof(fs_block_q8_0_t) == 34u, "fs_block_q8_0_t must be 34 bytes");
 _Static_assert(sizeof(fs_block_q4_0_t) == 18u, "fs_block_q4_0_t must be 18 bytes");
-_Static_assert(FS_ACT_SILU == 4, "FS_ACT_SILU must match openbuenos OB_ACT_SILU");
-_Static_assert(FS_ACT_GELU == 5, "FS_ACT_GELU must match openbuenos OB_ACT_GELU");
+_Static_assert(FS_ACT_SILU == 4, "FS_ACT_SILU must match libfreetpu OB_ACT_SILU");
+_Static_assert(FS_ACT_GELU == 5, "FS_ACT_GELU must match libfreetpu OB_ACT_GELU");
 
 #define CHECK(cond)                                                              \
   do {                                                                           \
@@ -177,13 +177,13 @@ int main(void) {
   fs_buffer_release(ctx, rec_buf);
 
   /* Verify C11 optional backend adapter registration & telemetry APIs */
-  fs_openbuenos_config_t ob_cfg = fs_openbuenos_config_default();
+  fs_freetpu_config_t ob_cfg = fs_freetpu_config_default();
   CHECK(ob_cfg.enable_freetile == 1);
   CHECK(ob_cfg.perf_mode == 5u);
   fs_vulkan_dmabuf_config_t vk_cfg = fs_vulkan_dmabuf_config_default();
-  CHECK(fs_backend_register_openbuenos(ctx, &ob_cfg) == FS_OK);
-  fs_openbuenos_profile_t ob_prof;
-  CHECK(fs_backend_openbuenos_get_profile(ctx, &ob_prof) == FS_OK);
+  CHECK(fs_backend_register_freetpu(ctx, &ob_cfg) == FS_OK);
+  fs_freetpu_profile_t ob_prof;
+  CHECK(fs_backend_freetpu_get_profile(ctx, &ob_prof) == FS_OK);
   CHECK(fs_backend_register_vulkan_dmabuf(ctx, &vk_cfg) == FS_OK);
 
   fs_context_destroy(ctx);

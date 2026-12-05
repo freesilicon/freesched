@@ -15,7 +15,7 @@
  *   Volcanic GPU   : x     = RMSNorm(Y[l] * Scale[l] + x) * Gamma[l]   (dequant + residual + norm)
  *
  * EdgeTPU stage backends (--tpu-backend, default auto):
- *   openbuenos : libopenbuenos W8A16 over pinned DMA-BUF IOVAs (Tensor G5 node).
+ *   freetpu    : libfreetpu W8A16 over pinned DMA-BUF IOVAs (Tensor G5 node).
  *   nnapi      : selected automatically when no Tensor G5 node opens (e.g. Tensor
  *                G6): one NNAPI TENSOR_QUANT8_ASYMM NHWC 1x1 CONV_2D per layer
  *                compiled for the google-edgetpu ACCELERATOR (same lowering as
@@ -30,19 +30,19 @@
  * hot-loop mode active so any dynamic pool map/unmap fails closed
  * (hot_loop_map_count == 0 && hot_loop_unmap_count == 0 is asserted for the
  * pool slots). External backend resources (NNAPI AHardwareBuffers, or
- * libopenbuenos packed weight caches) are prepared/pre-warmed across all L
+ * libfreetpu packed weight caches) are prepared/pre-warmed across all L
  * layers before hot-loop entry, and iova_observation_scope reports what the
  * pool counters observe.
  *
  * Synchronization arms for each of the 2*L inter-IP handoffs per token:
  *   host_staged    : CPU blocks on the producer (vkWaitForFences / synchronous
- *                    NNAPI or libopenbuenos compute) and bounces every tensor
+ *                    NNAPI or libfreetpu compute) and bounces every tensor
  *                    through host memory (2L host copies per token).
  *   sync_file_poll : zero-copy. Each asynchronous hop exports a sync_file
  *                    (Vulkan SYNC_FD semaphore / NNAPI output sync fence) that
  *                    a waiter thread poll()s before waking the submitting
  *                    thread. NNAPI: 2L polls + wakeups per token.
- *                    --tpu-backend openbuenos (ob_gemm_matmul_f32_w8a16_dmabuf
+ *                    --tpu-backend freetpu (ob_gemm_matmul_f32_w8a16_dmabuf
  *                    waits synchronously before returning) and --tpu-backend
  *                    cpu: L wakeups (only the GPU -> TPU/CPU Vulkan SYNC_FD;
  *                    the synchronous output hop is counted in
@@ -114,8 +114,8 @@
 #define FS_TL_HAVE_VULKAN 0
 #endif
 
-#ifdef FREESCHED_HAVE_LIBOPENBUENOS
-#include "openbuenos.h"
+#ifdef FREESCHED_HAVE_LIBFREETPU
+#include "freetpu.h"
 #endif
 
 namespace {
@@ -409,7 +409,7 @@ struct TokenCounters {
   uint64_t sync_files_imported = 0u;
   uint64_t iif_fences = 0u;
   /*
-   * tpu_hw_us is hardware EdgeTPU execution time only (libopenbuenos
+   * tpu_hw_us is hardware EdgeTPU execution time only (libfreetpu
    * hw_execution_us). NNAPI, including synchronous ANeuralNetworksExecution_compute,
    * does not measure it: the JSON emits null unless tpu_hw_measured is set.
    * nnapi_sync_call_us is the host-side compute() duration and is null on fenced arms.
@@ -438,7 +438,7 @@ struct TokenCounters {
   /*
    * Hops whose producer finished synchronously on the decode thread before the
    * handoff: --tpu-backend cpu W8A16 output writes (synchronous_cpu_hops) and
-   * --tpu-backend openbuenos ob_gemm_matmul_f32_w8a16_dmabuf completions
+   * --tpu-backend freetpu ob_gemm_matmul_f32_w8a16_dmabuf completions
    * (synchronous_tpu_hops). No asynchronous producer fence exists, so neither
    * is exported/polled or counted in fence_handoffs.
    */
@@ -499,7 +499,7 @@ class Executor {
    * device work still queued and with fs_iova_pool submissions INFLIGHT (e.g.
    * a rejected GPU fence short-circuits the slot retire). Reusing the executor
    * is safe only once every engine is proven idle, so:
-   *   1. quiesce(): vkDeviceWaitIdle (live), ob_graph_wait_all (libopenbuenos),
+   *   1. quiesce(): vkDeviceWaitIdle (live), ob_graph_wait_all (libfreetpu),
    *      and no NNAPI execution/event or IIF fence may still be outstanding;
    *   2. only if (1) holds, retire every submission still in the ledger
    *      (its device work is proven finished) and require every pool slot to
@@ -830,7 +830,7 @@ class MockExecutor : public Executor {
 };
 
 /* -------------------------------------------------------------------------
- * Live executor: Volcanic Vulkan + EdgeTPU (libopenbuenos | NNAPI accelerator | CPU)
+ * Live executor: Volcanic Vulkan + EdgeTPU (libfreetpu | NNAPI accelerator | CPU)
  * ------------------------------------------------------------------------- */
 #if FS_TL_HAVE_VULKAN
 
@@ -1137,7 +1137,7 @@ struct VkRunner {
      * VK_QUEUE_FAMILY_FOREIGN_EXT (VK_EXT_queue_family_foreign) can represent.
      * VK_QUEUE_FAMILY_EXTERNAL is limited to the same physical device and driver,
      * so it is NOT a valid fallback: without the extension the accelerator
-     * backends (openbuenos, nnapi) report themselves unavailable in select_tpu().
+     * backends (freetpu, nnapi) report themselves unavailable in select_tpu().
      */
     if (has_qf_foreign) dev_exts.push_back("VK_EXT_queue_family_foreign");
     const float prio = 1.0f;
@@ -1720,9 +1720,9 @@ class LiveExecutor : public Executor {
   ~LiveExecutor() override { shutdown(); }
 
   const char* name() const override {
-    return tpu_ == TPU_NNAPI ? "live_vulkan_nnapi" : (tpu_ == TPU_OB ? "live_vulkan_openbuenos" : "live_vulkan_cpu_tpu");
+    return tpu_ == TPU_NNAPI ? "live_vulkan_nnapi" : (tpu_ == TPU_OB ? "live_vulkan_freetpu" : "live_vulkan_cpu_tpu");
   }
-  const char* tpu_name() const { return tpu_ == TPU_NNAPI ? "nnapi" : (tpu_ == TPU_OB ? "openbuenos" : "cpu"); }
+  const char* tpu_name() const { return tpu_ == TPU_NNAPI ? "nnapi" : (tpu_ == TPU_OB ? "freetpu" : "cpu"); }
   bool quant() const { return tpu_ == TPU_NNAPI; }
   const std::string& fallback_reason() const { return fallback_reason_; }
   const char* nn_device() const { return nn_.device_name(); }
@@ -1989,7 +1989,7 @@ class LiveExecutor : public Executor {
         c->synchronous_cpu_hops += 1u;
       } else {
         /*
-         * --tpu-backend openbuenos: ob_gemm_matmul_f32_w8a16_dmabuf() waits
+         * --tpu-backend freetpu: ob_gemm_matmul_f32_w8a16_dmabuf() waits
          * synchronously for EdgeTPU completion before returning. Do not export or
          * poll a DMA-BUF fence or create a no-op CPU-proxy IIF after synchronous
          * completion; count the TPU -> GPU hop as synchronous (L per token) and
@@ -2036,10 +2036,10 @@ class LiveExecutor : public Executor {
       return;
     }
     vk_.wait_idle();
-#ifdef FREESCHED_HAVE_LIBOPENBUENOS
+#ifdef FREESCHED_HAVE_LIBFREETPU
     shutdown_ob();
 #endif
-    (void)ones_.size(); /* host-staged EdgeTPU tile scale vector (libopenbuenos builds) */
+    (void)ones_.size(); /* host-staged EdgeTPU tile scale vector (libfreetpu builds) */
     nn_.free_layers();
     release_qbufs();
     nn_.shutdown();
@@ -2060,7 +2060,7 @@ class LiveExecutor : public Executor {
   uint32_t nn_ahb_registrations() const { return nn_ahb_registrations_; }
 
  private:
-  /* ---- TPU backend auto-selection: openbuenos (Tensor G5 node) -> NNAPI accelerator -> error ---- */
+  /* ---- TPU backend auto-selection: freetpu (Tensor G5 node) -> NNAPI accelerator -> error ---- */
   bool select_tpu(const char* heap, const char* dive, std::string* err) {
     if (req_ == "cpu") {
       tpu_ = TPU_CPU;
@@ -2078,9 +2078,9 @@ class LiveExecutor : public Executor {
              "': GPU<->EdgeTPU zero-copy accelerator path unavailable (try --tpu-backend cpu)";
       return false;
     }
-    if (req_ == "openbuenos" || req_ == "auto") {
+    if (req_ == "freetpu" || req_ == "auto") {
       std::string ob_err;
-#ifdef FREESCHED_HAVE_LIBOPENBUENOS
+#ifdef FREESCHED_HAVE_LIBFREETPU
       if (init_ob(heap, dive, &ob_err)) {
         tpu_ = TPU_OB;
         return true;
@@ -2089,13 +2089,13 @@ class LiveExecutor : public Executor {
 #else
       (void)heap;
       (void)dive;
-      ob_err = "built without FREESCHED_HAVE_LIBOPENBUENOS";
+      ob_err = "built without FREESCHED_HAVE_LIBFREETPU";
 #endif
-      if (req_ == "openbuenos") {
+      if (req_ == "freetpu") {
         *err = ob_err + " (try --tpu-backend nnapi or cpu)";
         return false;
       }
-      fallback_reason_ = "openbuenos: " + ob_err;
+      fallback_reason_ = "freetpu: " + ob_err;
     } else {
       (void)heap;
       (void)dive;
@@ -2110,7 +2110,7 @@ class LiveExecutor : public Executor {
     return false;
   }
 
-#ifdef FREESCHED_HAVE_LIBOPENBUENOS
+#ifdef FREESCHED_HAVE_LIBFREETPU
   static std::string sanitize_ob_error(std::string s) {
     const std::string needle = std::string("/data") + "/local" + "/tmp/";
     size_t pos = 0u;
@@ -2142,7 +2142,7 @@ class LiveExecutor : public Executor {
       }
     }
     /*
-     * Pre-warm every layer's libopenbuenos packed weight cache strictly BEFORE
+     * Pre-warm every layer's libfreetpu packed weight cache strictly BEFORE
      * fs_iova_pool_enter_hot_loop() (even when --warmup 0): ob_gemm_matmul_f32_w8a16_dmabuf
      * lazily packs and IOVA-maps per-layer weight buffers inside ob_context_t on
      * first use, so one full pass across all L layers keeps those allocations and
@@ -2152,7 +2152,7 @@ class LiveExecutor : public Executor {
     std::vector<float> zeros(d, 0.0f);
     uint64_t dummy_sync = 0u;
     if (!cpu_write(p_->ctx, p_->sbuf(p_->mid_slot(0u)), zeros.data(), d * sizeof(float), &dummy_sync)) {
-      *err = "libopenbuenos weight pre-warm zero-fill failed";
+      *err = "libfreetpu weight pre-warm zero-fill failed";
       return false;
     }
     ob_prewarmed_layers_ = 0u;
@@ -2162,7 +2162,7 @@ class LiveExecutor : public Executor {
       const ob_status_t rc = ob_gemm_matmul_f32_w8a16_dmabuf(ob_, mid_iova_[0u], d * sizeof(float), wf, d, d,
                                                             out_iova_[0u], d * sizeof(float), &st);
       if (rc != OB_OK) {
-        *err = sanitize_ob_error(std::string("libopenbuenos weight pre-warm failed at layer ") + std::to_string(l) +
+        *err = sanitize_ob_error(std::string("libfreetpu weight pre-warm failed at layer ") + std::to_string(l) +
                                  ": " + ob_status_string(rc) + " (" + ob_context_last_error(ob_) + ")");
         return false;
       }
@@ -2830,7 +2830,7 @@ class LiveExecutor : public Executor {
   /*
    * Failure-recovery drain. Release any imported IIF gate first. vkDeviceWaitIdle
    * must return VK_SUCCESS (a lost or hung device cannot prove buffer reuse safe),
-   * any active libopenbuenos context must drain all in-flight jobs
+   * any active libfreetpu context must drain all in-flight jobs
    * (ob_graph_wait_all == OB_OK), every NNAPI hop must have been waited and
    * released, and no IIF fence may still be open (an unsignaled gate is
    * intentionally leaked rather than closed, which also fails here). When the
@@ -2861,7 +2861,7 @@ class LiveExecutor : public Executor {
       *why = "vkDeviceWaitIdle returned " + std::to_string(static_cast<int>(vr));
       ok = false;
     }
-#ifdef FREESCHED_HAVE_LIBOPENBUENOS
+#ifdef FREESCHED_HAVE_LIBFREETPU
     if (ob_ != nullptr) {
       const ob_status_t orc = ob_graph_wait_all(ob_, 0u);
       if (orc != OB_OK) {
@@ -2888,7 +2888,7 @@ class LiveExecutor : public Executor {
   bool run_tpu(bool staged, const int8_t* wf, uint32_t pp, fs_dmabuf_t* mid, fs_dmabuf_t* out, TokenCounters* c,
                std::string* err) {
     const uint32_t d = m_.d;
-#ifdef FREESCHED_HAVE_LIBOPENBUENOS
+#ifdef FREESCHED_HAVE_LIBFREETPU
     if (tpu_ == TPU_OB) {
       ob_invoke_stats_t st{};
       ob_status_t rc;
@@ -2909,7 +2909,7 @@ class LiveExecutor : public Executor {
     }
 #endif
     (void)pp;
-    (void)c; /* only the libopenbuenos path and the fenced CPU path below use the counters */
+    (void)c; /* only the libfreetpu path and the fenced CPU path below use the counters */
     if (staged) {
       /* host_staged: the caller already counted the stage_in_ / stage_out_ copies. */
       cpu_tpu_w8a16(wf, stage_in_.data(), stage_out_.data(), d, &scratch_);
@@ -2965,7 +2965,7 @@ class LiveExecutor : public Executor {
   bool                         allow_edgetpu_dmabuf_probe_ = false;
   bool                         nn_zero_copy_bound_ = true; /* false: dmabuf_fd blocked from NNAPI (EdgeTPU) */
   uint64_t                     nn_outstanding_ = 0u;       /* started NNAPI hops not yet released */
-#ifdef FREESCHED_HAVE_LIBOPENBUENOS
+#ifdef FREESCHED_HAVE_LIBFREETPU
   ob_context_t* ob_ = nullptr;
   uint64_t      mid_iova_[2] = {0u, 0u};
   uint64_t      out_iova_[2] = {0u, 0u};
@@ -3133,10 +3133,10 @@ void print_usage(const char* argv0) {
                "  --odpm-root <dir>         IIO root (default /sys/bus/iio/devices)\n"
                "  --odpm-unit-j <x>         Joules per energy_value unit (finite, > 0; default 1e-6)\n"
                "  --heap <path>             DMA-BUF heap (default /dev/dma_heap/system)\n"
-               "  --dive <path>             Optional RV64 DIVE interpreter for libopenbuenos\n"
+               "  --dive <path>             Optional RV64 DIVE interpreter for libfreetpu\n"
                "  --preferred-driver <str>  Vulkan device name filter (default PowerVR)\n"
-               "  --tpu-backend <auto|openbuenos|nnapi|cpu>  EdgeTPU stage backend (default auto:\n"
-               "                            libopenbuenos if a Tensor G5 node opens, else the NNAPI\n"
+               "  --tpu-backend <auto|freetpu|nnapi|cpu>  EdgeTPU stage backend (default auto:\n"
+               "                            libfreetpu if a Tensor G5 node opens, else the NNAPI\n"
                "                            accelerator; mock: nnapi selects the QUANT8 emulation)\n"
                "  --nnapi-device <auto|str> NNAPI accelerator name substring (default auto, google-edgetpu first)\n"
                "  --nnapi-mem <auto|ahb|dmabuf>  Shared QUANT8 tensor memory (default auto: AHB BLOB\n"
@@ -3313,7 +3313,7 @@ int main(int argc, char** argv) {
 
   const bool d_ok = (d == 512u || d == 1024u || d == 1536u || d == 2048u);
   const std::string req(tpu_backend);
-  const bool backend_ok = (req == "auto" || req == "openbuenos" || req == "nnapi" || req == "cpu");
+  const bool backend_ok = (req == "auto" || req == "freetpu" || req == "nnapi" || req == "cpu");
   const std::string mem_req(nn_mem);
   const bool mem_ok = (mem_req == "auto" || mem_req == "ahb" || mem_req == "dmabuf");
   if (!d_ok || layers == 0u || layers > 64u || rc.tokens == 0u || rc.tokens > 4096u || rc.warmup > 64u ||
@@ -3477,11 +3477,11 @@ int main(int argc, char** argv) {
    *   observable from userspace, so hot_loop_map_count == 0 covers only the pool
    *   (Vulkan-imported) buffers. ahb_hot_loop_allocs counts AHardwareBuffer_allocate
    *   calls made by this process while the arms ran.
-   * - In libopenbuenos mode every layer's packed weight cache is pre-warmed via
+   * - In libfreetpu mode every layer's packed weight cache is pre-warmed via
    *   ob_gemm_matmul_f32_w8a16_dmabuf before fs_iova_pool_enter_hot_loop()
-   *   (ob_prewarmed_layers == L), but libopenbuenos manages those internal weight
+   *   (ob_prewarmed_layers == L), but libfreetpu manages those internal weight
    *   buffers outside fs_iova_pool so pool counters cannot directly observe them
-   *   (vulkan_pool_only_openbuenos_weights_external).
+   *   (vulkan_pool_only_freetpu_weights_external).
    */
   uint64_t ahb_hot_allocs = 0u;
   uint32_t nn_ahb_regs = 0u;
@@ -3495,7 +3495,7 @@ int main(int argc, char** argv) {
   }
 #endif
   const char* iova_scope = !live ? "full_pool_mock"
-                           : (tpu_selected == "openbuenos") ? "vulkan_pool_only_openbuenos_weights_external"
+                           : (tpu_selected == "freetpu") ? "vulkan_pool_only_freetpu_weights_external"
                            : (quant && nn_mem_mode != "dmabuf_fd") ? "vulkan_pool_only_nnapi_ahb_external"
                                                                      : "full_pool_dmabuf";
   fs_iova_pool_stats_t ps_small{}, ps_w{};
@@ -3691,7 +3691,7 @@ int main(int argc, char** argv) {
   if (live && ex->tainted()) {
     /*
      * Intentionally preserve the tainted live executor (and its in-flight
-     * Vulkan/NNAPI/libopenbuenos/DMA-BUF objects) through process exit so no
+     * Vulkan/NNAPI/libfreetpu/DMA-BUF objects) through process exit so no
      * member destructor tears down live hardware resources whose completion
      * could not be proved.
      */

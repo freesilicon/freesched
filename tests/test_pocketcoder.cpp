@@ -5,7 +5,7 @@
  *   1. mmap GGUF reader + inkling2_loop 24->48 visit parsing & strict bounds checks
  *   2. 1024-token sliding-window KV ring buffer (40/48 visits, wraparound, 32K/128K RAM math)
  *   3. 16-byte SoA repacker (Q4_0, IQ4_NL, IQ4_XS) + ARM64 NEON/sdot vs FP32 parity
- *   4. Pre-baked DMA-BUF graph + openbuenos adapter + DSpark MAX_DUP=3/4 dedup parity
+ *   4. Pre-baked DMA-BUF graph + libfreetpu adapter + DSpark MAX_DUP=3/4 dedup parity
  *
  * Copyright 2026 FreeSilicon Contributors
  * SPDX-License-Identifier: Apache-2.0
@@ -461,7 +461,7 @@ bool test_dspark_dedup_and_dmabuf_graph() {
 
   for (uint32_t e = 0; e < num_experts; ++e) pc_soa_free(&experts[e]);
 
-  /* 2. Pre-baked DMA-BUF graph + openbuenos contract verification */
+  /* 2. Pre-baked DMA-BUF graph + libfreetpu contract verification */
   pc_graph_config_t gcfg = pc_graph_config_default();
   gcfg.hidden_dim        = 128u;
   gcfg.expert_ffn_dim    = 64u;

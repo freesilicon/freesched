@@ -24,7 +24,7 @@ jobs:
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang cmake ninja-build
+          sudo apt-get install -y clang cmake ninja-build zip
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -63,7 +63,7 @@ jobs:
           export FREESCHED_VERSION
           gradle -p android-aar assembleRelease --no-daemon
 
-      - name: Publish AAR to Maven Central (when secrets configured)
+      - name: Stage & publish AAR bundle to Maven Central Portal (when secrets configured)
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_VERSION: ${{ inputs.version }}
@@ -71,18 +71,52 @@ jobs:
           MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-          GPG_KEY_ID: ${{ vars.GPG_KEY_ID }}
         run: |
+          set -euo pipefail
           if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
             FREESCHED_VERSION="${INPUT_VERSION:-0.2.0}"
           else
             FREESCHED_VERSION="${GITHUB_REF_NAME#v}"
           fi
           export FREESCHED_VERSION
+
+          rm -rf android-aar/build/staging-repo android-aar/build/freesched-android-*.zip
+          gradle -p android-aar publishReleasePublicationToLocalStagingRepository --no-daemon
+
+          STAGE_REL="io/github/freesilicon/freesched-android/${FREESCHED_VERSION}"
+          STAGE_DIR="android-aar/build/staging-repo/${STAGE_REL}"
+          for ext in aar pom; do
+            ls "${STAGE_DIR}/freesched-android-${FREESCHED_VERSION}.${ext}" >/dev/null
+          done
+          ls "${STAGE_DIR}/freesched-android-${FREESCHED_VERSION}-sources.jar" >/dev/null
+          ls "${STAGE_DIR}/freesched-android-${FREESCHED_VERSION}-javadoc.jar" >/dev/null
+
+          find android-aar/build/staging-repo -name 'maven-metadata.xml*' -delete
+          for f in "${STAGE_DIR}"/*; do
+            [ -f "$f" ] || continue
+            case "$f" in
+              *.asc|*.md5|*.sha1|*.sha256|*.sha512) continue ;;
+            esac
+            [ -f "${f}.md5" ] || md5sum "$f" | awk '{print $1}' > "${f}.md5"
+            [ -f "${f}.sha1" ] || sha1sum "$f" | awk '{print $1}' > "${f}.sha1"
+            if [ -n "${GPG_PRIVATE_KEY:-}" ] && [ ! -f "${f}.asc" ]; then
+              echo "Missing signature for ${f}" >&2
+              exit 1
+            fi
+          done
+
+          BUNDLE_ZIP="android-aar/build/freesched-android-${FREESCHED_VERSION}-bundle.zip"
+          (cd android-aar/build/staging-repo && zip -r "../freesched-android-${FREESCHED_VERSION}-bundle.zip" "${STAGE_REL}")
+
           if [ -n "${MAVEN_CENTRAL_USERNAME:-}" ] && [ -n "${MAVEN_CENTRAL_PASSWORD:-}" ]; then
-            gradle -p android-aar publishReleasePublicationToMavenCentralRepository --no-daemon
+            CENTRAL_AUTH="$(printf '%s:%s' "${MAVEN_CENTRAL_USERNAME}" "${MAVEN_CENTRAL_PASSWORD}" | base64 | tr -d '\n')"
+            curl --fail-with-body -sS -X POST \
+              "https://central.sonatype.com/api/v1/publisher/upload?publishingType=AUTOMATIC&name=freesched-android-${FREESCHED_VERSION}" \
+              -H "Authorization: Bearer ${CENTRAL_AUTH}" \
+              -F "bundle=@${BUNDLE_ZIP}"
+            echo ""
           else
-            echo "Maven Central secrets not configured; skipping publish."
+            echo "Maven Central secrets not configured; skipping Central Portal upload."
           fi
 
       - name: Collect release artifacts
