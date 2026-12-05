@@ -329,19 +329,19 @@ int run_bench(const pc_run_options& opts) {
   (void)pc_graph_step_bound(graph, x_step.data(), y_graph.data(), &gstats_end);
   pc_graph_destroy(graph);
 
-  const uint64_t delta_misses = (gstats_end.ob_w_misses >= gstats_first.ob_w_misses)
-                                    ? (gstats_end.ob_w_misses - gstats_first.ob_w_misses)
+  const uint64_t delta_misses = (gstats_end.freetpu_w_misses >= gstats_first.freetpu_w_misses)
+                                    ? (gstats_end.freetpu_w_misses - gstats_first.freetpu_w_misses)
                                     : 0u;
-  const uint64_t delta_evict = (gstats_end.ob_w_evictions >= gstats_first.ob_w_evictions)
-                                   ? (gstats_end.ob_w_evictions - gstats_first.ob_w_evictions)
+  const uint64_t delta_evict = (gstats_end.freetpu_w_evictions >= gstats_first.freetpu_w_evictions)
+                                   ? (gstats_end.freetpu_w_evictions - gstats_first.freetpu_w_evictions)
                                    : 0u;
-  const uint64_t delta_pack_us = (gstats_end.ob_weight_pack_us >= gstats_first.ob_weight_pack_us)
-                                     ? (gstats_end.ob_weight_pack_us - gstats_first.ob_weight_pack_us)
+  const uint64_t delta_pack_us = (gstats_end.freetpu_weight_pack_us >= gstats_first.freetpu_weight_pack_us)
+                                     ? (gstats_end.freetpu_weight_pack_us - gstats_first.freetpu_weight_pack_us)
                                      : 0u;
 
   std::printf("PocketCoder-13B-A3B Micro-Benchmark [%s, %ux%u, backend=%s, iters=%u, mode=%s]\n",
               src_label, n_dim, k_dim, pc_soa_kernel_backend_name(), iters,
-              opts.mock_mode ? "mock" : (gstats_end.ob_hw_active ? "live-hw" : "live-fallback"));
+              opts.mock_mode ? "mock" : (gstats_end.freetpu_hw_active ? "live-hw" : "live-fallback"));
   std::printf("Parity vs FP32 ref: SoA-F32 max_abs=%.3e nmse=%.3e | SoA-SDOT max_abs=%.3e nmse=%.3e\n",
               p_f32.max_abs_err, p_f32.nmse, p_sdot.max_abs_err, p_sdot.nmse);
   std::printf("DSpark (MAX_DUP=4): %u -> %u unique experts (%.2fx dedup, %.2f MB saved/layer)\n",
@@ -349,24 +349,24 @@ int run_bench(const pc_run_options& opts) {
               static_cast<double>(dplan.bytes_saved) / (1024.0 * 1024.0));
   std::printf(
       "DMA-BUF graph: zero_copy=%d min_align=%zu handoffs=%llu fallback_copies=%llu "
-      "hw_active=%d emitter=%d freetile=%d ob_calls=%llu ob_tiles=%llu ob_hw_us=%llu "
+      "hw_active=%d emitter=%d freetile=%d freetpu_calls=%llu freetpu_tiles=%llu freetpu_hw_us=%llu "
       "w_hits=%llu w_misses=%llu(delta=%llu) w_evict=%llu(delta=%llu) pack_us=%llu(delta=%llu) "
       "w_bytes=%llu nmse=%.3e\n\n",
       gstats_end.reconciled_zero_copy, gstats_end.reconciled_min_align,
       static_cast<unsigned long long>(gstats_end.zero_copy_handoffs),
       static_cast<unsigned long long>(gstats_end.fallback_copies),
-      gstats_end.ob_hw_active, gstats_end.ob_emitter_active, gstats_end.ob_freetile_active,
-      static_cast<unsigned long long>(gstats_end.ob_calls),
-      static_cast<unsigned long long>(gstats_end.ob_tiles_dispatched),
-      static_cast<unsigned long long>(gstats_end.ob_hw_us),
-      static_cast<unsigned long long>(gstats_end.ob_w_hits),
-      static_cast<unsigned long long>(gstats_end.ob_w_misses),
+      gstats_end.freetpu_hw_active, gstats_end.freetpu_emitter_active, gstats_end.freetpu_freetile_active,
+      static_cast<unsigned long long>(gstats_end.freetpu_calls),
+      static_cast<unsigned long long>(gstats_end.freetpu_tiles_dispatched),
+      static_cast<unsigned long long>(gstats_end.freetpu_hw_us),
+      static_cast<unsigned long long>(gstats_end.freetpu_w_hits),
+      static_cast<unsigned long long>(gstats_end.freetpu_w_misses),
       static_cast<unsigned long long>(delta_misses),
-      static_cast<unsigned long long>(gstats_end.ob_w_evictions),
+      static_cast<unsigned long long>(gstats_end.freetpu_w_evictions),
       static_cast<unsigned long long>(delta_evict),
-      static_cast<unsigned long long>(gstats_end.ob_weight_pack_us),
+      static_cast<unsigned long long>(gstats_end.freetpu_weight_pack_us),
       static_cast<unsigned long long>(delta_pack_us),
-      static_cast<unsigned long long>(gstats_end.ob_weight_cache_bytes),
+      static_cast<unsigned long long>(gstats_end.freetpu_weight_cache_bytes),
       gstats_end.nmse);
 
   std::printf("| Metric | Baseline (Scalar SoA) | Now (NEON SoA F32) | Now (NEON SoA sdot) | How measured |\n");
@@ -378,16 +378,16 @@ int run_bench(const pc_run_options& opts) {
   std::printf("| Effective Weight BW | %.2f GB/s | %.2f GB/s | %.2f GB/s | (scales+qs+x)/median_us |\n",
               bw_ctrl, bw_f32, bw_sdot);
   std::printf("| Pre-baked Bound Step %ux%u | - | %.2f us median | hw=%d emitter=%d | pc_graph_step_bound (%u iters) |\n",
-              n_dim, k_dim, graph_bound_us, gstats_end.ob_hw_active, gstats_end.ob_emitter_active,
+              n_dim, k_dim, graph_bound_us, gstats_end.freetpu_hw_active, gstats_end.freetpu_emitter_active,
               std::min<uint32_t>(iters, 20u));
 
   pc_soa_free(&mat);
   if (gf) {
     pc_gguf_close(gf);
   }
-  const double graph_nmse_limit = gstats_end.ob_hw_active ? 5e-3 : 1e-10;
+  const double graph_nmse_limit = gstats_end.freetpu_hw_active ? 5e-3 : 1e-10;
   const bool   dmabuf_ok        = (gstats_end.fallback_copies == 0u) ||
-                                  (!opts.mock_mode && !opts.strict_hw && gstats_end.ob_hw_active == 0);
+                                  (!opts.mock_mode && !opts.strict_hw && gstats_end.freetpu_hw_active == 0);
   const bool   zero_repack_ok   = (delta_misses == 0u && delta_evict == 0u && delta_pack_us == 0u);
   const bool   graph_parity_ok  = (gstats_first.nmse < graph_nmse_limit && gstats_end.nmse < graph_nmse_limit);
   return (p_f32.nmse < 1e-10 && p_sdot.nmse < 1e-2 && dmabuf_ok &&

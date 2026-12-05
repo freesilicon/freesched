@@ -56,7 +56,7 @@ static_assert(sizeof(fs_edgetpu_map_dmabuf_ioctl) == 40u, "edgetpu_map_dmabuf_io
 #endif /* __linux__ */
 
 /* 1:1 ABI-compatible mirrors of libfreetpu/include/freetpu.h */
-struct fs_ob_config {
+struct fs_ft_config {
   uint32_t    struct_size;
   int         mock_mode;
   const char* device_path;
@@ -74,7 +74,7 @@ struct fs_ob_config {
   uint8_t     reserved[2];
 };
 
-struct fs_ob_invoke_stats {
+struct fs_ft_invoke_stats {
   uint64_t hw_execution_us;
   uint64_t wall_time_us;
   uint64_t seq;
@@ -85,7 +85,7 @@ struct fs_ob_invoke_stats {
   uint32_t cache_hits;
 };
 
-struct fs_ob_profile_stats {
+struct fs_ft_profile_stats {
   uint64_t quant_us;
   uint64_t hash_us;
   uint64_t weight_pack_us;
@@ -115,7 +115,7 @@ struct fs_ob_profile_stats {
   uint64_t swiglu_fallbacks;
 };
 
-struct fs_ob_prepack_stats {
+struct fs_ft_prepack_stats {
   uint32_t tiles_checked;
   uint32_t tiles_prepacked;
   uint32_t tiles_already_cached;
@@ -124,7 +124,7 @@ struct fs_ob_prepack_stats {
   uint64_t bytes_resident;
 };
 
-struct fs_ob_gemm_f32_quant_job {
+struct fs_ft_gemm_f32_quant_job {
   const void* b_nk;
   float*      c_mn;
   uint32_t    n_dim;
@@ -133,7 +133,7 @@ struct fs_ob_gemm_f32_quant_job {
   uint8_t     reserved[3];
 };
 
-struct fs_ob_gemm_swiglu_quant_desc {
+struct fs_ft_gemm_swiglu_quant_desc {
   const void* w_gate_hk;
   const void* w_up_hk;
   const void* w_down_nh;
@@ -148,115 +148,115 @@ struct fs_ob_gemm_swiglu_quant_desc {
 };
 
 #ifdef FREESCHED_HAVE_LIBFREETPU
-static_assert(sizeof(fs_ob_config) == sizeof(ob_config_t), "ob_config_t ABI mismatch");
-static_assert(sizeof(fs_ob_invoke_stats) == sizeof(ob_invoke_stats_t), "ob_invoke_stats_t ABI mismatch");
-static_assert(sizeof(fs_ob_profile_stats) == sizeof(ob_profile_stats_t), "ob_profile_stats_t ABI mismatch");
-static_assert(sizeof(fs_ob_prepack_stats) == sizeof(ob_prepack_stats_t), "ob_prepack_stats_t ABI mismatch");
-static_assert(sizeof(fs_ob_gemm_f32_quant_job) == sizeof(ob_gemm_f32_quant_job_t),
-              "ob_gemm_f32_quant_job_t ABI mismatch");
-static_assert(sizeof(fs_ob_gemm_swiglu_quant_desc) == sizeof(ob_gemm_swiglu_quant_desc_t),
-              "ob_gemm_swiglu_quant_desc_t ABI mismatch");
+static_assert(sizeof(fs_ft_config) == sizeof(freetpu_config_t), "freetpu_config_t ABI mismatch");
+static_assert(sizeof(fs_ft_invoke_stats) == sizeof(freetpu_invoke_stats_t), "freetpu_invoke_stats_t ABI mismatch");
+static_assert(sizeof(fs_ft_profile_stats) == sizeof(freetpu_profile_stats_t), "freetpu_profile_stats_t ABI mismatch");
+static_assert(sizeof(fs_ft_prepack_stats) == sizeof(freetpu_prepack_stats_t), "freetpu_prepack_stats_t ABI mismatch");
+static_assert(sizeof(fs_ft_gemm_f32_quant_job) == sizeof(freetpu_gemm_f32_quant_job_t),
+              "freetpu_gemm_f32_quant_job_t ABI mismatch");
+static_assert(sizeof(fs_ft_gemm_swiglu_quant_desc) == sizeof(freetpu_gemm_swiglu_quant_desc_t),
+              "freetpu_gemm_swiglu_quant_desc_t ABI mismatch");
 #endif
 
-struct fs_ob_api {
-  int (*ctx_create)(const fs_ob_config*, void**);
+struct fs_ft_api {
+  int (*ctx_create)(const fs_ft_config*, void**);
   void (*ctx_destroy)(void*);
   int (*set_profile)(void*, int);
-  int (*get_profile)(const void*, fs_ob_profile_stats*);
+  int (*get_profile)(const void*, fs_ft_profile_stats*);
   int (*set_freetile)(void*, int);
   int (*get_freetile)(const void*);
   int (*reg_builtin_emitter)(void*, const char*);
   int (*set_tile_limits)(void*, uint32_t, uint32_t, uint32_t);
   int (*reg_immutable)(void*, const void*, size_t, uint64_t);
   int (*unreg_immutable)(void*, const void*, size_t);
-  int (*prepack_batch)(void*, uint32_t, uint32_t, const fs_ob_gemm_f32_quant_job*, uint32_t, fs_ob_prepack_stats*);
-  int (*matmul_batch)(void*, const float*, uint32_t, uint32_t, const fs_ob_gemm_f32_quant_job*, uint32_t, fs_ob_invoke_stats*);
-  int (*swiglu)(void*, const float*, const fs_ob_gemm_swiglu_quant_desc*, float*, fs_ob_invoke_stats*);
+  int (*prepack_batch)(void*, uint32_t, uint32_t, const fs_ft_gemm_f32_quant_job*, uint32_t, fs_ft_prepack_stats*);
+  int (*matmul_batch)(void*, const float*, uint32_t, uint32_t, const fs_ft_gemm_f32_quant_job*, uint32_t, fs_ft_invoke_stats*);
+  int (*swiglu)(void*, const float*, const fs_ft_gemm_swiglu_quant_desc*, float*, fs_ft_invoke_stats*);
   int (*dmabuf_map)(void*, int, uint64_t, uint64_t, uint32_t, uint64_t*);
   int (*dmabuf_unmap)(void*, uint64_t);
 };
 
 #ifdef FREESCHED_HAVE_LIBFREETPU
-static int fs_wrap_ob_ctx_create(const fs_ob_config* c, void** out) {
-  return static_cast<int>(ob_context_create(reinterpret_cast<const ob_config_t*>(c),
-                                            reinterpret_cast<ob_context_t**>(out)));
+static int fs_wrap_ft_ctx_create(const fs_ft_config* c, void** out) {
+  return static_cast<int>(freetpu_context_create(reinterpret_cast<const freetpu_config_t*>(c),
+                                                 reinterpret_cast<freetpu_context_t**>(out)));
 }
-static void fs_wrap_ob_ctx_destroy(void* ctx) {
-  ob_context_destroy(static_cast<ob_context_t*>(ctx));
+static void fs_wrap_ft_ctx_destroy(void* ctx) {
+  freetpu_context_destroy(static_cast<freetpu_context_t*>(ctx));
 }
-static int fs_wrap_ob_set_profile(void* ctx, int enable) {
-  return static_cast<int>(ob_context_set_profile(static_cast<ob_context_t*>(ctx), enable));
+static int fs_wrap_ft_set_profile(void* ctx, int enable) {
+  return static_cast<int>(freetpu_context_set_profile(static_cast<freetpu_context_t*>(ctx), enable));
 }
-static int fs_wrap_ob_get_profile(const void* ctx, fs_ob_profile_stats* out) {
-  return static_cast<int>(ob_context_get_profile(static_cast<const ob_context_t*>(ctx),
-                                                 reinterpret_cast<ob_profile_stats_t*>(out)));
+static int fs_wrap_ft_get_profile(const void* ctx, fs_ft_profile_stats* out) {
+  return static_cast<int>(freetpu_context_get_profile(static_cast<const freetpu_context_t*>(ctx),
+                                                      reinterpret_cast<freetpu_profile_stats_t*>(out)));
 }
-static int fs_wrap_ob_set_freetile(void* ctx, int enable) {
-  return static_cast<int>(ob_context_set_freetile(static_cast<ob_context_t*>(ctx), enable));
+static int fs_wrap_ft_set_freetile(void* ctx, int enable) {
+  return static_cast<int>(freetpu_context_set_freetile(static_cast<freetpu_context_t*>(ctx), enable));
 }
-static int fs_wrap_ob_get_freetile(const void* ctx) {
-  return ob_context_get_freetile(static_cast<const ob_context_t*>(ctx));
+static int fs_wrap_ft_get_freetile(const void* ctx) {
+  return freetpu_context_get_freetile(static_cast<const freetpu_context_t*>(ctx));
 }
-static int fs_wrap_ob_reg_builtin_emitter(void* ctx, const char* path) {
-  return static_cast<int>(ob_gemm_register_builtin_emitter(static_cast<ob_context_t*>(ctx), path));
+static int fs_wrap_ft_reg_builtin_emitter(void* ctx, const char* path) {
+  return static_cast<int>(freetpu_gemm_register_builtin_emitter(static_cast<freetpu_context_t*>(ctx), path));
 }
-static int fs_wrap_ob_set_tile_limits(void* ctx, uint32_t m, uint32_t k, uint32_t n) {
-  return static_cast<int>(ob_gemm_set_tile_limits(static_cast<ob_context_t*>(ctx), m, k, n));
+static int fs_wrap_ft_set_tile_limits(void* ctx, uint32_t m, uint32_t k, uint32_t n) {
+  return static_cast<int>(freetpu_gemm_set_tile_limits(static_cast<freetpu_context_t*>(ctx), m, k, n));
 }
-static int fs_wrap_ob_reg_immutable(void* ctx, const void* base, size_t size, uint64_t ver) {
-  return static_cast<int>(ob_gemm_register_immutable_weights(static_cast<ob_context_t*>(ctx), base, size, ver));
+static int fs_wrap_ft_reg_immutable(void* ctx, const void* base, size_t size, uint64_t ver) {
+  return static_cast<int>(freetpu_gemm_register_immutable_weights(static_cast<freetpu_context_t*>(ctx), base, size, ver));
 }
-static int fs_wrap_ob_unreg_immutable(void* ctx, const void* base, size_t size) {
-  return static_cast<int>(ob_gemm_unregister_immutable_weights(static_cast<ob_context_t*>(ctx), base, size));
+static int fs_wrap_ft_unreg_immutable(void* ctx, const void* base, size_t size) {
+  return static_cast<int>(freetpu_gemm_unregister_immutable_weights(static_cast<freetpu_context_t*>(ctx), base, size));
 }
-static int fs_wrap_ob_prepack_batch(void*                           ctx,
+static int fs_wrap_ft_prepack_batch(void*                           ctx,
                                     uint32_t                        m_hint,
                                     uint32_t                        k_dim,
-                                    const fs_ob_gemm_f32_quant_job* jobs,
+                                    const fs_ft_gemm_f32_quant_job* jobs,
                                     uint32_t                        num_jobs,
-                                    fs_ob_prepack_stats*            out) {
-  return static_cast<int>(ob_gemm_prepack_quant_batch(
-      static_cast<ob_context_t*>(ctx), m_hint, k_dim,
-      reinterpret_cast<const ob_gemm_f32_quant_job_t*>(jobs), num_jobs,
-      reinterpret_cast<ob_prepack_stats_t*>(out)));
+                                    fs_ft_prepack_stats*            out) {
+  return static_cast<int>(freetpu_gemm_prepack_quant_batch(
+      static_cast<freetpu_context_t*>(ctx), m_hint, k_dim,
+      reinterpret_cast<const freetpu_gemm_f32_quant_job_t*>(jobs), num_jobs,
+      reinterpret_cast<freetpu_prepack_stats_t*>(out)));
 }
-static int fs_wrap_ob_matmul_batch(void*                           ctx,
+static int fs_wrap_ft_matmul_batch(void*                           ctx,
                                    const float*                    a_mk,
                                    uint32_t                        m_dim,
                                    uint32_t                        k_dim,
-                                   const fs_ob_gemm_f32_quant_job* jobs,
+                                   const fs_ft_gemm_f32_quant_job* jobs,
                                    uint32_t                        num_jobs,
-                                   fs_ob_invoke_stats*             out) {
-  return static_cast<int>(ob_gemm_matmul_f32_quant_batch(
-      static_cast<ob_context_t*>(ctx), a_mk, m_dim, k_dim,
-      reinterpret_cast<const ob_gemm_f32_quant_job_t*>(jobs), num_jobs,
-      reinterpret_cast<ob_invoke_stats_t*>(out)));
+                                   fs_ft_invoke_stats*             out) {
+  return static_cast<int>(freetpu_gemm_matmul_f32_quant_batch(
+      static_cast<freetpu_context_t*>(ctx), a_mk, m_dim, k_dim,
+      reinterpret_cast<const freetpu_gemm_f32_quant_job_t*>(jobs), num_jobs,
+      reinterpret_cast<freetpu_invoke_stats_t*>(out)));
 }
-static int fs_wrap_ob_swiglu(void*                               ctx,
+static int fs_wrap_ft_swiglu(void*                               ctx,
                              const float*                        a_mk,
-                             const fs_ob_gemm_swiglu_quant_desc* desc,
+                             const fs_ft_gemm_swiglu_quant_desc* desc,
                              float*                              c_mn,
-                             fs_ob_invoke_stats*                 out) {
-  return static_cast<int>(ob_gemm_swiglu_f32_quant(
-      static_cast<ob_context_t*>(ctx), a_mk,
-      reinterpret_cast<const ob_gemm_swiglu_quant_desc_t*>(desc), c_mn,
-      reinterpret_cast<ob_invoke_stats_t*>(out)));
+                             fs_ft_invoke_stats*                 out) {
+  return static_cast<int>(freetpu_gemm_swiglu_f32_quant(
+      static_cast<freetpu_context_t*>(ctx), a_mk,
+      reinterpret_cast<const freetpu_gemm_swiglu_quant_desc_t*>(desc), c_mn,
+      reinterpret_cast<freetpu_invoke_stats_t*>(out)));
 }
-static int fs_wrap_ob_dmabuf_map(void*     ctx,
+static int fs_wrap_ft_dmabuf_map(void*     ctx,
                                  int       dmabuf_fd,
                                  uint64_t  offset,
                                  uint64_t  size,
                                  uint32_t  flags,
                                  uint64_t* out_iova) {
   return static_cast<int>(
-      ob_dmabuf_map(static_cast<ob_context_t*>(ctx), dmabuf_fd, offset, size, flags, out_iova));
+      freetpu_dmabuf_map(static_cast<freetpu_context_t*>(ctx), dmabuf_fd, offset, size, flags, out_iova));
 }
-static int fs_wrap_ob_dmabuf_unmap(void* ctx, uint64_t iova) {
-  return static_cast<int>(ob_dmabuf_unmap(static_cast<ob_context_t*>(ctx), iova));
+static int fs_wrap_ft_dmabuf_unmap(void* ctx, uint64_t iova) {
+  return static_cast<int>(freetpu_dmabuf_unmap(static_cast<freetpu_context_t*>(ctx), iova));
 }
 #endif /* FREESCHED_HAVE_LIBFREETPU */
 
-struct fs_ob_immutable_reg {
+struct fs_ft_immutable_reg {
   const void* base;
   size_t      size;
   uint64_t    version;
@@ -266,13 +266,13 @@ struct fs_freetpu_state {
   fs_freetpu_config_t              cfg;
   int                              tpu_dev_fd;
   void*                            dl_handle;
-  void*                            ob_ctx;
-  fs_ob_api                        api;
+  void*                            ft_ctx;
+  fs_ft_api                        api;
   int                              hw_active;
   int                              emitter_active;
   int                              freetile_active;
   std::mutex                       mu;
-  std::vector<fs_ob_immutable_reg> imm_regs;
+  std::vector<fs_ft_immutable_reg> imm_regs;
 };
 
 static fs_freetpu_config_t fs_normalize_freetpu_cfg(const fs_freetpu_config_t* cfg) {
@@ -320,21 +320,21 @@ static void fs_freetpu_resolve_api(fs_freetpu_state* st, int allow_dlopen) {
   std::memset(&st->api, 0, sizeof(st->api));
 #ifdef FREESCHED_HAVE_LIBFREETPU
   (void)allow_dlopen;
-  st->api.ctx_create          = fs_wrap_ob_ctx_create;
-  st->api.ctx_destroy         = fs_wrap_ob_ctx_destroy;
-  st->api.set_profile         = fs_wrap_ob_set_profile;
-  st->api.get_profile         = fs_wrap_ob_get_profile;
-  st->api.set_freetile        = fs_wrap_ob_set_freetile;
-  st->api.get_freetile        = fs_wrap_ob_get_freetile;
-  st->api.reg_builtin_emitter = fs_wrap_ob_reg_builtin_emitter;
-  st->api.set_tile_limits     = fs_wrap_ob_set_tile_limits;
-  st->api.reg_immutable       = fs_wrap_ob_reg_immutable;
-  st->api.unreg_immutable     = fs_wrap_ob_unreg_immutable;
-  st->api.prepack_batch       = fs_wrap_ob_prepack_batch;
-  st->api.matmul_batch        = fs_wrap_ob_matmul_batch;
-  st->api.swiglu              = fs_wrap_ob_swiglu;
-  st->api.dmabuf_map          = fs_wrap_ob_dmabuf_map;
-  st->api.dmabuf_unmap        = fs_wrap_ob_dmabuf_unmap;
+  st->api.ctx_create          = fs_wrap_ft_ctx_create;
+  st->api.ctx_destroy         = fs_wrap_ft_ctx_destroy;
+  st->api.set_profile         = fs_wrap_ft_set_profile;
+  st->api.get_profile         = fs_wrap_ft_get_profile;
+  st->api.set_freetile        = fs_wrap_ft_set_freetile;
+  st->api.get_freetile        = fs_wrap_ft_get_freetile;
+  st->api.reg_builtin_emitter = fs_wrap_ft_reg_builtin_emitter;
+  st->api.set_tile_limits     = fs_wrap_ft_set_tile_limits;
+  st->api.reg_immutable       = fs_wrap_ft_reg_immutable;
+  st->api.unreg_immutable     = fs_wrap_ft_unreg_immutable;
+  st->api.prepack_batch       = fs_wrap_ft_prepack_batch;
+  st->api.matmul_batch        = fs_wrap_ft_matmul_batch;
+  st->api.swiglu              = fs_wrap_ft_swiglu;
+  st->api.dmabuf_map          = fs_wrap_ft_dmabuf_map;
+  st->api.dmabuf_unmap        = fs_wrap_ft_dmabuf_unmap;
 #elif defined(__linux__)
   void* sym_handle = nullptr;
   if (allow_dlopen) {
@@ -349,59 +349,59 @@ static void fs_freetpu_resolve_api(fs_freetpu_state* st, int allow_dlopen) {
     using FnT = std::remove_reference_t<decltype(dst)>;
     dst       = reinterpret_cast<FnT>(dlsym(sym_handle, name));
   };
-  load_sym(st->api.ctx_create, "ob_context_create");
-  load_sym(st->api.ctx_destroy, "ob_context_destroy");
-  load_sym(st->api.set_profile, "ob_context_set_profile");
-  load_sym(st->api.get_profile, "ob_context_get_profile");
-  load_sym(st->api.set_freetile, "ob_context_set_freetile");
-  load_sym(st->api.get_freetile, "ob_context_get_freetile");
-  load_sym(st->api.reg_builtin_emitter, "ob_gemm_register_builtin_emitter");
-  load_sym(st->api.set_tile_limits, "ob_gemm_set_tile_limits");
-  load_sym(st->api.reg_immutable, "ob_gemm_register_immutable_weights");
-  load_sym(st->api.unreg_immutable, "ob_gemm_unregister_immutable_weights");
-  load_sym(st->api.prepack_batch, "ob_gemm_prepack_quant_batch");
-  load_sym(st->api.matmul_batch, "ob_gemm_matmul_f32_quant_batch");
-  load_sym(st->api.swiglu, "ob_gemm_swiglu_f32_quant");
-  load_sym(st->api.dmabuf_map, "ob_dmabuf_map");
-  load_sym(st->api.dmabuf_unmap, "ob_dmabuf_unmap");
+  load_sym(st->api.ctx_create, "freetpu_context_create");
+  load_sym(st->api.ctx_destroy, "freetpu_context_destroy");
+  load_sym(st->api.set_profile, "freetpu_context_set_profile");
+  load_sym(st->api.get_profile, "freetpu_context_get_profile");
+  load_sym(st->api.set_freetile, "freetpu_context_set_freetile");
+  load_sym(st->api.get_freetile, "freetpu_context_get_freetile");
+  load_sym(st->api.reg_builtin_emitter, "freetpu_gemm_register_builtin_emitter");
+  load_sym(st->api.set_tile_limits, "freetpu_gemm_set_tile_limits");
+  load_sym(st->api.reg_immutable, "freetpu_gemm_register_immutable_weights");
+  load_sym(st->api.unreg_immutable, "freetpu_gemm_unregister_immutable_weights");
+  load_sym(st->api.prepack_batch, "freetpu_gemm_prepack_quant_batch");
+  load_sym(st->api.matmul_batch, "freetpu_gemm_matmul_f32_quant_batch");
+  load_sym(st->api.swiglu, "freetpu_gemm_swiglu_f32_quant");
+  load_sym(st->api.dmabuf_map, "freetpu_dmabuf_map");
+  load_sym(st->api.dmabuf_unmap, "freetpu_dmabuf_unmap");
 #else
   (void)st;
   (void)allow_dlopen;
 #endif
 }
 
-static void fs_ob_ensure_immutable_locked(fs_freetpu_state* st, const fs_dmabuf_t* buf) {
-  if (!st || !buf || !st->ob_ctx || !st->api.reg_immutable ||
+static void fs_ft_ensure_immutable_locked(fs_freetpu_state* st, const fs_dmabuf_t* buf) {
+  if (!st || !buf || !st->ft_ctx || !st->api.reg_immutable ||
       (buf->flags & FS_BUF_IMMUTABLE_WEIGHT) == 0u || !buf->host_ptr || buf->size == 0u) {
     return;
   }
   const uint64_t ver           = (buf->generation > 0u) ? buf->generation : 1u;
   const void*    untagged_base = fs_mte_untag_ptr(buf->host_ptr);
-  for (fs_ob_immutable_reg& reg : st->imm_regs) {
+  for (fs_ft_immutable_reg& reg : st->imm_regs) {
     if (fs_mte_untag_ptr(reg.base) == untagged_base && reg.size == buf->size) {
       if (reg.version == ver) {
         return;
       }
-      if (st->api.reg_immutable(st->ob_ctx, buf->host_ptr, buf->size, ver) == 0) {
+      if (st->api.reg_immutable(st->ft_ctx, buf->host_ptr, buf->size, ver) == 0) {
         reg.base    = buf->host_ptr;
         reg.version = ver;
       }
       return;
     }
   }
-  if (st->api.reg_immutable(st->ob_ctx, buf->host_ptr, buf->size, ver) == 0) {
+  if (st->api.reg_immutable(st->ft_ctx, buf->host_ptr, buf->size, ver) == 0) {
     st->imm_regs.push_back({buf->host_ptr, buf->size, ver});
   }
 }
 
-static void fs_ob_unreg_immutable_locked(fs_freetpu_state* st, const fs_dmabuf_t* buf) {
-  if (!st || !buf || !st->ob_ctx || !st->api.unreg_immutable || !buf->host_ptr) {
+static void fs_ft_unreg_immutable_locked(fs_freetpu_state* st, const fs_dmabuf_t* buf) {
+  if (!st || !buf || !st->ft_ctx || !st->api.unreg_immutable || !buf->host_ptr) {
     return;
   }
   const void* untagged_base = fs_mte_untag_ptr(buf->host_ptr);
   for (size_t i = 0u; i < st->imm_regs.size(); ++i) {
     if (fs_mte_untag_ptr(st->imm_regs[i].base) == untagged_base && st->imm_regs[i].size == buf->size) {
-      (void)st->api.unreg_immutable(st->ob_ctx, st->imm_regs[i].base, buf->size);
+      (void)st->api.unreg_immutable(st->ft_ctx, st->imm_regs[i].base, buf->size);
       st->imm_regs[i] = st->imm_regs.back();
       st->imm_regs.pop_back();
       break;
@@ -431,35 +431,35 @@ static fs_status_t fs_freetpu_init(void* user_data, const fs_topology_t* topo) {
   const int has_explicit_dive = (dive_path && dive_path[0] != '\0') ? 1 : 0;
 
   if (st->api.ctx_create && st->api.ctx_destroy) {
-    fs_ob_config ob_cfg;
-    std::memset(&ob_cfg, 0, sizeof(ob_cfg));
-    ob_cfg.struct_size          = static_cast<uint32_t>(sizeof(fs_ob_config));
-    ob_cfg.mock_mode            = is_mock_topo ? 1 : 0;
-    ob_cfg.device_path          = dev_path;
-    ob_cfg.dma_heap_path        = st->cfg.dma_heap_path;
-    ob_cfg.max_inflight         = 16u;
-    ob_cfg.graph_cache_capacity = 2048u;
-    ob_cfg.perf_mode            = st->cfg.perf_mode;
+    fs_ft_config ft_cfg;
+    std::memset(&ft_cfg, 0, sizeof(ft_cfg));
+    ft_cfg.struct_size          = static_cast<uint32_t>(sizeof(fs_ft_config));
+    ft_cfg.mock_mode            = is_mock_topo ? 1 : 0;
+    ft_cfg.device_path          = dev_path;
+    ft_cfg.dma_heap_path        = st->cfg.dma_heap_path;
+    ft_cfg.max_inflight         = 16u;
+    ft_cfg.graph_cache_capacity = 2048u;
+    ft_cfg.perf_mode            = st->cfg.perf_mode;
 
     /*
-     * Let ob_context_create() own the single /dev/edgetpu-soc descriptor with
+     * Let freetpu_context_create() own the single /dev/edgetpu-soc descriptor with
      * EDGETPU_CREATE_GROUP / shared PASID instead of opening a duplicate
      * ungrouped fd in freesched.
      */
-    int ctx_rc = st->api.ctx_create(&ob_cfg, &st->ob_ctx);
-    if ((ctx_rc != 0 || !st->ob_ctx) && !ob_cfg.mock_mode) {
-      st->ob_ctx = nullptr;
+    int ctx_rc = st->api.ctx_create(&ft_cfg, &st->ft_ctx);
+    if ((ctx_rc != 0 || !st->ft_ctx) && !ft_cfg.mock_mode) {
+      st->ft_ctx = nullptr;
       if (!st->cfg.allow_mock_fallback) {
         return FS_ERR_NO_BACKEND;
       }
-      ob_cfg.mock_mode = 1;
-      ctx_rc           = st->api.ctx_create(&ob_cfg, &st->ob_ctx);
+      ft_cfg.mock_mode = 1;
+      ctx_rc           = st->api.ctx_create(&ft_cfg, &st->ft_ctx);
     }
 
-    if (ctx_rc == 0 && st->ob_ctx) {
-      st->hw_active = (!ob_cfg.mock_mode) ? 1 : 0;
+    if (ctx_rc == 0 && st->ft_ctx) {
+      st->hw_active = (!ft_cfg.mock_mode) ? 1 : 0;
       if (st->api.set_profile) {
-        (void)st->api.set_profile(st->ob_ctx, 1);
+        (void)st->api.set_profile(st->ft_ctx, 1);
       }
 
       int ft_req = st->cfg.enable_freetile ? 1 : 0;
@@ -467,22 +467,22 @@ static fs_status_t fs_freetpu_init(void* user_data, const fs_topology_t* topo) {
         ft_req = (std::atoi(ft_env) != 0) ? 1 : 0;
       }
       if (st->api.set_freetile) {
-        (void)st->api.set_freetile(st->ob_ctx, ft_req);
+        (void)st->api.set_freetile(st->ft_ctx, ft_req);
       }
       if (st->api.get_freetile) {
-        st->freetile_active = st->api.get_freetile(st->ob_ctx) ? 1 : 0;
+        st->freetile_active = st->api.get_freetile(st->ft_ctx) ? 1 : 0;
       }
       if (st->api.set_tile_limits) {
-        (void)st->api.set_tile_limits(st->ob_ctx, 64u, 2048u, 2048u);
+        (void)st->api.set_tile_limits(st->ft_ctx, 64u, 2048u, 2048u);
       }
 
-      if ((ob_cfg.mock_mode == 0 || has_explicit_dive) && st->api.reg_builtin_emitter) {
+      if ((ft_cfg.mock_mode == 0 || has_explicit_dive) && st->api.reg_builtin_emitter) {
         const char* p = has_explicit_dive ? dive_path : nullptr;
-        if (st->api.reg_builtin_emitter(st->ob_ctx, p) == 0) {
+        if (st->api.reg_builtin_emitter(st->ft_ctx, p) == 0) {
           st->emitter_active = 1;
-        } else if (ob_cfg.mock_mode == 0 && !st->cfg.allow_mock_fallback) {
-          st->api.ctx_destroy(st->ob_ctx);
-          st->ob_ctx    = nullptr;
+        } else if (ft_cfg.mock_mode == 0 && !st->cfg.allow_mock_fallback) {
+          st->api.ctx_destroy(st->ft_ctx);
+          st->ft_ctx    = nullptr;
           st->hw_active = 0;
           return FS_ERR_NO_BACKEND;
         }
@@ -502,7 +502,7 @@ static fs_status_t fs_freetpu_init(void* user_data, const fs_topology_t* topo) {
   if (!st->hw_active && !st->cfg.allow_mock_fallback) {
     return FS_ERR_NO_BACKEND;
   }
-  if (!st->ob_ctx && !st->cfg.allow_mock_fallback) {
+  if (!st->ft_ctx && !st->cfg.allow_mock_fallback) {
     return FS_ERR_NO_BACKEND;
   }
   return FS_OK;
@@ -515,15 +515,15 @@ static void fs_freetpu_shutdown(void* user_data) {
   }
   {
     std::lock_guard<std::mutex> lk(st->mu);
-    if (st->ob_ctx && st->api.unreg_immutable) {
-      for (const fs_ob_immutable_reg& reg : st->imm_regs) {
-        (void)st->api.unreg_immutable(st->ob_ctx, reg.base, reg.size);
+    if (st->ft_ctx && st->api.unreg_immutable) {
+      for (const fs_ft_immutable_reg& reg : st->imm_regs) {
+        (void)st->api.unreg_immutable(st->ft_ctx, reg.base, reg.size);
       }
       st->imm_regs.clear();
     }
-    if (st->ob_ctx && st->api.ctx_destroy) {
-      st->api.ctx_destroy(st->ob_ctx);
-      st->ob_ctx = nullptr;
+    if (st->ft_ctx && st->api.ctx_destroy) {
+      st->api.ctx_destroy(st->ft_ctx);
+      st->ft_ctx = nullptr;
     }
   }
 #ifdef __linux__
@@ -574,12 +574,12 @@ static fs_status_t fs_freetpu_import_dmabuf(void* user_data, fs_dmabuf_t* buf) {
 
   {
     std::lock_guard<std::mutex> lk(st->mu);
-    fs_ob_ensure_immutable_locked(st, buf);
+    fs_ft_ensure_immutable_locked(st, buf);
   }
 
   if ((buf->backing == FS_BACKING_DMA_HEAP || buf->backing == FS_BACKING_IMPORTED) &&
       buf->dmabuf_fd >= 0) {
-    if (st->ob_ctx) {
+    if (st->ft_ctx) {
       if (!st->api.dmabuf_map) {
         if (!st->cfg.allow_mock_fallback) {
           return FS_ERR_IOCTL;
@@ -587,7 +587,7 @@ static fs_status_t fs_freetpu_import_dmabuf(void* user_data, fs_dmabuf_t* buf) {
       } else {
         uint64_t mapped_iova = 0u;
         const int map_rc = st->api.dmabuf_map(
-            st->ob_ctx, buf->dmabuf_fd, static_cast<uint64_t>(buf->offset),
+            st->ft_ctx, buf->dmabuf_fd, static_cast<uint64_t>(buf->offset),
             static_cast<uint64_t>(buf->size), 0u, &mapped_iova);
         if (map_rc == 0 && mapped_iova != 0u) {
           buf->tpu_iova = mapped_iova;
@@ -636,12 +636,12 @@ static void fs_freetpu_release_dmabuf(void* user_data, fs_dmabuf_t* buf) {
   }
   {
     std::lock_guard<std::mutex> lk(st->mu);
-    fs_ob_unreg_immutable_locked(st, buf);
+    fs_ft_unreg_immutable_locked(st, buf);
   }
   if ((buf->backing == FS_BACKING_DMA_HEAP || buf->backing == FS_BACKING_IMPORTED) &&
       buf->dmabuf_fd >= 0 && buf->tpu_iova != 0u) {
-    if (st->ob_ctx && st->api.dmabuf_unmap) {
-      (void)st->api.dmabuf_unmap(st->ob_ctx, buf->tpu_iova);
+    if (st->ft_ctx && st->api.dmabuf_unmap) {
+      (void)st->api.dmabuf_unmap(st->ft_ctx, buf->tpu_iova);
     }
 #ifdef __linux__
     else if (st->tpu_dev_fd >= 0) {
@@ -690,30 +690,30 @@ static fs_status_t fs_freetpu_execute(void*               user_data,
     }
   }
 
-  if (st->ob_ctx && op->act_dtype == FS_DTYPE_F32 &&
+  if (st->ft_ctx && op->act_dtype == FS_DTYPE_F32 &&
       (op->weight_dtype == FS_DTYPE_Q8_0 || op->weight_dtype == FS_DTYPE_Q4_0)) {
     std::lock_guard<std::mutex> lk(st->mu);
-    fs_ob_ensure_immutable_locked(st, op->input_b);
-    fs_ob_ensure_immutable_locked(st, op->input_c);
-    fs_ob_ensure_immutable_locked(st, op->input_d);
+    fs_ft_ensure_immutable_locked(st, op->input_b);
+    fs_ft_ensure_immutable_locked(st, op->input_c);
+    fs_ft_ensure_immutable_locked(st, op->input_d);
 
-    fs_ob_invoke_stats ob_stats;
-    std::memset(&ob_stats, 0, sizeof(ob_stats));
+    fs_ft_invoke_stats ft_stats;
+    std::memset(&ft_stats, 0, sizeof(ft_stats));
     const uint8_t is_q4 = (op->weight_dtype == FS_DTYPE_Q4_0) ? 1u : 0u;
 
     if ((op->type == FS_OP_DECODE_GEMV || op->type == FS_OP_GEMM || op->type == FS_OP_PREFILL_GEMM) &&
         st->api.matmul_batch && op->input_a && op->input_b && op->output) {
-      fs_ob_gemm_f32_quant_job job;
+      fs_ft_gemm_f32_quant_job job;
       std::memset(&job, 0, sizeof(job));
       job.b_nk       = op->input_b->host_ptr;
       job.c_mn       = static_cast<float*>(op->output->host_ptr);
       job.n_dim      = op->n_dim;
       job.activation = static_cast<uint32_t>(op->activation);
       job.is_q4_0    = is_q4;
-      if (st->api.matmul_batch(st->ob_ctx, static_cast<const float*>(op->input_a->host_ptr),
-                               op->m_dim, op->k_dim, &job, 1u, &ob_stats) == 0) {
+      if (st->api.matmul_batch(st->ft_ctx, static_cast<const float*>(op->input_a->host_ptr),
+                               op->m_dim, op->k_dim, &job, 1u, &ft_stats) == 0) {
         if (out_hw_us) {
-          *out_hw_us = ob_stats.hw_execution_us > 0u ? ob_stats.hw_execution_us : ob_stats.wall_time_us;
+          *out_hw_us = ft_stats.hw_execution_us > 0u ? ft_stats.hw_execution_us : ft_stats.wall_time_us;
         }
         if (out_signal_fence) {
           *out_signal_fence = fs_fence_init(FS_DEV_TPU);
@@ -726,7 +726,7 @@ static fs_status_t fs_freetpu_execute(void*               user_data,
       }
     } else if (op->type == FS_OP_SWIGLU && st->api.swiglu && op->input_a && op->input_b &&
                op->input_c && op->input_d && op->output) {
-      fs_ob_gemm_swiglu_quant_desc desc;
+      fs_ft_gemm_swiglu_quant_desc desc;
       std::memset(&desc, 0, sizeof(desc));
       desc.w_gate_hk    = op->input_b->host_ptr;
       desc.w_up_hk      = op->input_c->host_ptr;
@@ -738,10 +738,10 @@ static fs_status_t fs_freetpu_execute(void*               user_data,
       desc.gate_is_q4_0 = is_q4;
       desc.up_is_q4_0   = is_q4;
       desc.down_is_q4_0 = is_q4;
-      if (st->api.swiglu(st->ob_ctx, static_cast<const float*>(op->input_a->host_ptr), &desc,
-                         static_cast<float*>(op->output->host_ptr), &ob_stats) == 0) {
+      if (st->api.swiglu(st->ft_ctx, static_cast<const float*>(op->input_a->host_ptr), &desc,
+                         static_cast<float*>(op->output->host_ptr), &ft_stats) == 0) {
         if (out_hw_us) {
-          *out_hw_us = ob_stats.hw_execution_us > 0u ? ob_stats.hw_execution_us : ob_stats.wall_time_us;
+          *out_hw_us = ft_stats.hw_execution_us > 0u ? ft_stats.hw_execution_us : ft_stats.wall_time_us;
         }
         if (out_signal_fence) {
           *out_signal_fence = fs_fence_init(FS_DEV_TPU);
@@ -816,7 +816,7 @@ fs_status_t fs_backend_register_freetpu(fs_context_t*              ctx,
   st->cfg             = fs_normalize_freetpu_cfg(cfg);
   st->tpu_dev_fd      = -1;
   st->dl_handle       = nullptr;
-  st->ob_ctx          = nullptr;
+  st->ft_ctx          = nullptr;
   st->hw_active       = 0;
   st->emitter_active  = 0;
   st->freetile_active = 0;
@@ -859,15 +859,15 @@ fs_status_t fs_backend_freetpu_prepack_op(fs_context_t* ctx, const fs_op_desc_t*
   }
 
   std::lock_guard<std::mutex> lk(st->mu);
-  if (!st->ob_ctx) {
+  if (!st->ft_ctx) {
     return FS_OK;
   }
-  fs_ob_ensure_immutable_locked(st, op->input_b);
+  fs_ft_ensure_immutable_locked(st, op->input_b);
   if (!st->emitter_active || !st->api.prepack_batch) {
     return FS_OK;
   }
 
-  fs_ob_gemm_f32_quant_job job;
+  fs_ft_gemm_f32_quant_job job;
   std::memset(&job, 0, sizeof(job));
   job.b_nk       = op->input_b->host_ptr;
   job.c_mn       = nullptr;
@@ -875,9 +875,9 @@ fs_status_t fs_backend_freetpu_prepack_op(fs_context_t* ctx, const fs_op_desc_t*
   job.activation = static_cast<uint32_t>(op->activation);
   job.is_q4_0    = (op->weight_dtype == FS_DTYPE_Q4_0) ? 1u : 0u;
 
-  fs_ob_prepack_stats pstats;
+  fs_ft_prepack_stats pstats;
   std::memset(&pstats, 0, sizeof(pstats));
-  const int rc = st->api.prepack_batch(st->ob_ctx, op->m_dim, op->k_dim, &job, 1u, &pstats);
+  const int rc = st->api.prepack_batch(st->ft_ctx, op->m_dim, op->k_dim, &job, 1u, &pstats);
   return (rc == 0) ? FS_OK : FS_ERR_DEVICE;
 }
 
@@ -896,10 +896,10 @@ fs_status_t fs_backend_freetpu_get_profile(const fs_context_t*   ctx,
   out_profile->hw_active       = st->hw_active;
   out_profile->emitter_active  = st->emitter_active;
   out_profile->freetile_active = st->freetile_active;
-  if (st->ob_ctx && st->api.get_profile) {
-    fs_ob_profile_stats ps;
+  if (st->ft_ctx && st->api.get_profile) {
+    fs_ft_profile_stats ps;
     std::memset(&ps, 0, sizeof(ps));
-    if (st->api.get_profile(st->ob_ctx, &ps) == 0) {
+    if (st->api.get_profile(st->ft_ctx, &ps) == 0) {
       out_profile->calls                    = ps.calls;
       out_profile->tiles_dispatched         = ps.tiles_dispatched;
       out_profile->hw_us                    = ps.hw_us;

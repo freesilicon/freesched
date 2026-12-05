@@ -532,15 +532,15 @@ bool test_dspark_dedup_and_dmabuf_graph() {
   }
   CHECK(gstats8.fallback_copies == 0u);
   CHECK(gstats8.nmse < 1e-10);
-  CHECK(gstats8.ob_w_misses == gstats0.ob_w_misses);
-  CHECK(gstats8.ob_w_evictions == gstats0.ob_w_evictions);
-  CHECK(gstats8.ob_weight_pack_us == gstats0.ob_weight_pack_us);
-  if (gstats8.ob_emitter_active == 1) {
-    CHECK(gstats8.ob_freetile_active == 1);
-    CHECK(gstats8.ob_calls >= 9u);
-    CHECK(gstats8.ob_tiles_dispatched >= 9u);
-    CHECK(gstats8.ob_w_hits > gstats0.ob_w_hits);
-    CHECK(gstats8.ob_weight_cache_bytes > 0u);
+  CHECK(gstats8.freetpu_w_misses == gstats0.freetpu_w_misses);
+  CHECK(gstats8.freetpu_w_evictions == gstats0.freetpu_w_evictions);
+  CHECK(gstats8.freetpu_weight_pack_us == gstats0.freetpu_weight_pack_us);
+  if (gstats8.freetpu_emitter_active == 1) {
+    CHECK(gstats8.freetpu_freetile_active == 1);
+    CHECK(gstats8.freetpu_calls >= 9u);
+    CHECK(gstats8.freetpu_tiles_dispatched >= 9u);
+    CHECK(gstats8.freetpu_w_hits > gstats0.freetpu_w_hits);
+    CHECK(gstats8.freetpu_weight_cache_bytes > 0u);
   }
 
   /* Verify weight re-binding updates generation without stale cache hits */

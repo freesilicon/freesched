@@ -9,7 +9,7 @@
  *      Volcanic GPU, EdgeTPU, and CPU (linear layout, 128-byte aligned).
  *   2. Imports the EXACT SAME DMA-BUF file descriptors into BOTH:
  *        - PowerVR Volcanic Vulkan via VK_EXT_external_memory_dma_buf (dup CLOEXEC fd)
- *        - Tensor G5 EdgeTPU via libfreetpu ob_dmabuf_map (36-bit IOVA, pinned once)
+ *        - Tensor G5 EdgeTPU via libfreetpu freetpu_dmabuf_map (36-bit IOVA, pinned once)
  *   3. Executes a 3-stage round-trip with 0 host copies and 0 hot-loop IOVA maps:
  *        Stage 1 (Volcanic GPU SPIR-V) : Prefill GEMM H[M, K] = X @ W_gpu^T -> DecodeIn[K]
  *        Stage 2 (EdgeTPU W8A16 IOVA)  : Decode MUL_MAT Y_raw[N] = FP16(DecodeIn) @ W_tpu^T
@@ -1264,22 +1264,22 @@ int main(int argc, char** argv) {
   }
 
   /* 3. Initialize libfreetpu EdgeTPU and map the EXACT SAME b_mid & b_tpu_out FDs ONCE! */
-  ob_config_t ob_cfg = ob_config_default();
-  ob_cfg.mock_mode = 0;
-  ob_cfg.dma_heap_path = heap_path;
-  ob_cfg.perf_mode = 5u;
+  freetpu_config_t ft_cfg = freetpu_config_default();
+  ft_cfg.mock_mode = 0;
+  ft_cfg.dma_heap_path = heap_path;
+  ft_cfg.perf_mode = 5u;
 
-  ob_context_t* ob_ctx = nullptr;
-  if (ob_context_create(&ob_cfg, &ob_ctx) != OB_OK || !ob_ctx) {
-    std::fprintf(stderr, "ob_context_create failed\n");
+  freetpu_context_t* ft_ctx = nullptr;
+  if (freetpu_context_create(&ft_cfg, &ft_ctx) != FREETPU_OK || !ft_ctx) {
+    std::fprintf(stderr, "freetpu_context_create failed\n");
     vk.shutdown();
     fs_context_destroy(fctx);
     return 1;
   }
-  if (ob_gemm_register_builtin_emitter(ob_ctx, dive_path) != OB_OK) {
-    std::fprintf(stderr, "ob_gemm_register_builtin_emitter failed: %s\n",
-                 ob_context_last_error(ob_ctx));
-    ob_context_destroy(ob_ctx);
+  if (freetpu_gemm_register_builtin_emitter(ft_ctx, dive_path) != FREETPU_OK) {
+    std::fprintf(stderr, "freetpu_gemm_register_builtin_emitter failed: %s\n",
+                 freetpu_context_last_error(ft_ctx));
+    freetpu_context_destroy(ft_ctx);
     vk.shutdown();
     fs_context_destroy(fctx);
     return 1;
@@ -1297,10 +1297,10 @@ int main(int argc, char** argv) {
       (out_fd_len > 0 && static_cast<size_t>(out_fd_len) >= b_tpu_out->size)
           ? static_cast<uint64_t>(out_fd_len)
           : static_cast<uint64_t>(b_tpu_out->size);
-  if (ob_dmabuf_map(ob_ctx, b_mid->dmabuf_fd, 0u, mid_map_sz, OB_BUF_BIDIRECTIONAL, &mid_iova) != OB_OK ||
-      ob_dmabuf_map(ob_ctx, b_tpu_out->dmabuf_fd, 0u, out_map_sz, OB_BUF_BIDIRECTIONAL, &tpu_out_iova) != OB_OK) {
-    std::fprintf(stderr, "ob_dmabuf_map failed: %s\n", ob_context_last_error(ob_ctx));
-    ob_context_destroy(ob_ctx);
+  if (freetpu_dmabuf_map(ft_ctx, b_mid->dmabuf_fd, 0u, mid_map_sz, FREETPU_BUF_BIDIRECTIONAL, &mid_iova) != FREETPU_OK ||
+      freetpu_dmabuf_map(ft_ctx, b_tpu_out->dmabuf_fd, 0u, out_map_sz, FREETPU_BUF_BIDIRECTIONAL, &tpu_out_iova) != FREETPU_OK) {
+    std::fprintf(stderr, "freetpu_dmabuf_map failed: %s\n", freetpu_context_last_error(ft_ctx));
+    freetpu_context_destroy(ft_ctx);
     vk.shutdown();
     fs_context_destroy(fctx);
     return 1;
@@ -1347,12 +1347,12 @@ int main(int argc, char** argv) {
     const uint64_t t2 = now_ns();
 
     /* Stage 2: EdgeTPU W8A16 MUL_MAT directly on mid_iova -> tpu_out_iova (0 host copies!) */
-    ob_invoke_stats_t tpu_st{};
-    ob_status_t ost = ob_gemm_matmul_f32_w8a16_dmabuf(
-        ob_ctx, mid_iova, sz_mid, h_w_tpu.data(), k_dim, n_dim, tpu_out_iova, sz_tpu_out, &tpu_st);
-    if (ost != OB_OK) {
-      std::fprintf(stderr, "ob_gemm_matmul_f32_w8a16_dmabuf failed: %s (%s)\n",
-                   ob_status_string(ost), ob_context_last_error(ob_ctx));
+    freetpu_invoke_stats_t tpu_st{};
+    freetpu_status_t ost = freetpu_gemm_matmul_f32_w8a16_dmabuf(
+        ft_ctx, mid_iova, sz_mid, h_w_tpu.data(), k_dim, n_dim, tpu_out_iova, sz_tpu_out, &tpu_st);
+    if (ost != FREETPU_OK) {
+      std::fprintf(stderr, "freetpu_gemm_matmul_f32_w8a16_dmabuf failed: %s (%s)\n",
+                   freetpu_status_string(ost), freetpu_context_last_error(ft_ctx));
       goto fail_live;
     }
     const uint64_t t3 = now_ns();
@@ -1403,7 +1403,7 @@ int main(int argc, char** argv) {
     const ParityMetrics par_tpu = compute_parity(got_tpu.data(), ref_tpu.data(), n_dim);
     const ParityMetrics par_final = compute_parity(got_final.data(), ref_final.data(), n_dim);
 
-    /* 5. Host-Staged memcpy Baseline (exact same math via CPU staging copies + ob_gemm_matmul_f32_w8a16_tile) */
+    /* 5. Host-Staged memcpy Baseline (exact same math via CPU staging copies + freetpu_gemm_matmul_f32_w8a16_tile) */
     std::vector<float> stage_mid(k_dim), stage_tpu_out(n_dim);
     std::vector<double> base_handoff_us, base_tpu_wall_us, base_total_us;
     base_handoff_us.reserve(iters);
@@ -1425,11 +1425,11 @@ int main(int argc, char** argv) {
       const uint64_t t2 = now_ns();
 
       /* Standard host-pointer EdgeTPU call (internally copies host -> TPU DMA-BUF -> host) */
-      ob_invoke_stats_t bst{};
-      if (ob_gemm_matmul_f32_w8a16_tile(ob_ctx, stage_mid.data(), h_w_tpu.data(), h_ones.data(),
-                                        k_dim, n_dim, stage_tpu_out.data(), &bst) != OB_OK) {
-        std::fprintf(stderr, "Baseline ob_gemm_matmul_f32_w8a16_tile failed: %s\n",
-                     ob_context_last_error(ob_ctx));
+      freetpu_invoke_stats_t bst{};
+      if (freetpu_gemm_matmul_f32_w8a16_tile(ft_ctx, stage_mid.data(), h_w_tpu.data(), h_ones.data(),
+                                             k_dim, n_dim, stage_tpu_out.data(), &bst) != FREETPU_OK) {
+        std::fprintf(stderr, "Baseline freetpu_gemm_matmul_f32_w8a16_tile failed: %s\n",
+                     freetpu_context_last_error(ft_ctx));
         goto fail_live;
       }
       const uint64_t t3 = now_ns();
@@ -1538,9 +1538,9 @@ int main(int argc, char** argv) {
           (has_pwr_before || has_pwr_after) ? 1 : 0, avg_pwr_mw, zc_mj_step);
     }
 
-    (void)ob_dmabuf_unmap(ob_ctx, mid_iova);
-    (void)ob_dmabuf_unmap(ob_ctx, tpu_out_iova);
-    ob_context_destroy(ob_ctx);
+    (void)freetpu_dmabuf_unmap(ft_ctx, mid_iova);
+    (void)freetpu_dmabuf_unmap(ft_ctx, tpu_out_iova);
+    freetpu_context_destroy(ft_ctx);
     vk.destroy_buffer(&vk_x);
     vk.destroy_buffer(&vk_w_gpu);
     vk.destroy_buffer(&vk_prefill);
@@ -1554,9 +1554,9 @@ int main(int argc, char** argv) {
   }
 
 fail_live:
-  (void)ob_dmabuf_unmap(ob_ctx, mid_iova);
-  (void)ob_dmabuf_unmap(ob_ctx, tpu_out_iova);
-  ob_context_destroy(ob_ctx);
+  (void)freetpu_dmabuf_unmap(ft_ctx, mid_iova);
+  (void)freetpu_dmabuf_unmap(ft_ctx, tpu_out_iova);
+  freetpu_context_destroy(ft_ctx);
   vk.destroy_buffer(&vk_x);
   vk.destroy_buffer(&vk_w_gpu);
   vk.destroy_buffer(&vk_prefill);

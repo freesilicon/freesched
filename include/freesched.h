@@ -153,7 +153,7 @@ typedef struct fs_dev_info {
   float                    handoff_overhead_us; /* Baseline sync_file / cache-sync handoff latency */
   float                    typical_watts;
   uint32_t                 sram_kb;
-  uint32_t                 max_inflight;        /* Matches OB_MAX_CREDITS (16) on EdgeTPU */
+  uint32_t                 max_inflight;        /* Matches FREETPU_MAX_CREDITS (16) on EdgeTPU */
   fs_thermal_power_model_t thermal_model;       /* Zero-init (NONE) falls back to typical_watts */
   float                    junction_temp_c;     /* Default T_j (degC); 0 or NaN -> ref_temp_c */
   uint32_t                 opp_count;           /* 0 = use device peaks */
@@ -203,7 +203,7 @@ typedef enum fs_dtype {
   FS_DTYPE_I32  = 5
 } fs_dtype_t;
 
-/* Matches enum ob_activation in freetpu.h */
+/* Matches enum freetpu_activation in freetpu.h */
 typedef enum fs_activation {
   FS_ACT_NONE  = 0,
   FS_ACT_RELU  = 1,
@@ -212,7 +212,7 @@ typedef enum fs_activation {
   FS_ACT_GELU  = 5
 } fs_activation_t;
 
-/* Matches ob_block_q8_0_t (34 B) and ob_block_q4_0_t (18 B) byte-for-byte */
+/* Matches freetpu_block_q8_0_t (34 B) and freetpu_block_q4_0_t (18 B) byte-for-byte */
 #if defined(__GNUC__) || defined(__clang__)
 typedef struct __attribute__((packed)) fs_block_q8_0 {
   uint16_t d;
@@ -520,7 +520,7 @@ typedef struct fs_freetpu_config {
   const char* device_path;         /* NULL -> "/dev/edgetpu-soc" */
   const char* dma_heap_path;       /* NULL -> "/dev/dma_heap/system" */
   int         allow_mock_fallback; /* 1 = run exact host reference if TPU/lib absent */
-  uint8_t     perf_mode;           /* 0..5 DVFS tier matching ob_config_t::perf_mode */
+  uint8_t     perf_mode;           /* 0..5 DVFS tier matching freetpu_config_t::perf_mode */
   uint8_t     reserved[3];
   const char* dive_interp_path;    /* NULL -> FREETPU_DIVE_INTERP_PATH / firmware probe */
   int         enable_freetile;     /* 1 = enable FreeTile BUENOS_A0 VLIW emitter (default 1) */

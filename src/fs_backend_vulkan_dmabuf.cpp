@@ -874,7 +874,7 @@ static fs_status_t fs_vulkan_dmabuf_import(void* user_data, fs_dmabuf_t* buf) {
           /*
            * CRITICAL: vkAllocateMemory with VkImportMemoryFdInfoKHR takes ownership
            * of `fd` ONLY on VK_SUCCESS. Dup with CLOEXEC so Vulkan never closes
-           * freesched's shared buf->dmabuf_fd (needed by EdgeTPU ob_dmabuf_map).
+           * freesched's shared buf->dmabuf_fd (needed by EdgeTPU freetpu_dmabuf_map).
            */
           const int dup_fd = fs_vk_dup_fd_cloexec(buf->dmabuf_fd);
           if (dup_fd >= 0) {
