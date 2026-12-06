@@ -37,12 +37,16 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Set up Android SDK & NDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android NDK 27 and CMake 3.22.1
+      - name: Install Android NDK 27, CMake 3.22.1, and Platform 35
         run: |
-          sdkmanager --install "ndk;27.0.12077973" "cmake;3.22.1" "platforms;android-35"
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(ls -d "${SDK_ROOT}/cmdline-tools"/*/bin/sdkmanager 2>/dev/null | sort -V | tail -n 1)"
+          test -x "${SDKMANAGER}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "${GITHUB_ENV}"
+          (yes || true) | "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --licenses >/dev/null || true
+          "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --install "ndk;27.0.12077973" "cmake;3.22.1" "platforms;android-35"
 
       - name: Run host verification tests before packaging
         run: |
