@@ -32,6 +32,7 @@ SRCS := \
 	$(THIS_DIR)/src/fs_topology.cpp \
 	$(THIS_DIR)/src/fs_dmabuf.cpp \
 	$(THIS_DIR)/src/fs_router.cpp \
+	$(THIS_DIR)/src/fs_cell_router.cpp \
 	$(THIS_DIR)/src/fs_executor.cpp \
 	$(THIS_DIR)/src/fs_backend_freetpu.cpp \
 	$(THIS_DIR)/src/fs_backend_vulkan_dmabuf.cpp \
@@ -61,6 +62,7 @@ CSRCS := \
 
 HDRS := \
 	$(THIS_DIR)/include/freesched.h \
+	$(THIS_DIR)/include/freesched/fs_cell_router.h \
 	$(THIS_DIR)/include/freesched/fs_dmabuf.h \
 	$(THIS_DIR)/include/freesched/fs_mte.h \
 	$(THIS_DIR)/include/freesched/fs_governor.h \
@@ -134,6 +136,8 @@ FSB_BIN    := $(BUILD_DIR)/fsbench
 GGML_EX    := $(BUILD_DIR)/ggml_zerocopy_example
 SWEEP_BIN  := $(BUILD_DIR)/fs_coherency_sweep
 TEST_PATCH := $(BUILD_DIR)/test_freesched_patch
+TEST_CELL  := $(BUILD_DIR)/test_cell_router
+CELL_BENCH := $(BUILD_DIR)/fs_cell_bench
 EXP_DIR    := $(BUILD_DIR)/exp
 EXP_LIB    := $(EXP_DIR)/libfreesched_exp.a
 EXP_OBJS   := $(EXP_DIR)/fs_mte.o $(EXP_DIR)/fs_dmabuf_contpte.o $(EXP_DIR)/fs_governor.o
@@ -159,7 +163,7 @@ ANDROID_OBJS     := $(patsubst $(THIS_DIR)/src/%.cpp,$(ANDROID_BUILD)/obj/%.o,$(
 
 .PHONY: all lib test twin-test smoke bench verify-headers audit verify sanitize android-arm64 clean
 
-all: lib $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_AHB) $(TEST_ADV) $(TEST_TC) $(FUZZ_TC) $(TEST_IOVA) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) $(SWEEP_BIN) $(TEST_PATCH) $(EXP_PATCH) $(PROBE_BIN) $(STB_C_BIN) $(STB_CPP_BIN)
+all: lib $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_AHB) $(TEST_ADV) $(TEST_TC) $(FUZZ_TC) $(TEST_IOVA) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) $(SWEEP_BIN) $(TEST_PATCH) $(TEST_CELL) $(CELL_BENCH) $(EXP_PATCH) $(PROBE_BIN) $(STB_C_BIN) $(STB_CPP_BIN)
 
 lib: $(LIB)
 
@@ -356,6 +360,14 @@ $(TEST_PATCH): $(THIS_DIR)/tests/test_freesched_patch.cpp $(LIB) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS) -Wpedantic $< $(LIB) -o $@ $(LDFLAGS)
 
+$(TEST_CELL): $(THIS_DIR)/tests/test_cell_router.cpp $(LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
+
+$(CELL_BENCH): $(THIS_DIR)/tools/fs_cell_bench.cpp $(LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
+
 $(EXP_DIR)/fs_mte.o: $(THIS_DIR)/src/fs_mte.c $(THIS_DIR)/include/freesched/fs_mte.h
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(CFLAGS) -DFS_GOV_EXPERIMENTAL=1 -c $< -o $@
@@ -441,9 +453,11 @@ verify-headers: $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/fs_vk_adreno
 	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freesched/fs_dmabuf.h
 	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freesched/fs_governor.h
 	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freesched/fs_governor.h
+	$(HOST_CC) -x c -std=c11 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freesched/fs_cell_router.h
+	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freesched/fs_cell_router.h
 	$(THIS_DIR)/scripts/audit-no-async-ring.sh
 
-test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_AHB) $(TEST_ADV) $(TEST_TC) $(FUZZ_TC) $(TEST_IOVA) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) $(SWEEP_BIN) $(TEST_PATCH) $(EXP_PATCH) $(PROBE_BIN) $(STB_C_BIN) $(STB_CPP_BIN) twin-test
+test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_AHB) $(TEST_ADV) $(TEST_TC) $(FUZZ_TC) $(TEST_IOVA) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) $(SWEEP_BIN) $(TEST_PATCH) $(TEST_CELL) $(CELL_BENCH) $(EXP_PATCH) $(PROBE_BIN) $(STB_C_BIN) $(STB_CPP_BIN) twin-test
 	FREESCHED_MOCK=1 $(TEST_C11)
 	FREESCHED_MOCK=1 $(TEST_CXX)
 	FREESCHED_MOCK=1 $(TEST_IQ)
@@ -488,6 +502,8 @@ test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(T
 	$(TEST_SPIRV)
 	$(SPIRV_BENCH) --mock --warmup 1 --iters 2 --batch-dispatches 4 --json
 	$(TEST_PATCH)
+	$(TEST_CELL)
+	$(CELL_BENCH) --sessions 8 --turns 3 --time-scale 0.01 --json > /dev/null
 	$(EXP_PATCH)
 	$(STB_C_BIN)
 	$(STB_CPP_BIN)
@@ -509,6 +525,9 @@ sanitize:
 	$(BUILD_DIR)/san/test_freesched_patch_exp
 	$(BUILD_DIR)/san/test_stb_headers
 	$(BUILD_DIR)/san/fs_probe > /dev/null
+	$(HOST_CXX) $(CXXFLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -c $(THIS_DIR)/src/fs_cell_router.cpp -o $(BUILD_DIR)/san/fs_cell_router.o
+	$(HOST_CXX) $(CXXFLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer $(THIS_DIR)/tests/test_cell_router.cpp $(BUILD_DIR)/san/fs_cell_router.o -o $(BUILD_DIR)/san/test_cell_router $(LDFLAGS)
+	$(BUILD_DIR)/san/test_cell_router
 
 smoke: $(SMOKE_BIN)
 	$(SMOKE_BIN) --profile laguna --json
