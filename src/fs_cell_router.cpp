@@ -90,18 +90,28 @@ namespace {
 
 static uint64_t compute_projected_kv_used(const fs_cell_node_desc_t& node,
                                           const fs_cell_request_t*   req,
-                                          uint32_t                   matched_blocks) {
+                                          uint32_t                   matched_blocks,
+                                          uint32_t                   block_tokens) {
   if (!req || req->estimated_kv_blocks == 0ULL) {
     return node.kv_used_blocks;
   }
-  uint64_t est_new = req->estimated_kv_blocks;
-  if (req->num_blocks > 0u) {
+  const uint64_t gen_blocks =
+      (req->gen_tokens > 0u && block_tokens > 0u)
+          ? ((static_cast<uint64_t>(req->gen_tokens) + static_cast<uint64_t>(block_tokens) - 1ULL) /
+             static_cast<uint64_t>(block_tokens))
+          : 0ULL;
+  const uint64_t gen_est =
+      (req->estimated_kv_blocks >= gen_blocks) ? gen_blocks : req->estimated_kv_blocks;
+  const uint64_t prompt_est = req->estimated_kv_blocks - gen_est;
+
+  uint64_t discounted_prompt = prompt_est;
+  if (req->num_blocks > 0u && prompt_est > 0ULL) {
     const uint64_t denom_b = static_cast<uint64_t>(req->num_blocks);
     const uint64_t miss_b  = (req->num_blocks > matched_blocks)
                                  ? static_cast<uint64_t>(req->num_blocks - matched_blocks)
                                  : 0ULL;
-    const uint64_t q       = req->estimated_kv_blocks / denom_b;
-    const uint64_t r       = req->estimated_kv_blocks % denom_b;
+    const uint64_t q       = prompt_est / denom_b;
+    const uint64_t r       = prompt_est % denom_b;
     if (miss_b > 0ULL && q > UINT64_MAX / miss_b) {
       return UINT64_MAX;
     }
@@ -111,8 +121,12 @@ static uint64_t compute_projected_kv_used(const fs_cell_node_desc_t& node,
     if (term1 > UINT64_MAX - term2) {
       return UINT64_MAX;
     }
-    est_new = term1 + term2;
+    discounted_prompt = term1 + term2;
   }
+  if (discounted_prompt > UINT64_MAX - gen_est) {
+    return UINT64_MAX;
+  }
+  const uint64_t est_new = discounted_prompt + gen_est;
   if (node.kv_used_blocks > UINT64_MAX - est_new) {
     return UINT64_MAX;
   }
@@ -631,6 +645,22 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
   std::lock_guard<std::mutex> lock(router->mu);
   expire_stamps_locked(router, ts);
 
+  /* Validate named prefill source node & epoch before routing disaggregated decode. */
+  uint64_t validated_source_epoch = req->preferred_epoch_id;
+  if (router->config.policy == FS_CELL_POLICY_DISAGGREGATED &&
+      req->phase == FS_CELL_PHASE_DECODE &&
+      req->preferred_node_id != FS_CELL_NODE_NONE) {
+    const fs_cell_node_desc_t* src_node = find_node_mut_locked(router, req->preferred_node_id);
+    if (!src_node || !src_node->healthy) {
+      return FS_ERR_OWNERSHIP;
+    }
+    const uint64_t src_epoch = src_node->epoch_id;
+    if (req->preferred_epoch_id != 0ULL && src_epoch != req->preferred_epoch_id) {
+      return FS_ERR_OWNERSHIP;
+    }
+    validated_source_epoch = src_epoch;
+  }
+
   std::vector<size_t> eligible_indices;
   eligible_indices.reserve(router->nodes.size());
 
@@ -718,18 +748,18 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
     }
   }
 
-  /* Prefix-break attribution against prior session prefix history */
+  /* Prefix-break attribution against prior session prefix history (read-only until admitted) */
   uint32_t prior_session_blocks    = 0u;
   bool     client_mutated          = false;
   uint32_t divergence_block_idx    = FS_CELL_NODE_NONE;
   uint32_t divergence_token_offset = FS_CELL_NODE_NONE;
   uint32_t invalidated_blocks      = 0u;
+  auto     session_it              = router->session_index.end();
 
   if (req->session_id != 0ULL && req->num_blocks > 0u) {
-    auto sit = router->session_index.find(req->session_id);
-    if (sit != router->session_index.end()) {
-      router->session_lru.splice(router->session_lru.begin(), router->session_lru, sit->second);
-      const auto& prev     = sit->second->block_hashes;
+    session_it = router->session_index.find(req->session_id);
+    if (session_it != router->session_index.end()) {
+      const auto& prev     = session_it->second->block_hashes;
       prior_session_blocks = static_cast<uint32_t>(prev.size());
       const uint32_t cmp_n = std::min(prior_session_blocks, req->num_blocks);
       for (uint32_t b = 0u; b < cmp_n; ++b) {
@@ -747,19 +777,6 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
         divergence_token_offset = req->num_blocks * router->config.block_tokens;
         invalidated_blocks      = prior_session_blocks - req->num_blocks;
       }
-      if (req->phase != FS_CELL_PHASE_DECODE) {
-        sit->second->block_hashes.assign(req->block_hashes, req->block_hashes + req->num_blocks);
-      }
-    } else {
-      if (router->session_lru.size() >= 2048u) {
-        router->session_index.erase(router->session_lru.back().session_id);
-        router->session_lru.pop_back();
-      }
-      SessionPrefixEntry se;
-      se.session_id = req->session_id;
-      se.block_hashes.assign(req->block_hashes, req->block_hashes + req->num_blocks);
-      router->session_lru.push_front(std::move(se));
-      router->session_index[req->session_id] = router->session_lru.begin();
     }
   }
 
@@ -777,7 +794,8 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
   bool any_cap_ok   = false;
   for (size_t ei = 0; ei < eligible_indices.size(); ++ei) {
     const auto&    node      = router->nodes[eligible_indices[ei]];
-    const uint64_t proj_used = compute_projected_kv_used(node, req, matched_per_eligible[ei]);
+    const uint64_t proj_used = compute_projected_kv_used(
+        node, req, matched_per_eligible[ei], router->config.block_tokens);
     const bool     cap_ok    = (node.kv_capacity_blocks == 0ULL) ||
                             (proj_used <= node.kv_capacity_blocks);
     const bool     q_ok      = (router->config.max_inflight_per_node == 0u) ||
@@ -816,7 +834,8 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
     float    best_aff_press  = 2.0f;
     for (size_t ei = 0; ei < eligible_indices.size(); ++ei) {
       const auto&    node      = router->nodes[eligible_indices[ei]];
-      const uint64_t proj_used = compute_projected_kv_used(node, req, matched_per_eligible[ei]);
+      const uint64_t proj_used = compute_projected_kv_used(
+          node, req, matched_per_eligible[ei], router->config.block_tokens);
       const float    press     = compute_kv_pressure_for_used(node, proj_used);
       if (matched_per_eligible[ei] > best_aff_blocks ||
           (matched_per_eligible[ei] == best_aff_blocks && press < best_aff_press)) {
@@ -834,7 +853,8 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
       bool     has_min      = false;
       for (size_t ei : admissible_eis) {
         const auto&    node      = router->nodes[eligible_indices[ei]];
-        const uint64_t proj_used = compute_projected_kv_used(node, req, matched_per_eligible[ei]);
+        const uint64_t proj_used = compute_projected_kv_used(
+            node, req, matched_per_eligible[ei], router->config.block_tokens);
         const float    press     = compute_kv_pressure_for_used(node, proj_used);
         if (!has_min || press < min_press ||
             (press == min_press && node.inflight_requests < min_inflight)) {
@@ -856,9 +876,10 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
       const double total_b = static_cast<double>(req->num_blocks > 0u ? req->num_blocks : 1u);
 
       for (size_t ei : cool_eis) {
-        const auto&    node       = router->nodes[eligible_indices[ei]];
-        const uint64_t proj_used  = compute_projected_kv_used(node, req, matched_per_eligible[ei]);
-        const double   press      = static_cast<double>(compute_kv_pressure_for_used(node, proj_used));
+        const auto&    node      = router->nodes[eligible_indices[ei]];
+        const uint64_t proj_used = compute_projected_kv_used(
+            node, req, matched_per_eligible[ei], router->config.block_tokens);
+        const double   press     = static_cast<double>(compute_kv_pressure_for_used(node, proj_used));
         const double   dmabuf_p   = static_cast<double>(
             compute_dmabuf_pressure(node, router->config.dmabuf_working_set_bytes));
         const double   cache_gain = static_cast<double>(matched_per_eligible[ei]) / total_b;
@@ -904,6 +925,27 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
   const fs_cell_node_desc_t& chosen_node = router->nodes[eligible_indices[chosen_ei]];
   const uint32_t             matched     = matched_per_eligible[chosen_ei];
 
+  /* Hard admission succeeded: commit session prefix history update now. */
+  if (req->session_id != 0ULL && req->num_blocks > 0u) {
+    if (session_it != router->session_index.end()) {
+      router->session_lru.splice(router->session_lru.begin(), router->session_lru, session_it->second);
+      if (req->phase != FS_CELL_PHASE_DECODE) {
+        session_it->second->block_hashes.assign(req->block_hashes,
+                                                req->block_hashes + req->num_blocks);
+      }
+    } else {
+      if (router->session_lru.size() >= 2048u) {
+        router->session_index.erase(router->session_lru.back().session_id);
+        router->session_lru.pop_back();
+      }
+      SessionPrefixEntry se;
+      se.session_id = req->session_id;
+      se.block_hashes.assign(req->block_hashes, req->block_hashes + req->num_blocks);
+      router->session_lru.push_front(std::move(se));
+      router->session_index[req->session_id] = router->session_lru.begin();
+    }
+  }
+
   fs_cell_miss_class_t miss_class = FS_CELL_MISS_NONE;
   if (router->config.policy == FS_CELL_POLICY_DISAGGREGATED &&
       req->phase == FS_CELL_PHASE_DECODE) {
@@ -931,7 +973,7 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
   out_decision->selected_node_id          = chosen_node.node_id;
   out_decision->selected_epoch_id         = chosen_node.epoch_id;
   out_decision->prefill_node_id           = req->preferred_node_id;
-  out_decision->prefill_epoch_id          = req->preferred_epoch_id;
+  out_decision->prefill_epoch_id          = validated_source_epoch;
   out_decision->reason                    = reason;
   out_decision->miss_class                = miss_class;
   out_decision->matched_blocks            = matched;
@@ -954,8 +996,7 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
       out_decision->kv_transfer_required = 0;
     } else if (req->phase == FS_CELL_PHASE_DECODE &&
                req->preferred_node_id != FS_CELL_NODE_NONE) {
-      if (req->preferred_node_id != chosen_node.node_id ||
-          (req->preferred_epoch_id != 0ULL && req->preferred_epoch_id != chosen_node.epoch_id)) {
+      if (req->preferred_node_id != chosen_node.node_id) {
         out_decision->kv_transfer_required = 1;
       }
     }

@@ -688,16 +688,131 @@ static bool test_round2_hardening(void) {
     req.estimated_kv_blocks = 2ULL;
 
     fs_cell_decision_t dec;
+    /* Stale source epoch must fail closed with FS_ERR_OWNERSHIP so caller retries prefill */
+    CHECK(fs_cell_router_select(router, &req, &dec) == FS_ERR_OWNERSHIP);
+
+    /* Stale prefill node 0 (epoch advanced 1 -> 2) even when decode node 1 is at epoch 2 */
+    CHECK(fs_cell_router_advance_node_epoch(router, 0u, 2ULL) == FS_OK);
+    req.preferred_node_id  = 0u;
+    req.preferred_epoch_id = 1ULL;
+    CHECK(fs_cell_router_select(router, &req, &dec) == FS_ERR_OWNERSHIP);
+
+    /* Current epoch on node 0 triggers cross-node KV transfer */
+    req.preferred_epoch_id = 2ULL;
     CHECK(fs_cell_router_select(router, &req, &dec) == FS_OK);
     CHECK(dec.selected_node_id == 1u);
-    CHECK(dec.selected_epoch_id == 2ULL);
+    CHECK(dec.prefill_epoch_id == 2ULL);
     CHECK(dec.kv_transfer_required == 1);
 
     /* Matching epoch on same node skips kv transfer */
+    req.preferred_node_id  = 1u;
     req.preferred_epoch_id = 2ULL;
     CHECK(fs_cell_router_select(router, &req, &dec) == FS_OK);
     CHECK(dec.selected_node_id == 1u);
     CHECK(dec.kv_transfer_required == 0);
+
+    fs_cell_router_destroy(router);
+  }
+  return true;
+}
+
+static bool test_round3_hardening(void) {
+  /* 1. Generation KV blocks are NOT discounted by prompt hit ratio */
+  {
+    fs_cell_router_config_t cfg = fs_cell_router_config_default();
+    cfg.policy                  = FS_CELL_POLICY_PREFIX_AFFINITY;
+    cfg.block_tokens            = 16u;
+
+    fs_cell_router_t* router = nullptr;
+    CHECK(fs_cell_router_create(&cfg, &router) == FS_OK);
+
+    fs_cell_node_desc_t n0, n1;
+    std::memset(&n0, 0, sizeof(n0));
+    n0.node_id            = 0u;
+    n0.role               = FS_CELL_ROLE_HYBRID;
+    n0.healthy            = 1;
+    n0.epoch_id           = 1ULL;
+    n0.kv_used_blocks     = 99u;
+    n0.kv_capacity_blocks = 100u;
+    CHECK(fs_cell_router_upsert_node(router, &n0) == FS_OK);
+
+    std::memset(&n1, 0, sizeof(n1));
+    n1.node_id            = 1u;
+    n1.role               = FS_CELL_ROLE_HYBRID;
+    n1.healthy            = 1;
+    n1.epoch_id           = 1ULL;
+    n1.kv_used_blocks     = 99u;
+    n1.kv_capacity_blocks = 100u;
+    CHECK(fs_cell_router_upsert_node(router, &n1) == FS_OK);
+
+    const uint64_t hashes[2] = {0x9001ULL, 0x9002ULL};
+    CHECK(fs_cell_router_record_warm_blocks(router, 0u, 1ULL, hashes, 2u, 1000ULL) == FS_OK);
+
+    fs_cell_request_t req;
+    std::memset(&req, 0, sizeof(req));
+    req.request_id          = 201u;
+    req.phase               = FS_CELL_PHASE_AUTO;
+    req.block_hashes        = hashes;
+    req.num_blocks          = 2u;
+    req.prompt_tokens       = 32u;
+    req.gen_tokens          = 32u; /* 2 generation blocks */
+    req.estimated_kv_blocks = 4ULL; /* 2 prompt + 2 gen */
+    req.now_ms              = 1100ULL;
+
+    /* Even with 100% prompt hit on node 0, 99 + 2 gen blocks = 101 > 100 -> FS_ERR_NO_MEMORY */
+    fs_cell_decision_t dec;
+    CHECK(fs_cell_router_select(router, &req, &dec) == FS_ERR_NO_MEMORY);
+
+    /* Free space on node 1 -> admits node 1 */
+    CHECK(fs_cell_router_update_node_telemetry(router, 1u, 1ULL, 10u, 0u, 1) == FS_OK);
+    CHECK(fs_cell_router_select(router, &req, &dec) == FS_OK);
+    CHECK(dec.selected_node_id == 1u);
+    fs_cell_router_destroy(router);
+  }
+
+  /* 2. Session prefix history must not update when hard admission fails (retry keeps mutation signal) */
+  {
+    fs_cell_router_config_t cfg = fs_cell_router_config_default();
+    cfg.policy                  = FS_CELL_POLICY_PREFIX_AFFINITY;
+    cfg.max_inflight_per_node   = 1u;
+
+    fs_cell_router_t* router = nullptr;
+    CHECK(fs_cell_router_create(&cfg, &router) == FS_OK);
+
+    fs_cell_node_desc_t n0;
+    std::memset(&n0, 0, sizeof(n0));
+    n0.node_id            = 0u;
+    n0.role               = FS_CELL_ROLE_HYBRID;
+    n0.healthy            = 1;
+    n0.epoch_id           = 1ULL;
+    n0.kv_capacity_blocks = 100u;
+    CHECK(fs_cell_router_upsert_node(router, &n0) == FS_OK);
+
+    const uint64_t h1[3] = {11ULL, 22ULL, 33ULL};
+    const uint64_t h2[3] = {11ULL, 99ULL, 33ULL}; /* Mutated at block 1 */
+
+    fs_cell_request_t req;
+    std::memset(&req, 0, sizeof(req));
+    req.request_id          = 202u;
+    req.session_id          = 77ULL;
+    req.phase               = FS_CELL_PHASE_AUTO;
+    req.block_hashes        = h1;
+    req.num_blocks          = 3u;
+    req.now_ms              = 1000ULL;
+
+    fs_cell_decision_t dec;
+    CHECK(fs_cell_router_select(router, &req, &dec) == FS_OK);
+
+    /* Node busy: mutated attempt rejected */
+    CHECK(fs_cell_router_update_node_telemetry(router, 0u, 1ULL, 0u, 1u, 1) == FS_OK);
+    req.block_hashes = h2;
+    CHECK(fs_cell_router_select(router, &req, &dec) == FS_ERR_BUSY);
+
+    /* Clear busy and retry same mutated attempt -> must still attribute client_prefix_mutation */
+    CHECK(fs_cell_router_update_node_telemetry(router, 0u, 1ULL, 0u, 0u, 1) == FS_OK);
+    CHECK(fs_cell_router_select(router, &req, &dec) == FS_OK);
+    CHECK(dec.miss_class == FS_CELL_MISS_CLIENT_PREFIX_MUTATION);
+    CHECK(dec.divergence_block_idx == 1u);
 
     fs_cell_router_destroy(router);
   }
@@ -714,6 +829,7 @@ int main(void) {
   if (!test_fenced_epoch_spot_failover()) return 1;
   if (!test_projected_kv_admission_and_contiguous_eviction()) return 1;
   if (!test_round2_hardening()) return 1;
-  std::printf("test_cell_router: ALL 9 TESTS PASSED\n");
+  if (!test_round3_hardening()) return 1;
+  std::printf("test_cell_router: ALL 10 TESTS PASSED\n");
   return 0;
 }
