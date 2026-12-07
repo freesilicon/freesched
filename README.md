@@ -78,6 +78,28 @@ Dependencies stay strictly one-way: `freesched` carries **zero proprietary vendo
 
 ---
 
+## Multi-Replica Cell Router (`fs_cell_router`) & TTFT Benchmark (`fs_cell_bench`)
+
+`freesched` also provides a clean-room C11/C++17 multi-replica cell router ([`include/freesched/fs_cell_router.h`](include/freesched/fs_cell_router.h), [`src/fs_cell_router.cpp`](src/fs_cell_router.cpp)) and a multi-process HTTP/1.1 benchmark harness ([`tools/fs_cell_bench.cpp`](tools/fs_cell_bench.cpp)) for 3–4 node edge mini-cells (e.g., Pixel 10 over USB-C/HTTP) and Cloud TPU (`v5e`/`v6e`) cells:
+
+- **Prefix-Block Affinity + TTL Expiry**: Deterministic chained 64-bit block hashing (`fs_cell_hash_tokens`) with a bounded LRU warm-replica affinity table and monotonic `affinity_ttl_ms` expiration.
+- **KV-Pressure-Aware Spillover**: Soft (`0.75`) and hard (`0.90`) KV occupancy watermarks plus optional `max_inflight_per_node` spill hot traffic to cooler replicas (`0` OOM rejections).
+- **Prefill / Decode Role Pinning (`FS_CELL_POLICY_DISAGGREGATED`)**: Pins `FS_CELL_ROLE_PREFILL` and `FS_CELL_ROLE_DECODE` replicas to eliminate mixed `pp512` + `tg128` 1.5 GiB DMA-BUF weight-cache thrashing and decouple prefill TTFT from decode queueing, with graceful degraded fallback (`allow_role_fallback`).
+- **5-Class Miss Attribution (`client_prefix_mutation`)**: Separates `cold`, `server_routing`, `server_eviction_or_spill`, `server_alignment`, and `client_prefix_mutation` (mid-chat tool-schema/compaction drift), reporting exact `divergence_block_idx` and `client_invalidated_blocks`.
+
+```bash
+# Run local 4-process HTTP/1.1 comparison (round_robin vs prefix_affinity vs disaggregated)
+./build/fs_cell_bench --profile tensor_g5 --repeats 3 --time-scale 0.04
+./build/fs_cell_bench --profile cloud_tpu_v5e --repeats 3 --time-scale 0.25
+
+# Plug in live external HTTP / USB-C backend endpoints with zero code changes
+./build/fs_cell_bench --endpoints http://127.0.0.1:8101,http://127.0.0.1:8102,http://127.0.0.1:8103,http://127.0.0.1:8104 --time-scale 1.0
+```
+
+See [`proof/cell-prefix-affinity-router/PROOF.md`](proof/cell-prefix-affinity-router/PROOF.md) for full calibrated multi-process results (`68.45%–73.80%` cache hit rate vs `12.83%` round-robin, `63.8%–69.9%` miss-rate reduction, `1.31x–1.46x` effective tok/s/node, `2.27x–15.97x` lower p50 TTFT, and `0` DMA-BUF thrash events under disaggregation).
+
+---
+
 ## 60-Second Laptop Build & Test
 
 Works out of the box on macOS and Linux using `FREESCHED_MOCK=1`:

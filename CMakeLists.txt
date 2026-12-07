@@ -19,6 +19,7 @@ add_library(freesched STATIC
   src/fs_topology.cpp
   src/fs_dmabuf.cpp
   src/fs_router.cpp
+  src/fs_cell_router.cpp
   src/fs_executor.cpp
   src/fs_backend_freetpu.cpp
   src/fs_backend_vulkan_dmabuf.cpp
@@ -248,6 +249,14 @@ add_executable(fs_probe tools/fs_probe.cpp)
 target_link_libraries(fs_probe PRIVATE freesched::freesched)
 target_compile_features(fs_probe PRIVATE cxx_std_17)
 target_compile_options(fs_probe PRIVATE -Wall -Wextra -Werror -Wpedantic -fno-exceptions -fno-rtti)
+
+add_executable(fs_cell_bench tools/fs_cell_bench.cpp)
+target_link_libraries(fs_cell_bench PRIVATE freesched)
+target_compile_features(fs_cell_bench PRIVATE cxx_std_17)
+target_compile_options(fs_cell_bench PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+if (ANDROID)
+  target_link_options(fs_cell_bench PRIVATE -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
+endif()
 endif()
 
 if (FREESCHED_BUILD_TESTS)
@@ -695,6 +704,17 @@ if (FREESCHED_BUILD_TESTS)
   target_compile_features(test_ggml_zerocopy_hardening PRIVATE cxx_std_17)
   target_compile_options(test_ggml_zerocopy_hardening PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
   add_test(NAME test_ggml_zerocopy_hardening COMMAND test_ggml_zerocopy_hardening)
+
+  add_executable(test_cell_router tests/test_cell_router.cpp)
+  target_link_libraries(test_cell_router PRIVATE freesched)
+  target_compile_features(test_cell_router PRIVATE cxx_std_17)
+  target_compile_options(test_cell_router PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+  add_test(NAME test_cell_router COMMAND test_cell_router)
+
+  if (FREESCHED_BUILD_TOOLS)
+    add_test(NAME fs_cell_bench_smoke
+      COMMAND fs_cell_bench --sessions 8 --turns 3 --time-scale 0.01 --json)
+  endif()
 
   if (FREESCHED_BUILD_TOOLS)
     add_executable(test_fsbench tests/test_fsbench.cpp)

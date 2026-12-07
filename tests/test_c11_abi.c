@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "freesched.h"
+#include "freesched/fs_cell_router.h"
 #include "fs_android_ahb_nnapi.h"
 #include "fs_iova_pool.h"
 #include "fs_moe_stream.h"
@@ -336,6 +337,15 @@ int main(void) {
   CHECK(strcmp(fs_iova_slot_state_name(FS_IOVA_SLOT_CANCELED_DRAINING), "CANCELED_DRAINING") == 0);
   CHECK(fs_context_set_hot_loop_mode(NULL, 1) == FS_ERR_INVALID_ARG);
   CHECK(fs_iova_pool_create(NULL, &ip_cfg, NULL) == FS_ERR_INVALID_ARG);
+
+  /* Verify pure C11 ABI for fs_cell_router */
+  fs_cell_router_config_t cr_cfg = fs_cell_router_config_default();
+  CHECK(cr_cfg.policy == FS_CELL_POLICY_PREFIX_AFFINITY);
+  CHECK(cr_cfg.block_tokens == 16u);
+  CHECK(cr_cfg.dmabuf_working_set_bytes == FS_CELL_DEFAULT_DMABUF_BUDGET_BYTES);
+  CHECK(strcmp(fs_cell_policy_name(FS_CELL_POLICY_DISAGGREGATED), "disaggregated") == 0);
+  CHECK(strcmp(fs_cell_role_name(FS_CELL_ROLE_PREFILL), "prefill") == 0);
+  CHECK(fs_cell_router_create(NULL, NULL) == FS_ERR_INVALID_ARG);
 
   printf("[PASS] test_c11_abi: pure C11 header + runtime ABI verified.\n");
   return 0;

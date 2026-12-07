@@ -1,0 +1,107 @@
+{
+  "schema": "freesched.cell_bench.v1",
+  "mode": "local_multiprocess_calibrated_sim",
+  "profile": "tensor_g5",
+  "replicas": 4,
+  "prefill_nodes": 1,
+  "requests": 44,
+  "concurrency": 8,
+  "repeats": 3,
+  "time_scale": 0.0200,
+  "kv_cap_blocks_per_node": 256,
+  "arms": [
+    {
+      "policy": "round_robin",
+      "wall_ms": 156528.85,
+      "cache_hit_rate_pct": 12.83,
+      "cache_miss_rate_pct": 87.17,
+      "miss_rate_reduction_vs_rr_pct": 0.00,
+      "p50_ttft_ms": 15446.05,
+      "p95_ttft_ms": 26804.54,
+      "p99_ttft_ms": 27335.43,
+      "effective_tok_s_per_node": 47.22,
+      "decode_tok_s_per_node": 9.00,
+      "kv_spillovers": 0,
+      "oom_rejections": 0,
+      "weight_thrash_events": 30,
+      "miss_attribution": {
+        "cold": 10,
+        "server_routing": 33,
+        "server_eviction_or_spill": 0,
+        "server_alignment": 0,
+        "client_prefix_mutation": 0,
+        "client_invalidated_blocks": 0
+      },
+      "phase_breakdown_avg": {
+        "hash_us": 3.59,
+        "route_us": 4.36,
+        "queue_wait_ms": 12645.63,
+        "prefill_ms": 3167.85,
+        "kv_handoff_ms": 0.00,
+        "decode_ms": 10499.70
+      }
+    },
+    {
+      "policy": "prefix_affinity",
+      "wall_ms": 136897.30,
+      "cache_hit_rate_pct": 72.19,
+      "cache_miss_rate_pct": 27.81,
+      "miss_rate_reduction_vs_rr_pct": 68.10,
+      "p50_ttft_ms": 12818.55,
+      "p95_ttft_ms": 24836.17,
+      "p99_ttft_ms": 26545.86,
+      "effective_tok_s_per_node": 54.00,
+      "decode_tok_s_per_node": 10.29,
+      "kv_spillovers": 0,
+      "oom_rejections": 0,
+      "weight_thrash_events": 12,
+      "miss_attribution": {
+        "cold": 11,
+        "server_routing": 0,
+        "server_eviction_or_spill": 2,
+        "server_alignment": 0,
+        "client_prefix_mutation": 0,
+        "client_invalidated_blocks": 0
+      },
+      "phase_breakdown_avg": {
+        "hash_us": 3.59,
+        "route_us": 3.66,
+        "queue_wait_ms": 11368.22,
+        "prefill_ms": 1020.07,
+        "kv_handoff_ms": 0.00,
+        "decode_ms": 9285.97
+      }
+    },
+    {
+      "policy": "disaggregated",
+      "wall_ms": 209446.80,
+      "cache_hit_rate_pct": 19.52,
+      "cache_miss_rate_pct": 80.48,
+      "miss_rate_reduction_vs_rr_pct": 7.67,
+      "p50_ttft_ms": 11205.42,
+      "p95_ttft_ms": 16928.55,
+      "p99_ttft_ms": 21496.44,
+      "effective_tok_s_per_node": 35.29,
+      "decode_tok_s_per_node": 6.72,
+      "kv_spillovers": 31,
+      "oom_rejections": 0,
+      "weight_thrash_events": 0,
+      "miss_attribution": {
+        "cold": 10,
+        "server_routing": 0,
+        "server_eviction_or_spill": 31,
+        "server_alignment": 0,
+        "client_prefix_mutation": 0,
+        "client_invalidated_blocks": 0
+      },
+      "phase_breakdown_avg": {
+        "hash_us": 3.59,
+        "route_us": 7.77,
+        "queue_wait_ms": 20735.22,
+        "prefill_ms": 2899.28,
+        "kv_handoff_ms": 6.00,
+        "decode_ms": 8478.82
+      }
+    }
+  ]
+}
