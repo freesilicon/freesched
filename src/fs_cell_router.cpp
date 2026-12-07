@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstring>
 #include <ctime>
+#include <limits>
 #include <list>
 #include <mutex>
 #include <new>
@@ -95,12 +96,22 @@ static uint64_t compute_projected_kv_used(const fs_cell_node_desc_t& node,
   }
   uint64_t est_new = req->estimated_kv_blocks;
   if (req->num_blocks > 0u) {
-    const uint32_t miss_b = (req->num_blocks > matched_blocks)
-                                ? (req->num_blocks - matched_blocks)
-                                : 0u;
-    est_new = (req->estimated_kv_blocks * static_cast<uint64_t>(miss_b) +
-               static_cast<uint64_t>(req->num_blocks - 1u)) /
-              static_cast<uint64_t>(req->num_blocks);
+    const uint64_t denom_b = static_cast<uint64_t>(req->num_blocks);
+    const uint64_t miss_b  = (req->num_blocks > matched_blocks)
+                                 ? static_cast<uint64_t>(req->num_blocks - matched_blocks)
+                                 : 0ULL;
+    const uint64_t q       = req->estimated_kv_blocks / denom_b;
+    const uint64_t r       = req->estimated_kv_blocks % denom_b;
+    if (miss_b > 0ULL && q > UINT64_MAX / miss_b) {
+      return UINT64_MAX;
+    }
+    const uint64_t term1 = q * miss_b;
+    /* r < denom_b <= UINT32_MAX and miss_b <= UINT32_MAX, so r * miss_b + (denom_b - 1) cannot wrap. */
+    const uint64_t term2 = (r * miss_b + (denom_b - 1ULL)) / denom_b;
+    if (term1 > UINT64_MAX - term2) {
+      return UINT64_MAX;
+    }
+    est_new = term1 + term2;
   }
   if (node.kv_used_blocks > UINT64_MAX - est_new) {
     return UINT64_MAX;
@@ -756,13 +767,51 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
   fs_cell_reason_t reason       = FS_CELL_REASON_ROUND_ROBIN;
   int              spilled_over = 0;
 
+  /* Hard admission filter across all policies: projected KV must fit capacity and inflight < cap. */
+  std::vector<size_t> admissible_eis;
+  std::vector<size_t> cool_eis;
+  std::vector<uint8_t> is_admissible(eligible_indices.size(), 0u);
+  admissible_eis.reserve(eligible_indices.size());
+  cool_eis.reserve(eligible_indices.size());
+  bool any_queue_ok = false;
+  bool any_cap_ok   = false;
+  for (size_t ei = 0; ei < eligible_indices.size(); ++ei) {
+    const auto&    node      = router->nodes[eligible_indices[ei]];
+    const uint64_t proj_used = compute_projected_kv_used(node, req, matched_per_eligible[ei]);
+    const bool     cap_ok    = (node.kv_capacity_blocks == 0ULL) ||
+                            (proj_used <= node.kv_capacity_blocks);
+    const bool     q_ok      = (router->config.max_inflight_per_node == 0u) ||
+                            (node.inflight_requests < router->config.max_inflight_per_node);
+    if (q_ok) any_queue_ok = true;
+    if (cap_ok) any_cap_ok = true;
+    if (cap_ok && q_ok) {
+      is_admissible[ei] = 1u;
+      admissible_eis.push_back(ei);
+      const float proj_press = compute_kv_pressure_for_used(node, proj_used);
+      if (proj_press < router->config.kv_hard_watermark) {
+        cool_eis.push_back(ei);
+      }
+    }
+  }
+
+  if (admissible_eis.empty()) {
+    return any_queue_ok ? FS_ERR_NO_MEMORY : (any_cap_ok ? FS_ERR_BUSY : FS_ERR_BUSY);
+  }
+
   if (router->config.policy == FS_CELL_POLICY_ROUND_ROBIN) {
-    chosen_ei         = router->rr_cursor % eligible_indices.size();
-    router->rr_cursor = (router->rr_cursor + 1u) % static_cast<uint32_t>(eligible_indices.size());
-    reason            = FS_CELL_REASON_ROUND_ROBIN;
+    const size_t start = router->rr_cursor % eligible_indices.size();
+    for (size_t k = 0u; k < eligible_indices.size(); ++k) {
+      const size_t cand = (start + k) % eligible_indices.size();
+      if (is_admissible[cand]) {
+        chosen_ei         = cand;
+        router->rr_cursor = static_cast<uint32_t>((cand + 1u) % eligible_indices.size());
+        break;
+      }
+    }
+    reason = FS_CELL_REASON_ROUND_ROBIN;
   } else {
     /* Identify top-affinity replica (longest match, tie-broken by projected pressure). */
-    size_t   best_aff_ei     = 0u;
+    size_t   best_aff_ei     = admissible_eis[0];
     uint32_t best_aff_blocks = 0u;
     float    best_aff_press  = 2.0f;
     for (size_t ei = 0; ei < eligible_indices.size(); ++ei) {
@@ -777,44 +826,19 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
       }
     }
 
-    /* Hard admission filter: projected KV must fit capacity and inflight < cap. */
-    std::vector<size_t> admissible_eis;
-    std::vector<size_t> cool_eis;
-    admissible_eis.reserve(eligible_indices.size());
-    cool_eis.reserve(eligible_indices.size());
-    bool any_queue_ok = false;
-    bool any_cap_ok   = false;
-    for (size_t ei = 0; ei < eligible_indices.size(); ++ei) {
-      const auto&    node      = router->nodes[eligible_indices[ei]];
-      const uint64_t proj_used = compute_projected_kv_used(node, req, matched_per_eligible[ei]);
-      const bool     cap_ok    = (node.kv_capacity_blocks == 0ULL) ||
-                              (proj_used <= node.kv_capacity_blocks);
-      const bool     q_ok      = (router->config.max_inflight_per_node == 0u) ||
-                              (node.inflight_requests < router->config.max_inflight_per_node);
-      if (q_ok) any_queue_ok = true;
-      if (cap_ok) any_cap_ok = true;
-      if (cap_ok && q_ok) {
-        admissible_eis.push_back(ei);
-        const float proj_press = compute_kv_pressure_for_used(node, proj_used);
-        if (proj_press < router->config.kv_hard_watermark) {
-          cool_eis.push_back(ei);
-        }
-      }
-    }
-
-    if (admissible_eis.empty()) {
-      return any_queue_ok ? FS_ERR_NO_MEMORY : (any_cap_ok ? FS_ERR_BUSY : FS_ERR_BUSY);
-    }
-
     if (cool_eis.empty()) {
       /* All admissible nodes are between hard watermark and 100% capacity: pick lowest projected pressure. */
-      float    min_press    = 1e9f;
+      chosen_ei             = admissible_eis[0];
+      float    min_press    = 2.0f;
       uint32_t min_inflight = UINT32_MAX;
+      bool     has_min      = false;
       for (size_t ei : admissible_eis) {
         const auto&    node      = router->nodes[eligible_indices[ei]];
         const uint64_t proj_used = compute_projected_kv_used(node, req, matched_per_eligible[ei]);
         const float    press     = compute_kv_pressure_for_used(node, proj_used);
-        if (press < min_press || (press == min_press && node.inflight_requests < min_inflight)) {
+        if (!has_min || press < min_press ||
+            (press == min_press && node.inflight_requests < min_inflight)) {
+          has_min      = true;
           min_press    = press;
           min_inflight = node.inflight_requests;
           chosen_ei    = ei;
@@ -823,11 +847,13 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
       spilled_over = 1;
       reason       = FS_CELL_REASON_KV_SPILLOVER;
     } else {
-      double       best_score = -1e18;
-      const double denom      = std::max(
+      chosen_ei         = cool_eis[0];
+      double best_score = -std::numeric_limits<double>::infinity();
+      bool   has_best   = false;
+      const double denom = std::max(
           static_cast<double>(router->config.kv_hard_watermark - router->config.kv_soft_watermark),
           0.01);
-      const double total_b    = static_cast<double>(req->num_blocks > 0u ? req->num_blocks : 1u);
+      const double total_b = static_cast<double>(req->num_blocks > 0u ? req->num_blocks : 1u);
 
       for (size_t ei : cool_eis) {
         const auto&    node       = router->nodes[eligible_indices[ei]];
@@ -851,7 +877,8 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
             static_cast<double>(node.inflight_requests);
 
         const double score = cache_gain - pressure_pen - queue_pen;
-        if (score > best_score) {
+        if (!has_best || score > best_score) {
+          has_best   = true;
           best_score = score;
           chosen_ei  = ei;
         }
@@ -904,6 +931,7 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
   out_decision->selected_node_id          = chosen_node.node_id;
   out_decision->selected_epoch_id         = chosen_node.epoch_id;
   out_decision->prefill_node_id           = req->preferred_node_id;
+  out_decision->prefill_epoch_id          = req->preferred_epoch_id;
   out_decision->reason                    = reason;
   out_decision->miss_class                = miss_class;
   out_decision->matched_blocks            = matched;
@@ -922,11 +950,14 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
   if (router->config.policy == FS_CELL_POLICY_DISAGGREGATED) {
     if (req->phase == FS_CELL_PHASE_PREFILL) {
       out_decision->prefill_node_id      = chosen_node.node_id;
+      out_decision->prefill_epoch_id     = chosen_node.epoch_id;
       out_decision->kv_transfer_required = 0;
     } else if (req->phase == FS_CELL_PHASE_DECODE &&
-               req->preferred_node_id != FS_CELL_NODE_NONE &&
-               req->preferred_node_id != chosen_node.node_id) {
-      out_decision->kv_transfer_required = 1;
+               req->preferred_node_id != FS_CELL_NODE_NONE) {
+      if (req->preferred_node_id != chosen_node.node_id ||
+          (req->preferred_epoch_id != 0ULL && req->preferred_epoch_id != chosen_node.epoch_id)) {
+        out_decision->kv_transfer_required = 1;
+      }
     }
   }
 

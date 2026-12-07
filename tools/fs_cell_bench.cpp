@@ -1008,17 +1008,27 @@ struct TraceTurn {
   uint64_t              hash_us;
 };
 
-static std::vector<TraceTurn> build_agent_trace(uint32_t num_sessions,
-                                                uint32_t turns_per_session,
-                                                uint32_t num_archetypes,
-                                                uint32_t shared_sys_tokens,
-                                                uint32_t turn_delta_tokens,
-                                                uint32_t gen_tokens,
-                                                uint32_t block_tokens,
-                                                uint32_t client_mutation_pct,
-                                                uint64_t seed) {
-  std::vector<TraceTurn> trace;
-  trace.reserve(static_cast<size_t>(num_sessions) * turns_per_session);
+static bool build_agent_trace(uint32_t num_sessions,
+                              uint32_t turns_per_session,
+                              uint32_t num_archetypes,
+                              uint32_t shared_sys_tokens,
+                              uint32_t turn_delta_tokens,
+                              uint32_t gen_tokens,
+                              uint32_t block_tokens,
+                              uint32_t client_mutation_pct,
+                              uint64_t seed,
+                              std::vector<TraceTurn>* out_trace) {
+  out_trace->clear();
+  if (block_tokens == 0u || num_sessions == 0u || turns_per_session == 0u) {
+    return false;
+  }
+  const uint64_t total_reqs = static_cast<uint64_t>(num_sessions) * turns_per_session;
+  const uint64_t max_prompt = static_cast<uint64_t>(shared_sys_tokens) +
+                              static_cast<uint64_t>(turns_per_session) * turn_delta_tokens;
+  if (total_reqs > 100000ULL || max_prompt > 1048576ULL || max_prompt > UINT32_MAX) {
+    return false;
+  }
+  out_trace->reserve(static_cast<size_t>(total_reqs));
 
   /* Interleave turns across concurrent agent sessions (realistic multi-turn arrivals) */
   uint64_t req_id = 1ULL;
@@ -1032,7 +1042,12 @@ static std::vector<TraceTurn> build_agent_trace(uint32_t num_sessions,
         if (arch >= num_archetypes) arch = 0u;
       }
 
-      const uint32_t prompt_toks = shared_sys_tokens + (t + 1u) * turn_delta_tokens;
+      const uint64_t prompt_toks64 = static_cast<uint64_t>(shared_sys_tokens) +
+                                     static_cast<uint64_t>(t + 1u) * turn_delta_tokens;
+      if (prompt_toks64 < shared_sys_tokens || prompt_toks64 > 1048576ULL) {
+        return false;
+      }
+      const uint32_t        prompt_toks = static_cast<uint32_t>(prompt_toks64);
       std::vector<uint32_t> tokens(prompt_toks);
 
       for (uint32_t i = 0; i < shared_sys_tokens; ++i) {
@@ -1041,7 +1056,8 @@ static std::vector<TraceTurn> build_agent_trace(uint32_t num_sessions,
       /* Optional mid-chat client prefix mutation (e.g. tool-schema drift at block 2) */
       if (t > 0u && client_mutation_pct > 0u) {
         const uint64_t roll = ((req_id * 2654435761ULL + seed) >> 16u) % 100ULL;
-        if (roll < client_mutation_pct && shared_sys_tokens > block_tokens * 2u) {
+        if (roll < client_mutation_pct &&
+            static_cast<uint64_t>(shared_sys_tokens) > static_cast<uint64_t>(block_tokens) * 2ULL) {
           tokens[block_tokens * 2u] ^= 0x5A5Au;
         }
       }
@@ -1067,10 +1083,10 @@ static std::vector<TraceTurn> build_agent_trace(uint32_t num_sessions,
       item.gen_tokens    = gen_tokens;
       item.block_hashes  = std::move(hashes);
       item.hash_us       = h1 - h0;
-      trace.push_back(std::move(item));
+      out_trace->push_back(std::move(item));
     }
   }
-  return trace;
+  return true;
 }
 
 static double percentile_ms(std::vector<double> vals, double pct) {
@@ -1169,6 +1185,7 @@ static ArmResult run_arm(fs_cell_policy_t                policy,
   }
 
   std::mutex              agg_mu;
+  std::condition_variable slot_cv;
   std::vector<double>     ttfts_ms;
   ttfts_ms.reserve(trace.size());
 
@@ -1186,9 +1203,57 @@ static ArmResult run_arm(fs_cell_policy_t                policy,
   double   sum_ho_ms     = 0.0;
   double   sum_dec_ms    = 0.0;
 
-  /* Track simulated/observed inflight & KV counts on coordinator between HTTP responses */
+  /* Track active pinned KV blocks + inflight counts on coordinator for projected admission */
   std::vector<uint32_t> node_inflight(num_nodes, 0u);
-  std::vector<uint64_t> node_kv_used(num_nodes, 0ULL);
+  std::vector<uint64_t> node_kv_active(num_nodes, 0ULL);
+
+  auto record_resident_after_evict = [&](uint32_t nid, uint64_t epoch_id,
+                                         const std::vector<uint64_t>& hashes,
+                                         const std::vector<uint64_t>& evicted) {
+    if (!hashes.empty()) {
+      std::vector<uint64_t> resident;
+      resident.reserve(hashes.size());
+      for (uint64_t h : hashes) {
+        if (std::find(evicted.begin(), evicted.end(), h) == evicted.end()) {
+          resident.push_back(h);
+        }
+      }
+      if (!resident.empty()) {
+        fs_cell_router_record_warm_blocks(router, nid, epoch_id, resident.data(),
+                                          static_cast<uint32_t>(resident.size()), 0ULL);
+      }
+    }
+    if (!evicted.empty()) {
+      fs_cell_router_evict_node_blocks(router, nid, epoch_id, evicted.data(),
+                                       static_cast<uint32_t>(evicted.size()));
+    }
+  };
+
+  auto select_with_backpressure = [&](const fs_cell_request_t* req,
+                                      uint64_t                 reserve_blocks,
+                                      fs_cell_decision_t*      dec) -> fs_status_t {
+    std::unique_lock<std::mutex> lk(agg_mu);
+    while (true) {
+      const fs_status_t st = fs_cell_router_select(router, req, dec);
+      if (st == FS_OK && dec->selected_node_id < num_nodes) {
+        const uint32_t nid = dec->selected_node_id;
+        node_inflight[nid]++;
+        node_kv_active[nid] += reserve_blocks;
+        fs_cell_router_update_node_telemetry(router, nid, dec->selected_epoch_id,
+                                             node_kv_active[nid], node_inflight[nid], 1);
+        return FS_OK;
+      }
+      /* Wait briefly if failure is due to transient in-flight reservations; fail immediately if impossible. */
+      uint64_t total_inflight = 0ULL;
+      for (uint32_t inf : node_inflight) total_inflight += inf;
+      if ((st == FS_ERR_NO_MEMORY || st == FS_ERR_BUSY) && total_inflight > 0ULL) {
+        slot_cv.wait(lk);
+        continue;
+      }
+      oom_rej++;
+      return st != FS_OK ? st : FS_ERR_NO_BACKEND;
+    }
+  };
 
   std::atomic<size_t> next_idx(0u);
   const uint64_t      arm_start_us = steady_us();
@@ -1199,6 +1264,9 @@ static ArmResult run_arm(fs_cell_policy_t                policy,
       if (idx >= trace.size()) break;
 
       const TraceTurn& item = trace[idx];
+      const uint64_t   prompt_blocks = static_cast<uint64_t>(item.block_hashes.size());
+      const uint64_t   gen_blocks =
+          (static_cast<uint64_t>(item.gen_tokens) + block_tokens - 1ULL) / block_tokens;
 
       if (policy == FS_CELL_POLICY_DISAGGREGATED) {
         const uint64_t req_start_us = steady_us();
@@ -1206,30 +1274,18 @@ static ArmResult run_arm(fs_cell_policy_t                policy,
         /* Step 1: Route & execute Prefill on a PREFILL-pinned replica */
         fs_cell_request_t pre_req;
         std::memset(&pre_req, 0, sizeof(pre_req));
-        pre_req.request_id        = item.request_id;
-        pre_req.session_id        = static_cast<uint64_t>(item.session_id) + 1ULL;
-        pre_req.phase             = FS_CELL_PHASE_PREFILL;
-        pre_req.block_hashes      = item.block_hashes.data();
-        pre_req.num_blocks        = static_cast<uint32_t>(item.block_hashes.size());
-        pre_req.prompt_tokens     = item.prompt_tokens;
-        pre_req.gen_tokens        = 0u;
-        pre_req.preferred_node_id = FS_CELL_NODE_NONE;
+        pre_req.request_id          = item.request_id;
+        pre_req.session_id          = static_cast<uint64_t>(item.session_id) + 1ULL;
+        pre_req.phase               = FS_CELL_PHASE_PREFILL;
+        pre_req.block_hashes        = item.block_hashes.data();
+        pre_req.num_blocks          = static_cast<uint32_t>(item.block_hashes.size());
+        pre_req.prompt_tokens       = item.prompt_tokens;
+        pre_req.gen_tokens          = 0u;
+        pre_req.estimated_kv_blocks = prompt_blocks;
+        pre_req.preferred_node_id   = FS_CELL_NODE_NONE;
 
         fs_cell_decision_t pre_dec;
-        fs_status_t        pre_sel_st = FS_OK;
-        {
-          std::lock_guard<std::mutex> lk(agg_mu);
-          pre_sel_st = fs_cell_router_select(router, &pre_req, &pre_dec);
-          if (pre_sel_st != FS_OK || pre_dec.selected_node_id >= num_nodes) {
-            oom_rej++;
-          } else {
-            const uint32_t nid = pre_dec.selected_node_id;
-            node_inflight[nid]++;
-            fs_cell_router_update_node_telemetry(router, nid, pre_dec.selected_epoch_id,
-                                                 node_kv_used[nid], node_inflight[nid], 1);
-          }
-        }
-        if (pre_sel_st != FS_OK || pre_dec.selected_node_id >= num_nodes) {
+        if (select_with_backpressure(&pre_req, prompt_blocks, &pre_dec) != FS_OK) {
           continue;
         }
 
@@ -1242,55 +1298,40 @@ static ArmResult run_arm(fs_cell_policy_t                policy,
           std::lock_guard<std::mutex> lk(agg_mu);
           const uint32_t nid = pre_dec.selected_node_id;
           if (node_inflight[nid] > 0u) node_inflight[nid]--;
+          node_kv_active[nid] = (node_kv_active[nid] >= prompt_blocks)
+                                    ? (node_kv_active[nid] - prompt_blocks)
+                                    : 0ULL;
+          fs_cell_router_update_node_telemetry(router, nid, pre_dec.selected_epoch_id,
+                                               node_kv_active[nid], node_inflight[nid], 1);
           if (ok1) {
-            node_kv_used[nid] = pre_resp.kv_used_blocks;
-            fs_cell_router_update_node_telemetry(router, nid, pre_dec.selected_epoch_id,
-                                                 node_kv_used[nid], node_inflight[nid], 1);
-            if (!pre_resp.evicted_hashes.empty()) {
-              fs_cell_router_evict_node_blocks(router, nid, pre_dec.selected_epoch_id,
-                                               pre_resp.evicted_hashes.data(),
-                                               static_cast<uint32_t>(pre_resp.evicted_hashes.size()));
-            }
-            fs_cell_router_record_warm_blocks(router, nid, pre_dec.selected_epoch_id,
-                                              item.block_hashes.data(),
-                                              static_cast<uint32_t>(item.block_hashes.size()), 0ULL);
+            record_resident_after_evict(nid, pre_dec.selected_epoch_id, item.block_hashes,
+                                        pre_resp.evicted_hashes);
           } else {
-            fs_cell_router_update_node_telemetry(router, nid, pre_dec.selected_epoch_id,
-                                                 node_kv_used[nid], node_inflight[nid], 1);
             xport_err++;
           }
         }
+        slot_cv.notify_all();
         if (!ok1) {
           continue;
         }
 
         /* Step 2: Route & execute Decode on a DECODE-pinned replica */
+        const uint64_t    dec_est_blocks = prompt_blocks + gen_blocks;
         fs_cell_request_t dec_req;
         std::memset(&dec_req, 0, sizeof(dec_req));
-        dec_req.request_id        = item.request_id;
-        dec_req.session_id        = static_cast<uint64_t>(item.session_id) + 1ULL;
-        dec_req.phase             = FS_CELL_PHASE_DECODE;
-        dec_req.block_hashes      = item.block_hashes.data();
-        dec_req.num_blocks        = static_cast<uint32_t>(item.block_hashes.size());
-        dec_req.prompt_tokens     = item.prompt_tokens;
-        dec_req.gen_tokens        = item.gen_tokens;
-        dec_req.preferred_node_id = pre_dec.selected_node_id;
+        dec_req.request_id          = item.request_id;
+        dec_req.session_id          = static_cast<uint64_t>(item.session_id) + 1ULL;
+        dec_req.phase               = FS_CELL_PHASE_DECODE;
+        dec_req.block_hashes        = item.block_hashes.data();
+        dec_req.num_blocks          = static_cast<uint32_t>(item.block_hashes.size());
+        dec_req.prompt_tokens       = item.prompt_tokens;
+        dec_req.gen_tokens          = item.gen_tokens;
+        dec_req.estimated_kv_blocks = dec_est_blocks;
+        dec_req.preferred_node_id   = pre_dec.selected_node_id;
+        dec_req.preferred_epoch_id  = pre_dec.selected_epoch_id;
 
         fs_cell_decision_t dec_dec;
-        fs_status_t        dec_sel_st = FS_OK;
-        {
-          std::lock_guard<std::mutex> lk(agg_mu);
-          dec_sel_st = fs_cell_router_select(router, &dec_req, &dec_dec);
-          if (dec_sel_st != FS_OK || dec_dec.selected_node_id >= num_nodes) {
-            oom_rej++;
-          } else {
-            const uint32_t nid = dec_dec.selected_node_id;
-            node_inflight[nid]++;
-            fs_cell_router_update_node_telemetry(router, nid, dec_dec.selected_epoch_id,
-                                                 node_kv_used[nid], node_inflight[nid], 1);
-          }
-        }
-        if (dec_sel_st != FS_OK || dec_dec.selected_node_id >= num_nodes) {
+        if (select_with_backpressure(&dec_req, dec_est_blocks, &dec_dec) != FS_OK) {
           continue;
         }
 
@@ -1309,11 +1350,11 @@ static ArmResult run_arm(fs_cell_policy_t                policy,
           std::lock_guard<std::mutex> lk(agg_mu);
           const uint32_t nid = dec_dec.selected_node_id;
           if (node_inflight[nid] > 0u) node_inflight[nid]--;
-          if (ok2) {
-            node_kv_used[nid] = dec_resp.kv_used_blocks;
-          }
+          node_kv_active[nid] = (node_kv_active[nid] >= dec_est_blocks)
+                                    ? (node_kv_active[nid] - dec_est_blocks)
+                                    : 0ULL;
           fs_cell_router_update_node_telemetry(router, nid, dec_dec.selected_epoch_id,
-                                               node_kv_used[nid], node_inflight[nid], 1);
+                                               node_kv_active[nid], node_inflight[nid], 1);
 
           if (!ok2) {
             xport_err++;
@@ -1335,34 +1376,25 @@ static ArmResult run_arm(fs_cell_policy_t                policy,
             sum_dec_ms += dec_resp.decode_ms;
           }
         }
+        slot_cv.notify_all();
       } else {
         /* Hybrid execution (round_robin or prefix_affinity) */
+        const uint64_t    req_start_us   = steady_us();
+        const uint64_t    hyb_est_blocks = prompt_blocks + gen_blocks;
         fs_cell_request_t req;
         std::memset(&req, 0, sizeof(req));
-        req.request_id        = item.request_id;
-        req.session_id        = static_cast<uint64_t>(item.session_id) + 1ULL;
-        req.phase             = FS_CELL_PHASE_AUTO;
-        req.block_hashes      = item.block_hashes.data();
-        req.num_blocks        = static_cast<uint32_t>(item.block_hashes.size());
-        req.prompt_tokens     = item.prompt_tokens;
-        req.gen_tokens        = item.gen_tokens;
-        req.preferred_node_id = FS_CELL_NODE_NONE;
+        req.request_id          = item.request_id;
+        req.session_id          = static_cast<uint64_t>(item.session_id) + 1ULL;
+        req.phase               = FS_CELL_PHASE_AUTO;
+        req.block_hashes        = item.block_hashes.data();
+        req.num_blocks          = static_cast<uint32_t>(item.block_hashes.size());
+        req.prompt_tokens       = item.prompt_tokens;
+        req.gen_tokens          = item.gen_tokens;
+        req.estimated_kv_blocks = hyb_est_blocks;
+        req.preferred_node_id   = FS_CELL_NODE_NONE;
 
         fs_cell_decision_t dec;
-        fs_status_t        sel_st = FS_OK;
-        {
-          std::lock_guard<std::mutex> lk(agg_mu);
-          sel_st = fs_cell_router_select(router, &req, &dec);
-          if (sel_st != FS_OK || dec.selected_node_id >= num_nodes) {
-            oom_rej++;
-          } else {
-            const uint32_t nid = dec.selected_node_id;
-            node_inflight[nid]++;
-            fs_cell_router_update_node_telemetry(router, nid, dec.selected_epoch_id,
-                                                 node_kv_used[nid], node_inflight[nid], 1);
-          }
-        }
-        if (sel_st != FS_OK || dec.selected_node_id >= num_nodes) {
+        if (select_with_backpressure(&req, hyb_est_blocks, &dec) != FS_OK) {
           continue;
         }
 
@@ -1375,24 +1407,20 @@ static ArmResult run_arm(fs_cell_policy_t                policy,
           std::lock_guard<std::mutex> lk(agg_mu);
           const uint32_t nid = dec.selected_node_id;
           if (node_inflight[nid] > 0u) node_inflight[nid]--;
+          node_kv_active[nid] = (node_kv_active[nid] >= hyb_est_blocks)
+                                    ? (node_kv_active[nid] - hyb_est_blocks)
+                                    : 0ULL;
+          fs_cell_router_update_node_telemetry(router, nid, dec.selected_epoch_id,
+                                               node_kv_active[nid], node_inflight[nid], 1);
           if (!ok) {
-            fs_cell_router_update_node_telemetry(router, nid, dec.selected_epoch_id,
-                                                 node_kv_used[nid], node_inflight[nid], 1);
             xport_err++;
           } else {
-            node_kv_used[nid] = resp.kv_used_blocks;
-            fs_cell_router_update_node_telemetry(router, nid, dec.selected_epoch_id,
-                                                 node_kv_used[nid], node_inflight[nid], 1);
-            if (!resp.evicted_hashes.empty()) {
-              fs_cell_router_evict_node_blocks(router, nid, dec.selected_epoch_id,
-                                               resp.evicted_hashes.data(),
-                                               static_cast<uint32_t>(resp.evicted_hashes.size()));
-            }
-            fs_cell_router_record_warm_blocks(router, nid, dec.selected_epoch_id,
-                                              item.block_hashes.data(),
-                                              static_cast<uint32_t>(item.block_hashes.size()), 0ULL);
+            record_resident_after_evict(nid, dec.selected_epoch_id, item.block_hashes,
+                                        resp.evicted_hashes);
 
-            ttfts_ms.push_back(resp.wall_ttft_ms);
+            const double ttft_ms =
+                static_cast<double>(resp.first_token_us - req_start_us) / 1000.0;
+            ttfts_ms.push_back(ttft_ms);
             total_prompt += item.prompt_tokens;
             total_gen += item.gen_tokens;
             total_hits += resp.cache_hit_tokens;
@@ -1405,6 +1433,7 @@ static ArmResult run_arm(fs_cell_policy_t                policy,
             sum_dec_ms += resp.decode_ms;
           }
         }
+        slot_cv.notify_all();
       }
     }
   };
@@ -1767,9 +1796,13 @@ int main(int argc, char** argv) {
     disagg_roles[i] = FS_CELL_ROLE_PREFILL;
   }
 
-  const std::vector<TraceTurn> trace = build_agent_trace(
-      sessions, turns, archetypes, sys_tokens, turn_delta, gen_tokens,
-      block_tokens, client_mut_pct, seed);
+  std::vector<TraceTurn> trace;
+  if (!build_agent_trace(sessions, turns, archetypes, sys_tokens, turn_delta, gen_tokens,
+                         block_tokens, client_mut_pct, seed, &trace)) {
+    std::fprintf(stderr, "Invalid or oversized trace configuration\n");
+    cleanup_workers();
+    return 1;
+  }
 
   auto median_arm = [](std::vector<ArmResult> runs) -> ArmResult {
     std::sort(runs.begin(), runs.end(), [](const ArmResult& a, const ArmResult& b) {

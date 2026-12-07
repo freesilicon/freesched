@@ -33,14 +33,14 @@ Source: [`tensor_g5_agent_3rep.json`](tensor_g5_agent_3rep.json)
 
 | Policy | Cache Hit % | Miss-Rate Reduction | p50 TTFT (ms) | p95 TTFT (ms) | Effective tok/s/node | Decode tok/s/node | KV Spillovers | DMA-BUF Thrash Events | OOM / Xport Errors |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `round_robin` (4H) | `18.45%` | `0.00%` | `7784.14` | `13007.52` | `108.41` | `4.58` | `0` | `30` | `0 / 0` |
-| `prefix_affinity` (4H) | **`72.19%`** | **`65.90%`** | **`4280.65`** (`1.82x` faster) | **`7865.75`** (`1.65x` faster) | **`167.57`** (`1.55x`) | **`7.08`** | `0` | `18` | `0 / 0` |
-| `disaggregated` (2P+2D) | `71.39%` | `64.92%` | `5180.40` (`1.50x` faster) | `11054.43` (`1.18x` faster) | `136.30` (`1.26x`) | `5.76` | `14` | **`0`** | `0 / 0` |
+| `round_robin` (4H) | `12.83%` | `0.00%` | `7993.39` | `14753.20` | `106.24` | `4.49` | `0` | `30` | `0 / 0` |
+| `prefix_affinity` (4H) | `71.66%` | `67.48%` | **`3933.75`** (`2.03x` faster) | **`7842.52`** (`1.88x` faster) | **`166.04`** (`1.56x`) | **`7.02`** | `1` | `16` | `0 / 0` |
+| `disaggregated` (2P+2D) | **`73.80%`** | **`69.94%`** | `5523.06` (`1.45x` faster) | `9596.96` (`1.54x` faster) | `143.94` (`1.35x`) | `6.08` | `0` | **`0`** | `0 / 0` |
 
 Phase breakdown averages (non-overlapping):
-- `round_robin`: `hash_us=3.68`, `route_us=3.93`, `queue_wait_ms=4541.46`, `prefill_ms=2966.31`, `kv_handoff_ms=0.00`, `decode_ms=1968.69`
-- `prefix_affinity`: `hash_us=3.68`, `route_us=3.39`, `queue_wait_ms=3320.17`, `prefill_ms=1025.80`, `kv_handoff_ms=0.00`, `decode_ms=1816.98`
-- `disaggregated`: `hash_us=3.68`, `route_us=6.18`, `queue_wait_ms=4879.33`, `prefill_ms=1037.41`, `kv_handoff_ms=6.00`, `decode_ms=1591.40`
+- `round_robin`: `hash_us=3.91`, `route_us=8.18`, `queue_wait_ms=4748.15`, `prefill_ms=3167.85`, `kv_handoff_ms=0.00`, `decode_ms=1968.69`
+- `prefix_affinity`: `hash_us=3.91`, `route_us=10.36`, `queue_wait_ms=3158.92`, `prefill_ms=1043.08`, `kv_handoff_ms=0.00`, `decode_ms=1791.69`
+- `disaggregated`: `hash_us=3.91`, `route_us=18.45`, `queue_wait_ms=4655.10`, `prefill_ms=951.03`, `kv_handoff_ms=6.00`, `decode_ms=1591.40`
 
 ### 2. Cloud TPU `v5e` & `v6e` — Target Architecture (Gated) Calibrated Profiles (`2P + 2D` Disaggregated, `--time-scale 0.25`, `n=3`)
 
@@ -48,12 +48,12 @@ Sources: [`cloud_tpu_v5e_agent_3rep.json`](cloud_tpu_v5e_agent_3rep.json), [`clo
 
 | Profile | Policy | Cache Hit % | Miss-Rate Reduction | p50 TTFT (ms) | p95 TTFT (ms) | Effective tok/s/node | Decode tok/s/node | OOM / Xport Errors |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `cloud_tpu_v5e` | `round_robin` | `18.45%` | `0.00%` | `539.68` | `809.06` | `1646.01` | `69.55` | `0 / 0` |
-| `cloud_tpu_v5e` | `prefix_affinity` | `71.93%` | `65.57%` | **`230.36`** (`2.34x` faster) | **`562.71`** (`1.44x` faster) | **`2333.28`** (`1.42x`) | **`98.59`** | `0 / 0` |
-| `cloud_tpu_v5e` | `disaggregated` | **`73.80%`** | **`67.87%`** | `473.84` | `1054.50` | `1425.86` | `60.25` | `0 / 0` |
-| `cloud_tpu_v6e` | `round_robin` | `14.97%` | `0.00%` | `296.76` | `458.23` | `2883.69` | `121.85` | `0 / 0` |
-| `cloud_tpu_v6e` | `prefix_affinity` | `72.19%` | `67.30%` | **`170.29`** (`1.74x` faster) | **`301.89`** (`1.52x` faster) | **`4139.60`** (`1.44x`) | **`174.91`** | `0 / 0` |
-| `cloud_tpu_v6e` | `disaggregated` | **`73.80%`** | **`69.18%`** | `267.86` | `452.51` | `2884.51` | `121.88` | `0 / 0` |
+| `cloud_tpu_v5e` | `round_robin` | `12.83%` | `0.00%` | `564.30` | `912.96` | `1558.90` | `65.87` | `0 / 0` |
+| `cloud_tpu_v5e` | `prefix_affinity` | `72.19%` | `68.10%` | **`307.20`** (`1.84x` faster) | **`559.33`** (`1.63x` faster) | **`2339.78`** (`1.50x`) | **`98.86`** | `0 / 0` |
+| `cloud_tpu_v5e` | `disaggregated` | **`73.80%`** | **`69.94%`** | `447.48` (`1.26x` faster) | `704.22` (`1.30x` faster) | `1748.17` (`1.12x`) | `73.87` | `0 / 0` |
+| `cloud_tpu_v6e` | `round_robin` | `16.84%` | `0.00%` | `292.85` | `489.11` | `2812.54` | `118.84` | `0 / 0` |
+| `cloud_tpu_v6e` | `prefix_affinity` | `72.19%` | `66.56%` | **`179.36`** (`1.63x` faster) | **`306.24`** (`1.60x` faster) | **`4047.40`** (`1.44x`) | **`171.02`** | `0 / 0` |
+| `cloud_tpu_v6e` | `disaggregated` | **`73.80%`** | **`68.49%`** | `271.05` (`1.08x` faster) | `374.28` (`1.31x` faster) | `2936.66` (`1.04x`) | `124.08` | `0 / 0` |
 
 ### 3. Mixed `pp512 + tg128` Tensor G5 (`1P + 3D`, `--gen-tokens 128`, `--time-scale 0.02`, `n=3`)
 
@@ -61,11 +61,11 @@ Source: [`tensor_g5_pp512_tg128_3rep.json`](tensor_g5_pp512_tg128_3rep.json)
 
 | Policy | Cache Hit % | Miss-Rate Reduction | p50 TTFT (ms) | p95 TTFT (ms) | Effective tok/s/node | Decode tok/s/node | KV Spillovers | DMA-BUF Thrash Events |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `round_robin` (4H) | `12.83%` | `0.00%` | `15418.45` | `26575.95` | `47.46` | `9.04` | `0` | `30` |
-| `prefix_affinity` (4H) | **`71.66%`** | **`67.48%`** | **`12775.45`** | **`24659.90`** | **`54.67`** (`1.15x`) | **`10.41`** | `1` | `16` |
-| `disaggregated` (1P+3D) | `19.52%` | `7.67%` | `15456.95` | `50944.86` | `38.63` | `7.36` | `31` | **`0`** |
+| `round_robin` (4H) | `12.83%` | `0.00%` | `15465.08` | `25652.10` | `47.43` | `9.03` | `0` | `30` |
+| `prefix_affinity` (4H) | **`72.19%`** | **`68.10%`** | **`13034.72`** (`1.19x` faster) | `24842.79` (`1.03x` faster) | **`54.26`** (`1.14x`) | **`10.33`** | `0` | `12` |
+| `disaggregated` (1P+3D) | `17.65%` | `5.52%` | `17128.47` | **`21246.32`** (`1.21x` faster) | `50.65` (`1.07x`) | `9.65` | `1` | **`0`** |
 
-Note on `1P+3D` KV capacity boundary: when a single `PREFILL` node holds `256` KV blocks against a `440`-block multi-turn working set, `31` requests spill due to prefill KV capacity (`kv_spillovers=31`), dropping prefill cache hit rate to `19.52%` and queueing prefills behind cold recomputes, while eliminating all `30` DMA-BUF weight-cache thrash events. Keeping `>= 2` prefill nodes (or sizing prefill KV capacity to match the working set) preserves both `>70%` cache hits and `0` DMA-BUF thrashing.
+Note on `1P+3D` KV capacity boundary: when a single `PREFILL` node holds `256` KV blocks against a multi-turn working set exceeding single-node KV capacity, prefill LRU eviction occurs (`server_eviction_or_spill=6`, `kv_spillovers=1`), dropping prefill cache hit rate to `17.65%` while still cutting `p95 TTFT` (`21246.32 ms` vs `25652.10 ms` RR / `24842.79 ms` PA) and eliminating all `30` DMA-BUF weight-cache thrash events. Keeping `>= 2` prefill nodes (or sizing prefill KV capacity to match the working set) preserves both `>70%` cache hits and `0` DMA-BUF thrashing.
 
 ### 4. Prefix-Break Attribution (`--client-mutation-pct 15`, Tensor G5, `n=3`)
 
@@ -73,15 +73,15 @@ Source: [`tensor_g5_client_mutation_3rep.json`](tensor_g5_client_mutation_3rep.j
 
 | Policy | Cache Hit % | Cold | Server Routing | Server Evict/Spill | Server Align | Client Prefix Mutation | Invalidated Blocks |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `round_robin` | `11.36%` | `11` | `23` | `0` | `0` | **`10`** | **`320`** |
-| `prefix_affinity` | **`60.43%`** | `11` | **`0`** | `2` | `0` | **`10`** | **`320`** |
-| `disaggregated` | `55.21%` | `10` | **`0`** | `8` | `0` | **`10`** | **`320`** |
+| `round_robin` | `11.36%` | `10` | `23` | `0` | `0` | **`10`** | **`320`** |
+| `prefix_affinity` | **`60.56%`** | `10` | **`0`** | `2` | `0` | **`10`** | **`320`** |
+| `disaggregated` | `55.88%` | `10` | **`0`** | `0` | `0` | **`10`** | **`320`** |
 
 Under `15%` mid-chat prefix mutation injection at block `2` (token offset `32`), `fs_cell_router` cleanly attributes all `10` client-broken turns (`320` invalidated blocks) to `client_prefix_mutation` while `prefix_affinity` eliminates all `23` `server_routing` misses (`23 -> 0`).
 
 ## Unit, Sanitizer & Boundary Verification
 
 - Strict C11 / C++17 headers (`-pedantic -Wall -Wextra -Werror`): `make verify-headers` PASS
-- Unit & concurrency suite (`tests/test_cell_router.cpp` — 8/8 test groups including deterministic hashing, TTL expiry, KV-pressure spillover, P/D disaggregation + degraded fallback, multi-threaded routing, 5-class miss attribution with exact `divergence_block_idx`, fenced `epoch_id` Spot failover + stale-epoch rejection, projected `estimated_kv_blocks` + `max_inflight_per_node` fail-closed bounds, contiguous prefix eviction sync, and bounded `endpoint_url` copy): PASS under Release and Clang ASan+UBSan (`make sanitize`)
+- Unit & concurrency suite (`tests/test_cell_router.cpp` — 9/9 test groups including deterministic hashing, TTL expiry, KV-pressure spillover, P/D disaggregation + stale `preferred_epoch_id` transfer check + degraded fallback, multi-threaded routing, 5-class miss attribution with exact `divergence_block_idx`, fenced `epoch_id` Spot failover + stale-epoch rejection, overflow-safe projected `estimated_kv_blocks` + `max_inflight_per_node` fail-closed bounds across both `prefix_affinity` and `round_robin`, extreme negative score tie-breaking, contiguous prefix eviction sync, and bounded `endpoint_url` copy): PASS under Release and Clang ASan+UBSan (`make sanitize`)
 - CMake + CTest (`ctest --test-dir build-cmake --output-on-failure`): **70/70 PASS**
 - Clean-room & async-ring audits (`./scripts/clean-room-audit.sh`, `./scripts/audit-no-async-ring.sh`): PASS (`0` errors)

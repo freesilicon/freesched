@@ -108,12 +108,14 @@ typedef struct fs_cell_request {
   uint64_t        estimated_kv_blocks;
   uint64_t        now_ms;               /* Monotonic ms (0 = internal steady clock) */
   uint32_t        preferred_node_id;    /* Optional hint / KV source (FS_CELL_NODE_NONE = none) */
+  uint64_t        preferred_epoch_id;   /* Originating epoch of preferred_node_id (0 = unspecified) */
 } fs_cell_request_t;
 
 typedef struct fs_cell_decision {
   uint32_t             selected_node_id;
   uint64_t             selected_epoch_id;       /* Fenced epoch of selected_node_id at route time */
   uint32_t             prefill_node_id;         /* Source prefill node for disaggregated decode */
+  uint64_t             prefill_epoch_id;        /* Originating prefill epoch carried from request */
   fs_cell_reason_t     reason;
   fs_cell_miss_class_t miss_class;              /* 5-class prefix miss attribution */
   uint32_t             matched_blocks;

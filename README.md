@@ -96,7 +96,7 @@ Dependencies stay strictly one-way: `freesched` carries **zero proprietary vendo
 ./build/fs_cell_bench --endpoints http://127.0.0.1:8101,http://127.0.0.1:8102,http://127.0.0.1:8103,http://127.0.0.1:8104 --time-scale 1.0
 ```
 
-See [`proof/cell-prefix-affinity-router/PROOF.md`](proof/cell-prefix-affinity-router/PROOF.md) for full calibrated multi-process results (`71.39%–73.80%` cache hit rate vs `14.97%–18.45%` round-robin, `64.9%–69.2%` miss-rate reduction, `1.42x–1.55x` effective tok/s/node, `1.52x–1.65x` lower p95 TTFT under `prefix_affinity`, and `0` DMA-BUF thrash events under disaggregation).
+See [`proof/cell-prefix-affinity-router/PROOF.md`](proof/cell-prefix-affinity-router/PROOF.md) for full calibrated multi-process results (`71.66%–73.80%` cache hit rate vs `12.83%–16.84%` round-robin, `66.6%–69.9%` miss-rate reduction, `1.44x–1.56x` effective tok/s/node, `1.60x–1.88x` lower p95 TTFT under `prefix_affinity`, and `0` DMA-BUF thrash events under disaggregation).
 
 ---
 

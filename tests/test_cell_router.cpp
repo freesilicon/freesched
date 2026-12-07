@@ -545,6 +545,165 @@ static bool test_projected_kv_admission_and_contiguous_eviction(void) {
   return true;
 }
 
+static bool test_round2_hardening(void) {
+  /* 1. Overflow-safe KV projection + extreme negative score selection */
+  {
+    fs_cell_router_config_t cfg = fs_cell_router_config_default();
+    cfg.policy                  = FS_CELL_POLICY_PREFIX_AFFINITY;
+    cfg.kv_soft_watermark       = 0.50f;
+    cfg.kv_hard_watermark       = 1.00f;
+    cfg.kv_pressure_weight      = 1.0e20f;
+    cfg.max_inflight_per_node   = 4u;
+
+    fs_cell_router_t* router = nullptr;
+    CHECK(fs_cell_router_create(&cfg, &router) == FS_OK);
+
+    fs_cell_node_desc_t n0, n1;
+    std::memset(&n0, 0, sizeof(n0));
+    n0.node_id            = 0u;
+    n0.role               = FS_CELL_ROLE_HYBRID;
+    n0.healthy            = 1;
+    n0.epoch_id           = 1ULL;
+    n0.kv_used_blocks     = 99u;
+    n0.kv_capacity_blocks = 100u;
+    CHECK(fs_cell_router_upsert_node(router, &n0) == FS_OK);
+
+    std::memset(&n1, 0, sizeof(n1));
+    n1.node_id            = 1u;
+    n1.role               = FS_CELL_ROLE_HYBRID;
+    n1.healthy            = 1;
+    n1.epoch_id           = 1ULL;
+    n1.kv_used_blocks     = 10u;
+    n1.kv_capacity_blocks = 100u;
+    CHECK(fs_cell_router_upsert_node(router, &n1) == FS_OK);
+
+    const uint64_t hashes[3] = {0x1111ULL, 0x2222ULL, 0x3333ULL};
+    fs_cell_request_t req;
+    std::memset(&req, 0, sizeof(req));
+    req.request_id          = 101u;
+    req.phase               = FS_CELL_PHASE_AUTO;
+    req.block_hashes        = hashes;
+    req.num_blocks          = 3u;
+    req.now_ms              = 1000ULL;
+    req.estimated_kv_blocks = UINT64_MAX / 2ULL;
+
+    /* Overflow-safe projection must fail closed with FS_ERR_NO_MEMORY */
+    fs_cell_decision_t dec;
+    CHECK(fs_cell_router_select(router, &req, &dec) == FS_ERR_NO_MEMORY);
+
+    /* Extreme negative score (< -1e18) on node 0 must still pick node 1 cleanly */
+    req.estimated_kv_blocks = 1ULL;
+    CHECK(fs_cell_router_select(router, &req, &dec) == FS_OK);
+    CHECK(dec.selected_node_id == 1u);
+    fs_cell_router_destroy(router);
+  }
+
+  /* 2. FS_CELL_POLICY_ROUND_ROBIN enforces kv_capacity_blocks & max_inflight_per_node */
+  {
+    fs_cell_router_config_t cfg = fs_cell_router_config_default();
+    cfg.policy                  = FS_CELL_POLICY_ROUND_ROBIN;
+    cfg.max_inflight_per_node   = 2u;
+
+    fs_cell_router_t* router = nullptr;
+    CHECK(fs_cell_router_create(&cfg, &router) == FS_OK);
+
+    fs_cell_node_desc_t n0, n1;
+    std::memset(&n0, 0, sizeof(n0));
+    n0.node_id            = 0u;
+    n0.role               = FS_CELL_ROLE_HYBRID;
+    n0.healthy            = 1;
+    n0.epoch_id           = 1ULL;
+    n0.kv_used_blocks     = 10u;
+    n0.kv_capacity_blocks = 10u;
+    CHECK(fs_cell_router_upsert_node(router, &n0) == FS_OK);
+
+    std::memset(&n1, 0, sizeof(n1));
+    n1.node_id            = 1u;
+    n1.role               = FS_CELL_ROLE_HYBRID;
+    n1.healthy            = 1;
+    n1.epoch_id           = 1ULL;
+    n1.kv_used_blocks     = 2u;
+    n1.kv_capacity_blocks = 10u;
+    CHECK(fs_cell_router_upsert_node(router, &n1) == FS_OK);
+
+    const uint64_t hashes[2] = {0xAAAAULL, 0xBBBBULL};
+    fs_cell_request_t req;
+    std::memset(&req, 0, sizeof(req));
+    req.request_id          = 102u;
+    req.phase               = FS_CELL_PHASE_AUTO;
+    req.block_hashes        = hashes;
+    req.num_blocks          = 2u;
+    req.now_ms              = 1000ULL;
+    req.estimated_kv_blocks = 2ULL;
+
+    fs_cell_decision_t dec;
+    CHECK(fs_cell_router_select(router, &req, &dec) == FS_OK);
+    CHECK(dec.selected_node_id == 1u);
+
+    /* Both saturated by inflight -> FS_ERR_BUSY */
+    CHECK(fs_cell_router_update_node_telemetry(router, 0u, 1ULL, 2u, 2u, 1) == FS_OK);
+    CHECK(fs_cell_router_update_node_telemetry(router, 1u, 1ULL, 2u, 2u, 1) == FS_OK);
+    CHECK(fs_cell_router_select(router, &req, &dec) == FS_ERR_BUSY);
+    fs_cell_router_destroy(router);
+  }
+
+  /* 3. Disaggregated decode with same preferred_node_id but stale preferred_epoch_id */
+  {
+    fs_cell_router_config_t cfg = fs_cell_router_config_default();
+    cfg.policy                  = FS_CELL_POLICY_DISAGGREGATED;
+    cfg.max_inflight_per_node   = 4u;
+
+    fs_cell_router_t* router = nullptr;
+    CHECK(fs_cell_router_create(&cfg, &router) == FS_OK);
+
+    fs_cell_node_desc_t n0, n1;
+    std::memset(&n0, 0, sizeof(n0));
+    n0.node_id            = 0u;
+    n0.role               = FS_CELL_ROLE_PREFILL;
+    n0.healthy            = 1;
+    n0.epoch_id           = 1ULL;
+    n0.kv_used_blocks     = 0u;
+    n0.kv_capacity_blocks = 100u;
+    CHECK(fs_cell_router_upsert_node(router, &n0) == FS_OK);
+
+    std::memset(&n1, 0, sizeof(n1));
+    n1.node_id            = 1u;
+    n1.role               = FS_CELL_ROLE_DECODE;
+    n1.healthy            = 1;
+    n1.epoch_id           = 2ULL;
+    n1.kv_used_blocks     = 0u;
+    n1.kv_capacity_blocks = 100u;
+    CHECK(fs_cell_router_upsert_node(router, &n1) == FS_OK);
+
+    const uint64_t hashes[2] = {0xCCCCULL, 0xDDDDULL};
+    fs_cell_request_t req;
+    std::memset(&req, 0, sizeof(req));
+    req.request_id          = 103u;
+    req.phase               = FS_CELL_PHASE_DECODE;
+    req.block_hashes        = hashes;
+    req.num_blocks          = 2u;
+    req.preferred_node_id   = 1u;
+    req.preferred_epoch_id  = 1ULL; /* Stale epoch vs node 1's epoch 2 */
+    req.now_ms              = 1000ULL;
+    req.estimated_kv_blocks = 2ULL;
+
+    fs_cell_decision_t dec;
+    CHECK(fs_cell_router_select(router, &req, &dec) == FS_OK);
+    CHECK(dec.selected_node_id == 1u);
+    CHECK(dec.selected_epoch_id == 2ULL);
+    CHECK(dec.kv_transfer_required == 1);
+
+    /* Matching epoch on same node skips kv transfer */
+    req.preferred_epoch_id = 2ULL;
+    CHECK(fs_cell_router_select(router, &req, &dec) == FS_OK);
+    CHECK(dec.selected_node_id == 1u);
+    CHECK(dec.kv_transfer_required == 0);
+
+    fs_cell_router_destroy(router);
+  }
+  return true;
+}
+
 int main(void) {
   if (!test_deterministic_prefix_hashing()) return 1;
   if (!test_round_robin_and_offline_skip()) return 1;
@@ -554,6 +713,7 @@ int main(void) {
   if (!test_five_miss_classes_and_prefix_break_attribution()) return 1;
   if (!test_fenced_epoch_spot_failover()) return 1;
   if (!test_projected_kv_admission_and_contiguous_eviction()) return 1;
-  std::printf("test_cell_router: ALL 8 TESTS PASSED\n");
+  if (!test_round2_hardening()) return 1;
+  std::printf("test_cell_router: ALL 9 TESTS PASSED\n");
   return 0;
 }
