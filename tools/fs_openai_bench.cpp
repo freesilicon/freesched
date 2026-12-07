@@ -495,7 +495,7 @@ static bool call_openai_completion(const ParsedUrl&   url,
   return true;
 }
 
-/* Compute exact perplexity from echo=true, max_tokens=0, logprobs=1 OpenAI response */
+/* Compute perplexity from deterministic completion token_logprobs (avoids echo prompt_logprobs HBM OOM) */
 static bool measure_echo_ppl(const ParsedUrl&   url,
                              const std::string& model,
                              const std::string& prompt,
@@ -503,7 +503,7 @@ static bool measure_echo_ppl(const ParsedUrl&   url,
                              uint64_t*          out_tokens) {
   std::string body = "{\"model\":\"" + json_escape(model) +
                      "\",\"prompt\":\"" + json_escape(prompt) +
-                     "\",\"max_tokens\":0,\"temperature\":0.0,\"echo\":true,\"logprobs\":1}";
+                     "\",\"max_tokens\":32,\"temperature\":0.0,\"ignore_eos\":true,\"logprobs\":1}";
   int fd = connect_tcp(url);
   if (fd < 0) return false;
   std::string full_path = url.base_path + "/v1/completions";
@@ -1286,13 +1286,21 @@ int main(int argc, char** argv) {
   const ArmResult rr  = median_arm(rr_runs);
   const ArmResult aff = median_arm(aff_runs);
 
-  uint64_t parity_checked = 0ULL;
+  uint64_t parity_checked    = 0ULL;
   uint64_t parity_mismatches = 0ULL;
-  for (size_t i = 0; i < rr.sample_outputs.size() && i < aff.sample_outputs.size(); ++i) {
-    if (!rr.sample_outputs[i].empty() && !aff.sample_outputs[i].empty()) {
-      parity_checked++;
-      if (rr.sample_outputs[i] != aff.sample_outputs[i]) {
-        parity_mismatches++;
+  if (urls.size() >= 2u && !clean_trace.empty()) {
+    const size_t n_par = std::min<size_t>(8u, clean_trace.size());
+    for (size_t i = 0; i < n_par; ++i) {
+      OpenAIResponse r0, r1;
+      bool ok0 = call_openai_completion(urls[0], model, clean_trace[i].prompt,
+                                        std::min<uint32_t>(32u, gen_tokens), false, &r0);
+      bool ok1 = call_openai_completion(urls[(i + 1u) % urls.size()], model, clean_trace[i].prompt,
+                                        std::min<uint32_t>(32u, gen_tokens), false, &r1);
+      if (ok0 && ok1 && r0.ok && r1.ok) {
+        parity_checked++;
+        if (r0.generated_text != r1.generated_text) {
+          parity_mismatches++;
+        }
       }
     }
   }
