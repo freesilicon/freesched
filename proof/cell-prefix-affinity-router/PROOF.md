@@ -5,7 +5,7 @@
 `[SIMULATED CELL / CALIBRATED MULTI-PROCESS HTTP HARNESS]` — This proof packet validates the clean-room `fs_cell_router` library (`include/freesched/fs_cell_router.h`, `src/fs_cell_router.cpp`), unit/concurrency suite (`tests/test_cell_router.cpp`), and 4-replica multi-process HTTP/1.1 benchmark harness (`tools/fs_cell_bench.cpp`) on host macOS/Linux.
 
 - **Real multi-process transport:** `fs_cell_bench` forks 4 independent OS replica server processes (`--serve`) communicating over loopback TCP sockets (`GET /health`, `POST /v1/infer` with streaming chunked `first_token` + `done` events, `POST /reset`, `POST /shutdown`) with real per-replica bounded LRU KV block caches and exclusive accelerator execution queues.
-- **Calibrated latency profiles (not live on-device hardware execution):** Replica compute/decode timing uses calibrated hardware profiles (`tensor_g5`, `cloud_tpu_v5e`, `cloud_tpu_v6e`) scaled by `--time-scale` (`0.04` / `0.25` / `0.02` in these 3-repeat captures) and reported in profile-calibrated milliseconds and `tok/s/node`. Live on-device USB-C/ADB mini-cell measurements on Pixel 10 (`laguna`) or Cloud TPU slices were **not** executed in this host PR; `--endpoints url0,url1,url2,url3` is ready for pluggable live HTTP/USB-C endpoints with zero code changes.
+- **Calibrated latency profiles (not live on-device hardware execution):** Replica compute/decode timing uses calibrated hardware profiles (`tensor_g5`, and **Target Architecture (Gated)** `cloud_tpu_v5e` / `cloud_tpu_v6e`) scaled by `--time-scale` (`0.04` / `0.25` / `0.02` in these 3-repeat captures) and reported in profile-calibrated milliseconds and `tok/s/node`. Live on-device USB-C/ADB mini-cell measurements on Pixel 10 (`laguna`) or Cloud TPU slices were **not** executed in this host PR; `--endpoints url0,url1,url2,url3` is ready for pluggable live HTTP/USB-C endpoints with zero code changes. Cloud TPU serving remains **Target Architecture (Gated)** until steady-state hardware benchmark gates pass; in that target architecture, **ICI is intra-slice** (`SparseCore` is compute/gather for paged-KV indexing, never a transport) and **Spot preemption KV failover evacuates over host NICs/DRAM** to a standby slice with fenced epoch IDs (`fs_cell_router_advance_node_epoch`).
 
 ## Verified Architecture & Features
 
@@ -40,7 +40,7 @@ Phase breakdown averages (non-overlapping):
 - `prefix_affinity`: `hash_us=3.68`, `route_us=4.80`, `queue_wait_ms=3799.12`, `prefill_ms=1163.98`, `kv_handoff_ms=0.00`, `decode_ms=1867.55`
 - `disaggregated`: `hash_us=3.68`, `route_us=7.59`, `queue_wait_ms=5468.29`, `prefill_ms=951.03`, `kv_handoff_ms=6.00`, `decode_ms=1591.40`
 
-### 2. Cloud TPU `v5e` & `v6e` Calibrated Profiles (`2P + 2D` Disaggregated, `--time-scale 0.25`, `n=3`)
+### 2. Cloud TPU `v5e` & `v6e` — Target Architecture (Gated) Calibrated Profiles (`2P + 2D` Disaggregated, `--time-scale 0.25`, `n=3`)
 
 Sources: [`cloud_tpu_v5e_agent_3rep.json`](cloud_tpu_v5e_agent_3rep.json), [`cloud_tpu_v6e_agent_3rep.json`](cloud_tpu_v6e_agent_3rep.json)
 
@@ -80,5 +80,5 @@ Under `15%` mid-chat prefix mutation injection at block `2` (token offset `32`),
 ## Unit, Sanitizer & Boundary Verification
 
 - Strict C11 / C++17 headers (`-pedantic -Wall -Wextra -Werror`): `make verify-headers` PASS
-- Unit & concurrency suite (`tests/test_cell_router.cpp` — 6/6 test groups including deterministic hashing, TTL expiry, KV-pressure spillover, P/D disaggregation + degraded fallback, multi-threaded routing, and 5-class miss attribution with exact `divergence_block_idx`): PASS under Release and Clang ASan+UBSan (`make sanitize`)
+- Unit & concurrency suite (`tests/test_cell_router.cpp` — 7/7 test groups including deterministic hashing, TTL expiry, KV-pressure spillover, P/D disaggregation + degraded fallback, multi-threaded routing, 5-class miss attribution with exact `divergence_block_idx`, and fenced `epoch_id` Spot failover): PASS under Release and Clang ASan+UBSan (`make sanitize`)
 - Clean-room & async-ring audits (`./scripts/clean-room-audit.sh`, `./scripts/audit-no-async-ring.sh`): PASS (`0` errors)

@@ -416,6 +416,45 @@ static bool test_five_miss_classes_and_prefix_break_attribution(void) {
   return true;
 }
 
+static bool test_fenced_epoch_spot_failover(void) {
+  fs_cell_router_config_t cfg = fs_cell_router_config_default();
+  cfg.policy                  = FS_CELL_POLICY_PREFIX_AFFINITY;
+  fs_cell_router_t* router    = nullptr;
+  CHECK(fs_cell_router_create(&cfg, &router) == FS_OK);
+
+  for (uint32_t i = 0; i < 2u; ++i) {
+    fs_cell_node_desc_t nd;
+    std::memset(&nd, 0, sizeof(nd));
+    nd.node_id            = i;
+    nd.role               = FS_CELL_ROLE_HYBRID;
+    nd.healthy            = 1;
+    nd.epoch_id           = 1ULL;
+    nd.kv_capacity_blocks = 128u;
+    CHECK(fs_cell_router_upsert_node(router, &nd) == FS_OK);
+  }
+
+  const uint64_t hashes[3] = {11ULL, 22ULL, 33ULL};
+  CHECK(fs_cell_router_record_warm_blocks(router, 0u, hashes, 3u, 1000ULL) == FS_OK);
+
+  /* Advance epoch on node 0 (simulating Spot slice preemption + host-NIC/DRAM failover) */
+  CHECK(fs_cell_router_advance_node_epoch(router, 0u, 1ULL) == FS_ERR_OWNERSHIP);
+  CHECK(fs_cell_router_advance_node_epoch(router, 0u, 2ULL) == FS_OK);
+
+  fs_cell_request_t req;
+  std::memset(&req, 0, sizeof(req));
+  req.request_id   = 50u;
+  req.phase        = FS_CELL_PHASE_AUTO;
+  req.block_hashes = hashes;
+  req.num_blocks   = 3u;
+  req.now_ms       = 1100ULL;
+
+  fs_cell_decision_t dec;
+  CHECK(fs_cell_router_select(router, &req, &dec) == FS_OK);
+  CHECK(dec.matched_blocks == 0u); /* Prior-epoch warm stamps were fenced out */
+  fs_cell_router_destroy(router);
+  return true;
+}
+
 int main(void) {
   if (!test_deterministic_prefix_hashing()) return 1;
   if (!test_round_robin_and_offline_skip()) return 1;
@@ -423,6 +462,7 @@ int main(void) {
   if (!test_disaggregated_role_pinning_and_fallback()) return 1;
   if (!test_concurrent_routing()) return 1;
   if (!test_five_miss_classes_and_prefix_break_attribution()) return 1;
-  std::printf("test_cell_router: ALL 6 TESTS PASSED\n");
+  if (!test_fenced_epoch_spot_failover()) return 1;
+  std::printf("test_cell_router: ALL 7 TESTS PASSED\n");
   return 0;
 }

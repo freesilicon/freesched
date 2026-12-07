@@ -7,14 +7,15 @@
  * Pure C11 / C++17 public ABI header (zero external runtime dependencies).
  *
  * Coordinates multi-replica LLM / agent inference across Tensor G5/G6 mini-cells
- * and Cloud TPU cells using:
+ * and Cloud TPU cells (Target Architecture — Gated) using:
  *   1. Deterministic chained prefix-block hashing + warm-replica affinity table
- *      with monotonic TTL expiry.
+ *      with monotonic TTL expiry and fenced slice/node epoch IDs.
  *   2. KV-pressure-aware spillover (soft/hard watermarks + queue depth) to avoid
  *      OOM and cache thrashing on hot replicas.
  *   3. Optional Prefill / Decode role pinning (disaggregation) to eliminate
  *      mixed pp512 + tg128 1.5 GiB DMA-BUF weight-cache thrashing on edge SoCs
- *      and scale cleanly across Cloud TPU slices.
+ *      and use intra-slice ICI (with SparseCore compute/gather for paged-KV
+ *      indexing) or host-NIC/DRAM Spot slice failover with fenced epoch IDs.
  */
 #ifndef FREESCHED_FS_CELL_ROUTER_H_
 #define FREESCHED_FS_CELL_ROUTER_H_
@@ -87,6 +88,7 @@ typedef struct fs_cell_node_desc {
   uint32_t       node_id;
   fs_cell_role_t role;
   int            healthy;               /* 1 = online, 0 = offline/unhealthy */
+  uint64_t       epoch_id;              /* Fenced epoch ID (Spot preemption/failover fence; 0 -> 1) */
   uint64_t       kv_used_blocks;
   uint64_t       kv_capacity_blocks;
   uint32_t       inflight_requests;
@@ -199,6 +201,12 @@ fs_status_t fs_cell_router_record_warm_blocks(fs_cell_router_t* router,
 
 fs_status_t fs_cell_router_clear_node_prefixes(fs_cell_router_t* router,
                                                uint32_t          node_id);
+
+/* Advance a node/slice's fenced epoch ID (e.g. host-NIC/DRAM Spot preemption failover),
+ * invalidating any warm-replica stamps from earlier epochs. */
+fs_status_t fs_cell_router_advance_node_epoch(fs_cell_router_t* router,
+                                              uint32_t          node_id,
+                                              uint64_t          new_epoch_id);
 
 fs_status_t fs_cell_router_expire_ttl(fs_cell_router_t* router,
                                       uint64_t          now_ms,

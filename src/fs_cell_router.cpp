@@ -57,6 +57,7 @@ static void copy_endpoint(char dst[FS_CELL_ENDPOINT_MAX], const char* src) {
 
 struct ReplicaStamp {
   uint32_t node_id;
+  uint64_t epoch_id;
   uint64_t last_seen_ms;
 };
 
@@ -330,11 +331,33 @@ fs_status_t fs_cell_router_upsert_node(fs_cell_router_t*          router,
   std::lock_guard<std::mutex> lock(router->mu);
   fs_cell_node_desc_t clean = *node;
   clean.healthy             = clean.healthy ? 1 : 0;
+  if (clean.epoch_id == 0ULL) {
+    clean.epoch_id = 1ULL;
+  }
   copy_endpoint(clean.endpoint_url, node->endpoint_url);
 
   fs_cell_node_desc_t* existing = find_node_mut_locked(router, node->node_id);
   if (existing) {
-    *existing = clean;
+    const uint64_t prev_epoch = existing->epoch_id;
+    *existing                 = clean;
+    if (clean.epoch_id != prev_epoch) {
+      /* Epoch fenced: purge stale stamps from prior epoch */
+      for (auto it = router->lru_list.begin(); it != router->lru_list.end();) {
+        auto& reps = it->replicas;
+        reps.erase(std::remove_if(reps.begin(), reps.end(),
+                                  [node](const ReplicaStamp& s) {
+                                    return s.node_id == node->node_id && s.epoch_id != node->epoch_id;
+                                  }),
+                   reps.end());
+        if (reps.empty()) {
+          router->prefix_index.erase(it->block_hash);
+          it = router->lru_list.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      router->stats.affinity_entries = static_cast<uint64_t>(router->lru_list.size());
+    }
   } else {
     router->nodes.push_back(clean);
   }
@@ -390,9 +413,11 @@ fs_status_t fs_cell_router_record_warm_blocks(fs_cell_router_t* router,
 
   const uint64_t ts = now_ms > 0ULL ? now_ms : monotonic_now_ms();
   std::lock_guard<std::mutex> lock(router->mu);
-  if (!find_node_locked(router, node_id, nullptr)) {
+  const fs_cell_node_desc_t* node = find_node_locked(router, node_id, nullptr);
+  if (!node) {
     return FS_ERR_NOT_FOUND;
   }
+  const uint64_t cur_epoch = node->epoch_id;
 
   for (uint32_t i = 0; i < num_blocks; ++i) {
     const uint64_t h  = block_hashes[i];
@@ -403,13 +428,14 @@ fs_status_t fs_cell_router_record_warm_blocks(fs_cell_router_t* router,
       bool  found = false;
       for (auto& r : reps) {
         if (r.node_id == node_id) {
+          r.epoch_id     = cur_epoch;
           r.last_seen_ms = ts;
           found          = true;
           break;
         }
       }
       if (!found) {
-        reps.push_back(ReplicaStamp{node_id, ts});
+        reps.push_back(ReplicaStamp{node_id, cur_epoch, ts});
       }
     } else {
       if (router->lru_list.size() >= router->config.max_affinity_entries) {
@@ -419,7 +445,7 @@ fs_status_t fs_cell_router_record_warm_blocks(fs_cell_router_t* router,
       }
       AffinityEntry entry;
       entry.block_hash = h;
-      entry.replicas.push_back(ReplicaStamp{node_id, ts});
+      entry.replicas.push_back(ReplicaStamp{node_id, cur_epoch, ts});
       router->lru_list.push_front(entry);
       router->prefix_index[h] = router->lru_list.begin();
     }
@@ -437,6 +463,39 @@ fs_status_t fs_cell_router_clear_node_prefixes(fs_cell_router_t* router, uint32_
     auto& reps = it->replicas;
     reps.erase(std::remove_if(reps.begin(), reps.end(),
                               [node_id](const ReplicaStamp& s) { return s.node_id == node_id; }),
+               reps.end());
+    if (reps.empty()) {
+      router->prefix_index.erase(it->block_hash);
+      it = router->lru_list.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  router->stats.affinity_entries = static_cast<uint64_t>(router->lru_list.size());
+  return FS_OK;
+}
+
+fs_status_t fs_cell_router_advance_node_epoch(fs_cell_router_t* router,
+                                              uint32_t          node_id,
+                                              uint64_t          new_epoch_id) {
+  if (!router || node_id == FS_CELL_NODE_NONE || new_epoch_id == 0ULL) {
+    return FS_ERR_INVALID_ARG;
+  }
+  std::lock_guard<std::mutex> lock(router->mu);
+  fs_cell_node_desc_t* node = find_node_mut_locked(router, node_id);
+  if (!node) {
+    return FS_ERR_NOT_FOUND;
+  }
+  if (new_epoch_id <= node->epoch_id) {
+    return FS_ERR_OWNERSHIP;
+  }
+  node->epoch_id = new_epoch_id;
+  for (auto it = router->lru_list.begin(); it != router->lru_list.end();) {
+    auto& reps = it->replicas;
+    reps.erase(std::remove_if(reps.begin(), reps.end(),
+                              [node_id, new_epoch_id](const ReplicaStamp& s) {
+                                return s.node_id == node_id && s.epoch_id != new_epoch_id;
+                              }),
                reps.end());
     if (reps.empty()) {
       router->prefix_index.erase(it->block_hash);
@@ -546,9 +605,10 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
         if (matched_per_eligible[ei] >= b) {
           continue;
         }
-        const uint32_t nid = router->nodes[eligible_indices[ei]].node_id;
+        const auto&    node = router->nodes[eligible_indices[ei]];
+        const uint32_t nid  = node.node_id;
         for (const auto& stamp : it->second->replicas) {
-          if (stamp.node_id == nid) {
+          if (stamp.node_id == nid && stamp.epoch_id == node.epoch_id) {
             matched_per_eligible[ei] = b;
             if (b > max_matched_any_eligible) {
               max_matched_any_eligible = b;
