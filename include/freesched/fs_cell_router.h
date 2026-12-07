@@ -112,6 +112,7 @@ typedef struct fs_cell_request {
 
 typedef struct fs_cell_decision {
   uint32_t             selected_node_id;
+  uint64_t             selected_epoch_id;       /* Fenced epoch of selected_node_id at route time */
   uint32_t             prefill_node_id;         /* Source prefill node for disaggregated decode */
   fs_cell_reason_t     reason;
   fs_cell_miss_class_t miss_class;              /* 5-class prefix miss attribution */
@@ -180,6 +181,7 @@ fs_status_t fs_cell_router_upsert_node(fs_cell_router_t*          router,
 
 fs_status_t fs_cell_router_update_node_telemetry(fs_cell_router_t* router,
                                                  uint32_t          node_id,
+                                                 uint64_t          expected_epoch_id,
                                                  uint64_t          kv_used_blocks,
                                                  uint32_t          inflight_requests,
                                                  int               healthy);
@@ -188,16 +190,23 @@ fs_status_t fs_cell_router_get_node(const fs_cell_router_t* router,
                                     uint32_t                node_id,
                                     fs_cell_node_desc_t*    out_node);
 
-/* Routing, affinity updates, TTL expiry & stats */
+/* Routing, affinity updates, eviction sync, TTL expiry & stats */
 fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
                                   const fs_cell_request_t* req,
                                   fs_cell_decision_t*      out_decision);
 
 fs_status_t fs_cell_router_record_warm_blocks(fs_cell_router_t* router,
                                               uint32_t          node_id,
+                                              uint64_t          expected_epoch_id,
                                               const uint64_t*   block_hashes,
                                               uint32_t          num_blocks,
                                               uint64_t          now_ms);
+
+fs_status_t fs_cell_router_evict_node_blocks(fs_cell_router_t* router,
+                                             uint32_t          node_id,
+                                             uint64_t          expected_epoch_id,
+                                             const uint64_t*   block_hashes,
+                                             uint32_t          num_blocks);
 
 fs_status_t fs_cell_router_clear_node_prefixes(fs_cell_router_t* router,
                                                uint32_t          node_id);

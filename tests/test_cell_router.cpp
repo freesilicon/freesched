@@ -91,7 +91,7 @@ static bool test_round_robin_and_offline_skip(void) {
 
   /* Mark all offline -> FS_ERR_NO_BACKEND */
   for (uint32_t i = 0; i < 4u; ++i) {
-    CHECK(fs_cell_router_update_node_telemetry(router, i, 0u, 0u, 0) == FS_OK);
+    CHECK(fs_cell_router_update_node_telemetry(router, i, 1ULL, 0u, 0u, 0) == FS_OK);
   }
   fs_cell_decision_t dec;
   CHECK(fs_cell_router_select(router, &req, &dec) == FS_ERR_NO_BACKEND);
@@ -124,7 +124,7 @@ static bool test_prefix_affinity_ttl_and_kv_spillover(void) {
 
   const uint64_t hashes[4] = {101ULL, 202ULL, 303ULL, 404ULL};
   /* Warm blocks [0..2] on node 1 at t=1000ms */
-  CHECK(fs_cell_router_record_warm_blocks(router, 1u, hashes, 3u, 1000ULL) == FS_OK);
+  CHECK(fs_cell_router_record_warm_blocks(router, 1u, 1ULL, hashes, 3u, 1000ULL) == FS_OK);
 
   fs_cell_request_t req;
   std::memset(&req, 0, sizeof(req));
@@ -137,12 +137,13 @@ static bool test_prefix_affinity_ttl_and_kv_spillover(void) {
   fs_cell_decision_t dec;
   CHECK(fs_cell_router_select(router, &req, &dec) == FS_OK);
   CHECK(dec.selected_node_id == 1u);
+  CHECK(dec.selected_epoch_id == 1ULL);
   CHECK(dec.matched_blocks == 3u);
   CHECK(dec.spilled_over == 0);
   CHECK(dec.reason == FS_CELL_REASON_PREFIX_HIT);
 
   /* Push node 1 past kv_hard_watermark (88/100 = 0.88 >= 0.85) -> must spill over */
-  CHECK(fs_cell_router_update_node_telemetry(router, 1u, 88u, 0u, 1) == FS_OK);
+  CHECK(fs_cell_router_update_node_telemetry(router, 1u, 1ULL, 88u, 0u, 1) == FS_OK);
   CHECK(fs_cell_router_select(router, &req, &dec) == FS_OK);
   CHECK(dec.selected_node_id != 1u);
   CHECK(dec.selected_node_id == 3u); /* Lowest KV pressure (5/100) */
@@ -150,7 +151,7 @@ static bool test_prefix_affinity_ttl_and_kv_spillover(void) {
   CHECK(dec.reason == FS_CELL_REASON_KV_SPILLOVER);
 
   /* Bring node 1 back cool, advance past TTL (1000 + 5000 < 7000) -> affinity expired */
-  CHECK(fs_cell_router_update_node_telemetry(router, 1u, 10u, 0u, 1) == FS_OK);
+  CHECK(fs_cell_router_update_node_telemetry(router, 1u, 1ULL, 10u, 0u, 1) == FS_OK);
   req.now_ms = 7000ULL;
   CHECK(fs_cell_router_select(router, &req, &dec) == FS_OK);
   CHECK(dec.matched_blocks == 0u);
@@ -163,7 +164,7 @@ static bool test_prefix_affinity_ttl_and_kv_spillover(void) {
 
   /* All nodes >= hard watermark: fail-safe chooses lowest pressure instead of failing */
   for (uint32_t i = 0; i < 4u; ++i) {
-    CHECK(fs_cell_router_update_node_telemetry(router, i, 90u + i, 0u, 1) == FS_OK);
+    CHECK(fs_cell_router_update_node_telemetry(router, i, 1ULL, 90u + i, 0u, 1) == FS_OK);
   }
   CHECK(fs_cell_router_select(router, &req, &dec) == FS_OK);
   CHECK(dec.selected_node_id == 0u);
@@ -194,7 +195,7 @@ static bool test_disaggregated_role_pinning_and_fallback(void) {
   }
 
   const uint64_t hashes[2] = {555ULL, 666ULL};
-  CHECK(fs_cell_router_record_warm_blocks(router, 1u, hashes, 2u, 1000ULL) == FS_OK);
+  CHECK(fs_cell_router_record_warm_blocks(router, 1u, 1ULL, hashes, 2u, 1000ULL) == FS_OK);
 
   /* Prefill must pick PREFILL pool (warm node 1) */
   fs_cell_request_t pre;
@@ -226,8 +227,8 @@ static bool test_disaggregated_role_pinning_and_fallback(void) {
   CHECK(dec_dec.kv_transfer_required == 1);
 
   /* Take both PREFILL nodes offline -> graceful degraded fallback to DECODE pool */
-  CHECK(fs_cell_router_update_node_telemetry(router, 0u, 10u, 0u, 0) == FS_OK);
-  CHECK(fs_cell_router_update_node_telemetry(router, 1u, 10u, 0u, 0) == FS_OK);
+  CHECK(fs_cell_router_update_node_telemetry(router, 0u, 1ULL, 10u, 0u, 0) == FS_OK);
+  CHECK(fs_cell_router_update_node_telemetry(router, 1u, 1ULL, 10u, 0u, 0) == FS_OK);
   CHECK(fs_cell_router_select(router, &pre, &pre_dec) == FS_OK);
   CHECK(pre_dec.role_pinned == 0);
   CHECK(pre_dec.reason == FS_CELL_REASON_DEGRADED_FALLBACK);
@@ -287,8 +288,8 @@ static bool test_concurrent_routing(void) {
         if (fs_cell_router_select(router, &req, &dec) != FS_OK) {
           failures++;
         }
-        if (fs_cell_router_record_warm_blocks(router, dec.selected_node_id, hs, 4u, req.now_ms) !=
-            FS_OK) {
+        if (fs_cell_router_record_warm_blocks(router, dec.selected_node_id, dec.selected_epoch_id,
+                                              hs, 4u, req.now_ms) != FS_OK) {
           failures++;
         }
       }
@@ -347,7 +348,8 @@ static bool test_five_miss_classes_and_prefix_break_attribution(void) {
   CHECK(fs_cell_router_select(router, &req, &dec) == FS_OK);
   CHECK(dec.miss_class == FS_CELL_MISS_COLD);
   CHECK(dec.divergence_block_idx == FS_CELL_NODE_NONE);
-  CHECK(fs_cell_router_record_warm_blocks(router, dec.selected_node_id, h1, 6u, 1000ULL) == FS_OK);
+  CHECK(fs_cell_router_record_warm_blocks(router, dec.selected_node_id, dec.selected_epoch_id,
+                                          h1, 6u, 1000ULL) == FS_OK);
 
   /* 2) Unaligned trailing tokens (prompt_tokens=101, 6 full blocks hit + 5 trailing tokens) */
   req.request_id    = 2u;
@@ -373,8 +375,10 @@ static bool test_five_miss_classes_and_prefix_break_attribution(void) {
   CHECK(std::strcmp(fs_cell_miss_class_name(dec.miss_class), "client_prefix_mutation") == 0);
 
   /* Update warm blocks on node 0 for mutated prefix, then force KV spillover -> server_eviction_or_spill */
-  CHECK(fs_cell_router_record_warm_blocks(router, dec.selected_node_id, h_mut, 6u, 1200ULL) == FS_OK);
-  CHECK(fs_cell_router_update_node_telemetry(router, dec.selected_node_id, 90u, 0u, 1) == FS_OK);
+  CHECK(fs_cell_router_record_warm_blocks(router, dec.selected_node_id, dec.selected_epoch_id,
+                                          h_mut, 6u, 1200ULL) == FS_OK);
+  CHECK(fs_cell_router_update_node_telemetry(router, dec.selected_node_id, dec.selected_epoch_id,
+                                             90u, 0u, 1) == FS_OK);
   req.request_id = 4u;
   req.now_ms     = 1300ULL;
   CHECK(fs_cell_router_select(router, &req, &dec) == FS_OK);
@@ -402,7 +406,7 @@ static bool test_five_miss_classes_and_prefix_break_attribution(void) {
     nd.kv_capacity_blocks = 100u;
     CHECK(fs_cell_router_upsert_node(router, &nd) == FS_OK);
   }
-  CHECK(fs_cell_router_record_warm_blocks(router, 0u, h1, 6u, 1000ULL) == FS_OK);
+  CHECK(fs_cell_router_record_warm_blocks(router, 0u, 1ULL, h1, 6u, 1000ULL) == FS_OK);
   req.session_id    = 88u;
   req.block_hashes  = h1;
   req.num_blocks    = 6u;
@@ -434,11 +438,24 @@ static bool test_fenced_epoch_spot_failover(void) {
   }
 
   const uint64_t hashes[3] = {11ULL, 22ULL, 33ULL};
-  CHECK(fs_cell_router_record_warm_blocks(router, 0u, hashes, 3u, 1000ULL) == FS_OK);
+  CHECK(fs_cell_router_record_warm_blocks(router, 0u, 1ULL, hashes, 3u, 1000ULL) == FS_OK);
 
   /* Advance epoch on node 0 (simulating Spot slice preemption + host-NIC/DRAM failover) */
   CHECK(fs_cell_router_advance_node_epoch(router, 0u, 1ULL) == FS_ERR_OWNERSHIP);
   CHECK(fs_cell_router_advance_node_epoch(router, 0u, 2ULL) == FS_OK);
+
+  /* Stale pre-failover completions, telemetry updates, evictions, and upsert rollbacks must fail closed */
+  CHECK(fs_cell_router_record_warm_blocks(router, 0u, 1ULL, hashes, 3u, 1050ULL) == FS_ERR_OWNERSHIP);
+  CHECK(fs_cell_router_update_node_telemetry(router, 0u, 1ULL, 99u, 5u, 1) == FS_ERR_OWNERSHIP);
+  CHECK(fs_cell_router_evict_node_blocks(router, 0u, 1ULL, hashes, 1u) == FS_ERR_OWNERSHIP);
+  fs_cell_node_desc_t stale_up;
+  std::memset(&stale_up, 0, sizeof(stale_up));
+  stale_up.node_id            = 0u;
+  stale_up.role               = FS_CELL_ROLE_HYBRID;
+  stale_up.healthy            = 1;
+  stale_up.epoch_id           = 1ULL;
+  stale_up.kv_capacity_blocks = 128u;
+  CHECK(fs_cell_router_upsert_node(router, &stale_up) == FS_ERR_OWNERSHIP);
 
   fs_cell_request_t req;
   std::memset(&req, 0, sizeof(req));
@@ -455,6 +472,79 @@ static bool test_fenced_epoch_spot_failover(void) {
   return true;
 }
 
+static bool test_projected_kv_admission_and_contiguous_eviction(void) {
+  fs_cell_router_config_t cfg = fs_cell_router_config_default();
+  cfg.policy                  = FS_CELL_POLICY_PREFIX_AFFINITY;
+  cfg.kv_soft_watermark       = 0.70f;
+  cfg.kv_hard_watermark       = 0.90f;
+  cfg.max_inflight_per_node   = 2u;
+  fs_cell_router_t* router    = nullptr;
+  CHECK(fs_cell_router_create(&cfg, &router) == FS_OK);
+
+  /* Unterminated endpoint_url must not overread */
+  fs_cell_node_desc_t n0, n1;
+  std::memset(&n0, 0, sizeof(n0));
+  n0.node_id            = 0u;
+  n0.role               = FS_CELL_ROLE_HYBRID;
+  n0.healthy            = 1;
+  n0.epoch_id           = 1ULL;
+  n0.kv_used_blocks     = 80u;
+  n0.kv_capacity_blocks = 100u;
+  std::memset(n0.endpoint_url, 'A', sizeof(n0.endpoint_url));
+  CHECK(fs_cell_router_upsert_node(router, &n0) == FS_OK);
+  fs_cell_node_desc_t got;
+  CHECK(fs_cell_router_get_node(router, 0u, &got) == FS_OK);
+  CHECK(got.endpoint_url[FS_CELL_ENDPOINT_MAX - 1u] == '\0');
+
+  std::memset(&n1, 0, sizeof(n1));
+  n1.node_id            = 1u;
+  n1.role               = FS_CELL_ROLE_HYBRID;
+  n1.healthy            = 1;
+  n1.epoch_id           = 1ULL;
+  n1.kv_used_blocks     = 20u;
+  n1.kv_capacity_blocks = 100u;
+  CHECK(fs_cell_router_upsert_node(router, &n1) == FS_OK);
+
+  const uint64_t hashes[4] = {1001ULL, 1002ULL, 1003ULL, 1004ULL};
+  CHECK(fs_cell_router_record_warm_blocks(router, 0u, 1ULL, hashes, 4u, 1000ULL) == FS_OK);
+
+  /* Evict block 1 on node 0 -> contiguous match must drop from 4 to 1 (blocks 2,3 not credited) */
+  CHECK(fs_cell_router_evict_node_blocks(router, 0u, 1ULL, &hashes[1], 1u) == FS_OK);
+  CHECK(fs_cell_router_update_node_telemetry(router, 0u, 1ULL, 10u, 0u, 1) == FS_OK);
+
+  fs_cell_request_t req;
+  std::memset(&req, 0, sizeof(req));
+  req.request_id   = 60u;
+  req.phase        = FS_CELL_PHASE_AUTO;
+  req.block_hashes = hashes;
+  req.num_blocks   = 4u;
+  req.now_ms       = 1100ULL;
+
+  fs_cell_decision_t dec;
+  CHECK(fs_cell_router_select(router, &req, &dec) == FS_OK);
+  CHECK(dec.selected_node_id == 0u);
+  CHECK(dec.matched_blocks == 1u);
+
+  /* Projected capacity admission: node 0 has 80/100, node 1 has 20/100; est_kv=30 -> must pick node 1 */
+  CHECK(fs_cell_router_update_node_telemetry(router, 0u, 1ULL, 80u, 0u, 1) == FS_OK);
+  req.estimated_kv_blocks = 30ULL;
+  CHECK(fs_cell_router_select(router, &req, &dec) == FS_OK);
+  CHECK(dec.selected_node_id == 1u);
+
+  /* Both nodes cannot fit est_kv=90 -> fail closed with FS_ERR_NO_MEMORY */
+  req.estimated_kv_blocks = 90ULL;
+  CHECK(fs_cell_router_select(router, &req, &dec) == FS_ERR_NO_MEMORY);
+
+  /* Both nodes at max_inflight_per_node=2 -> fail closed with FS_ERR_BUSY */
+  req.estimated_kv_blocks = 1ULL;
+  CHECK(fs_cell_router_update_node_telemetry(router, 0u, 1ULL, 10u, 2u, 1) == FS_OK);
+  CHECK(fs_cell_router_update_node_telemetry(router, 1u, 1ULL, 10u, 2u, 1) == FS_OK);
+  CHECK(fs_cell_router_select(router, &req, &dec) == FS_ERR_BUSY);
+
+  fs_cell_router_destroy(router);
+  return true;
+}
+
 int main(void) {
   if (!test_deterministic_prefix_hashing()) return 1;
   if (!test_round_robin_and_offline_skip()) return 1;
@@ -463,6 +553,7 @@ int main(void) {
   if (!test_concurrent_routing()) return 1;
   if (!test_five_miss_classes_and_prefix_break_attribution()) return 1;
   if (!test_fenced_epoch_spot_failover()) return 1;
-  std::printf("test_cell_router: ALL 7 TESTS PASSED\n");
+  if (!test_projected_kv_admission_and_contiguous_eviction()) return 1;
+  std::printf("test_cell_router: ALL 8 TESTS PASSED\n");
   return 0;
 }

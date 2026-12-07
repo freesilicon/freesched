@@ -45,9 +45,9 @@ static void copy_endpoint(char dst[FS_CELL_ENDPOINT_MAX], const char* src) {
     dst[0] = '\0';
     return;
   }
-  size_t len = std::strlen(src);
-  if (len >= FS_CELL_ENDPOINT_MAX) {
-    len = FS_CELL_ENDPOINT_MAX - 1u;
+  size_t len = 0u;
+  while (len < FS_CELL_ENDPOINT_MAX - 1u && src[len] != '\0') {
+    ++len;
   }
   if (len > 0u) {
     std::memcpy(dst, src, len);
@@ -87,11 +87,33 @@ struct fs_cell_router {
 
 namespace {
 
-static float compute_kv_pressure(const fs_cell_node_desc_t& node) {
+static uint64_t compute_projected_kv_used(const fs_cell_node_desc_t& node,
+                                          const fs_cell_request_t*   req,
+                                          uint32_t                   matched_blocks) {
+  if (!req || req->estimated_kv_blocks == 0ULL) {
+    return node.kv_used_blocks;
+  }
+  uint64_t est_new = req->estimated_kv_blocks;
+  if (req->num_blocks > 0u) {
+    const uint32_t miss_b = (req->num_blocks > matched_blocks)
+                                ? (req->num_blocks - matched_blocks)
+                                : 0u;
+    est_new = (req->estimated_kv_blocks * static_cast<uint64_t>(miss_b) +
+               static_cast<uint64_t>(req->num_blocks - 1u)) /
+              static_cast<uint64_t>(req->num_blocks);
+  }
+  if (node.kv_used_blocks > UINT64_MAX - est_new) {
+    return UINT64_MAX;
+  }
+  return node.kv_used_blocks + est_new;
+}
+
+static float compute_kv_pressure_for_used(const fs_cell_node_desc_t& node,
+                                          uint64_t                   used_blocks) {
   if (node.kv_capacity_blocks == 0ULL) {
     return 0.0f;
   }
-  const double ratio = static_cast<double>(node.kv_used_blocks) /
+  const double ratio = static_cast<double>(used_blocks) /
                        static_cast<double>(node.kv_capacity_blocks);
   if (ratio < 0.0) {
     return 0.0f;
@@ -100,6 +122,10 @@ static float compute_kv_pressure(const fs_cell_node_desc_t& node) {
     return 1.0f;
   }
   return static_cast<float>(ratio);
+}
+
+static float compute_kv_pressure(const fs_cell_node_desc_t& node) {
+  return compute_kv_pressure_for_used(node, node.kv_used_blocks);
 }
 
 static float compute_dmabuf_pressure(const fs_cell_node_desc_t& node,
@@ -331,22 +357,24 @@ fs_status_t fs_cell_router_upsert_node(fs_cell_router_t*          router,
   std::lock_guard<std::mutex> lock(router->mu);
   fs_cell_node_desc_t clean = *node;
   clean.healthy             = clean.healthy ? 1 : 0;
-  if (clean.epoch_id == 0ULL) {
-    clean.epoch_id = 1ULL;
-  }
   copy_endpoint(clean.endpoint_url, node->endpoint_url);
 
   fs_cell_node_desc_t* existing = find_node_mut_locked(router, node->node_id);
   if (existing) {
     const uint64_t prev_epoch = existing->epoch_id;
-    *existing                 = clean;
+    if (clean.epoch_id == 0ULL) {
+      clean.epoch_id = prev_epoch;
+    } else if (clean.epoch_id < prev_epoch) {
+      return FS_ERR_OWNERSHIP;
+    }
+    *existing = clean;
     if (clean.epoch_id != prev_epoch) {
       /* Epoch fenced: purge stale stamps from prior epoch */
       for (auto it = router->lru_list.begin(); it != router->lru_list.end();) {
         auto& reps = it->replicas;
         reps.erase(std::remove_if(reps.begin(), reps.end(),
-                                  [node](const ReplicaStamp& s) {
-                                    return s.node_id == node->node_id && s.epoch_id != node->epoch_id;
+                                  [clean](const ReplicaStamp& s) {
+                                    return s.node_id == clean.node_id && s.epoch_id != clean.epoch_id;
                                   }),
                    reps.end());
         if (reps.empty()) {
@@ -359,6 +387,9 @@ fs_status_t fs_cell_router_upsert_node(fs_cell_router_t*          router,
       router->stats.affinity_entries = static_cast<uint64_t>(router->lru_list.size());
     }
   } else {
+    if (clean.epoch_id == 0ULL) {
+      clean.epoch_id = 1ULL;
+    }
     router->nodes.push_back(clean);
   }
   return FS_OK;
@@ -366,6 +397,7 @@ fs_status_t fs_cell_router_upsert_node(fs_cell_router_t*          router,
 
 fs_status_t fs_cell_router_update_node_telemetry(fs_cell_router_t* router,
                                                  uint32_t          node_id,
+                                                 uint64_t          expected_epoch_id,
                                                  uint64_t          kv_used_blocks,
                                                  uint32_t          inflight_requests,
                                                  int               healthy) {
@@ -377,6 +409,9 @@ fs_status_t fs_cell_router_update_node_telemetry(fs_cell_router_t* router,
   fs_cell_node_desc_t* node = find_node_mut_locked(router, node_id);
   if (!node) {
     return FS_ERR_NOT_FOUND;
+  }
+  if (expected_epoch_id == 0ULL || expected_epoch_id != node->epoch_id) {
+    return FS_ERR_OWNERSHIP;
   }
   node->kv_used_blocks    = kv_used_blocks;
   node->inflight_requests = inflight_requests;
@@ -401,6 +436,7 @@ fs_status_t fs_cell_router_get_node(const fs_cell_router_t* router,
 
 fs_status_t fs_cell_router_record_warm_blocks(fs_cell_router_t* router,
                                               uint32_t          node_id,
+                                              uint64_t          expected_epoch_id,
                                               const uint64_t*   block_hashes,
                                               uint32_t          num_blocks,
                                               uint64_t          now_ms) {
@@ -416,6 +452,9 @@ fs_status_t fs_cell_router_record_warm_blocks(fs_cell_router_t* router,
   const fs_cell_node_desc_t* node = find_node_locked(router, node_id, nullptr);
   if (!node) {
     return FS_ERR_NOT_FOUND;
+  }
+  if (expected_epoch_id == 0ULL || expected_epoch_id != node->epoch_id) {
+    return FS_ERR_OWNERSHIP;
   }
   const uint64_t cur_epoch = node->epoch_id;
 
@@ -448,6 +487,43 @@ fs_status_t fs_cell_router_record_warm_blocks(fs_cell_router_t* router,
       entry.replicas.push_back(ReplicaStamp{node_id, cur_epoch, ts});
       router->lru_list.push_front(entry);
       router->prefix_index[h] = router->lru_list.begin();
+    }
+  }
+  router->stats.affinity_entries = static_cast<uint64_t>(router->lru_list.size());
+  return FS_OK;
+}
+
+fs_status_t fs_cell_router_evict_node_blocks(fs_cell_router_t* router,
+                                             uint32_t          node_id,
+                                             uint64_t          expected_epoch_id,
+                                             const uint64_t*   block_hashes,
+                                             uint32_t          num_blocks) {
+  if (!router || node_id == FS_CELL_NODE_NONE) {
+    return FS_ERR_INVALID_ARG;
+  }
+  if (num_blocks > 0u && !block_hashes) {
+    return FS_ERR_INVALID_ARG;
+  }
+  std::lock_guard<std::mutex> lock(router->mu);
+  const fs_cell_node_desc_t* node = find_node_locked(router, node_id, nullptr);
+  if (!node) {
+    return FS_ERR_NOT_FOUND;
+  }
+  if (expected_epoch_id == 0ULL || expected_epoch_id != node->epoch_id) {
+    return FS_ERR_OWNERSHIP;
+  }
+  for (uint32_t i = 0u; i < num_blocks; ++i) {
+    auto it = router->prefix_index.find(block_hashes[i]);
+    if (it == router->prefix_index.end()) {
+      continue;
+    }
+    auto& reps = it->second->replicas;
+    reps.erase(std::remove_if(reps.begin(), reps.end(),
+                              [node_id](const ReplicaStamp& s) { return s.node_id == node_id; }),
+               reps.end());
+    if (reps.empty()) {
+      router->lru_list.erase(it->second);
+      router->prefix_index.erase(it);
     }
   }
   router->stats.affinity_entries = static_cast<uint64_t>(router->lru_list.size());
@@ -591,31 +667,42 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
     return FS_ERR_NO_BACKEND;
   }
 
-  /* Compute longest cumulative prefix match for every eligible node. */
+  /* Compute longest contiguous prefix match starting from block 0 for every eligible node. */
   std::vector<uint32_t> matched_per_eligible(eligible_indices.size(), 0u);
   uint32_t              max_matched_any_eligible = 0u;
   if (req->num_blocks > 0u) {
-    for (uint32_t b = req->num_blocks; b > 0u; --b) {
-      const uint64_t h  = req->block_hashes[b - 1u];
-      auto           it = router->prefix_index.find(h);
-      if (it == router->prefix_index.end()) {
-        continue;
-      }
+    std::vector<uint8_t> still_contiguous(eligible_indices.size(), 1u);
+    for (uint32_t b = 0u; b < req->num_blocks; ++b) {
+      const uint64_t h       = req->block_hashes[b];
+      auto           it      = router->prefix_index.find(h);
+      bool           any_hit = false;
       for (size_t ei = 0; ei < eligible_indices.size(); ++ei) {
-        if (matched_per_eligible[ei] >= b) {
+        if (!still_contiguous[ei]) {
           continue;
         }
-        const auto&    node = router->nodes[eligible_indices[ei]];
-        const uint32_t nid  = node.node_id;
-        for (const auto& stamp : it->second->replicas) {
-          if (stamp.node_id == nid && stamp.epoch_id == node.epoch_id) {
-            matched_per_eligible[ei] = b;
-            if (b > max_matched_any_eligible) {
-              max_matched_any_eligible = b;
+        bool hit = false;
+        if (it != router->prefix_index.end()) {
+          const auto&    node = router->nodes[eligible_indices[ei]];
+          const uint32_t nid  = node.node_id;
+          for (const auto& stamp : it->second->replicas) {
+            if (stamp.node_id == nid && stamp.epoch_id == node.epoch_id) {
+              hit = true;
+              break;
             }
-            break;
           }
         }
+        if (hit) {
+          matched_per_eligible[ei] = b + 1u;
+          if (b + 1u > max_matched_any_eligible) {
+            max_matched_any_eligible = b + 1u;
+          }
+          any_hit = true;
+        } else {
+          still_contiguous[ei] = 0u;
+        }
+      }
+      if (!any_hit) {
+        break;
       }
     }
   }
@@ -674,13 +761,14 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
     router->rr_cursor = (router->rr_cursor + 1u) % static_cast<uint32_t>(eligible_indices.size());
     reason            = FS_CELL_REASON_ROUND_ROBIN;
   } else {
-    /* Identify top-affinity replica (longest match, tie-broken by pressure & queue). */
+    /* Identify top-affinity replica (longest match, tie-broken by projected pressure). */
     size_t   best_aff_ei     = 0u;
     uint32_t best_aff_blocks = 0u;
     float    best_aff_press  = 2.0f;
     for (size_t ei = 0; ei < eligible_indices.size(); ++ei) {
-      const auto& node  = router->nodes[eligible_indices[ei]];
-      const float press = compute_kv_pressure(node);
+      const auto&    node      = router->nodes[eligible_indices[ei]];
+      const uint64_t proj_used = compute_projected_kv_used(node, req, matched_per_eligible[ei]);
+      const float    press     = compute_kv_pressure_for_used(node, proj_used);
       if (matched_per_eligible[ei] > best_aff_blocks ||
           (matched_per_eligible[ei] == best_aff_blocks && press < best_aff_press)) {
         best_aff_ei     = ei;
@@ -689,27 +777,43 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
       }
     }
 
-    /* Separate non-saturated eligible nodes (below kv_hard_watermark and inflight cap). */
+    /* Hard admission filter: projected KV must fit capacity and inflight < cap. */
+    std::vector<size_t> admissible_eis;
     std::vector<size_t> cool_eis;
+    admissible_eis.reserve(eligible_indices.size());
     cool_eis.reserve(eligible_indices.size());
+    bool any_queue_ok = false;
+    bool any_cap_ok   = false;
     for (size_t ei = 0; ei < eligible_indices.size(); ++ei) {
-      const auto& node  = router->nodes[eligible_indices[ei]];
-      const float press = compute_kv_pressure(node);
-      const bool  kv_ok = press < router->config.kv_hard_watermark;
-      const bool  q_ok  = router->config.max_inflight_per_node == 0u ||
-                         node.inflight_requests < router->config.max_inflight_per_node;
-      if (kv_ok && q_ok) {
-        cool_eis.push_back(ei);
+      const auto&    node      = router->nodes[eligible_indices[ei]];
+      const uint64_t proj_used = compute_projected_kv_used(node, req, matched_per_eligible[ei]);
+      const bool     cap_ok    = (node.kv_capacity_blocks == 0ULL) ||
+                              (proj_used <= node.kv_capacity_blocks);
+      const bool     q_ok      = (router->config.max_inflight_per_node == 0u) ||
+                              (node.inflight_requests < router->config.max_inflight_per_node);
+      if (q_ok) any_queue_ok = true;
+      if (cap_ok) any_cap_ok = true;
+      if (cap_ok && q_ok) {
+        admissible_eis.push_back(ei);
+        const float proj_press = compute_kv_pressure_for_used(node, proj_used);
+        if (proj_press < router->config.kv_hard_watermark) {
+          cool_eis.push_back(ei);
+        }
       }
     }
 
+    if (admissible_eis.empty()) {
+      return any_queue_ok ? FS_ERR_NO_MEMORY : (any_cap_ok ? FS_ERR_BUSY : FS_ERR_BUSY);
+    }
+
     if (cool_eis.empty()) {
-      /* All eligible nodes are above hard watermark: pick lowest pressure to avoid OOM. */
-      float    min_press   = 1e9f;
+      /* All admissible nodes are between hard watermark and 100% capacity: pick lowest projected pressure. */
+      float    min_press    = 1e9f;
       uint32_t min_inflight = UINT32_MAX;
-      for (size_t ei = 0; ei < eligible_indices.size(); ++ei) {
-        const auto& node  = router->nodes[eligible_indices[ei]];
-        const float press = compute_kv_pressure(node);
+      for (size_t ei : admissible_eis) {
+        const auto&    node      = router->nodes[eligible_indices[ei]];
+        const uint64_t proj_used = compute_projected_kv_used(node, req, matched_per_eligible[ei]);
+        const float    press     = compute_kv_pressure_for_used(node, proj_used);
         if (press < min_press || (press == min_press && node.inflight_requests < min_inflight)) {
           min_press    = press;
           min_inflight = node.inflight_requests;
@@ -726,11 +830,12 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
       const double total_b    = static_cast<double>(req->num_blocks > 0u ? req->num_blocks : 1u);
 
       for (size_t ei : cool_eis) {
-        const auto&  node       = router->nodes[eligible_indices[ei]];
-        const double press      = static_cast<double>(compute_kv_pressure(node));
-        const double dmabuf_p   = static_cast<double>(
+        const auto&    node       = router->nodes[eligible_indices[ei]];
+        const uint64_t proj_used  = compute_projected_kv_used(node, req, matched_per_eligible[ei]);
+        const double   press      = static_cast<double>(compute_kv_pressure_for_used(node, proj_used));
+        const double   dmabuf_p   = static_cast<double>(
             compute_dmabuf_pressure(node, router->config.dmabuf_working_set_bytes));
-        const double cache_gain = static_cast<double>(matched_per_eligible[ei]) / total_b;
+        const double   cache_gain = static_cast<double>(matched_per_eligible[ei]) / total_b;
 
         double pressure_pen = 0.10 * press;
         if (press > static_cast<double>(router->config.kv_soft_watermark)) {
@@ -797,6 +902,7 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
 
   std::memset(out_decision, 0, sizeof(*out_decision));
   out_decision->selected_node_id          = chosen_node.node_id;
+  out_decision->selected_epoch_id         = chosen_node.epoch_id;
   out_decision->prefill_node_id           = req->preferred_node_id;
   out_decision->reason                    = reason;
   out_decision->miss_class                = miss_class;
