@@ -1045,6 +1045,8 @@ static FailoverResult run_spot_failover_test(const std::vector<ParsedUrl>& urls,
   const uint64_t t_flipped = steady_us();
 
   /* Route follow-up requests after failover; must land off node 0 and hit evacuated cache */
+  PromMetrics standby_before = fetch_metrics(urls[standby_node]);
+  bool        saw_failover_cached_field = false;
   for (size_t i = 0; i < n_evac; ++i) {
     fs_cell_request_t req;
     std::memset(&req, 0, sizeof(req));
@@ -1066,7 +1068,17 @@ static FailoverResult run_spot_failover_test(const std::vector<ParsedUrl>& urls,
       res.dropped_requests++;
     } else {
       res.post_failover_prompt_tokens += r.prompt_tokens;
-      res.post_failover_cached_tokens += r.cached_tokens;
+      if (r.saw_cached_field) {
+        saw_failover_cached_field = true;
+        res.post_failover_cached_tokens += r.cached_tokens;
+      }
+    }
+  }
+  PromMetrics standby_after = fetch_metrics(urls[standby_node]);
+  if (!saw_failover_cached_field && standby_before.ok && standby_after.ok) {
+    double delta_hits = standby_after.prefix_hits - standby_before.prefix_hits;
+    if (delta_hits > 0.0) {
+      res.post_failover_cached_tokens = static_cast<uint64_t>(delta_hits);
     }
   }
 
