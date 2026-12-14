@@ -532,7 +532,7 @@ sanitize:
 smoke: $(SMOKE_BIN)
 	$(SMOKE_BIN) --profile laguna --json
 
-twin-test: $(BENCH_BIN) $(RR_BIN) $(FSB_BIN)
+twin-test: $(BENCH_BIN) $(RR_BIN) $(FSB_BIN) $(CELL_BENCH)
 	FS_BUILD_DIR=$(BUILD_DIR) FS_REQUIRE_BINARIES=1 python3 -m unittest discover -s $(THIS_DIR)/tests -p 'test_*.py' -v
 
 android-arm64:

@@ -100,6 +100,30 @@ See [`proof/cell-prefix-affinity-router/PROOF.md`](proof/cell-prefix-affinity-ro
 
 ---
 
+### Public KV scheduling simulations
+
+`fs_cell_bench` can replay the same trace against these **memory traffic models, not hardware measurements**. One replica owns one memory pool. A single replica runs round-robin and prefix affinity only; a pair adds 1 prefill + 1 decode, and four replicas default to 2 + 2.
+
+| `--profile` | Replica unit | Replicas | GB per replica | Memory GB/s | One-way handoff GB/s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `spark_1` | [DGX Spark](https://www.nvidia.com/en-us/products/workstations/dgx-spark/), unified | 1 | 128 | 273 | — |
+| `spark_2` | DGX Spark, direct ConnectX-7 pair | 2 | 128 | 273 | 25 |
+| `mac_studio_m5_512gb` | [Mac Studio M5 Ultra](https://www.apple.com/mac-studio/specs/), unified | 1 | 512 | 1,200 | — |
+| `gb300_superchip` | [Blackwell Ultra GPU](https://developer.nvidia.com/blog/inside-nvidia-blackwell-ultra-the-chip-powering-the-ai-factory-era/), HBM3e | 2 | 288 | 8,000 | 900 |
+| `gb300_nvl72_4gpu` | Four-GPU subset of [GB300 NVL72](https://www.nvidia.com/en-us/data-center/gb300-nvl72/), HBM3e | 4 | 288 | 8,000 | 900 |
+
+The simulator treats GB as decimal. It converts Spark's 200 Gb/s to 25 GB/s and assumes equal directions for 1.8 TB/s bidirectional NVLink. It charges a full prompt transfer on each cross-replica decode, even after a prefill hit. Neither Grace CPU memory nor other GPUs' HBM expands a replica's capacity.
+
+The common synthetic workload reserves 32 GB for weights and 4 GB for scratch per replica. KV uses 128 KiB/token; `--kv-cap-blocks` can lower the remaining whole-block budget. Prompt and generation round up separately for admission. The model amortizes one weight read over 512 uncached prefill tokens or one decode token and reads each hit block once. It omits compute, protocol overhead and fabric contention. Compare hit rates, pinned routes and handoff bytes, not absolute throughput or TTFT.
+
+```bash
+./build/fs_cell_bench --profile spark_2 --sessions 1 --turns 3 --concurrency 1 --time-scale 0.001 --json
+# Run all profile assertions, including capacity and invalid topology cases
+FS_BUILD_DIR=build FS_REQUIRE_BINARIES=1 python3 -m unittest discover -s tests -p test_cell_profiles.py
+```
+
+---
+
 ## 60-Second Laptop Build & Test
 
 Works out of the box on macOS and Linux using `FREESCHED_MOCK=1`:
