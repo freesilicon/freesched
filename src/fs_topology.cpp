@@ -670,8 +670,17 @@ fs_status_t fs_topology_set_handoff_us(fs_topology_t* topo,
 fs_status_t fs_topology_set_handoff_policy(fs_topology_t*             topo,
                                            const fs_handoff_policy_t* policy) {
   if (!topo || !policy || policy->sync_bridge_mode < FS_SYNC_BRIDGE_AUTO ||
-      policy->sync_bridge_mode > FS_SYNC_BRIDGE_IIF_TIMER) {
+      policy->sync_bridge_mode > FS_SYNC_BRIDGE_IIF_TIMER ||
+      !std::isfinite(policy->iif_kthread_penalty_us)) {
     return FS_ERR_INVALID_ARG;
+  }
+  for (int s = 0; s < FS_DEV_COUNT; ++s) {
+    for (int d = 0; d < FS_DEV_COUNT; ++d) {
+      const float v = policy->directional_us[s][d];
+      if (!std::isfinite(v) || v < 0.0f) {
+        return FS_ERR_INVALID_ARG;
+      }
+    }
   }
   topo->handoff_policy = *policy;
   return FS_OK;

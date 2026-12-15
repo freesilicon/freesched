@@ -945,8 +945,12 @@ fs_status_t fs_context_create(const fs_config_t* cfg, fs_context_t** out_ctx) {
   if (!out_ctx) {
     return FS_ERR_INVALID_ARG;
   }
+  *out_ctx = nullptr;
 
   fs_config_t eff = cfg ? *cfg : fs_config_default();
+  if (!std::isfinite(eff.continuity_bonus_us) || !std::isfinite(eff.iif_kthread_penalty_us)) {
+    return FS_ERR_INVALID_ARG;
+  }
   if (eff.buffer_pool_max_bytes == 0u) {
     eff.buffer_pool_max_bytes = 128u * 1024u * 1024u;
   }

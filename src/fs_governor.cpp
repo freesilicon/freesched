@@ -1162,8 +1162,14 @@ int fs_gov_lmkd_evaluate_admission(const fs_gov_config_t *cfg,
     }
     uint64_t zram_backing_kb = 0ULL;
     if (std::isfinite(p->app_zram_ratio) && p->app_zram_ratio > 0.0f) {
-        zram_backing_kb = static_cast<uint64_t>(
-            static_cast<double>(zram_used_kb) / static_cast<double>(p->app_zram_ratio));
+        const double backing =
+            static_cast<double>(zram_used_kb) / static_cast<double>(p->app_zram_ratio);
+        /* 2^64 is exact in IEEE-754 double; clamp before uint64_t conversion. */
+        if (!std::isfinite(backing) || backing >= 18446744073709551616.0) {
+            zram_backing_kb = UINT64_MAX;
+        } else if (backing > 0.0) {
+            zram_backing_kb = static_cast<uint64_t>(backing);
+        }
     }
 
     float w_ratio = (std::isfinite(req->weight_zram_ratio) && req->weight_zram_ratio > 0.0f)

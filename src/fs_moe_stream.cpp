@@ -972,12 +972,14 @@ fs_status_t fs_moe_streamer_commit_speculative(fs_moe_streamer_t* s,
   if (!s->in_speculative) {
     return FS_ERR_OWNERSHIP;
   }
+  for (uint32_t i = 0; i < accepted_count; ++i) {
+    if (accepted_expert_ids[i] >= s->hdr.num_experts) {
+      return FS_ERR_INVALID_ARG;
+    }
+  }
 
   for (uint32_t i = 0; i < accepted_count; ++i) {
     const uint32_t eid = accepted_expert_ids[i];
-    if (eid >= s->hdr.num_experts) {
-      return FS_ERR_INVALID_ARG;
-    }
     s->expert_freq[eid]++;
 
     /* If already in committed LFU cache, refresh recency. */
@@ -1149,6 +1151,16 @@ fs_status_t fs_moe_execute_layer_overlap(fs_moe_streamer_t*            s,
                                          void*                         user_data) {
   if (!s || !plan || !expert_cb) {
     return FS_ERR_INVALID_ARG;
+  }
+  if (plan->hit_count > FS_MOE_MAX_EXPERTS ||
+      plan->miss_count > FS_MOE_MAX_EXPERTS - plan->hit_count) {
+    return FS_ERR_INVALID_ARG;
+  }
+  const uint32_t total_entries = plan->hit_count + plan->miss_count;
+  for (uint32_t i = 0; i < total_entries; ++i) {
+    if (plan->entries[i].expert_id >= s->hdr.num_experts) {
+      return FS_ERR_INVALID_ARG;
+    }
   }
 
   /* Snapshot mutable/in-speculative state under mu: in_speculative is written

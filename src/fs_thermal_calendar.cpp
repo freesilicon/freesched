@@ -146,9 +146,20 @@ void request_transition(CalendarState* s, fs_thermal_pressure_t target, uint64_t
   if (target < s->pressure) {
     step = static_cast<fs_thermal_pressure_t>(static_cast<int>(s->pressure) - 1);
   }
+  const bool upgrading = (step > s->pressure);
   const uint32_t needed =
-      (step > s->pressure) ? s->cfg.enter_dwell_samples : s->cfg.exit_dwell_samples;
-  if (!s->has_pending || s->pending_target != step) {
+      upgrading ? s->cfg.enter_dwell_samples : s->cfg.exit_dwell_samples;
+  if (s->has_pending && upgrading && s->pending_target > s->pressure) {
+    /* Consecutive upgrade samples (e.g. THROTTLED followed by SEVERE) keep
+     * accumulating toward the lowest agreed raised level so rising or
+     * oscillating hot samples cannot starve throttling in NORMAL. */
+    if (step < s->pending_target) {
+      s->pending_target = step;
+    }
+    if (s->pending_count < needed) {
+      s->pending_count += 1u;
+    }
+  } else if (!s->has_pending || s->pending_target != step) {
     s->has_pending    = 1;
     s->pending_target = step;
     s->pending_count  = 1u;
@@ -159,8 +170,8 @@ void request_transition(CalendarState* s, fs_thermal_pressure_t target, uint64_t
     s->pending_count += 1u;
   }
   if (s->pending_count < needed) return;
-  if (step < s->pressure && !dwell_time_satisfied(s, now_ms)) return;
-  set_pressure(s, step, now_ms);
+  if (!upgrading && !dwell_time_satisfied(s, now_ms)) return;
+  set_pressure(s, s->pending_target, now_ms);
 }
 
 /* Instantaneous (pre-hysteresis) target implied by one valid sample. */
