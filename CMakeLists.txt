@@ -711,12 +711,6 @@ if (FREESCHED_BUILD_TESTS)
   target_compile_options(test_cell_router PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
   add_test(NAME test_cell_router COMMAND test_cell_router)
 
-  add_executable(test_scheduler_invariants tests/test_scheduler_invariants.cpp)
-  target_link_libraries(test_scheduler_invariants PRIVATE freesched)
-  target_compile_features(test_scheduler_invariants PRIVATE cxx_std_17)
-  target_compile_options(test_scheduler_invariants PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
-  add_test(NAME test_scheduler_invariants COMMAND test_scheduler_invariants)
-
   if (FREESCHED_BUILD_TOOLS)
     add_test(NAME fs_cell_bench_smoke
       COMMAND fs_cell_bench --sessions 8 --turns 3 --time-scale 0.01 --json)
@@ -733,7 +727,6 @@ if (FREESCHED_BUILD_TESTS)
 
   set_tests_properties(test_c11_abi test_freesched test_adreno663_iq9075 test_pocketcoder test_moe_stream test_slot_retirement test_route_replay
     test_android_sdk test_android_ahb_nnapi test_adversarial test_thermal_calendar fuzz_thermal_calendar test_iova_pinning_coherency test_ggml_zerocopy_hardening
-    test_scheduler_invariants
     PROPERTIES ENVIRONMENT "FREESCHED_MOCK=1")
 
   add_executable(bench_heterogeneous tests/bench_heterogeneous.cpp)

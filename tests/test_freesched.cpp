@@ -2157,6 +2157,88 @@ static bool test_sync_bridge_dispatch_and_opp_telemetry() {
   return true;
 }
 
+static bool test_router_policy_and_extreme_cost_guards() {
+  /* 1. Non-finite continuity_bonus_us / iif_kthread_penalty_us rejected and *out_ctx cleared. */
+  const float bad_vals[3] = {NAN, INFINITY, -INFINITY};
+  for (float bv : bad_vals) {
+    fs_config_t cfg         = fs_config_default();
+    cfg.mock_mode           = 1;
+    cfg.continuity_bonus_us = bv;
+    fs_context_t* ctx       = reinterpret_cast<fs_context_t*>(0x1);
+    CHECK(fs_context_create(&cfg, &ctx) == FS_ERR_INVALID_ARG);
+    CHECK(ctx == nullptr);
+
+    cfg                        = fs_config_default();
+    cfg.mock_mode              = 1;
+    cfg.iif_kthread_penalty_us = bv;
+    ctx                        = reinterpret_cast<fs_context_t*>(0x1);
+    CHECK(fs_context_create(&cfg, &ctx) == FS_ERR_INVALID_ARG);
+    CHECK(ctx == nullptr);
+  }
+
+  /* 2. Handoff policy rejects negative/non-finite directional_us & non-finite penalty without mutation. */
+  fs_config_t cfg   = fs_config_default();
+  cfg.mock_mode     = 1;
+  cfg.profile       = FS_PROFILE_PIXEL11_MALIBU;
+  fs_context_t* ctx = nullptr;
+  CHECK(fs_context_create(&cfg, &ctx) == FS_OK);
+
+  fs_handoff_policy_t pol = {};
+  pol.directional_us[FS_DEV_GPU_VK][FS_DEV_TPU] = 12.0f;
+  CHECK(fs_context_set_handoff_policy(ctx, &pol) == FS_OK);
+
+  const float bad_dir[3] = {-5.0f, NAN, INFINITY};
+  for (float bv : bad_dir) {
+    fs_handoff_policy_t bad                       = pol;
+    bad.directional_us[FS_DEV_GPU_VK][FS_DEV_TPU] = bv;
+    CHECK(fs_context_set_handoff_policy(ctx, &bad) == FS_ERR_INVALID_ARG);
+  }
+  fs_handoff_policy_t bad_pen = pol;
+  bad_pen.iif_kthread_penalty_us = INFINITY;
+  CHECK(fs_context_set_handoff_policy(ctx, &bad_pen) == FS_ERR_INVALID_ARG);
+  CHECK(fs_topology_handoff_us(fs_context_topology(ctx), FS_DEV_GPU_VK, FS_DEV_TPU) == 12.0f);
+
+  /* 3. Extreme score (> 1e30f) handled in double; error paths clear *out_plan. */
+  fs_thermal_power_model_t extreme_tm = {};
+  extreme_tm.kind                     = FS_THERMAL_EXP;
+  extreme_tm.p_dyn_w                  = 10.0f;
+  extreme_tm.p_leak0_w                = 1000.0f;
+  extreme_tm.coeff                    = 1.0f;
+  extreme_tm.ref_temp_c               = 25.0f;
+  for (int d = FS_DEV_TPU; d < FS_DEV_COUNT; ++d) {
+    CHECK(fs_context_set_device_thermal_model(ctx, static_cast<fs_dev_t>(d), &extreme_tm) == FS_OK);
+    CHECK(fs_context_set_device_temp(ctx, static_cast<fs_dev_t>(d), 85.0f) == FS_OK);
+  }
+
+  fs_op_desc_t huge = {};
+  huge.type         = FS_OP_GEMM;
+  huge.m_dim        = UINT32_MAX;
+  huge.k_dim        = UINT32_MAX;
+  huge.n_dim        = UINT32_MAX;
+  huge.act_dtype    = FS_DTYPE_F32;
+  huge.weight_dtype = FS_DTYPE_F32;
+  huge.route_flags  = FS_ROUTE_PREFER_LOW_POWER;
+
+  fs_plan_t* plan = nullptr;
+  CHECK(fs_plan_create(ctx, &huge, 1u, &plan) == FS_OK);
+  CHECK(plan != nullptr && plan->steps[0].assigned_dev != FS_DEV_NONE);
+  fs_plan_destroy(plan);
+
+  plan = reinterpret_cast<fs_plan_t*>(0x1);
+  CHECK(fs_plan_create(ctx, &huge, 0u, &plan) == FS_ERR_INVALID_ARG);
+  CHECK(plan == nullptr);
+
+  for (int d = FS_DEV_TPU; d < FS_DEV_COUNT; ++d) {
+    CHECK(fs_context_set_device_enabled(ctx, static_cast<fs_dev_t>(d), 0) == FS_OK);
+  }
+  plan = reinterpret_cast<fs_plan_t*>(0x1);
+  CHECK(fs_plan_create(ctx, &huge, 1u, &plan) == FS_ERR_NO_BACKEND);
+  CHECK(plan == nullptr);
+
+  fs_context_destroy(ctx);
+  return true;
+}
+
 int main() {
   struct {
     const char* name;
@@ -2176,6 +2258,7 @@ int main() {
       {"directional_handoff_and_iif_kthread_quirk", test_directional_handoff_and_iif_kthread_quirk},
       {"opp_precision_and_sram_routing", test_opp_precision_and_sram_routing},
       {"sync_bridge_dispatch_and_opp_telemetry", test_sync_bridge_dispatch_and_opp_telemetry},
+      {"router_policy_and_extreme_cost_guards", test_router_policy_and_extreme_cost_guards},
   };
 
   int passed = 0;
