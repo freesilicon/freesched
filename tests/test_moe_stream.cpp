@@ -325,6 +325,14 @@ bool test_lfu_deferred_speculative_admission() {
   CHECK(st.speculative_commits == 1u);
   CHECK(st.speculative_evictions_prevented >= 9u);
 
+  /* Atomic speculative commit: invalid ID at index 1 must not mutate expert_freq[0]. */
+  const uint64_t freq0_before = fs_moe_streamer_expert_freq(s, 0u);
+  CHECK(fs_moe_streamer_begin_speculative(s) == FS_OK);
+  const uint32_t bad_accept[2] = {0u, hdr.num_experts};
+  CHECK(fs_moe_streamer_commit_speculative(s, bad_accept, 2u) == FS_ERR_INVALID_ARG);
+  CHECK(fs_moe_streamer_expert_freq(s, 0u) == freq0_before);
+  CHECK(fs_moe_streamer_rollback_speculative(s) == FS_OK);
+
   fs_moe_streamer_destroy(s);
   fs_fspack_close(pack);
   unlink(path.c_str());
@@ -547,6 +555,32 @@ bool test_dspark_overlap_and_meth01_parity() {
   CHECK(edge_execs == 20u);
   fs_moe_streamer_destroy(s_edge);
 
+  /* Malformed overlap plans fail closed upfront without invoking expert_cb. */
+  uint32_t bad_cb_calls = 0u;
+  auto noop_cb = [](const fs_dspark_union_entry_t*, const fs_slot_lease_t*, void* ud) -> fs_status_t {
+    (*static_cast<uint32_t*>(ud))++;
+    return FS_OK;
+  };
+  fs_dspark_layer_plan_t bad_plan;
+  std::memset(&bad_plan, 0, sizeof(bad_plan));
+  bad_plan.hit_count = FS_MOE_MAX_EXPERTS + 1u;
+  CHECK(fs_moe_execute_layer_overlap(s, &bad_plan, 0, nullptr, noop_cb, &bad_cb_calls) ==
+        FS_ERR_INVALID_ARG);
+
+  std::memset(&bad_plan, 0, sizeof(bad_plan));
+  bad_plan.hit_count  = FS_MOE_MAX_EXPERTS - 1u;
+  bad_plan.miss_count = 4u;
+  CHECK(fs_moe_execute_layer_overlap(s, &bad_plan, 0, nullptr, noop_cb, &bad_cb_calls) ==
+        FS_ERR_INVALID_ARG);
+
+  std::memset(&bad_plan, 0, sizeof(bad_plan));
+  bad_plan.hit_count            = 1u;
+  bad_plan.entries[0].expert_id = n_exp;
+  bad_plan.entries[0].ref_count = 1u;
+  CHECK(fs_moe_execute_layer_overlap(s, &bad_plan, 0, nullptr, noop_cb, &bad_cb_calls) ==
+        FS_ERR_INVALID_ARG);
+  CHECK(bad_cb_calls == 0u);
+
   fs_moe_streamer_destroy(s);
   fs_fspack_close(pack);
   unlink(path.c_str());
@@ -627,6 +661,19 @@ bool test_kv_slack_ring_fp16_and_rollback() {
   CHECK(got == 1024u && out_pos[1023] == 1202u);
   CHECK(fs_kv_slack_ring_read_window_f32(ring, 0u, 1203u, 1024u,
                                          nullptr, nullptr, out_pos.data(), &got) == FS_ERR_NOT_FOUND);
+
+  /* UINT32_MAX sentinel rejected and speculative upper bound stays wrap-safe near UINT32_MAX. */
+  const uint16_t kv16[16] = {0x3C00u};
+  CHECK(fs_kv_slack_ring_append_f16(ring, 0u, UINT32_MAX, kv16, kv16) == FS_ERR_OVERFLOW);
+  CHECK(fs_kv_slack_ring_committed_pos(ring, 0u) == 1203u);
+  CHECK(fs_kv_slack_ring_read_window_f32(ring, 0u, UINT32_MAX, 4u,
+                                         nullptr, nullptr, nullptr, &got) == FS_ERR_OVERFLOW);
+  CHECK(fs_kv_slack_ring_append_f16(ring, 0u, UINT32_MAX - 2u, kv16, kv16) == FS_OK);
+  CHECK(fs_kv_slack_ring_begin_speculative(ring, 0u) == FS_OK);
+  CHECK(fs_kv_slack_ring_append_f16(ring, 0u, UINT32_MAX - 2u, kv16, kv16) == FS_ERR_OVERFLOW);
+  CHECK(fs_kv_slack_ring_append_f16(ring, 0u, UINT32_MAX - 1u, kv16, kv16) == FS_OK);
+  CHECK(fs_kv_slack_ring_append_f16(ring, 0u, UINT32_MAX, kv16, kv16) == FS_ERR_OVERFLOW);
+  CHECK(fs_kv_slack_ring_rollback_speculative(ring, 0u) == FS_OK);
 
   fs_kv_slack_ring_destroy(ring);
   std::printf("[PASS] test_kv_slack_ring_fp16_and_rollback\n");

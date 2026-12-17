@@ -459,6 +459,49 @@ bool test_ten_minute_synthetic_trace() {
   return true;
 }
 
+bool test_upgrade_hysteresis_mixed_and_oscillating() {
+  fs_thermal_calendar_config_t cfg = fs_thermal_calendar_config_default();
+  cfg.enter_dwell_samples          = 2u;
+  cfg.exit_dwell_samples           = 2u;
+  cfg.min_state_dwell_ms           = 0u;
+
+  fs_thermal_calendar_t* cal = nullptr;
+  CHECK(fs_thermal_calendar_create(&cfg, nullptr, &cal) == FS_OK);
+  fs_thermal_decision_t d;
+
+  /* Rising (THROTTLED -> SEVERE) and falling (SEVERE -> THROTTLED) keep dwell count. */
+  CHECK(fs_thermal_calendar_observe(cal, 0.80f, FS_THERMAL_STATUS_MODERATE, 1000u, &d) == FS_OK);
+  CHECK(d.pressure == FS_PRESSURE_NORMAL);
+  CHECK(fs_thermal_calendar_observe(cal, 0.97f, FS_THERMAL_STATUS_SEVERE, 2000u, &d) == FS_OK);
+  CHECK(d.pressure == FS_PRESSURE_THROTTLED);
+
+  fs_thermal_calendar_reset(cal);
+  CHECK(fs_thermal_calendar_observe(cal, 0.97f, FS_THERMAL_STATUS_SEVERE, 1000u, &d) == FS_OK);
+  CHECK(d.pressure == FS_PRESSURE_NORMAL);
+  CHECK(fs_thermal_calendar_observe(cal, 0.80f, FS_THERMAL_STATUS_MODERATE, 2000u, &d) == FS_OK);
+  CHECK(d.pressure == FS_PRESSURE_THROTTLED);
+
+  /* Two consecutive SEVERE samples still step directly to SEVERE. */
+  fs_thermal_calendar_reset(cal);
+  CHECK(fs_thermal_calendar_observe(cal, 0.97f, FS_THERMAL_STATUS_SEVERE, 1000u, &d) == FS_OK);
+  CHECK(fs_thermal_calendar_observe(cal, 0.97f, FS_THERMAL_STATUS_SEVERE, 2000u, &d) == FS_OK);
+  CHECK(d.pressure == FS_PRESSURE_SEVERE);
+
+  /* Oscillating THROTTLED/SEVERE trace must step out of NORMAL instead of resetting pending_count. */
+  fs_thermal_calendar_reset(cal);
+  for (uint32_t i = 0; i < 6u; ++i) {
+    const float h = (i % 2u == 0u) ? 0.80f : 0.97f;
+    CHECK(fs_thermal_calendar_observe(cal, h, FS_THERMAL_STATUS_MODERATE, (i + 1u) * 1000ULL, &d) ==
+          FS_OK);
+    if (i >= 1u) {
+      CHECK(d.pressure >= FS_PRESSURE_THROTTLED);
+    }
+  }
+
+  fs_thermal_calendar_destroy(cal);
+  return true;
+}
+
 } /* namespace */
 
 int main() {
@@ -474,6 +517,7 @@ int main() {
       {"rate_limit_enforcement", &test_rate_limit_enforcement},
       {"distinct_phase_thread_caps", &test_distinct_phase_thread_caps},
       {"ten_minute_synthetic_trace", &test_ten_minute_synthetic_trace},
+      {"upgrade_hysteresis_mixed_and_oscillating", &test_upgrade_hysteresis_mixed_and_oscillating},
   };
   for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); ++i) {
     if (!tests[i].fn()) {

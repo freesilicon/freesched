@@ -345,7 +345,8 @@ fs_status_t fs_cell_router_create(const fs_cell_router_config_t* cfg,
       !std::isfinite(resolved.kv_pressure_weight) ||
       !std::isfinite(resolved.queue_depth_weight) ||
       resolved.kv_soft_watermark < 0.0f || resolved.kv_hard_watermark > 1.0f ||
-      resolved.kv_soft_watermark > resolved.kv_hard_watermark) {
+      resolved.kv_soft_watermark > resolved.kv_hard_watermark ||
+      resolved.kv_pressure_weight < 0.0f || resolved.queue_depth_weight < 0.0f) {
     return FS_ERR_INVALID_ARG;
   }
   if (resolved.dmabuf_working_set_bytes == 0ULL) {
@@ -764,18 +765,24 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
       const uint32_t cmp_n = std::min(prior_session_blocks, req->num_blocks);
       for (uint32_t b = 0u; b < cmp_n; ++b) {
         if (req->block_hashes[b] != prev[b]) {
-          client_mutated          = true;
-          divergence_block_idx    = b;
-          divergence_token_offset = b * router->config.block_tokens;
-          invalidated_blocks      = prior_session_blocks - b;
+          client_mutated       = true;
+          divergence_block_idx = b;
+          const uint64_t off   = static_cast<uint64_t>(b) *
+                                 static_cast<uint64_t>(router->config.block_tokens);
+          divergence_token_offset =
+              (off > static_cast<uint64_t>(UINT32_MAX)) ? UINT32_MAX : static_cast<uint32_t>(off);
+          invalidated_blocks = prior_session_blocks - b;
           break;
         }
       }
       if (!client_mutated && req->num_blocks < prior_session_blocks) {
-        client_mutated          = true;
-        divergence_block_idx    = req->num_blocks;
-        divergence_token_offset = req->num_blocks * router->config.block_tokens;
-        invalidated_blocks      = prior_session_blocks - req->num_blocks;
+        client_mutated       = true;
+        divergence_block_idx = req->num_blocks;
+        const uint64_t off   = static_cast<uint64_t>(req->num_blocks) *
+                               static_cast<uint64_t>(router->config.block_tokens);
+        divergence_token_offset =
+            (off > static_cast<uint64_t>(UINT32_MAX)) ? UINT32_MAX : static_cast<uint32_t>(off);
+        invalidated_blocks = prior_session_blocks - req->num_blocks;
       }
     }
   }
@@ -791,7 +798,6 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
   admissible_eis.reserve(eligible_indices.size());
   cool_eis.reserve(eligible_indices.size());
   bool any_queue_ok = false;
-  bool any_cap_ok   = false;
   for (size_t ei = 0; ei < eligible_indices.size(); ++ei) {
     const auto&    node      = router->nodes[eligible_indices[ei]];
     const uint64_t proj_used = compute_projected_kv_used(
@@ -801,7 +807,6 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
     const bool     q_ok      = (router->config.max_inflight_per_node == 0u) ||
                             (node.inflight_requests < router->config.max_inflight_per_node);
     if (q_ok) any_queue_ok = true;
-    if (cap_ok) any_cap_ok = true;
     if (cap_ok && q_ok) {
       is_admissible[ei] = 1u;
       admissible_eis.push_back(ei);
@@ -813,7 +818,7 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
   }
 
   if (admissible_eis.empty()) {
-    return any_queue_ok ? FS_ERR_NO_MEMORY : (any_cap_ok ? FS_ERR_BUSY : FS_ERR_BUSY);
+    return any_queue_ok ? FS_ERR_NO_MEMORY : FS_ERR_BUSY;
   }
 
   if (router->config.policy == FS_CELL_POLICY_ROUND_ROBIN) {
@@ -828,23 +833,6 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
     }
     reason = FS_CELL_REASON_ROUND_ROBIN;
   } else {
-    /* Identify top-affinity replica (longest match, tie-broken by projected pressure). */
-    size_t   best_aff_ei     = admissible_eis[0];
-    uint32_t best_aff_blocks = 0u;
-    float    best_aff_press  = 2.0f;
-    for (size_t ei = 0; ei < eligible_indices.size(); ++ei) {
-      const auto&    node      = router->nodes[eligible_indices[ei]];
-      const uint64_t proj_used = compute_projected_kv_used(
-          node, req, matched_per_eligible[ei], router->config.block_tokens);
-      const float    press     = compute_kv_pressure_for_used(node, proj_used);
-      if (matched_per_eligible[ei] > best_aff_blocks ||
-          (matched_per_eligible[ei] == best_aff_blocks && press < best_aff_press)) {
-        best_aff_ei     = ei;
-        best_aff_blocks = matched_per_eligible[ei];
-        best_aff_press  = press;
-      }
-    }
-
     if (cool_eis.empty()) {
       /* All admissible nodes are between hard watermark and 100% capacity: pick lowest projected pressure. */
       chosen_ei             = admissible_eis[0];
@@ -905,7 +893,8 @@ fs_status_t fs_cell_router_select(fs_cell_router_t*        router,
         }
       }
 
-      if (best_aff_blocks > 0u && chosen_ei != best_aff_ei) {
+      if (max_matched_any_eligible > 0u &&
+          matched_per_eligible[chosen_ei] < max_matched_any_eligible) {
         spilled_over = 1;
         reason       = FS_CELL_REASON_KV_SPILLOVER;
       } else if (matched_per_eligible[chosen_ei] > 0u) {

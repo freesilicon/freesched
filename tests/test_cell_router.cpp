@@ -7,6 +7,7 @@
 #include "freesched/fs_cell_router.h"
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -819,6 +820,132 @@ static bool test_round3_hardening(void) {
   return true;
 }
 
+static bool test_scheduler_invariant_regressions(void) {
+  /* 1. Negative / non-finite penalty weights fail closed and clear *out_router. */
+  {
+    const float bad_vals[3] = {-0.01f, NAN, INFINITY};
+    for (float bv : bad_vals) {
+      fs_cell_router_t* r = reinterpret_cast<fs_cell_router_t*>(0x1);
+      fs_cell_router_config_t bad = fs_cell_router_config_default();
+      bad.kv_pressure_weight      = bv;
+      CHECK(fs_cell_router_create(&bad, &r) == FS_ERR_INVALID_ARG);
+      CHECK(r == nullptr);
+
+      r                      = reinterpret_cast<fs_cell_router_t*>(0x1);
+      bad                    = fs_cell_router_config_default();
+      bad.queue_depth_weight = bv;
+      CHECK(fs_cell_router_create(&bad, &r) == FS_ERR_INVALID_ARG);
+      CHECK(r == nullptr);
+    }
+  }
+
+  /* 2. Tied-affinity cool replica reports PREFIX_HIT (not false KV_SPILLOVER). */
+  {
+    fs_cell_router_config_t cfg = fs_cell_router_config_default();
+    cfg.policy                  = FS_CELL_POLICY_PREFIX_AFFINITY;
+    cfg.kv_soft_watermark       = 0.75f;
+    cfg.kv_hard_watermark       = 0.90f;
+    cfg.queue_depth_weight      = 0.05f;
+
+    fs_cell_router_t* r = nullptr;
+    CHECK(fs_cell_router_create(&cfg, &r) == FS_OK);
+
+    fs_cell_node_desc_t n0, n1;
+    std::memset(&n0, 0, sizeof(n0));
+    n0.node_id            = 0u;
+    n0.role               = FS_CELL_ROLE_HYBRID;
+    n0.healthy            = 1;
+    n0.epoch_id           = 1ULL;
+    n0.kv_used_blocks     = 10u;
+    n0.kv_capacity_blocks = 100u;
+    n0.inflight_requests  = 10u;
+    CHECK(fs_cell_router_upsert_node(r, &n0) == FS_OK);
+
+    n1                   = n0;
+    n1.node_id           = 1u;
+    n1.kv_used_blocks    = 12u;
+    n1.inflight_requests = 0u;
+    CHECK(fs_cell_router_upsert_node(r, &n1) == FS_OK);
+
+    const uint64_t hashes[4] = {0xA1ULL, 0xA2ULL, 0xA3ULL, 0xA4ULL};
+    CHECK(fs_cell_router_record_warm_blocks(r, 0u, 1ULL, hashes, 4u, 1000ULL) == FS_OK);
+    CHECK(fs_cell_router_record_warm_blocks(r, 1u, 1ULL, hashes, 4u, 1000ULL) == FS_OK);
+
+    fs_cell_request_t req;
+    std::memset(&req, 0, sizeof(req));
+    req.request_id   = 301u;
+    req.phase        = FS_CELL_PHASE_AUTO;
+    req.block_hashes = hashes;
+    req.num_blocks   = 4u;
+    req.now_ms       = 1100ULL;
+
+    fs_cell_decision_t dec;
+    CHECK(fs_cell_router_select(r, &req, &dec) == FS_OK);
+    CHECK(dec.selected_node_id == 1u);
+    CHECK(dec.matched_blocks == 4u);
+    CHECK(dec.spilled_over == 0);
+    CHECK(dec.reason == FS_CELL_REASON_PREFIX_HIT);
+    CHECK(dec.miss_class == FS_CELL_MISS_NONE);
+
+    fs_cell_stats_t st;
+    CHECK(fs_cell_router_get_stats(r, &st) == FS_OK);
+    CHECK(st.full_prefix_hits == 1ULL && st.spillovers == 0ULL);
+
+    /* True spillover still fires when chosen cool replica loses prefix match. */
+    CHECK(fs_cell_router_clear_node_prefixes(r, 1u) == FS_OK);
+    CHECK(fs_cell_router_update_node_telemetry(r, 0u, 1ULL, 92u, 0u, 1) == FS_OK);
+    CHECK(fs_cell_router_select(r, &req, &dec) == FS_OK);
+    CHECK(dec.selected_node_id == 1u && dec.spilled_over == 1);
+    CHECK(dec.reason == FS_CELL_REASON_KV_SPILLOVER);
+    fs_cell_router_destroy(r);
+  }
+
+  /* 3. divergence_token_offset saturates at UINT32_MAX on mismatch and truncation. */
+  {
+    fs_cell_router_config_t cfg = fs_cell_router_config_default();
+    cfg.block_tokens            = (1u << 30);
+
+    fs_cell_router_t* r = nullptr;
+    CHECK(fs_cell_router_create(&cfg, &r) == FS_OK);
+    fs_cell_node_desc_t n0;
+    std::memset(&n0, 0, sizeof(n0));
+    n0.node_id            = 0u;
+    n0.role               = FS_CELL_ROLE_HYBRID;
+    n0.healthy            = 1;
+    n0.epoch_id           = 1ULL;
+    n0.kv_capacity_blocks = 100u;
+    CHECK(fs_cell_router_upsert_node(r, &n0) == FS_OK);
+
+    const uint64_t h1[5] = {1ULL, 2ULL, 3ULL, 4ULL, 5ULL};
+    const uint64_t h2[5] = {1ULL, 2ULL, 3ULL, 4ULL, 99ULL};
+
+    fs_cell_request_t req;
+    std::memset(&req, 0, sizeof(req));
+    req.session_id   = 42ULL;
+    req.phase        = FS_CELL_PHASE_AUTO;
+    req.block_hashes = h1;
+    req.num_blocks   = 5u;
+    req.now_ms       = 1000ULL;
+
+    fs_cell_decision_t dec;
+    CHECK(fs_cell_router_select(r, &req, &dec) == FS_OK);
+
+    req.block_hashes = h2;
+    req.now_ms       = 1100ULL;
+    CHECK(fs_cell_router_select(r, &req, &dec) == FS_OK);
+    CHECK(dec.miss_class == FS_CELL_MISS_CLIENT_PREFIX_MUTATION);
+    CHECK(dec.divergence_block_idx == 4u && dec.divergence_token_offset == UINT32_MAX);
+
+    req.num_blocks = 4u; /* Truncation at block 4 also saturates cleanly */
+    req.now_ms     = 1200ULL;
+    CHECK(fs_cell_router_select(r, &req, &dec) == FS_OK);
+    CHECK(dec.miss_class == FS_CELL_MISS_CLIENT_PREFIX_MUTATION);
+    CHECK(dec.divergence_block_idx == 4u && dec.divergence_token_offset == UINT32_MAX);
+    fs_cell_router_destroy(r);
+  }
+  return true;
+}
+
 int main(void) {
   if (!test_deterministic_prefix_hashing()) return 1;
   if (!test_round_robin_and_offline_skip()) return 1;
@@ -830,6 +957,7 @@ int main(void) {
   if (!test_projected_kv_admission_and_contiguous_eviction()) return 1;
   if (!test_round2_hardening()) return 1;
   if (!test_round3_hardening()) return 1;
-  std::printf("test_cell_router: ALL 10 TESTS PASSED\n");
+  if (!test_scheduler_invariant_regressions()) return 1;
+  std::printf("test_cell_router: ALL 11 TESTS PASSED\n");
   return 0;
 }

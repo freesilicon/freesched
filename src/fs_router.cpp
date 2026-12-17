@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <unordered_map>
 
 static double fs_dtype_bytes_per_elem(fs_dtype_t dtype) {
@@ -322,6 +323,9 @@ fs_status_t fs_plan_create(fs_context_t*       ctx,
                            const fs_op_desc_t* ops,
                            uint32_t            num_ops,
                            fs_plan_t**         out_plan) {
+  if (out_plan) {
+    *out_plan = nullptr;
+  }
   if (!ctx || !ops || num_ops == 0u || !out_plan) {
     return FS_ERR_INVALID_ARG;
   }
@@ -367,7 +371,7 @@ fs_status_t fs_plan_create(fs_context_t*       ctx,
 
     const fs_dev_t ideal_dev = fs_primary_ideal_device(&topo, &op);
     fs_dev_t       chosen    = FS_DEV_NONE;
-    float          best_cost = 1e30f;
+    double         best_cost = std::numeric_limits<double>::infinity();
     float          best_comp = 0.0f;
     float          best_ho   = 0.0f;
     float          best_mj   = 0.0f;
@@ -420,11 +424,11 @@ fs_status_t fs_plan_create(fs_context_t*       ctx,
         const float energy_mj = (comp_us * 1e-6f) * watts * 1000.0f;
 
         /* Score combines compute + directional handoff + energy, phase bias, then copy cost */
-        float score = comp_us + dir_ho_us;
+        double score = static_cast<double>(comp_us) + static_cast<double>(dir_ho_us);
         if ((op.route_flags & FS_ROUTE_PREFER_LOW_POWER) != 0u) {
-          score += energy_mj * 120.0f;
+          score += static_cast<double>(energy_mj) * 120.0;
         } else {
-          score += energy_mj * 15.0f;
+          score += static_cast<double>(energy_mj) * 15.0;
         }
 
         /* Strong architectural phase bias when the ideal device family is online.
@@ -432,18 +436,18 @@ fs_status_t fs_plan_create(fs_context_t*       ctx,
          * balanced without ever outweighing the GPU/CPU gap. */
         const int ideal_family = (dev == ideal_dev) || (fs_dev_is_htp(ideal_dev) && fs_dev_is_htp(dev));
         if (ideal_family) {
-          score *= 0.72f;
+          score *= 0.72;
         }
         if (fs_dev_is_htp(dev)) {
           const uint32_t mine  = (dev == FS_DEV_HTP0) ? htp_load[0] : htp_load[1];
           const uint32_t other = (dev == FS_DEV_HTP0) ? htp_load[1] : htp_load[0];
           if (mine > other) {
-            score += 1.0f;
+            score += 1.0;
           }
         }
 
         /* Layout-convert / host bounce copy penalty is never discounted by phase affinity */
-        score += extra_copy_us;
+        score += static_cast<double>(extra_copy_us);
 
         /* Zero-copy continuity bonus prevents ping-ponging across accelerators */
         const int allow_continuity =
@@ -452,15 +456,15 @@ fs_status_t fs_plan_create(fs_context_t*       ctx,
             (!fs_dev_is_cpu(dev) || op.type == FS_OP_ATTN_SOFTMAX || op.type == FS_OP_ROPE ||
              op.type == FS_OP_RMS_NORM || op.type == FS_OP_ELEMENTWISE);
         if (allow_continuity) {
-          score -= continuity_bonus;
+          score -= static_cast<double>(continuity_bonus);
         }
 
         /* Optional soft hint */
         if (op.preferred_dev == dev) {
-          score -= 5.0f;
+          score -= 5.0;
         }
 
-        if (score < best_cost) {
+        if (!std::isnan(score) && (chosen == FS_DEV_NONE || score < best_cost)) {
           best_cost = score;
           chosen    = dev;
           best_comp = comp_us;

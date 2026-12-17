@@ -413,6 +413,13 @@ void test_governor_gating_and_subsystems()
     CHECK((lmkd_dec.reason_flags & FS_GOV_LMKD_REASON_EXCEEDS_PINNED_CAP) != 0U);
     CHECK((lmkd_dec.reason_flags & FS_GOV_LMKD_REASON_MODEL_OVER_8G_O_DIRECT) != 0U);
 
+    /* Tiny app_zram_ratio must saturate estimated_zram_backing_kb without UB */
+    fs_gov_lmkd_policy_t tiny_zram = pol;
+    tiny_zram.app_zram_ratio = 1.0e-30f;
+    CHECK(fs_gov_lmkd_evaluate_admission(&opt_in_cfg, &tiny_zram, &mem, &vm, &req, &lmkd_dec) ==
+          FS_GOV_OK);
+    CHECK(lmkd_dec.estimated_zram_backing_kb == UINT64_MAX);
+
     /* 4. SVE2-PMULL / NEON-AES-CTR cluster dispatcher */
     CHECK(fs_gov_crypto_select_dispatch(&opt_in_cfg, FS_GOV_CRYPTO_AES_CTR,
                                         FS_GOV_CLUSTER_PRIME, &caps, &dispatch) ==

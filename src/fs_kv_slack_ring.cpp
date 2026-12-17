@@ -126,13 +126,16 @@ fs_status_t fs_kv_slack_ring_append_f16(fs_kv_slack_ring_t* ring,
   if (!ring || layer_idx >= ring->num_layers || !k_f16 || !v_f16) {
     return FS_ERR_INVALID_ARG;
   }
+  if (abs_pos == UINT32_MAX) {
+    return FS_ERR_OVERFLOW;
+  }
   fs_kv_layer_ring& r = ring->layers[layer_idx];
   if (!r.is_sliding && abs_pos >= r.phys_rows) {
     return FS_ERR_OVERFLOW;
   }
   if (r.in_speculative) {
     /* Speculative appends must stay within [spec_base_pos, spec_base_pos + slack_k). */
-    if (abs_pos < r.spec_base_pos || abs_pos >= r.spec_base_pos + r.slack_k) {
+    if (abs_pos < r.spec_base_pos || (abs_pos - r.spec_base_pos) >= r.slack_k) {
       return FS_ERR_OVERFLOW;
     }
     const uint32_t offset_in_spec = abs_pos - r.spec_base_pos + 1u;
@@ -224,6 +227,9 @@ fs_status_t fs_kv_slack_ring_read_window_f32(const fs_kv_slack_ring_t* ring,
                                              uint32_t*                 out_count) {
   if (!ring || layer_idx >= ring->num_layers || !out_count) {
     return FS_ERR_INVALID_ARG;
+  }
+  if (current_abs_pos == UINT32_MAX) {
+    return FS_ERR_OVERFLOW;
   }
   const fs_kv_layer_ring& r = ring->layers[layer_idx];
   if (!r.is_sliding && current_abs_pos >= r.phys_rows) {
