@@ -464,7 +464,7 @@ fs_status_t fs_topology_probe_mode(fs_hw_profile_t profile_hint,
         access("/dev/pvrsrvkm", F_OK) != 0 && access("/dev/pvr_sync", F_OK) != 0) {
       out_topo->devices[FS_DEV_GPU_VK].available = 0;
     }
-    if (access("/dev/dma_heap/system", R_OK) != 0) {
+    if (access("/dev/dma_heap/system", F_OK) != 0) {
       out_topo->global_caps &= ~FS_CAP_DMABUF;
     }
     if (out_topo->profile == FS_PROFILE_QCOM_IQ9075) {
