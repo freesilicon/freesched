@@ -109,4 +109,33 @@ object FreeSchedNative {
     ): Int
 
     external fun nativeAhbNnapiGetStats(handle: Long): LongArray?
+
+    /* Live FreePVR Vulkan + FreeTPU runtime adapter (16 KiB AAR). */
+    external fun nativeAdapterCreate(
+        profileId: Int,
+        mockMode: Boolean,
+        allowVulkanOnlyDegrade: Boolean,
+        requireDmabufExt: Boolean,
+        vkLoaderPath: String?,
+        vkPreferredDriver: String?,
+        freetpuLibPath: String?,
+        outStatus: IntArray?,
+    ): Long
+
+    external fun nativeAdapterDestroy(handle: Long): Int
+    external fun nativeAdapterGetDriverName(handle: Long): String?
+    external fun nativeAdapterGetMetrics(handle: Long): LongArray?
+
+    external fun nativeAdapterExecuteGemmF32(
+        handle: Long,
+        m: Int,
+        k: Int,
+        n: Int,
+        a: FloatArray,
+        b: FloatArray,
+        outC: FloatArray,
+        forceGpu: Boolean,
+        outAssignedDev: IntArray?,
+        outDegraded: IntArray?,
+    ): Int
 }

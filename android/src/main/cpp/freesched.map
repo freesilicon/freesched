@@ -1,0 +1,14 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+{
+  global:
+    JNI_On*;
+    Java_com_freesilicon_freesched_*;
+    fs_*;
+    fh_*;
+    freehexagon_*;
+    ggml_*;
+    pc_*;
+    pocketcoder_*;
+  local:
+    *;
+};

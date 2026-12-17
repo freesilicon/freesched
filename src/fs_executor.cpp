@@ -811,17 +811,21 @@ static fs_status_t fs_execute_single_step(fs_context_t*       ctx,
       fs_fence_t ho_fence = fs_fence_init(in_buf->owner_dev);
       fs_status_t st      = fs_prepare_input_buffer(ctx, in_buf, target_dev, &ho_fence);
       if (st != FS_OK) {
+        fs_fence_close(&ho_fence);
+        fs_fence_close(&wait_fence);
         return st;
       }
       {
         std::lock_guard<std::mutex> lock(ctx->mu);
         ho_fence.bridge_mode = fs_select_sync_bridge(&ctx->topo, ho_fence.producer_dev, target_dev);
       }
+      fs_fence_close(&wait_fence);
       wait_fence     = ho_fence;
       has_wait_fence = 1;
     } else {
       fs_status_t st = fs_dmabuf_ensure_mapped(ctx, in_buf, target_dev);
       if (st != FS_OK) {
+        fs_fence_close(&wait_fence);
         return st;
       }
     }
@@ -833,18 +837,22 @@ static fs_status_t fs_execute_single_step(fs_context_t*       ctx,
       fs_fence_t  out_fence = fs_fence_init(op->output->owner_dev);
       fs_status_t st =
           fs_buffer_handoff(ctx, op->output, op->output->owner_dev, target_dev, &out_fence);
+      fs_fence_close(&out_fence);
       if (st != FS_OK) {
+        fs_fence_close(&wait_fence);
         return st;
       }
     } else {
       fs_status_t st = fs_dmabuf_ensure_mapped(ctx, op->output, target_dev);
       if (st != FS_OK) {
+        fs_fence_close(&wait_fence);
         return st;
       }
     }
 
     fs_status_t acq = fs_buffer_acquire_access(ctx, op->output, target_dev, op->output->generation);
     if (acq != FS_OK) {
+      fs_fence_close(&wait_fence);
       return acq;
     }
   }
@@ -855,6 +863,7 @@ static fs_status_t fs_execute_single_step(fs_context_t*       ctx,
       ctx->backends[target_dev].ops.user_data, op, has_wait_fence ? &wait_fence : nullptr,
       &sig_fence, &hw_us);
 
+  fs_fence_close(&wait_fence);
   if (op->output) {
     fs_buffer_release_access(ctx, op->output, target_dev);
   }
@@ -1141,7 +1150,8 @@ fs_status_t fs_context_register_backend(fs_context_t* ctx, const fs_backend_ops_
   if (slot.ops.init) {
     fs_status_t st = slot.ops.init(slot.ops.user_data, &ctx->topo);
     if (st != FS_OK) {
-      slot.registered = 0;
+      slot.registered                     = 0;
+      ctx->topo.devices[ops->dev].available = 0;
       fs_set_error(ctx, "backend %s init failed (%s)", ops->name ? ops->name : "custom",
                    fs_status_string(st));
       return st;

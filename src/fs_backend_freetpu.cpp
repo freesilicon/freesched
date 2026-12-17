@@ -159,6 +159,7 @@ static_assert(sizeof(fs_ft_gemm_swiglu_quant_desc) == sizeof(freetpu_gemm_swiglu
 #endif
 
 struct fs_ft_api {
+  int (*is_available)(void);
   int (*ctx_create)(const fs_ft_config*, void**);
   void (*ctx_destroy)(void*);
   int (*set_profile)(void*, int);
@@ -172,11 +173,18 @@ struct fs_ft_api {
   int (*prepack_batch)(void*, uint32_t, uint32_t, const fs_ft_gemm_f32_quant_job*, uint32_t, fs_ft_prepack_stats*);
   int (*matmul_batch)(void*, const float*, uint32_t, uint32_t, const fs_ft_gemm_f32_quant_job*, uint32_t, fs_ft_invoke_stats*);
   int (*swiglu)(void*, const float*, const fs_ft_gemm_swiglu_quant_desc*, float*, fs_ft_invoke_stats*);
+  int (*matmul_w8a16_dmabuf)(void*, uint64_t, size_t, const int8_t*, uint32_t, uint32_t, uint64_t, size_t, fs_ft_invoke_stats*);
   int (*dmabuf_map)(void*, int, uint64_t, uint64_t, uint32_t, uint64_t*);
   int (*dmabuf_unmap)(void*, uint64_t);
 };
 
+static constexpr uint16_t FS_FT_STAT_FLAG_MOCK         = (1u << 0);
+static constexpr uint16_t FS_FT_STAT_FLAG_CPU_FALLBACK = (1u << 2);
+
 #ifdef FREESCHED_HAVE_LIBFREETPU
+static int fs_wrap_ft_is_available(void) {
+  return freetpu_is_available();
+}
 static int fs_wrap_ft_ctx_create(const fs_ft_config* c, void** out) {
   return static_cast<int>(freetpu_context_create(reinterpret_cast<const freetpu_config_t*>(c),
                                                  reinterpret_cast<freetpu_context_t**>(out)));
@@ -242,6 +250,21 @@ static int fs_wrap_ft_swiglu(void*                               ctx,
       reinterpret_cast<const freetpu_gemm_swiglu_quant_desc_t*>(desc), c_mn,
       reinterpret_cast<freetpu_invoke_stats_t*>(out)));
 }
+#ifdef FREETPU_HAS_W8A16_DMABUF
+static int fs_wrap_ft_matmul_w8a16_dmabuf(void*               ctx,
+                                          uint64_t            in_iova,
+                                          size_t              in_bytes,
+                                          const int8_t*       w_nk,
+                                          uint32_t            k_dim,
+                                          uint32_t            n_dim,
+                                          uint64_t            out_iova,
+                                          size_t              out_bytes,
+                                          fs_ft_invoke_stats* out) {
+  return static_cast<int>(freetpu_gemm_matmul_f32_w8a16_dmabuf(
+      static_cast<freetpu_context_t*>(ctx), in_iova, in_bytes, w_nk, k_dim, n_dim, out_iova,
+      out_bytes, reinterpret_cast<freetpu_invoke_stats_t*>(out)));
+}
+#endif
 static int fs_wrap_ft_dmabuf_map(void*     ctx,
                                  int       dmabuf_fd,
                                  uint64_t  offset,
@@ -271,6 +294,9 @@ struct fs_freetpu_state {
   int                              hw_active;
   int                              emitter_active;
   int                              freetile_active;
+  uint64_t                         dmabuf_w8a16_calls;
+  uint64_t                         mock_fallbacks;
+  uint64_t                         cpu_fallback_rejections;
   std::mutex                       mu;
   std::vector<fs_ft_immutable_reg> imm_regs;
 };
@@ -320,6 +346,7 @@ static void fs_freetpu_resolve_api(fs_freetpu_state* st, int allow_dlopen) {
   std::memset(&st->api, 0, sizeof(st->api));
 #ifdef FREESCHED_HAVE_LIBFREETPU
   (void)allow_dlopen;
+  st->api.is_available        = fs_wrap_ft_is_available;
   st->api.ctx_create          = fs_wrap_ft_ctx_create;
   st->api.ctx_destroy         = fs_wrap_ft_ctx_destroy;
   st->api.set_profile         = fs_wrap_ft_set_profile;
@@ -333,6 +360,9 @@ static void fs_freetpu_resolve_api(fs_freetpu_state* st, int allow_dlopen) {
   st->api.prepack_batch       = fs_wrap_ft_prepack_batch;
   st->api.matmul_batch        = fs_wrap_ft_matmul_batch;
   st->api.swiglu              = fs_wrap_ft_swiglu;
+#ifdef FREETPU_HAS_W8A16_DMABUF
+  st->api.matmul_w8a16_dmabuf = fs_wrap_ft_matmul_w8a16_dmabuf;
+#endif
   st->api.dmabuf_map          = fs_wrap_ft_dmabuf_map;
   st->api.dmabuf_unmap        = fs_wrap_ft_dmabuf_unmap;
 #elif defined(__linux__)
@@ -349,6 +379,7 @@ static void fs_freetpu_resolve_api(fs_freetpu_state* st, int allow_dlopen) {
     using FnT = std::remove_reference_t<decltype(dst)>;
     dst       = reinterpret_cast<FnT>(dlsym(sym_handle, name));
   };
+  load_sym(st->api.is_available, "freetpu_is_available");
   load_sym(st->api.ctx_create, "freetpu_context_create");
   load_sym(st->api.ctx_destroy, "freetpu_context_destroy");
   load_sym(st->api.set_profile, "freetpu_context_set_profile");
@@ -362,6 +393,7 @@ static void fs_freetpu_resolve_api(fs_freetpu_state* st, int allow_dlopen) {
   load_sym(st->api.prepack_batch, "freetpu_gemm_prepack_quant_batch");
   load_sym(st->api.matmul_batch, "freetpu_gemm_matmul_f32_quant_batch");
   load_sym(st->api.swiglu, "freetpu_gemm_swiglu_f32_quant");
+  load_sym(st->api.matmul_w8a16_dmabuf, "freetpu_gemm_matmul_f32_w8a16_dmabuf");
   load_sym(st->api.dmabuf_map, "freetpu_dmabuf_map");
   load_sym(st->api.dmabuf_unmap, "freetpu_dmabuf_unmap");
 #else
@@ -422,7 +454,18 @@ static fs_status_t fs_freetpu_init(void* user_data, const fs_topology_t* topo) {
   const char* dev_path =
       (st->cfg.device_path && st->cfg.device_path[0] != '\0') ? st->cfg.device_path : "/dev/edgetpu-soc";
 
+#ifdef __linux__
+  if (!is_mock_topo && !st->cfg.allow_mock_fallback && access(dev_path, R_OK | W_OK) != 0) {
+    return FS_ERR_NO_BACKEND;
+  }
+#endif
+
   fs_freetpu_resolve_api(st, !is_mock_topo);
+
+  if (!is_mock_topo && !st->cfg.allow_mock_fallback && st->api.is_available &&
+      st->api.is_available() == 0 && (!st->cfg.device_path || st->cfg.device_path[0] == '\0')) {
+    return FS_ERR_NO_BACKEND;
+  }
 
   const char* dive_path =
       (st->cfg.dive_interp_path && st->cfg.dive_interp_path[0] != '\0')
@@ -539,9 +582,32 @@ static void fs_freetpu_shutdown(void* user_data) {
   delete st;
 }
 
+static int fs_ft_is_w8a16_shape(uint32_t dim) {
+  return (dim == 512u || dim == 1024u || dim == 1536u || dim == 2048u) ? 1 : 0;
+}
+
 static int fs_freetpu_supports(void* user_data, const fs_op_desc_t* op) {
-  (void)user_data;
+  auto* st = static_cast<fs_freetpu_state*>(user_data);
   if (!op) {
+    return 0;
+  }
+  if (st && !st->cfg.allow_mock_fallback) {
+    if (!st->hw_active || !st->ft_ctx || op->act_dtype != FS_DTYPE_F32) {
+      return 0;
+    }
+    if (op->type == FS_OP_SWIGLU) {
+      return (op->weight_dtype == FS_DTYPE_Q8_0 || op->weight_dtype == FS_DTYPE_Q4_0) ? 1 : 0;
+    }
+    if (op->type == FS_OP_GEMM || op->type == FS_OP_PREFILL_GEMM || op->type == FS_OP_DECODE_GEMV) {
+      if (op->weight_dtype == FS_DTYPE_Q8_0 || op->weight_dtype == FS_DTYPE_Q4_0) {
+        return 1;
+      }
+      if (op->weight_dtype == FS_DTYPE_I8 && st->api.matmul_w8a16_dmabuf &&
+          op->m_dim == 1u && op->activation == FS_ACT_NONE &&
+          fs_ft_is_w8a16_shape(op->k_dim) && fs_ft_is_w8a16_shape(op->n_dim)) {
+        return 1;
+      }
+    }
     return 0;
   }
   switch (op->type) {
@@ -690,6 +756,53 @@ static fs_status_t fs_freetpu_execute(void*               user_data,
     }
   }
 
+  auto check_hw_stats = [&](const fs_ft_invoke_stats& stats) -> int {
+    if (st->cfg.allow_mock_fallback) {
+      return 1;
+    }
+    if ((stats.flags & (FS_FT_STAT_FLAG_MOCK | FS_FT_STAT_FLAG_CPU_FALLBACK)) != 0u ||
+        stats.tiles_dispatched == 0u) {
+      st->cpu_fallback_rejections++;
+      return 0;
+    }
+    return 1;
+  };
+
+  if (st->ft_ctx && op->act_dtype == FS_DTYPE_F32 && op->weight_dtype == FS_DTYPE_I8 &&
+      (op->type == FS_OP_DECODE_GEMV || op->type == FS_OP_GEMM || op->type == FS_OP_PREFILL_GEMM) &&
+      op->m_dim == 1u && op->activation == FS_ACT_NONE &&
+      fs_ft_is_w8a16_shape(op->k_dim) && fs_ft_is_w8a16_shape(op->n_dim) &&
+      st->api.matmul_w8a16_dmabuf && op->input_a && op->input_b && op->output &&
+      op->input_a->tpu_iova != 0u && op->output->tpu_iova != 0u &&
+      op->input_a->tpu_iova != op->output->tpu_iova &&
+      op->input_b->host_ptr != nullptr &&
+      op->input_a->size >= static_cast<size_t>(op->k_dim) * sizeof(float) &&
+      op->output->size >= static_cast<size_t>(op->n_dim) * sizeof(float)) {
+    std::lock_guard<std::mutex> lk(st->mu);
+    fs_ft_invoke_stats ft_stats;
+    std::memset(&ft_stats, 0, sizeof(ft_stats));
+    if (st->api.matmul_w8a16_dmabuf(
+            st->ft_ctx, op->input_a->tpu_iova, static_cast<size_t>(op->k_dim) * sizeof(float),
+            static_cast<const int8_t*>(op->input_b->host_ptr), op->k_dim, op->n_dim,
+            op->output->tpu_iova, static_cast<size_t>(op->n_dim) * sizeof(float), &ft_stats) == 0) {
+      if (!check_hw_stats(ft_stats)) {
+        return FS_ERR_DEVICE;
+      }
+      st->dmabuf_w8a16_calls++;
+      if (out_hw_us) {
+        *out_hw_us = ft_stats.hw_execution_us > 0u ? ft_stats.hw_execution_us : ft_stats.wall_time_us;
+      }
+      if (out_signal_fence) {
+        *out_signal_fence = fs_fence_init(FS_DEV_TPU);
+        fs_fence_signal(out_signal_fence, -1);
+      }
+      return FS_OK;
+    }
+    if (!st->cfg.allow_mock_fallback) {
+      return FS_ERR_DEVICE;
+    }
+  }
+
   if (st->ft_ctx && op->act_dtype == FS_DTYPE_F32 &&
       (op->weight_dtype == FS_DTYPE_Q8_0 || op->weight_dtype == FS_DTYPE_Q4_0)) {
     std::lock_guard<std::mutex> lk(st->mu);
@@ -712,6 +825,9 @@ static fs_status_t fs_freetpu_execute(void*               user_data,
       job.is_q4_0    = is_q4;
       if (st->api.matmul_batch(st->ft_ctx, static_cast<const float*>(op->input_a->host_ptr),
                                op->m_dim, op->k_dim, &job, 1u, &ft_stats) == 0) {
+        if (!check_hw_stats(ft_stats)) {
+          return FS_ERR_DEVICE;
+        }
         if (out_hw_us) {
           *out_hw_us = ft_stats.hw_execution_us > 0u ? ft_stats.hw_execution_us : ft_stats.wall_time_us;
         }
@@ -740,6 +856,9 @@ static fs_status_t fs_freetpu_execute(void*               user_data,
       desc.down_is_q4_0 = is_q4;
       if (st->api.swiglu(st->ft_ctx, static_cast<const float*>(op->input_a->host_ptr), &desc,
                          static_cast<float*>(op->output->host_ptr), &ft_stats) == 0) {
+        if (!check_hw_stats(ft_stats)) {
+          return FS_ERR_DEVICE;
+        }
         if (out_hw_us) {
           *out_hw_us = ft_stats.hw_execution_us > 0u ? ft_stats.hw_execution_us : ft_stats.wall_time_us;
         }
@@ -764,6 +883,10 @@ static fs_status_t fs_freetpu_execute(void*               user_data,
   const uint64_t t1 = fs_now_us();
   if (rc != FS_OK) {
     return rc;
+  }
+  {
+    std::lock_guard<std::mutex> lk(st->mu);
+    st->mock_fallbacks++;
   }
   if (out_hw_us) {
     *out_hw_us = (t1 > t0) ? (t1 - t0) : 1u;
@@ -817,9 +940,12 @@ fs_status_t fs_backend_register_freetpu(fs_context_t*              ctx,
   st->tpu_dev_fd      = -1;
   st->dl_handle       = nullptr;
   st->ft_ctx          = nullptr;
-  st->hw_active       = 0;
-  st->emitter_active  = 0;
-  st->freetile_active = 0;
+  st->hw_active              = 0;
+  st->emitter_active         = 0;
+  st->freetile_active        = 0;
+  st->dmabuf_w8a16_calls     = 0u;
+  st->mock_fallbacks         = 0u;
+  st->cpu_fallback_rejections = 0u;
   std::memset(&st->api, 0, sizeof(st->api));
 
   fs_backend_ops_t ops;
@@ -893,9 +1019,12 @@ fs_status_t fs_backend_freetpu_get_profile(const fs_context_t*   ctx,
   }
 
   std::lock_guard<std::mutex> lk(st->mu);
-  out_profile->hw_active       = st->hw_active;
-  out_profile->emitter_active  = st->emitter_active;
-  out_profile->freetile_active = st->freetile_active;
+  out_profile->hw_active              = st->hw_active;
+  out_profile->emitter_active         = st->emitter_active;
+  out_profile->freetile_active        = st->freetile_active;
+  out_profile->dmabuf_w8a16_calls     = st->dmabuf_w8a16_calls;
+  out_profile->mock_fallbacks         = st->mock_fallbacks;
+  out_profile->cpu_fallback_rejections = st->cpu_fallback_rejections;
   if (st->ft_ctx && st->api.get_profile) {
     fs_ft_profile_stats ps;
     std::memset(&ps, 0, sizeof(ps));

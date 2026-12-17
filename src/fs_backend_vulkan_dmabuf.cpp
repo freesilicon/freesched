@@ -34,6 +34,8 @@
 #include <type_traits>
 
 #ifdef __linux__
+#include "fs_vk_volcanic_spirv_embed.h"
+
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -46,27 +48,50 @@ typedef uint64_t fs_vk_device_size_t;
 typedef uint64_t fs_vk_buffer_t;
 typedef uint64_t fs_vk_device_memory_t;
 typedef uint64_t fs_vk_semaphore_t;
+typedef uint64_t fs_vk_shader_module_t;
+typedef uint64_t fs_vk_pipeline_t;
+typedef uint64_t fs_vk_pipeline_layout_t;
+typedef uint64_t fs_vk_pipeline_cache_t;
+typedef uint64_t fs_vk_descriptor_set_layout_t;
+typedef uint64_t fs_vk_descriptor_pool_t;
+typedef uint64_t fs_vk_descriptor_set_t;
+typedef uint64_t fs_vk_command_pool_t;
+typedef uint64_t fs_vk_fence_t;
+typedef uint64_t fs_vk_query_pool_t;
 typedef void*    fs_vk_instance_t;
 typedef void*    fs_vk_physical_device_t;
 typedef void*    fs_vk_device_t;
 typedef void*    fs_vk_queue_t;
+typedef void*    fs_vk_command_buffer_t;
 typedef void (*fs_vk_void_fn)(void);
 
 static constexpr fs_vk_result_t FS_VK_SUCCESS                                      = 0;
+static constexpr fs_vk_result_t FS_VK_TIMEOUT                                      = 2;
 static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_APPLICATION_INFO              = 0u;
 static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO          = 1u;
 static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO      = 2u;
 static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO            = 3u;
 static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_SUBMIT_INFO                   = 4u;
 static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO          = 5u;
+static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_FENCE_CREATE_INFO             = 8u;
 static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO         = 9u;
+static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO        = 11u;
 static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO            = 12u;
+static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO     = 16u;
+static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CI      = 18u;
+static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO  = 29u;
+static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO   = 30u;
+static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CI      = 32u;
+static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO   = 33u;
+static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO  = 34u;
+static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET          = 35u;
+static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO      = 39u;
+static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO  = 40u;
+static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO     = 42u;
 static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_EXT_MEM_BUFFER_CREATE_INFO    = 1000072000u;
 static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR     = 1000074000u;
 static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR      = 1000074001u;
-static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO  = 1000077000u;
 static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR  = 1000079000u;
-static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR     = 1000079001u;
 static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO    = 1000244001u;
 
 static constexpr uint32_t FS_VK_API_VERSION_1_1                            = (1u << 22) | (1u << 12);
@@ -82,10 +107,23 @@ static constexpr uint32_t FS_VK_BUFFER_USAGE_TRANSFER_DST_BIT              = 0x0
 static constexpr uint32_t FS_VK_BUFFER_USAGE_STORAGE_BUFFER_BIT            = 0x00000020u;
 static constexpr uint32_t FS_VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT     = 0x00020000u;
 static constexpr uint32_t FS_VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT           = 0x00000001u;
+static constexpr uint32_t FS_VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT           = 0x00000002u;
+static constexpr uint32_t FS_VK_MEMORY_PROPERTY_HOST_COHERENT_BIT          = 0x00000004u;
 static constexpr uint32_t FS_VK_EXT_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT     = 0x00000200u;
 static constexpr uint32_t FS_VK_EXT_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT      = 0x00000010u;
 static constexpr uint32_t FS_VK_SEMAPHORE_IMPORT_TEMPORARY_BIT             = 0x00000001u;
+static constexpr uint32_t FS_VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT             = 0x00000001u;
 static constexpr uint32_t FS_VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT          = 0x00000800u;
+static constexpr uint32_t FS_VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT          = 0x00002000u;
+static constexpr uint32_t FS_VK_SHADER_STAGE_COMPUTE_BIT                   = 0x00000020u;
+static constexpr uint32_t FS_VK_DESCRIPTOR_TYPE_STORAGE_BUFFER             = 7u;
+static constexpr uint32_t FS_VK_PIPELINE_BIND_POINT_COMPUTE                = 1u;
+static constexpr uint32_t FS_VK_COMMAND_POOL_CREATE_RESET_CMD_BUF_BIT      = 0x00000002u;
+static constexpr uint32_t FS_VK_COMMAND_BUFFER_LEVEL_PRIMARY               = 0u;
+static constexpr uint32_t FS_VK_QUERY_TYPE_TIMESTAMP                       = 2u;
+static constexpr uint32_t FS_VK_QUERY_RESULT_64_BIT                        = 1u;
+static constexpr uint32_t FS_VK_QUERY_RESULT_WAIT_BIT                      = 2u;
+static constexpr uint64_t FS_VK_WHOLE_SIZE                                 = ~0ULL;
 static constexpr uint32_t FS_VK_VENDOR_ID_IMAGINATION                      = 0x1010u;
 static constexpr uint32_t FS_VK_VENDOR_ID_QUALCOMM                         = 0x5143u;
 static constexpr uint32_t FS_VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES2 = 1000059001u;
@@ -127,6 +165,8 @@ struct fs_vk_physical_device_properties_head {
   uint8_t  pipelineCacheUUID[FS_VK_UUID_SIZE];
   uint8_t  tail_pad[1024];
 };
+static_assert(sizeof(fs_vk_physical_device_properties_head) >= 824u,
+              "fs_vk_physical_device_properties_head must cover VkPhysicalDeviceProperties");
 
 struct fs_vk_queue_family_properties {
   fs_vk_flags_t queueFlags;
@@ -308,6 +348,245 @@ typedef fs_vk_result_t (*fs_vk_import_sem_fd_khr_fn)(fs_vk_device_t,
                                                      const fs_vk_import_semaphore_fd_info_khr*);
 typedef fs_vk_result_t (*fs_vk_get_sem_fd_khr_fn)(fs_vk_device_t,
                                                   const fs_vk_semaphore_get_fd_info_khr*, int*);
+typedef fs_vk_result_t (*fs_vk_negotiate_icd_fn)(uint32_t*);
+
+struct fs_vk_shader_module_create_info {
+  uint32_t        sType;
+  const void*     pNext;
+  fs_vk_flags_t   flags;
+  size_t          codeSize;
+  const uint32_t* pCode;
+};
+static_assert(sizeof(fs_vk_shader_module_create_info) == 40u, "VkShaderModuleCreateInfo size");
+
+struct fs_vk_pipeline_shader_stage_create_info {
+  uint32_t               sType;
+  const void*            pNext;
+  fs_vk_flags_t          flags;
+  fs_vk_flags_t          stage;
+  fs_vk_shader_module_t  module;
+  const char*            pName;
+  const void*            pSpecializationInfo;
+};
+static_assert(sizeof(fs_vk_pipeline_shader_stage_create_info) == 48u,
+              "VkPipelineShaderStageCreateInfo size");
+
+struct fs_vk_compute_pipeline_create_info {
+  uint32_t                                sType;
+  const void*                             pNext;
+  fs_vk_flags_t                           flags;
+  fs_vk_pipeline_shader_stage_create_info stage;
+  fs_vk_pipeline_layout_t                 layout;
+  fs_vk_pipeline_t                        basePipelineHandle;
+  int32_t                                 basePipelineIndex;
+};
+static_assert(sizeof(fs_vk_compute_pipeline_create_info) == 96u,
+              "VkComputePipelineCreateInfo size");
+
+struct fs_vk_push_constant_range {
+  fs_vk_flags_t stageFlags;
+  uint32_t      offset;
+  uint32_t      size;
+};
+static_assert(sizeof(fs_vk_push_constant_range) == 12u, "VkPushConstantRange size");
+
+struct fs_vk_pipeline_layout_create_info {
+  uint32_t                         sType;
+  const void*                      pNext;
+  fs_vk_flags_t                    flags;
+  uint32_t                         setLayoutCount;
+  const fs_vk_descriptor_set_layout_t* pSetLayouts;
+  uint32_t                         pushConstantRangeCount;
+  const fs_vk_push_constant_range* pPushConstantRanges;
+};
+static_assert(sizeof(fs_vk_pipeline_layout_create_info) == 48u, "VkPipelineLayoutCreateInfo size");
+
+struct fs_vk_descriptor_set_layout_binding {
+  uint32_t      binding;
+  uint32_t      descriptorType;
+  uint32_t      descriptorCount;
+  fs_vk_flags_t stageFlags;
+  const void*   pImmutableSamplers;
+};
+static_assert(sizeof(fs_vk_descriptor_set_layout_binding) == 24u,
+              "VkDescriptorSetLayoutBinding size");
+
+struct fs_vk_descriptor_set_layout_create_info {
+  uint32_t                                   sType;
+  const void*                                pNext;
+  fs_vk_flags_t                              flags;
+  uint32_t                                   bindingCount;
+  const fs_vk_descriptor_set_layout_binding* pBindings;
+};
+static_assert(sizeof(fs_vk_descriptor_set_layout_create_info) == 32u,
+              "VkDescriptorSetLayoutCreateInfo size");
+
+struct fs_vk_descriptor_pool_size {
+  uint32_t type;
+  uint32_t descriptorCount;
+};
+static_assert(sizeof(fs_vk_descriptor_pool_size) == 8u, "VkDescriptorPoolSize size");
+
+struct fs_vk_descriptor_pool_create_info {
+  uint32_t                          sType;
+  const void*                       pNext;
+  fs_vk_flags_t                     flags;
+  uint32_t                          maxSets;
+  uint32_t                          poolSizeCount;
+  const fs_vk_descriptor_pool_size* pPoolSizes;
+};
+static_assert(sizeof(fs_vk_descriptor_pool_create_info) == 40u, "VkDescriptorPoolCreateInfo size");
+
+struct fs_vk_descriptor_set_allocate_info {
+  uint32_t                             sType;
+  const void*                          pNext;
+  fs_vk_descriptor_pool_t              descriptorPool;
+  uint32_t                             descriptorSetCount;
+  const fs_vk_descriptor_set_layout_t* pSetLayouts;
+};
+static_assert(sizeof(fs_vk_descriptor_set_allocate_info) == 40u,
+              "VkDescriptorSetAllocateInfo size");
+
+struct fs_vk_descriptor_buffer_info {
+  fs_vk_buffer_t      buffer;
+  fs_vk_device_size_t offset;
+  fs_vk_device_size_t range;
+};
+static_assert(sizeof(fs_vk_descriptor_buffer_info) == 24u, "VkDescriptorBufferInfo size");
+
+struct fs_vk_write_descriptor_set {
+  uint32_t                            sType;
+  const void*                         pNext;
+  fs_vk_descriptor_set_t              dstSet;
+  uint32_t                            dstBinding;
+  uint32_t                            dstArrayElement;
+  uint32_t                            descriptorCount;
+  uint32_t                            descriptorType;
+  const void*                         pImageInfo;
+  const fs_vk_descriptor_buffer_info* pBufferInfo;
+  const void*                         pTexelBufferView;
+};
+static_assert(sizeof(fs_vk_write_descriptor_set) == 64u, "VkWriteDescriptorSet size");
+
+struct fs_vk_command_pool_create_info {
+  uint32_t      sType;
+  const void*   pNext;
+  fs_vk_flags_t flags;
+  uint32_t      queueFamilyIndex;
+};
+static_assert(sizeof(fs_vk_command_pool_create_info) == 24u, "VkCommandPoolCreateInfo size");
+
+struct fs_vk_command_buffer_allocate_info {
+  uint32_t             sType;
+  const void*          pNext;
+  fs_vk_command_pool_t commandPool;
+  uint32_t             level;
+  uint32_t             commandBufferCount;
+};
+static_assert(sizeof(fs_vk_command_buffer_allocate_info) == 32u,
+              "VkCommandBufferAllocateInfo size");
+
+struct fs_vk_command_buffer_begin_info {
+  uint32_t      sType;
+  const void*   pNext;
+  fs_vk_flags_t flags;
+  const void*   pInheritanceInfo;
+};
+static_assert(sizeof(fs_vk_command_buffer_begin_info) == 32u, "VkCommandBufferBeginInfo size");
+
+struct fs_vk_fence_create_info {
+  uint32_t      sType;
+  const void*   pNext;
+  fs_vk_flags_t flags;
+};
+static_assert(sizeof(fs_vk_fence_create_info) == 24u, "VkFenceCreateInfo size");
+
+struct fs_vk_query_pool_create_info {
+  uint32_t      sType;
+  const void*   pNext;
+  fs_vk_flags_t flags;
+  uint32_t      queryType;
+  uint32_t      queryCount;
+  fs_vk_flags_t pipelineStatistics;
+};
+static_assert(sizeof(fs_vk_query_pool_create_info) == 32u, "VkQueryPoolCreateInfo size");
+
+struct fs_vk_gemm_push_consts {
+  uint32_t M;
+  uint32_t K;
+  uint32_t N;
+  uint32_t act_kind;
+  uint32_t reserved;
+};
+static_assert(sizeof(fs_vk_gemm_push_consts) == 20u, "Push constants must be 20 bytes");
+
+typedef fs_vk_result_t (*fs_vk_create_shader_module_fn)(fs_vk_device_t,
+                                                        const fs_vk_shader_module_create_info*,
+                                                        const void*, fs_vk_shader_module_t*);
+typedef void (*fs_vk_destroy_shader_module_fn)(fs_vk_device_t, fs_vk_shader_module_t, const void*);
+typedef fs_vk_result_t (*fs_vk_create_desc_set_layout_fn)(fs_vk_device_t,
+                                                          const fs_vk_descriptor_set_layout_create_info*,
+                                                          const void*, fs_vk_descriptor_set_layout_t*);
+typedef void (*fs_vk_destroy_desc_set_layout_fn)(fs_vk_device_t, fs_vk_descriptor_set_layout_t,
+                                                 const void*);
+typedef fs_vk_result_t (*fs_vk_create_pipeline_layout_fn)(fs_vk_device_t,
+                                                          const fs_vk_pipeline_layout_create_info*,
+                                                          const void*, fs_vk_pipeline_layout_t*);
+typedef void (*fs_vk_destroy_pipeline_layout_fn)(fs_vk_device_t, fs_vk_pipeline_layout_t,
+                                                 const void*);
+typedef fs_vk_result_t (*fs_vk_create_compute_pipelines_fn)(
+    fs_vk_device_t, fs_vk_pipeline_cache_t, uint32_t,
+    const fs_vk_compute_pipeline_create_info*, const void*, fs_vk_pipeline_t*);
+typedef void (*fs_vk_destroy_pipeline_fn)(fs_vk_device_t, fs_vk_pipeline_t, const void*);
+typedef fs_vk_result_t (*fs_vk_create_desc_pool_fn)(fs_vk_device_t,
+                                                    const fs_vk_descriptor_pool_create_info*,
+                                                    const void*, fs_vk_descriptor_pool_t*);
+typedef void (*fs_vk_destroy_desc_pool_fn)(fs_vk_device_t, fs_vk_descriptor_pool_t, const void*);
+typedef fs_vk_result_t (*fs_vk_alloc_desc_sets_fn)(fs_vk_device_t,
+                                                    const fs_vk_descriptor_set_allocate_info*,
+                                                    fs_vk_descriptor_set_t*);
+typedef void (*fs_vk_update_desc_sets_fn)(fs_vk_device_t, uint32_t,
+                                          const fs_vk_write_descriptor_set*, uint32_t, const void*);
+typedef fs_vk_result_t (*fs_vk_create_cmd_pool_fn)(fs_vk_device_t,
+                                                   const fs_vk_command_pool_create_info*,
+                                                   const void*, fs_vk_command_pool_t*);
+typedef void (*fs_vk_destroy_cmd_pool_fn)(fs_vk_device_t, fs_vk_command_pool_t, const void*);
+typedef fs_vk_result_t (*fs_vk_alloc_cmd_bufs_fn)(fs_vk_device_t,
+                                                  const fs_vk_command_buffer_allocate_info*,
+                                                  fs_vk_command_buffer_t*);
+typedef fs_vk_result_t (*fs_vk_reset_cmd_buf_fn)(fs_vk_command_buffer_t, fs_vk_flags_t);
+typedef fs_vk_result_t (*fs_vk_begin_cmd_buf_fn)(fs_vk_command_buffer_t,
+                                                 const fs_vk_command_buffer_begin_info*);
+typedef fs_vk_result_t (*fs_vk_end_cmd_buf_fn)(fs_vk_command_buffer_t);
+typedef void (*fs_vk_cmd_bind_pipeline_fn)(fs_vk_command_buffer_t, uint32_t, fs_vk_pipeline_t);
+typedef void (*fs_vk_cmd_bind_desc_sets_fn)(fs_vk_command_buffer_t, uint32_t,
+                                            fs_vk_pipeline_layout_t, uint32_t, uint32_t,
+                                            const fs_vk_descriptor_set_t*, uint32_t,
+                                            const uint32_t*);
+typedef void (*fs_vk_cmd_push_constants_fn)(fs_vk_command_buffer_t, fs_vk_pipeline_layout_t,
+                                            fs_vk_flags_t, uint32_t, uint32_t, const void*);
+typedef void (*fs_vk_cmd_dispatch_fn)(fs_vk_command_buffer_t, uint32_t, uint32_t, uint32_t);
+typedef fs_vk_result_t (*fs_vk_create_fence_fn)(fs_vk_device_t, const fs_vk_fence_create_info*,
+                                                const void*, fs_vk_fence_t*);
+typedef void (*fs_vk_destroy_fence_fn)(fs_vk_device_t, fs_vk_fence_t, const void*);
+typedef fs_vk_result_t (*fs_vk_reset_fences_fn)(fs_vk_device_t, uint32_t, const fs_vk_fence_t*);
+typedef fs_vk_result_t (*fs_vk_wait_for_fences_fn)(fs_vk_device_t, uint32_t, const fs_vk_fence_t*,
+                                                  fs_vk_bool32_t, uint64_t);
+typedef fs_vk_result_t (*fs_vk_create_query_pool_fn)(fs_vk_device_t,
+                                                     const fs_vk_query_pool_create_info*,
+                                                     const void*, fs_vk_query_pool_t*);
+typedef void (*fs_vk_destroy_query_pool_fn)(fs_vk_device_t, fs_vk_query_pool_t, const void*);
+typedef void (*fs_vk_cmd_reset_query_pool_fn)(fs_vk_command_buffer_t, fs_vk_query_pool_t,
+                                              uint32_t, uint32_t);
+typedef void (*fs_vk_cmd_write_timestamp_fn)(fs_vk_command_buffer_t, fs_vk_flags_t,
+                                             fs_vk_query_pool_t, uint32_t);
+typedef fs_vk_result_t (*fs_vk_get_query_pool_results_fn)(fs_vk_device_t, fs_vk_query_pool_t,
+                                                          uint32_t, uint32_t, size_t, void*,
+                                                          fs_vk_device_size_t, fs_vk_flags_t);
+typedef fs_vk_result_t (*fs_vk_map_memory_fn)(fs_vk_device_t, fs_vk_device_memory_t,
+                                              fs_vk_device_size_t, fs_vk_device_size_t,
+                                              fs_vk_flags_t, void**);
+typedef void (*fs_vk_unmap_memory_fn)(fs_vk_device_t, fs_vk_device_memory_t);
 
 struct fs_vk_phys_dev_subgroup_props {
   uint32_t      sType;
@@ -351,11 +630,37 @@ struct fs_vk_imported_buf {
   uint64_t vk_memory;
   uint64_t device_addr;
   size_t   alloc_size;
+  size_t   vk_size;
+  size_t   vk_offset;
+  size_t   data_size;
+  void*    mapped_ptr;
+  uint64_t uploaded_gen;
   int      is_real_vk;
+  int      is_staging;
+};
+
+#ifdef __linux__
+static constexpr uint32_t FS_VK_DESC_CACHE_CAP = 16u;
+#endif
+
+struct fs_vk_desc_cache_slot {
+  uint64_t set;
+  uint64_t buf_a;
+  uint64_t buf_b;
+  uint64_t buf_c;
+  size_t   off_a;
+  size_t   off_b;
+  size_t   off_c;
+  size_t   sz_a;
+  size_t   sz_b;
+  size_t   sz_c;
+  uint64_t last_used;
 };
 
 struct fs_vulkan_dmabuf_state {
   fs_vulkan_dmabuf_config_t cfg;
+  char                      loader_path_buf[512];
+  char                      preferred_driver_buf[128];
   void*                     dl_handle;
   void*                     vk_instance;
   void*                     vk_phys_dev;
@@ -363,8 +668,11 @@ struct fs_vulkan_dmabuf_state {
   void*                     vk_compute_queue;
   uint32_t                  vendor_id;
   uint32_t                  device_id;
+  uint32_t                  api_version;
   uint32_t                  compute_queue_family;
   uint32_t                  dmabuf_memory_type_bits;
+  uint32_t                  timestamp_valid_bits;
+  float                     timestamp_period_ns;
   int                       has_ext_memory_fd;
   int                       has_ext_memory_dmabuf;
   int                       has_ext_semaphore_fd;
@@ -373,18 +681,27 @@ struct fs_vulkan_dmabuf_state {
   int                       has_coop_matrix;
   int                       has_int8_dot;
   int                       has_storage_8_16;
+  int                       has_timestamp_cg;
   uint32_t                  subgroup_size;
   int                       hw_probe_ok;
   int                       device_active;
+  int                       is_freepvr;
   uint64_t                  total_imports;
   uint64_t                  total_releases;
   uint64_t                  sync_fd_imports;
   uint64_t                  sync_fd_exports;
+  uint64_t                  gpu_dispatches;
+  uint64_t                  gpu_timestamp_deltas;
+  uint64_t                  gpu_hw_us;
+  uint64_t                  gpu_wall_us;
+  uint64_t                  staging_copies;
+  uint64_t                  mock_fallbacks;
   char                      driver_name[256];
   std::mutex                mu;
   std::unordered_map<uint64_t, fs_vk_imported_buf> imports;
 #ifdef __linux__
   fs_vk_physical_device_memory_properties mem_props;
+  fs_vk_get_instance_proc_addr_fn         fn_get_instance_proc_addr;
   fs_vk_destroy_device_fn                 fn_destroy_device;
   fs_vk_get_device_queue_fn               fn_get_device_queue;
   fs_vk_queue_submit_fn                   fn_queue_submit;
@@ -401,6 +718,65 @@ struct fs_vulkan_dmabuf_state {
   fs_vk_destroy_sem_fn                    fn_destroy_sem;
   fs_vk_import_sem_fd_khr_fn              fn_import_sem_fd_khr;
   fs_vk_get_sem_fd_khr_fn                 fn_get_sem_fd_khr;
+  fs_vk_create_shader_module_fn           fn_create_shader_module;
+  fs_vk_destroy_shader_module_fn          fn_destroy_shader_module;
+  fs_vk_create_desc_set_layout_fn         fn_create_desc_set_layout;
+  fs_vk_destroy_desc_set_layout_fn        fn_destroy_desc_set_layout;
+  fs_vk_create_pipeline_layout_fn         fn_create_pipeline_layout;
+  fs_vk_destroy_pipeline_layout_fn        fn_destroy_pipeline_layout;
+  fs_vk_create_compute_pipelines_fn       fn_create_compute_pipelines;
+  fs_vk_destroy_pipeline_fn               fn_destroy_pipeline;
+  fs_vk_create_desc_pool_fn               fn_create_desc_pool;
+  fs_vk_destroy_desc_pool_fn              fn_destroy_desc_pool;
+  fs_vk_alloc_desc_sets_fn                fn_alloc_desc_sets;
+  fs_vk_update_desc_sets_fn               fn_update_desc_sets;
+  fs_vk_create_cmd_pool_fn                fn_create_cmd_pool;
+  fs_vk_destroy_cmd_pool_fn               fn_destroy_cmd_pool;
+  fs_vk_alloc_cmd_bufs_fn                 fn_alloc_cmd_bufs;
+  fs_vk_reset_cmd_buf_fn                  fn_reset_cmd_buf;
+  fs_vk_begin_cmd_buf_fn                  fn_begin_cmd_buf;
+  fs_vk_end_cmd_buf_fn                    fn_end_cmd_buf;
+  fs_vk_cmd_bind_pipeline_fn              fn_cmd_bind_pipeline;
+  fs_vk_cmd_bind_desc_sets_fn             fn_cmd_bind_desc_sets;
+  fs_vk_cmd_push_constants_fn             fn_cmd_push_constants;
+  fs_vk_cmd_dispatch_fn                   fn_cmd_dispatch;
+  fs_vk_create_fence_fn                   fn_create_fence;
+  fs_vk_destroy_fence_fn                  fn_destroy_fence;
+  fs_vk_reset_fences_fn                   fn_reset_fences;
+  fs_vk_wait_for_fences_fn                fn_wait_for_fences;
+  fs_vk_create_query_pool_fn              fn_create_query_pool;
+  fs_vk_destroy_query_pool_fn             fn_destroy_query_pool;
+  fs_vk_cmd_reset_query_pool_fn           fn_cmd_reset_query_pool;
+  fs_vk_cmd_write_timestamp_fn            fn_cmd_write_timestamp;
+  fs_vk_get_query_pool_results_fn         fn_get_query_pool_results;
+  fs_vk_map_memory_fn                     fn_map_memory;
+  fs_vk_unmap_memory_fn                   fn_unmap_memory;
+
+  fs_vk_descriptor_set_layout_t           vk_desc_set_layout;
+  fs_vk_pipeline_layout_t                 vk_pipe_layout;
+  fs_vk_pipeline_t                        vk_pipe_f32;
+  fs_vk_pipeline_t                        vk_pipe_i8;
+  fs_vk_pipeline_t                        vk_pipe_q8_0;
+  fs_vk_descriptor_pool_t                 vk_desc_pool;
+  fs_vk_command_pool_t                    vk_cmd_pool;
+  fs_vk_command_buffer_t                  vk_cmd_buf;
+  fs_vk_fence_t                           vk_fence;
+  fs_vk_query_pool_t                      vk_query_pool;
+  fs_vk_desc_cache_slot                   desc_cache[FS_VK_DESC_CACHE_CAP];
+  uint64_t                                desc_use_seq;
+  uint64_t                                desc_update_gen;
+
+  int                                     cached_cmd_valid;
+  fs_vk_pipeline_t                        cached_cmd_pipe;
+  fs_vk_descriptor_set_t                  cached_cmd_desc_set;
+  uint64_t                                cached_cmd_desc_gen;
+  fs_vk_buffer_t                          cached_cmd_buf_a;
+  fs_vk_buffer_t                          cached_cmd_buf_b;
+  fs_vk_buffer_t                          cached_cmd_buf_c;
+  uint32_t                                cached_cmd_m;
+  uint32_t                                cached_cmd_k;
+  uint32_t                                cached_cmd_n;
+  uint32_t                                cached_cmd_act;
 #endif
 };
 
@@ -434,14 +810,24 @@ static int fs_vulkan_check_buf_compatible(const fs_vulkan_dmabuf_state* st,
 }
 
 #ifdef __linux__
+static uint32_t fs_vk_select_mem_type_flags(const fs_vk_physical_device_memory_properties& mp,
+                                            uint32_t                                       type_bits,
+                                            fs_vk_flags_t                                  req_flags) {
+  for (uint32_t i = 0u; i < mp.memoryTypeCount && i < FS_VK_MAX_MEMORY_TYPES; ++i) {
+    if ((type_bits & (1u << i)) != 0u &&
+        (mp.memoryTypes[i].propertyFlags & req_flags) == req_flags) {
+      return i;
+    }
+  }
+  return UINT32_MAX;
+}
+
 static uint32_t fs_vk_select_mem_type(const fs_vk_physical_device_memory_properties& mp,
                                       uint32_t                                       type_bits) {
   /* Prefer DEVICE_LOCAL (matches PowerVR Volcanic unified heap index 0) */
-  for (uint32_t i = 0u; i < mp.memoryTypeCount && i < FS_VK_MAX_MEMORY_TYPES; ++i) {
-    if ((type_bits & (1u << i)) != 0u &&
-        (mp.memoryTypes[i].propertyFlags & FS_VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0u) {
-      return i;
-    }
+  const uint32_t dev_idx = fs_vk_select_mem_type_flags(mp, type_bits, FS_VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  if (dev_idx != UINT32_MAX) {
+    return dev_idx;
   }
   for (uint32_t i = 0u; i < mp.memoryTypeCount && i < FS_VK_MAX_MEMORY_TYPES; ++i) {
     if ((type_bits & (1u << i)) != 0u) {
@@ -455,12 +841,265 @@ static void fs_vk_release_entry_locked(fs_vulkan_dmabuf_state* st, const fs_vk_i
   if (!st || !st->vk_device || !ent.is_real_vk) {
     return;
   }
+  for (uint32_t i = 0u; i < FS_VK_DESC_CACHE_CAP; ++i) {
+    fs_vk_desc_cache_slot& slot = st->desc_cache[i];
+    if (slot.buf_a == ent.vk_buffer || slot.buf_b == ent.vk_buffer || slot.buf_c == ent.vk_buffer) {
+      slot.buf_a     = 0u;
+      slot.buf_b     = 0u;
+      slot.buf_c     = 0u;
+      slot.last_used = 0u;
+    }
+  }
+  if (st->cached_cmd_buf_a == ent.vk_buffer || st->cached_cmd_buf_b == ent.vk_buffer ||
+      st->cached_cmd_buf_c == ent.vk_buffer) {
+    st->cached_cmd_valid = 0;
+  }
+  if (ent.mapped_ptr && ent.vk_memory != 0u && st->fn_unmap_memory) {
+    st->fn_unmap_memory(st->vk_device, ent.vk_memory);
+  }
   if (ent.vk_buffer != 0u && st->fn_destroy_buffer) {
     st->fn_destroy_buffer(st->vk_device, ent.vk_buffer, nullptr);
   }
   if (ent.vk_memory != 0u && st->fn_free_mem) {
     st->fn_free_mem(st->vk_device, ent.vk_memory, nullptr);
   }
+}
+
+static void fs_vk_destroy_compute_resources(fs_vulkan_dmabuf_state* st) {
+  if (!st || !st->vk_device) {
+    return;
+  }
+  if (st->vk_query_pool != 0u && st->fn_destroy_query_pool) {
+    st->fn_destroy_query_pool(st->vk_device, st->vk_query_pool, nullptr);
+    st->vk_query_pool = 0u;
+  }
+  if (st->vk_fence != 0u && st->fn_destroy_fence) {
+    st->fn_destroy_fence(st->vk_device, st->vk_fence, nullptr);
+    st->vk_fence = 0u;
+  }
+  if (st->vk_cmd_pool != 0u && st->fn_destroy_cmd_pool) {
+    st->fn_destroy_cmd_pool(st->vk_device, st->vk_cmd_pool, nullptr);
+    st->vk_cmd_pool = 0u;
+    st->vk_cmd_buf  = nullptr;
+  }
+  if (st->vk_desc_pool != 0u && st->fn_destroy_desc_pool) {
+    st->fn_destroy_desc_pool(st->vk_device, st->vk_desc_pool, nullptr);
+    st->vk_desc_pool = 0u;
+  }
+  for (uint32_t i = 0u; i < FS_VK_DESC_CACHE_CAP; ++i) {
+    std::memset(&st->desc_cache[i], 0, sizeof(st->desc_cache[i]));
+  }
+  if (st->fn_destroy_pipeline) {
+    if (st->vk_pipe_f32 != 0u) st->fn_destroy_pipeline(st->vk_device, st->vk_pipe_f32, nullptr);
+    if (st->vk_pipe_i8 != 0u) st->fn_destroy_pipeline(st->vk_device, st->vk_pipe_i8, nullptr);
+    if (st->vk_pipe_q8_0 != 0u) st->fn_destroy_pipeline(st->vk_device, st->vk_pipe_q8_0, nullptr);
+  }
+  st->vk_pipe_f32  = 0u;
+  st->vk_pipe_i8   = 0u;
+  st->vk_pipe_q8_0 = 0u;
+  if (st->vk_pipe_layout != 0u && st->fn_destroy_pipeline_layout) {
+    st->fn_destroy_pipeline_layout(st->vk_device, st->vk_pipe_layout, nullptr);
+    st->vk_pipe_layout = 0u;
+  }
+  if (st->vk_desc_set_layout != 0u && st->fn_destroy_desc_set_layout) {
+    st->fn_destroy_desc_set_layout(st->vk_device, st->vk_desc_set_layout, nullptr);
+    st->vk_desc_set_layout = 0u;
+  }
+  st->cached_cmd_valid = 0;
+}
+
+static int fs_vk_create_compute_pipeline_from_spv(fs_vulkan_dmabuf_state* st,
+                                                  const uint32_t*         words,
+                                                  size_t                  word_count,
+                                                  fs_vk_pipeline_t*       out_pipe) {
+  *out_pipe = 0u;
+  fs_vk_shader_module_create_info smci;
+  std::memset(&smci, 0, sizeof(smci));
+  smci.sType    = FS_VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+  smci.codeSize = word_count * sizeof(uint32_t);
+  smci.pCode    = words;
+
+  fs_vk_shader_module_t mod = 0u;
+  const fs_vk_result_t sm_rc = st->fn_create_shader_module(st->vk_device, &smci, nullptr, &mod);
+  if (sm_rc != FS_VK_SUCCESS || mod == 0u) {
+    return 0;
+  }
+
+  fs_vk_compute_pipeline_create_info cpci;
+  std::memset(&cpci, 0, sizeof(cpci));
+  cpci.sType             = FS_VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+  cpci.stage.sType       = FS_VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CI;
+  cpci.stage.stage       = FS_VK_SHADER_STAGE_COMPUTE_BIT;
+  cpci.stage.module      = mod;
+  cpci.stage.pName       = "main";
+  cpci.layout            = st->vk_pipe_layout;
+  cpci.basePipelineIndex = -1;
+
+  const fs_vk_result_t rc =
+      st->fn_create_compute_pipelines(st->vk_device, 0u, 1u, &cpci, nullptr, out_pipe);
+  st->fn_destroy_shader_module(st->vk_device, mod, nullptr);
+  if (rc != FS_VK_SUCCESS || *out_pipe == 0u) {
+    return 0;
+  }
+  return 1;
+}
+
+static int fs_vk_init_compute_resources(fs_vulkan_dmabuf_state* st) {
+  if (!st || !st->vk_device || !st->vk_compute_queue || !st->fn_queue_submit ||
+      !st->fn_create_shader_module || !st->fn_destroy_shader_module ||
+      !st->fn_create_desc_set_layout || !st->fn_destroy_desc_set_layout ||
+      !st->fn_create_pipeline_layout || !st->fn_destroy_pipeline_layout ||
+      !st->fn_create_compute_pipelines || !st->fn_destroy_pipeline ||
+      !st->fn_create_desc_pool || !st->fn_destroy_desc_pool || !st->fn_alloc_desc_sets ||
+      !st->fn_update_desc_sets || !st->fn_create_cmd_pool || !st->fn_destroy_cmd_pool ||
+      !st->fn_alloc_cmd_bufs || !st->fn_reset_cmd_buf || !st->fn_begin_cmd_buf ||
+      !st->fn_end_cmd_buf || !st->fn_cmd_bind_pipeline || !st->fn_cmd_bind_desc_sets ||
+      !st->fn_cmd_push_constants || !st->fn_cmd_dispatch || !st->fn_create_fence ||
+      !st->fn_destroy_fence || !st->fn_reset_fences || !st->fn_wait_for_fences) {
+    return 0;
+  }
+
+  fs_vk_descriptor_set_layout_binding bindings[3];
+  std::memset(bindings, 0, sizeof(bindings));
+  for (uint32_t b = 0u; b < 3u; ++b) {
+    bindings[b].binding         = b;
+    bindings[b].descriptorType  = FS_VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[b].descriptorCount = 1u;
+    bindings[b].stageFlags      = FS_VK_SHADER_STAGE_COMPUTE_BIT;
+  }
+
+  fs_vk_descriptor_set_layout_create_info dslci;
+  std::memset(&dslci, 0, sizeof(dslci));
+  dslci.sType        = FS_VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CI;
+  dslci.bindingCount = 3u;
+  dslci.pBindings    = bindings;
+  if (st->fn_create_desc_set_layout(st->vk_device, &dslci, nullptr, &st->vk_desc_set_layout) !=
+          FS_VK_SUCCESS ||
+      st->vk_desc_set_layout == 0u) {
+    fs_vk_destroy_compute_resources(st);
+    return 0;
+  }
+
+  fs_vk_push_constant_range pcr;
+  pcr.stageFlags = FS_VK_SHADER_STAGE_COMPUTE_BIT;
+  pcr.offset     = 0u;
+  pcr.size       = static_cast<uint32_t>(sizeof(fs_vk_gemm_push_consts));
+
+  fs_vk_pipeline_layout_create_info plci;
+  std::memset(&plci, 0, sizeof(plci));
+  plci.sType                  = FS_VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+  plci.setLayoutCount         = 1u;
+  plci.pSetLayouts            = &st->vk_desc_set_layout;
+  plci.pushConstantRangeCount = 1u;
+  plci.pPushConstantRanges    = &pcr;
+  if (st->fn_create_pipeline_layout(st->vk_device, &plci, nullptr, &st->vk_pipe_layout) !=
+          FS_VK_SUCCESS ||
+      st->vk_pipe_layout == 0u) {
+    fs_vk_destroy_compute_resources(st);
+    return 0;
+  }
+
+  if (!fs_vk_create_compute_pipeline_from_spv(st, fs_vk_gemm_f32_spv,
+                                              fs_vk_gemm_f32_spv_words, &st->vk_pipe_f32)) {
+    fs_vk_destroy_compute_resources(st);
+    return 0;
+  }
+  if (!fs_vk_create_compute_pipeline_from_spv(st, fs_vk_gemm_i8_spv,
+                                              fs_vk_gemm_i8_spv_words, &st->vk_pipe_i8)) {
+    fs_vk_destroy_compute_resources(st);
+    return 0;
+  }
+  if (!fs_vk_create_compute_pipeline_from_spv(st, fs_vk_gemm_q8_0_spv,
+                                              fs_vk_gemm_q8_0_spv_words, &st->vk_pipe_q8_0)) {
+    fs_vk_destroy_compute_resources(st);
+    return 0;
+  }
+
+  fs_vk_descriptor_pool_size dps;
+  dps.type            = FS_VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  dps.descriptorCount = 3u * FS_VK_DESC_CACHE_CAP;
+
+  fs_vk_descriptor_pool_create_info dpci;
+  std::memset(&dpci, 0, sizeof(dpci));
+  dpci.sType         = FS_VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+  dpci.maxSets       = FS_VK_DESC_CACHE_CAP;
+  dpci.poolSizeCount = 1u;
+  dpci.pPoolSizes    = &dps;
+  if (st->fn_create_desc_pool(st->vk_device, &dpci, nullptr, &st->vk_desc_pool) !=
+          FS_VK_SUCCESS ||
+      st->vk_desc_pool == 0u) {
+    fs_vk_destroy_compute_resources(st);
+    return 0;
+  }
+
+  fs_vk_descriptor_set_layout_t layouts[FS_VK_DESC_CACHE_CAP];
+  fs_vk_descriptor_set_t        alloc_sets[FS_VK_DESC_CACHE_CAP];
+  for (uint32_t i = 0u; i < FS_VK_DESC_CACHE_CAP; ++i) {
+    layouts[i]    = st->vk_desc_set_layout;
+    alloc_sets[i] = 0u;
+  }
+  fs_vk_descriptor_set_allocate_info dsai;
+  std::memset(&dsai, 0, sizeof(dsai));
+  dsai.sType              = FS_VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+  dsai.descriptorPool     = st->vk_desc_pool;
+  dsai.descriptorSetCount = FS_VK_DESC_CACHE_CAP;
+  dsai.pSetLayouts        = layouts;
+  if (st->fn_alloc_desc_sets(st->vk_device, &dsai, alloc_sets) != FS_VK_SUCCESS) {
+    fs_vk_destroy_compute_resources(st);
+    return 0;
+  }
+  for (uint32_t i = 0u; i < FS_VK_DESC_CACHE_CAP; ++i) {
+    std::memset(&st->desc_cache[i], 0, sizeof(st->desc_cache[i]));
+    st->desc_cache[i].set = alloc_sets[i];
+  }
+
+  fs_vk_command_pool_create_info cpci;
+  std::memset(&cpci, 0, sizeof(cpci));
+  cpci.sType            = FS_VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+  cpci.flags            = FS_VK_COMMAND_POOL_CREATE_RESET_CMD_BUF_BIT;
+  cpci.queueFamilyIndex = st->compute_queue_family;
+  if (st->fn_create_cmd_pool(st->vk_device, &cpci, nullptr, &st->vk_cmd_pool) != FS_VK_SUCCESS ||
+      st->vk_cmd_pool == 0u) {
+    fs_vk_destroy_compute_resources(st);
+    return 0;
+  }
+
+  fs_vk_command_buffer_allocate_info cbai;
+  std::memset(&cbai, 0, sizeof(cbai));
+  cbai.sType              = FS_VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+  cbai.commandPool        = st->vk_cmd_pool;
+  cbai.level              = FS_VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  cbai.commandBufferCount = 1u;
+  if (st->fn_alloc_cmd_bufs(st->vk_device, &cbai, &st->vk_cmd_buf) != FS_VK_SUCCESS ||
+      !st->vk_cmd_buf) {
+    fs_vk_destroy_compute_resources(st);
+    return 0;
+  }
+
+  fs_vk_fence_create_info fci;
+  std::memset(&fci, 0, sizeof(fci));
+  fci.sType = FS_VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+  if (st->fn_create_fence(st->vk_device, &fci, nullptr, &st->vk_fence) != FS_VK_SUCCESS ||
+      st->vk_fence == 0u) {
+    fs_vk_destroy_compute_resources(st);
+    return 0;
+  }
+
+  if (st->timestamp_valid_bits > 0u && st->timestamp_period_ns > 0.0f &&
+      st->fn_create_query_pool && st->fn_destroy_query_pool && st->fn_cmd_reset_query_pool &&
+      st->fn_cmd_write_timestamp && st->fn_get_query_pool_results) {
+    fs_vk_query_pool_create_info qpci;
+    std::memset(&qpci, 0, sizeof(qpci));
+    qpci.sType      = FS_VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    qpci.queryType  = FS_VK_QUERY_TYPE_TIMESTAMP;
+    qpci.queryCount = 2u;
+    if (st->fn_create_query_pool(st->vk_device, &qpci, nullptr, &st->vk_query_pool) !=
+        FS_VK_SUCCESS) {
+      st->vk_query_pool = 0u;
+    }
+  }
+
+  return 1;
 }
 #endif /* __linux__ */
 
@@ -473,16 +1112,34 @@ static fs_status_t fs_vulkan_dmabuf_init(void* user_data, const fs_topology_t* t
 
 #ifdef __linux__
   if (!is_mock_topo) {
-    const char* loader =
-        (st->cfg.loader_path && st->cfg.loader_path[0] != '\0') ? st->cfg.loader_path : "libvulkan.so.1";
+    const char* env_loader = std::getenv("FREESCHED_VULKAN_LOADER");
+    const char* loader     = (st->loader_path_buf[0] != '\0')
+                                 ? st->loader_path_buf
+                                 : ((env_loader && env_loader[0] != '\0') ? env_loader
+                                                                          : "libvulkan.so.1");
     st->dl_handle = dlopen(loader, RTLD_LAZY | RTLD_LOCAL);
-    if (!st->dl_handle && (!st->cfg.loader_path || st->cfg.loader_path[0] == '\0')) {
+    if (!st->dl_handle && st->loader_path_buf[0] == '\0' &&
+        (!env_loader || env_loader[0] == '\0')) {
       st->dl_handle = dlopen("libvulkan.so", RTLD_LAZY | RTLD_LOCAL);
     }
 
     if (st->dl_handle) {
+      auto negotiate = reinterpret_cast<fs_vk_negotiate_icd_fn>(
+          dlsym(st->dl_handle, "vk_icdNegotiateLoaderICDInterfaceVersion"));
+      if (negotiate) {
+        uint32_t icd_ver = 5u;
+        if (negotiate(&icd_ver) != FS_VK_SUCCESS) {
+          icd_ver = 1u;
+          (void)negotiate(&icd_ver);
+        }
+      }
       auto get_proc = reinterpret_cast<fs_vk_get_instance_proc_addr_fn>(
           dlsym(st->dl_handle, "vkGetInstanceProcAddr"));
+      if (!get_proc) {
+        get_proc = reinterpret_cast<fs_vk_get_instance_proc_addr_fn>(
+            dlsym(st->dl_handle, "vk_icdGetInstanceProcAddr"));
+      }
+      st->fn_get_instance_proc_addr = get_proc;
       if (get_proc) {
         auto create_inst = reinterpret_cast<fs_vk_create_instance_fn>(
             get_proc(nullptr, "vkCreateInstance"));
@@ -528,8 +1185,8 @@ static fs_status_t fs_vulkan_dmabuf_init(void* user_data, const fs_topology_t* t
                   std::memset(&props, 0, sizeof(props));
                   get_props(devs[i], &props);
 
-                  if (st->cfg.preferred_driver && st->cfg.preferred_driver[0] != '\0' &&
-                      std::strstr(props.deviceName, st->cfg.preferred_driver) == nullptr) {
+                  if (st->preferred_driver_buf[0] != '\0' &&
+                      std::strstr(props.deviceName, st->preferred_driver_buf) == nullptr) {
                     continue;
                   }
 
@@ -582,7 +1239,13 @@ static fs_status_t fs_vulkan_dmabuf_init(void* user_data, const fs_topology_t* t
                                             : 0;
                   const int is_powervr = (props.vendorID == FS_VK_VENDOR_ID_IMAGINATION ||
                                           std::strstr(props.deviceName, "PowerVR") != nullptr ||
-                                          std::strstr(props.deviceName, "DXT-48-1536") != nullptr)
+                                          std::strstr(props.deviceName, "DXT-48-1536") != nullptr ||
+                                          std::strstr(props.deviceName, "CXTP-48-1536") != nullptr ||
+                                          std::strstr(props.deviceName, "FreePVR") != nullptr)
+                                             ? 1
+                                             : 0;
+                  const int is_freepvr = (std::strstr(props.deviceName, "FreePVR") != nullptr ||
+                                          std::strstr(props.deviceName, "Mesa") != nullptr)
                                              ? 1
                                              : 0;
                   if (is_iq9075) {
@@ -592,6 +1255,7 @@ static fs_status_t fs_vulkan_dmabuf_init(void* user_data, const fs_topology_t* t
                     if (is_powervr) score += 100;
                     else if (is_adreno) score += 80;
                   }
+                  if (is_freepvr) score += 50;
                   if (has_mem_fd && has_dmabuf) score += 20;
                   if (has_sem_fd) score += 10;
 
@@ -600,6 +1264,16 @@ static fs_status_t fs_vulkan_dmabuf_init(void* user_data, const fs_topology_t* t
                     st->vk_phys_dev               = devs[i];
                     st->vendor_id                 = props.vendorID;
                     st->device_id                 = props.deviceID;
+                    st->api_version               = props.apiVersion;
+                    uint32_t ts_cg                = 0u;
+                    float    ts_period            = 0.0f;
+                    std::memcpy(&ts_cg, reinterpret_cast<const uint8_t*>(&props) + 716u,
+                                sizeof(ts_cg));
+                    std::memcpy(&ts_period, reinterpret_cast<const uint8_t*>(&props) + 720u,
+                                sizeof(ts_period));
+                    st->has_timestamp_cg          = ts_cg != 0u ? 1 : 0;
+                    st->timestamp_period_ns       = (ts_period > 0.0f) ? ts_period : 0.0f;
+                    st->is_freepvr                = is_freepvr;
                     st->has_ext_memory_fd         = has_mem_fd;
                     st->has_ext_memory_dmabuf     = has_dmabuf;
                     st->has_ext_semaphore_fd      = has_sem_fd;
@@ -649,7 +1323,8 @@ static fs_status_t fs_vulkan_dmabuf_init(void* user_data, const fs_topology_t* t
                     for (uint32_t q = 0u; q < qf_count; ++q) {
                       if (qfs[q].queueCount > 0u &&
                           (qfs[q].queueFlags & FS_VK_QUEUE_COMPUTE_BIT) != 0u) {
-                        compute_qf = q;
+                        compute_qf               = q;
+                        st->timestamp_valid_bits = qfs[q].timestampValidBits;
                         break;
                       }
                     }
@@ -697,7 +1372,8 @@ static fs_status_t fs_vulkan_dmabuf_init(void* user_data, const fs_topology_t* t
                     dci.ppEnabledExtensionNames = enable_exts.empty() ? nullptr : enable_exts.data();
 
                     fs_vk_device_t dev = nullptr;
-                    if (create_dev(st->vk_phys_dev, &dci, nullptr, &dev) == FS_VK_SUCCESS && dev) {
+                    const fs_vk_result_t dev_rc = create_dev(st->vk_phys_dev, &dci, nullptr, &dev);
+                    if (dev_rc == FS_VK_SUCCESS && dev) {
                       st->vk_device = dev;
                       auto load_dev = [&](auto& dst, const char* name) {
                         using FnT = std::remove_reference_t<decltype(dst)>;
@@ -722,12 +1398,59 @@ static fs_status_t fs_vulkan_dmabuf_init(void* user_data, const fs_topology_t* t
                       load_dev(st->fn_destroy_sem, "vkDestroySemaphore");
                       load_dev(st->fn_import_sem_fd_khr, "vkImportSemaphoreFdKHR");
                       load_dev(st->fn_get_sem_fd_khr, "vkGetSemaphoreFdKHR");
+                      load_dev(st->fn_create_shader_module, "vkCreateShaderModule");
+                      load_dev(st->fn_destroy_shader_module, "vkDestroyShaderModule");
+                      load_dev(st->fn_create_desc_set_layout, "vkCreateDescriptorSetLayout");
+                      load_dev(st->fn_destroy_desc_set_layout, "vkDestroyDescriptorSetLayout");
+                      load_dev(st->fn_create_pipeline_layout, "vkCreatePipelineLayout");
+                      load_dev(st->fn_destroy_pipeline_layout, "vkDestroyPipelineLayout");
+                      load_dev(st->fn_create_compute_pipelines, "vkCreateComputePipelines");
+                      load_dev(st->fn_destroy_pipeline, "vkDestroyPipeline");
+                      load_dev(st->fn_create_desc_pool, "vkCreateDescriptorPool");
+                      load_dev(st->fn_destroy_desc_pool, "vkDestroyDescriptorPool");
+                      load_dev(st->fn_alloc_desc_sets, "vkAllocateDescriptorSets");
+                      load_dev(st->fn_update_desc_sets, "vkUpdateDescriptorSets");
+                      load_dev(st->fn_create_cmd_pool, "vkCreateCommandPool");
+                      load_dev(st->fn_destroy_cmd_pool, "vkDestroyCommandPool");
+                      load_dev(st->fn_alloc_cmd_bufs, "vkAllocateCommandBuffers");
+                      load_dev(st->fn_reset_cmd_buf, "vkResetCommandBuffer");
+                      load_dev(st->fn_begin_cmd_buf, "vkBeginCommandBuffer");
+                      load_dev(st->fn_end_cmd_buf, "vkEndCommandBuffer");
+                      load_dev(st->fn_cmd_bind_pipeline, "vkCmdBindPipeline");
+                      load_dev(st->fn_cmd_bind_desc_sets, "vkCmdBindDescriptorSets");
+                      load_dev(st->fn_cmd_push_constants, "vkCmdPushConstants");
+                      load_dev(st->fn_cmd_dispatch, "vkCmdDispatch");
+                      load_dev(st->fn_create_fence, "vkCreateFence");
+                      load_dev(st->fn_destroy_fence, "vkDestroyFence");
+                      load_dev(st->fn_reset_fences, "vkResetFences");
+                      load_dev(st->fn_wait_for_fences, "vkWaitForFences");
+                      load_dev(st->fn_create_query_pool, "vkCreateQueryPool");
+                      load_dev(st->fn_destroy_query_pool, "vkDestroyQueryPool");
+                      load_dev(st->fn_cmd_reset_query_pool, "vkCmdResetQueryPool");
+                      load_dev(st->fn_cmd_write_timestamp, "vkCmdWriteTimestamp");
+                      load_dev(st->fn_get_query_pool_results, "vkGetQueryPoolResults");
+                      load_dev(st->fn_map_memory, "vkMapMemory");
+                      load_dev(st->fn_unmap_memory, "vkUnmapMemory");
 
                       if (st->fn_get_device_queue) {
                         st->fn_get_device_queue(dev, compute_qf, 0u, &st->vk_compute_queue);
                       }
-                      st->device_active = 1;
+                      if (fs_vk_init_compute_resources(st)) {
+                        st->device_active = 1;
+                      } else {
+                        if (st->fn_destroy_device) {
+                          st->fn_destroy_device(dev, nullptr);
+                        }
+                        st->vk_device        = nullptr;
+                        st->vk_compute_queue = nullptr;
+                        st->device_active    = 0;
+                        st->hw_probe_ok      = 0;
+                      }
+                    } else {
+                      st->hw_probe_ok = 0;
                     }
+                  } else {
+                    st->hw_probe_ok = 0;
                   }
                 }
               }
@@ -741,7 +1464,7 @@ static fs_status_t fs_vulkan_dmabuf_init(void* user_data, const fs_topology_t* t
   (void)is_mock_topo;
 #endif
 
-  if (!st->hw_probe_ok && !st->cfg.allow_mock_fallback) {
+  if ((!st->hw_probe_ok || !st->device_active) && !st->cfg.allow_mock_fallback) {
     return FS_ERR_NO_BACKEND;
   }
   return FS_OK;
@@ -766,6 +1489,7 @@ static void fs_vulkan_dmabuf_shutdown(void* user_data) {
     if (st->vk_compute_queue && st->fn_queue_wait_idle) {
       (void)st->fn_queue_wait_idle(st->vk_compute_queue);
     }
+    fs_vk_destroy_compute_resources(st);
     if (st->fn_destroy_device) {
       st->fn_destroy_device(st->vk_device, nullptr);
     }
@@ -773,8 +1497,15 @@ static void fs_vulkan_dmabuf_shutdown(void* user_data) {
     st->vk_compute_queue = nullptr;
   }
   if (st->vk_instance && st->dl_handle) {
-    auto get_proc = reinterpret_cast<fs_vk_get_instance_proc_addr_fn>(
-        dlsym(st->dl_handle, "vkGetInstanceProcAddr"));
+    auto get_proc = st->fn_get_instance_proc_addr;
+    if (!get_proc) {
+      get_proc = reinterpret_cast<fs_vk_get_instance_proc_addr_fn>(
+          dlsym(st->dl_handle, "vkGetInstanceProcAddr"));
+    }
+    if (!get_proc) {
+      get_proc = reinterpret_cast<fs_vk_get_instance_proc_addr_fn>(
+          dlsym(st->dl_handle, "vk_icdGetInstanceProcAddr"));
+    }
     if (get_proc) {
       auto destroy_inst = reinterpret_cast<fs_vk_destroy_instance_fn>(
           get_proc(st->vk_instance, "vkDestroyInstance"));
@@ -793,8 +1524,35 @@ static void fs_vulkan_dmabuf_shutdown(void* user_data) {
 }
 
 static int fs_vulkan_dmabuf_supports(void* user_data, const fs_op_desc_t* op) {
-  (void)user_data;
+  auto* st = static_cast<fs_vulkan_dmabuf_state*>(user_data);
   if (!op) {
+    return 0;
+  }
+  if (st && (st->device_active || !st->cfg.allow_mock_fallback)) {
+    if (!st->device_active) {
+      return 0;
+    }
+    if (op->act_dtype != FS_DTYPE_F32 || op->m_dim == 0u || op->k_dim == 0u || op->n_dim == 0u) {
+      return 0;
+    }
+    if (op->type != FS_OP_GEMM && op->type != FS_OP_PREFILL_GEMM &&
+        op->type != FS_OP_DECODE_GEMV && op->type != FS_OP_VISION_CONV) {
+      return 0;
+    }
+    if (op->activation != FS_ACT_NONE && op->activation != FS_ACT_RELU &&
+        op->activation != FS_ACT_RELU6 && op->activation != FS_ACT_SILU &&
+        op->activation != FS_ACT_GELU) {
+      return 0;
+    }
+    if (op->weight_dtype == FS_DTYPE_F32) {
+      return 1;
+    }
+    if (op->weight_dtype == FS_DTYPE_I8 && (op->k_dim % 4u) == 0u) {
+      return 1;
+    }
+    if (op->weight_dtype == FS_DTYPE_Q8_0 && (op->k_dim % 32u) == 0u) {
+      return 1;
+    }
     return 0;
   }
   switch (op->type) {
@@ -837,6 +1595,10 @@ static fs_status_t fs_vulkan_dmabuf_import(void* user_data, fs_dmabuf_t* buf) {
     const off_t fd_len = lseek(buf->dmabuf_fd, 0, SEEK_END);
     const size_t backing_sz =
         (fd_len > 0 && static_cast<size_t>(fd_len) >= buf->size) ? static_cast<size_t>(fd_len) : buf->size;
+    const size_t raw_sz     = (buf->size > 0u) ? buf->size : backing_sz;
+    const size_t aligned4   = fs_align_up(raw_sz, 4u);
+    const size_t vk_sz      = (backing_sz >= buf->offset + aligned4 && aligned4 >= raw_sz) ? aligned4 : raw_sz;
+    const size_t vk_off     = (backing_sz >= buf->offset + vk_sz) ? buf->offset : 0u;
 
     fs_vk_ext_memory_buffer_create_info ext_bci;
     std::memset(&ext_bci, 0, sizeof(ext_bci));
@@ -847,7 +1609,7 @@ static fs_status_t fs_vulkan_dmabuf_import(void* user_data, fs_dmabuf_t* buf) {
     std::memset(&bci, 0, sizeof(bci));
     bci.sType       = FS_VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.pNext       = &ext_bci;
-    bci.size        = static_cast<fs_vk_device_size_t>(buf->size > 0u ? buf->size : backing_sz);
+    bci.size        = static_cast<fs_vk_device_size_t>(vk_off + vk_sz);
     bci.usage       = FS_VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | FS_VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                       FS_VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (st->has_buffer_device_address) {
@@ -889,7 +1651,7 @@ static fs_status_t fs_vulkan_dmabuf_import(void* user_data, fs_dmabuf_t* buf) {
             mai.sType           = FS_VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
             mai.pNext           = &imp_info;
             mai.allocationSize  = std::max<fs_vk_device_size_t>(
-                mem_reqs.size, static_cast<fs_vk_device_size_t>(buf->size > 0u ? buf->size : backing_sz));
+                mem_reqs.size, static_cast<fs_vk_device_size_t>(vk_off + vk_sz));
             mai.memoryTypeIndex = mem_idx;
 
             fs_vk_device_memory_t vk_mem = 0u;
@@ -910,10 +1672,14 @@ static fs_status_t fs_vulkan_dmabuf_import(void* user_data, fs_dmabuf_t* buf) {
                   dev_addr = vk_mem;
                 }
                 fs_vk_imported_buf ent;
+                std::memset(&ent, 0, sizeof(ent));
                 ent.vk_buffer    = vk_buf;
                 ent.vk_memory    = vk_mem;
                 ent.device_addr  = dev_addr;
                 ent.alloc_size   = static_cast<size_t>(mai.allocationSize);
+                ent.vk_size      = vk_sz;
+                ent.vk_offset    = vk_off;
+                ent.data_size    = raw_sz;
                 ent.is_real_vk   = 1;
                 st->imports[buf->buf_id] = ent;
                 st->total_imports++;
@@ -931,20 +1697,100 @@ static fs_status_t fs_vulkan_dmabuf_import(void* user_data, fs_dmabuf_t* buf) {
       st->fn_destroy_buffer(st->vk_device, vk_buf, nullptr);
     }
 
+    if (st->cfg.require_dmabuf_ext && !st->cfg.allow_mock_fallback) {
+      return FS_ERR_DEVICE;
+    }
+  }
+
+  /* Explicit host-visible staging fallback only when require_dmabuf_ext == 0 */
+  if (st->device_active && st->vk_device && !st->cfg.require_dmabuf_ext &&
+      st->fn_create_buffer && st->fn_destroy_buffer && st->fn_get_buf_mem_reqs &&
+      st->fn_bind_buf_mem && st->fn_alloc_mem && st->fn_free_mem && st->fn_map_memory) {
+    const size_t raw_sz = (buf->size > 0u) ? buf->size : 4u;
+    const size_t vk_sz  = std::max<size_t>(4u, fs_align_up(raw_sz, 4u));
+
+    fs_vk_buffer_create_info bci;
+    std::memset(&bci, 0, sizeof(bci));
+    bci.sType       = FS_VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size        = static_cast<fs_vk_device_size_t>(vk_sz);
+    bci.usage       = FS_VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | FS_VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                      FS_VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.sharingMode = FS_VK_SHARING_MODE_EXCLUSIVE;
+
+    fs_vk_buffer_t vk_buf = 0u;
+    if (st->fn_create_buffer(st->vk_device, &bci, nullptr, &vk_buf) == FS_VK_SUCCESS && vk_buf != 0u) {
+      fs_vk_memory_requirements mem_reqs;
+      std::memset(&mem_reqs, 0, sizeof(mem_reqs));
+      st->fn_get_buf_mem_reqs(st->vk_device, vk_buf, &mem_reqs);
+
+      const uint32_t mem_idx = fs_vk_select_mem_type_flags(
+          st->mem_props, mem_reqs.memoryTypeBits,
+          FS_VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | FS_VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+      if (mem_idx != UINT32_MAX) {
+        fs_vk_memory_allocate_info mai;
+        std::memset(&mai, 0, sizeof(mai));
+        mai.sType           = FS_VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize  = std::max<fs_vk_device_size_t>(mem_reqs.size, vk_sz);
+        mai.memoryTypeIndex = mem_idx;
+
+        fs_vk_device_memory_t vk_mem = 0u;
+        if (st->fn_alloc_mem(st->vk_device, &mai, nullptr, &vk_mem) == FS_VK_SUCCESS &&
+            vk_mem != 0u) {
+          void* mapped = nullptr;
+          if (st->fn_bind_buf_mem(st->vk_device, vk_buf, vk_mem, 0u) == FS_VK_SUCCESS &&
+              st->fn_map_memory(st->vk_device, vk_mem, 0u, FS_VK_WHOLE_SIZE, 0u, &mapped) ==
+                  FS_VK_SUCCESS &&
+              mapped != nullptr) {
+            if (buf->host_ptr && buf->size > 0u) {
+              std::memcpy(mapped, buf->host_ptr, buf->size);
+            }
+            fs_vk_imported_buf ent;
+            std::memset(&ent, 0, sizeof(ent));
+            ent.vk_buffer            = vk_buf;
+            ent.vk_memory            = vk_mem;
+            ent.device_addr          = vk_mem;
+            ent.alloc_size           = static_cast<size_t>(mai.allocationSize);
+            ent.vk_size              = vk_sz;
+            ent.vk_offset            = 0u;
+            ent.data_size            = buf->size;
+            ent.mapped_ptr           = mapped;
+            ent.uploaded_gen         = buf->generation;
+            ent.is_real_vk           = 1;
+            ent.is_staging           = 1;
+            st->imports[buf->buf_id] = ent;
+            st->total_imports++;
+            buf->vk_device_addr = vk_mem;
+            return FS_OK;
+          }
+          st->fn_free_mem(st->vk_device, vk_mem, nullptr);
+        }
+      }
+      st->fn_destroy_buffer(st->vk_device, vk_buf, nullptr);
+    }
     if (!st->cfg.allow_mock_fallback) {
       return FS_ERR_DEVICE;
     }
   }
+  if (st->device_active && !st->cfg.allow_mock_fallback) {
+    return FS_ERR_DEVICE;
+  }
 #endif
+
+  if (!st->cfg.allow_mock_fallback) {
+    return FS_ERR_NO_BACKEND;
+  }
 
   /* Mock / host-reference zero-copy import tracking */
   const uint64_t synthetic_addr =
       (buf->vk_device_addr != 0u) ? buf->vk_device_addr : (0x200000000ULL + (buf->buf_id << 20));
   fs_vk_imported_buf ent;
+  std::memset(&ent, 0, sizeof(ent));
   ent.vk_buffer            = 0u;
   ent.vk_memory            = 0u;
   ent.device_addr          = synthetic_addr;
   ent.alloc_size           = buf->size;
+  ent.vk_size              = buf->size;
+  ent.data_size            = buf->size;
   ent.is_real_vk           = 0;
   st->imports[buf->buf_id] = ent;
   st->total_imports++;
@@ -981,172 +1827,323 @@ static fs_status_t fs_vulkan_dmabuf_execute(void*               user_data,
     return FS_ERR_INVALID_ARG;
   }
   if (!fs_vulkan_check_buf_compatible(st, op->input_a) ||
+      !fs_vulkan_check_buf_compatible(st, op->input_b) ||
       !fs_vulkan_check_buf_compatible(st, op->output)) {
     return FS_ERR_UNSUPPORTED;
   }
-  if (!st->cfg.allow_mock_fallback && !st->hw_probe_ok) {
+  {
+    fs_status_t bounds = fs_ref_check_op_bounds(op);
+    if (bounds != FS_OK) {
+      return bounds;
+    }
+  }
+  if (!st->cfg.allow_mock_fallback && (!st->hw_probe_ok || !st->device_active)) {
     return FS_ERR_NO_BACKEND;
   }
 
-  int exported_sync_fd = -1;
-
 #ifdef __linux__
-  /*
-   * When a real Vulkan device with VK_KHR_external_semaphore_fd is active,
-   * bridge incoming sync_file waits and outgoing sync_file signals through
-   * real VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT semaphores on the
-   * compute queue with strict FD ownership hygiene.
-   */
-  int wait_completed_on_vk = 0;
-  int vk_sync_failed       = 0;
-  if (st->device_active && st->vk_device && st->vk_compute_queue && st->has_ext_semaphore_fd &&
-      st->fn_create_sem && st->fn_destroy_sem && st->fn_queue_submit && st->fn_queue_wait_idle) {
+  if (st->device_active && st->vk_device && st->vk_compute_queue) {
+    fs_vk_pipeline_t pipe = 0u;
+    if (op->act_dtype == FS_DTYPE_F32 && op->m_dim > 0u && op->k_dim > 0u && op->n_dim > 0u &&
+        (op->type == FS_OP_GEMM || op->type == FS_OP_PREFILL_GEMM ||
+         op->type == FS_OP_DECODE_GEMV || op->type == FS_OP_VISION_CONV) &&
+        (op->activation == FS_ACT_NONE || op->activation == FS_ACT_RELU ||
+         op->activation == FS_ACT_RELU6 || op->activation == FS_ACT_SILU ||
+         op->activation == FS_ACT_GELU)) {
+      if (op->weight_dtype == FS_DTYPE_F32) {
+        pipe = st->vk_pipe_f32;
+      } else if (op->weight_dtype == FS_DTYPE_I8 && (op->k_dim % 4u) == 0u) {
+        pipe = st->vk_pipe_i8;
+      } else if (op->weight_dtype == FS_DTYPE_Q8_0 && (op->k_dim % 32u) == 0u) {
+        pipe = st->vk_pipe_q8_0;
+      }
+    }
+    if (pipe == 0u || !op->input_a || !op->input_b || !op->output) {
+      return FS_ERR_UNSUPPORTED;
+    }
+
     std::lock_guard<std::mutex> lk(st->mu);
-    fs_vk_semaphore_t           wait_sem = 0u;
-    fs_vk_semaphore_t           sig_sem  = 0u;
+    auto                        it_a = st->imports.find(op->input_a->buf_id);
+    auto                        it_b = st->imports.find(op->input_b->buf_id);
+    auto                        it_c = st->imports.find(op->output->buf_id);
+    if (it_a == st->imports.end() || it_b == st->imports.end() || it_c == st->imports.end()) {
+      return FS_ERR_DEVICE;
+    }
+    fs_vk_imported_buf& ent_a = it_a->second;
+    fs_vk_imported_buf& ent_b = it_b->second;
+    fs_vk_imported_buf& ent_c = it_c->second;
+    if (!ent_a.is_real_vk || !ent_b.is_real_vk || !ent_c.is_real_vk ||
+        ent_a.vk_buffer == 0u || ent_b.vk_buffer == 0u || ent_c.vk_buffer == 0u) {
+      return FS_ERR_DEVICE;
+    }
 
-    if (wait_fence && wait_fence->sync_file_fd >= 0 && st->fn_import_sem_fd_khr) {
-      fs_vk_semaphore_create_info sci;
-      std::memset(&sci, 0, sizeof(sci));
-      sci.sType = FS_VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-      if (st->fn_create_sem(st->vk_device, &sci, nullptr, &wait_sem) == FS_VK_SUCCESS &&
-          wait_sem != 0u) {
+    if (ent_a.is_staging && ent_a.mapped_ptr && op->input_a->host_ptr && ent_a.data_size > 0u) {
+      std::memcpy(ent_a.mapped_ptr, op->input_a->host_ptr, ent_a.data_size);
+      st->staging_copies++;
+    }
+    if (ent_b.is_staging && ent_b.mapped_ptr && op->input_b->host_ptr && ent_b.data_size > 0u &&
+        ((op->input_b->flags & FS_BUF_IMMUTABLE_WEIGHT) == 0u ||
+         ent_b.uploaded_gen != op->input_b->generation)) {
+      std::memcpy(ent_b.mapped_ptr, op->input_b->host_ptr, ent_b.data_size);
+      ent_b.uploaded_gen = op->input_b->generation;
+      st->staging_copies++;
+    }
+
+    fs_vk_semaphore_t wait_sem = 0u;
+    if (wait_fence && wait_fence->sync_file_fd >= 0) {
+      if (st->has_ext_semaphore_fd && st->fn_create_sem && st->fn_destroy_sem &&
+          st->fn_import_sem_fd_khr) {
+        fs_vk_semaphore_create_info sci;
+        std::memset(&sci, 0, sizeof(sci));
+        sci.sType = FS_VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        if (st->fn_create_sem(st->vk_device, &sci, nullptr, &wait_sem) != FS_VK_SUCCESS ||
+            wait_sem == 0u) {
+          return FS_ERR_FENCE;
+        }
         const int dup_fd = fs_vk_dup_fd_cloexec(wait_fence->sync_file_fd);
-        if (dup_fd >= 0) {
-          fs_vk_import_semaphore_fd_info_khr isfi;
-          std::memset(&isfi, 0, sizeof(isfi));
-          isfi.sType      = FS_VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
-          isfi.semaphore  = wait_sem;
-          isfi.flags      = FS_VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
-          isfi.handleType = FS_VK_EXT_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-          isfi.fd         = dup_fd;
-          if (st->fn_import_sem_fd_khr(st->vk_device, &isfi) == FS_VK_SUCCESS) {
-            /* Vulkan takes ownership of dup_fd on success */
-            st->sync_fd_imports++;
-          } else {
-            close(dup_fd);
-            st->fn_destroy_sem(st->vk_device, wait_sem, nullptr);
-            wait_sem       = 0u;
-            vk_sync_failed = 1;
-          }
-        } else {
+        if (dup_fd < 0) {
           st->fn_destroy_sem(st->vk_device, wait_sem, nullptr);
-          wait_sem       = 0u;
-          vk_sync_failed = 1;
+          return FS_ERR_FENCE;
         }
+        fs_vk_import_semaphore_fd_info_khr isfi;
+        std::memset(&isfi, 0, sizeof(isfi));
+        isfi.sType      = FS_VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
+        isfi.semaphore  = wait_sem;
+        isfi.flags      = FS_VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
+        isfi.handleType = FS_VK_EXT_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+        isfi.fd         = dup_fd;
+        if (st->fn_import_sem_fd_khr(st->vk_device, &isfi) != FS_VK_SUCCESS) {
+          close(dup_fd);
+          st->fn_destroy_sem(st->vk_device, wait_sem, nullptr);
+          return FS_ERR_FENCE;
+        }
+        st->sync_fd_imports++;
       } else {
-        vk_sync_failed = 1;
-      }
-    }
-
-    if (out_signal_fence && st->fn_get_sem_fd_khr) {
-      fs_vk_export_semaphore_create_info esci;
-      std::memset(&esci, 0, sizeof(esci));
-      esci.sType       = FS_VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
-      esci.handleTypes = FS_VK_EXT_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-
-      fs_vk_semaphore_create_info sci;
-      std::memset(&sci, 0, sizeof(sci));
-      sci.sType = FS_VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-      sci.pNext = &esci;
-      (void)st->fn_create_sem(st->vk_device, &sci, nullptr, &sig_sem);
-    }
-
-    if (wait_sem != 0u || sig_sem != 0u) {
-      const fs_vk_flags_t wait_stage = FS_VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-      fs_vk_submit_info   si;
-      std::memset(&si, 0, sizeof(si));
-      si.sType                = FS_VK_STRUCTURE_TYPE_SUBMIT_INFO;
-      si.waitSemaphoreCount   = (wait_sem != 0u) ? 1u : 0u;
-      si.pWaitSemaphores      = (wait_sem != 0u) ? &wait_sem : nullptr;
-      si.pWaitDstStageMask    = (wait_sem != 0u) ? &wait_stage : nullptr;
-      si.signalSemaphoreCount = (sig_sem != 0u) ? 1u : 0u;
-      si.pSignalSemaphores    = (sig_sem != 0u) ? &sig_sem : nullptr;
-
-      if (st->fn_queue_submit(st->vk_compute_queue, 1u, &si, 0u) == FS_VK_SUCCESS) {
-        if (sig_sem != 0u && st->fn_get_sem_fd_khr) {
-          fs_vk_semaphore_get_fd_info_khr sgfi;
-          std::memset(&sgfi, 0, sizeof(sgfi));
-          sgfi.sType      = FS_VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
-          sgfi.semaphore  = sig_sem;
-          sgfi.handleType = FS_VK_EXT_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-          int out_fd      = -1;
-          if (st->fn_get_sem_fd_khr(st->vk_device, &sgfi, &out_fd) == FS_VK_SUCCESS &&
-              out_fd >= 0) {
-            exported_sync_fd = out_fd;
-            st->sync_fd_exports++;
-          }
+        fs_status_t wst = fs_fence_wait(wait_fence, 5000u);
+        if (wst != FS_OK) {
+          return wst;
         }
-        if (st->fn_queue_wait_idle(st->vk_compute_queue) == FS_VK_SUCCESS) {
-          if (wait_sem != 0u) {
-            wait_completed_on_vk = 1;
-          }
-        } else {
-          vk_sync_failed = 1;
-          if (exported_sync_fd >= 0) {
-            close(exported_sync_fd);
-            exported_sync_fd = -1;
-          }
-        }
-      } else {
-        vk_sync_failed = 1;
+      }
+    } else if (wait_fence) {
+      fs_status_t wst = fs_fence_wait(wait_fence, 5000u);
+      if (wst != FS_OK) {
+        return wst;
       }
     }
 
-    if (wait_sem != 0u) {
-      st->fn_destroy_sem(st->vk_device, wait_sem, nullptr);
-    }
-    if (sig_sem != 0u) {
-      st->fn_destroy_sem(st->vk_device, sig_sem, nullptr);
-    }
-  }
-  if (vk_sync_failed && !st->cfg.allow_mock_fallback) {
-    if (exported_sync_fd >= 0) {
-      close(exported_sync_fd);
-    }
-    return FS_ERR_DEVICE;
-  }
-  if (wait_fence && !wait_completed_on_vk) {
-    fs_status_t wst = fs_fence_wait(wait_fence, 5000u);
-    if (wst != FS_OK) {
-      if (exported_sync_fd >= 0) {
-        close(exported_sync_fd);
+    auto destroy_wait_sem = [&]() {
+      if (wait_sem != 0u && st->fn_destroy_sem) {
+        st->fn_destroy_sem(st->vk_device, wait_sem, nullptr);
+        wait_sem = 0u;
       }
-      return wst;
+    };
+
+    /* Look up or update a preallocated descriptor set */
+    uint32_t slot_idx = UINT32_MAX;
+    uint32_t lru_idx  = 0u;
+    for (uint32_t i = 0u; i < FS_VK_DESC_CACHE_CAP; ++i) {
+      const fs_vk_desc_cache_slot& s = st->desc_cache[i];
+      if (s.buf_a == ent_a.vk_buffer && s.buf_b == ent_b.vk_buffer &&
+          s.buf_c == ent_c.vk_buffer && s.off_a == ent_a.vk_offset &&
+          s.off_b == ent_b.vk_offset && s.off_c == ent_c.vk_offset &&
+          s.sz_a == ent_a.vk_size && s.sz_b == ent_b.vk_size && s.sz_c == ent_c.vk_size) {
+        slot_idx = i;
+        break;
+      }
+      if (s.last_used < st->desc_cache[lru_idx].last_used) {
+        lru_idx = i;
+      }
     }
+    if (slot_idx == UINT32_MAX) {
+      slot_idx                       = lru_idx;
+      fs_vk_desc_cache_slot& dst     = st->desc_cache[slot_idx];
+      fs_vk_descriptor_buffer_info infos[3];
+      infos[0] = {ent_a.vk_buffer, static_cast<fs_vk_device_size_t>(ent_a.vk_offset),
+                  static_cast<fs_vk_device_size_t>(ent_a.vk_size)};
+      infos[1] = {ent_b.vk_buffer, static_cast<fs_vk_device_size_t>(ent_b.vk_offset),
+                  static_cast<fs_vk_device_size_t>(ent_b.vk_size)};
+      infos[2] = {ent_c.vk_buffer, static_cast<fs_vk_device_size_t>(ent_c.vk_offset),
+                  static_cast<fs_vk_device_size_t>(ent_c.vk_size)};
+
+      fs_vk_write_descriptor_set writes[3];
+      std::memset(writes, 0, sizeof(writes));
+      for (uint32_t b = 0u; b < 3u; ++b) {
+        writes[b].sType           = FS_VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[b].dstSet          = dst.set;
+        writes[b].dstBinding      = b;
+        writes[b].descriptorCount = 1u;
+        writes[b].descriptorType  = FS_VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[b].pBufferInfo     = &infos[b];
+      }
+      st->fn_update_desc_sets(st->vk_device, 3u, writes, 0u, nullptr);
+      dst.buf_a = ent_a.vk_buffer;
+      dst.buf_b = ent_b.vk_buffer;
+      dst.buf_c = ent_c.vk_buffer;
+      dst.off_a = ent_a.vk_offset;
+      dst.off_b = ent_b.vk_offset;
+      dst.off_c = ent_c.vk_offset;
+      dst.sz_a  = ent_a.vk_size;
+      dst.sz_b  = ent_b.vk_size;
+      dst.sz_c  = ent_c.vk_size;
+      st->desc_update_gen++;
+      st->cached_cmd_valid = 0;
+    }
+    st->desc_cache[slot_idx].last_used = ++st->desc_use_seq;
+    const fs_vk_descriptor_set_t dset  = st->desc_cache[slot_idx].set;
+
+    const uint32_t act_kind = static_cast<uint32_t>(op->activation);
+    if (!st->cached_cmd_valid || st->cached_cmd_pipe != pipe || st->cached_cmd_desc_set != dset ||
+        st->cached_cmd_desc_gen != st->desc_update_gen ||
+        st->cached_cmd_buf_a != ent_a.vk_buffer || st->cached_cmd_buf_b != ent_b.vk_buffer ||
+        st->cached_cmd_buf_c != ent_c.vk_buffer || st->cached_cmd_m != op->m_dim ||
+        st->cached_cmd_k != op->k_dim || st->cached_cmd_n != op->n_dim ||
+        st->cached_cmd_act != act_kind) {
+      if (st->fn_reset_cmd_buf(st->vk_cmd_buf, 0u) != FS_VK_SUCCESS) {
+        destroy_wait_sem();
+        return FS_ERR_DEVICE;
+      }
+      fs_vk_command_buffer_begin_info cbbi;
+      std::memset(&cbbi, 0, sizeof(cbbi));
+      cbbi.sType = FS_VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+      if (st->fn_begin_cmd_buf(st->vk_cmd_buf, &cbbi) != FS_VK_SUCCESS) {
+        destroy_wait_sem();
+        return FS_ERR_DEVICE;
+      }
+      if (st->vk_query_pool != 0u) {
+        st->fn_cmd_reset_query_pool(st->vk_cmd_buf, st->vk_query_pool, 0u, 2u);
+        st->fn_cmd_write_timestamp(st->vk_cmd_buf, FS_VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                   st->vk_query_pool, 0u);
+      }
+      st->fn_cmd_bind_pipeline(st->vk_cmd_buf, FS_VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+      st->fn_cmd_bind_desc_sets(st->vk_cmd_buf, FS_VK_PIPELINE_BIND_POINT_COMPUTE,
+                                st->vk_pipe_layout, 0u, 1u, &dset, 0u, nullptr);
+      fs_vk_gemm_push_consts pc{op->m_dim, op->k_dim, op->n_dim, act_kind, 0u};
+      st->fn_cmd_push_constants(st->vk_cmd_buf, st->vk_pipe_layout,
+                                FS_VK_SHADER_STAGE_COMPUTE_BIT, 0u,
+                                static_cast<uint32_t>(sizeof(pc)), &pc);
+      const uint32_t gx = (op->n_dim + 15u) / 16u;
+      const uint32_t gy = (op->m_dim + 3u) / 4u;
+      st->fn_cmd_dispatch(st->vk_cmd_buf, gx, gy, 1u);
+      if (st->vk_query_pool != 0u) {
+        st->fn_cmd_write_timestamp(st->vk_cmd_buf, FS_VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                   st->vk_query_pool, 1u);
+      }
+      if (st->fn_end_cmd_buf(st->vk_cmd_buf) != FS_VK_SUCCESS) {
+        st->cached_cmd_valid = 0;
+        destroy_wait_sem();
+        return FS_ERR_DEVICE;
+      }
+      st->cached_cmd_valid    = 1;
+      st->cached_cmd_pipe     = pipe;
+      st->cached_cmd_desc_set = dset;
+      st->cached_cmd_desc_gen = st->desc_update_gen;
+      st->cached_cmd_buf_a    = ent_a.vk_buffer;
+      st->cached_cmd_buf_b    = ent_b.vk_buffer;
+      st->cached_cmd_buf_c    = ent_c.vk_buffer;
+      st->cached_cmd_m        = op->m_dim;
+      st->cached_cmd_k        = op->k_dim;
+      st->cached_cmd_n        = op->n_dim;
+      st->cached_cmd_act      = act_kind;
+    }
+
+    const uint64_t t0 = fs_now_us();
+    if (st->fn_reset_fences(st->vk_device, 1u, &st->vk_fence) != FS_VK_SUCCESS) {
+      destroy_wait_sem();
+      return FS_ERR_DEVICE;
+    }
+    const fs_vk_flags_t wait_stage = FS_VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    fs_vk_submit_info   si;
+    std::memset(&si, 0, sizeof(si));
+    si.sType              = FS_VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.waitSemaphoreCount = (wait_sem != 0u) ? 1u : 0u;
+    si.pWaitSemaphores    = (wait_sem != 0u) ? &wait_sem : nullptr;
+    si.pWaitDstStageMask  = (wait_sem != 0u) ? &wait_stage : nullptr;
+    si.commandBufferCount = 1u;
+    si.pCommandBuffers    = &st->vk_cmd_buf;
+
+    const fs_vk_result_t sub_rc = st->fn_queue_submit(st->vk_compute_queue, 1u, &si, st->vk_fence);
+    fs_vk_result_t       wait_rc = FS_VK_SUCCESS;
+    if (sub_rc == FS_VK_SUCCESS) {
+      wait_rc = st->fn_wait_for_fences(st->vk_device, 1u, &st->vk_fence, 1u, 5000000000ULL);
+    }
+    destroy_wait_sem();
+    if (sub_rc != FS_VK_SUCCESS) {
+      return FS_ERR_DEVICE;
+    }
+    if (wait_rc != FS_VK_SUCCESS) {
+      return (wait_rc == FS_VK_TIMEOUT) ? FS_ERR_TIMEOUT : FS_ERR_DEVICE;
+    }
+    const uint64_t t1      = fs_now_us();
+    const uint64_t wall_us = (t1 > t0) ? (t1 - t0) : 1u;
+
+    if (ent_c.is_staging && ent_c.mapped_ptr && op->output->host_ptr && ent_c.data_size > 0u) {
+      std::memcpy(op->output->host_ptr, ent_c.mapped_ptr, ent_c.data_size);
+      st->staging_copies++;
+    }
+
+    uint64_t hw_us = wall_us;
+    if (st->vk_query_pool != 0u && st->timestamp_period_ns > 0.0f) {
+      uint64_t ts[2] = {0u, 0u};
+      if (st->fn_get_query_pool_results(
+              st->vk_device, st->vk_query_pool, 0u, 2u, sizeof(ts), ts, sizeof(uint64_t),
+              FS_VK_QUERY_RESULT_64_BIT | FS_VK_QUERY_RESULT_WAIT_BIT) == FS_VK_SUCCESS) {
+        const uint64_t mask = (st->timestamp_valid_bits >= 64u)
+                                  ? UINT64_MAX
+                                  : ((1ULL << st->timestamp_valid_bits) - 1ULL);
+        const uint64_t delta_ticks = (ts[1] - ts[0]) & mask;
+        if (ts[1] != ts[0] && delta_ticks > 0u) {
+          const double ns =
+              static_cast<double>(delta_ticks) * static_cast<double>(st->timestamp_period_ns);
+          const uint64_t q_us = static_cast<uint64_t>(ns / 1000.0);
+          hw_us               = (q_us > 0u) ? q_us : 1u;
+          st->gpu_timestamp_deltas++;
+        }
+      }
+    }
+
+    st->gpu_dispatches++;
+    st->gpu_hw_us += hw_us;
+    st->gpu_wall_us += wall_us;
+
+    if (out_hw_us) {
+      *out_hw_us = hw_us;
+    }
+    if (out_signal_fence) {
+      *out_signal_fence = fs_fence_init(FS_DEV_GPU_VK);
+      fs_fence_signal(out_signal_fence, -1);
+    }
+    return FS_OK;
   }
-#else
+#endif
+
+  if (!st->cfg.allow_mock_fallback) {
+    return FS_ERR_NO_BACKEND;
+  }
+
   if (wait_fence) {
     fs_status_t wst = fs_fence_wait(wait_fence, 5000u);
     if (wst != FS_OK) {
       return wst;
     }
   }
-#endif
 
   const uint64_t t0 = fs_now_us();
   fs_status_t    rc = fs_ref_execute_any_internal(op);
   const uint64_t t1 = fs_now_us();
   if (rc != FS_OK) {
-#ifdef __linux__
-    if (exported_sync_fd >= 0) {
-      close(exported_sync_fd);
-    }
-#endif
     return rc;
+  }
+  {
+    std::lock_guard<std::mutex> lk(st->mu);
+    st->mock_fallbacks++;
   }
   if (out_hw_us) {
     *out_hw_us = (t1 > t0) ? (t1 - t0) : 1u;
   }
   if (out_signal_fence) {
     *out_signal_fence = fs_fence_init(FS_DEV_GPU_VK);
-    fs_fence_signal(out_signal_fence, exported_sync_fd);
+    fs_fence_signal(out_signal_fence, -1);
   }
-#ifdef __linux__
-  else if (exported_sync_fd >= 0) {
-    close(exported_sync_fd);
-  }
-#endif
   return FS_OK;
 }
 
@@ -1186,6 +2183,17 @@ fs_status_t fs_backend_register_vulkan_dmabuf(fs_context_t*                    c
     return FS_ERR_NO_MEMORY;
   }
   st->cfg                       = cfg ? *cfg : fs_vulkan_dmabuf_config_default();
+  st->loader_path_buf[0]        = '\0';
+  st->preferred_driver_buf[0]   = '\0';
+  if (st->cfg.loader_path && st->cfg.loader_path[0] != '\0') {
+    std::snprintf(st->loader_path_buf, sizeof(st->loader_path_buf), "%s", st->cfg.loader_path);
+    st->cfg.loader_path = st->loader_path_buf;
+  }
+  if (st->cfg.preferred_driver && st->cfg.preferred_driver[0] != '\0') {
+    std::snprintf(st->preferred_driver_buf, sizeof(st->preferred_driver_buf), "%s",
+                  st->cfg.preferred_driver);
+    st->cfg.preferred_driver = st->preferred_driver_buf;
+  }
   st->dl_handle                 = nullptr;
   st->vk_instance               = nullptr;
   st->vk_phys_dev               = nullptr;
@@ -1193,8 +2201,11 @@ fs_status_t fs_backend_register_vulkan_dmabuf(fs_context_t*                    c
   st->vk_compute_queue          = nullptr;
   st->vendor_id                 = 0u;
   st->device_id                 = 0u;
+  st->api_version               = 0u;
   st->compute_queue_family      = 0u;
   st->dmabuf_memory_type_bits   = 0u;
+  st->timestamp_valid_bits      = 0u;
+  st->timestamp_period_ns       = 0.0f;
   st->has_ext_memory_fd         = 0;
   st->has_ext_memory_dmabuf     = 0;
   st->has_ext_semaphore_fd      = 0;
@@ -1203,32 +2214,98 @@ fs_status_t fs_backend_register_vulkan_dmabuf(fs_context_t*                    c
   st->has_coop_matrix           = 0;
   st->has_int8_dot              = 0;
   st->has_storage_8_16          = 0;
+  st->has_timestamp_cg          = 0;
   st->subgroup_size             = 0u;
   st->hw_probe_ok               = 0;
   st->device_active             = 0;
+  st->is_freepvr                = 0;
   st->total_imports             = 0u;
   st->total_releases            = 0u;
   st->sync_fd_imports           = 0u;
   st->sync_fd_exports           = 0u;
+  st->gpu_dispatches            = 0u;
+  st->gpu_timestamp_deltas      = 0u;
+  st->gpu_hw_us                 = 0u;
+  st->gpu_wall_us               = 0u;
+  st->staging_copies            = 0u;
+  st->mock_fallbacks            = 0u;
   st->driver_name[0]            = '\0';
 #ifdef __linux__
   std::memset(&st->mem_props, 0, sizeof(st->mem_props));
-  st->fn_destroy_device       = nullptr;
-  st->fn_get_device_queue     = nullptr;
-  st->fn_queue_submit         = nullptr;
-  st->fn_queue_wait_idle      = nullptr;
-  st->fn_create_buffer        = nullptr;
-  st->fn_destroy_buffer       = nullptr;
-  st->fn_get_buf_mem_reqs     = nullptr;
-  st->fn_bind_buf_mem         = nullptr;
-  st->fn_alloc_mem            = nullptr;
-  st->fn_free_mem             = nullptr;
-  st->fn_get_mem_fd_props_khr = nullptr;
-  st->fn_get_buf_dev_addr     = nullptr;
-  st->fn_create_sem           = nullptr;
-  st->fn_destroy_sem          = nullptr;
-  st->fn_import_sem_fd_khr    = nullptr;
-  st->fn_get_sem_fd_khr       = nullptr;
+  st->fn_get_instance_proc_addr   = nullptr;
+  st->fn_destroy_device           = nullptr;
+  st->fn_get_device_queue         = nullptr;
+  st->fn_queue_submit             = nullptr;
+  st->fn_queue_wait_idle          = nullptr;
+  st->fn_create_buffer            = nullptr;
+  st->fn_destroy_buffer           = nullptr;
+  st->fn_get_buf_mem_reqs         = nullptr;
+  st->fn_bind_buf_mem             = nullptr;
+  st->fn_alloc_mem                = nullptr;
+  st->fn_free_mem                 = nullptr;
+  st->fn_get_mem_fd_props_khr     = nullptr;
+  st->fn_get_buf_dev_addr         = nullptr;
+  st->fn_create_sem               = nullptr;
+  st->fn_destroy_sem              = nullptr;
+  st->fn_import_sem_fd_khr        = nullptr;
+  st->fn_get_sem_fd_khr           = nullptr;
+  st->fn_create_shader_module     = nullptr;
+  st->fn_destroy_shader_module    = nullptr;
+  st->fn_create_desc_set_layout   = nullptr;
+  st->fn_destroy_desc_set_layout  = nullptr;
+  st->fn_create_pipeline_layout   = nullptr;
+  st->fn_destroy_pipeline_layout  = nullptr;
+  st->fn_create_compute_pipelines = nullptr;
+  st->fn_destroy_pipeline         = nullptr;
+  st->fn_create_desc_pool         = nullptr;
+  st->fn_destroy_desc_pool        = nullptr;
+  st->fn_alloc_desc_sets          = nullptr;
+  st->fn_update_desc_sets         = nullptr;
+  st->fn_create_cmd_pool          = nullptr;
+  st->fn_destroy_cmd_pool         = nullptr;
+  st->fn_alloc_cmd_bufs           = nullptr;
+  st->fn_reset_cmd_buf            = nullptr;
+  st->fn_begin_cmd_buf            = nullptr;
+  st->fn_end_cmd_buf              = nullptr;
+  st->fn_cmd_bind_pipeline        = nullptr;
+  st->fn_cmd_bind_desc_sets       = nullptr;
+  st->fn_cmd_push_constants       = nullptr;
+  st->fn_cmd_dispatch             = nullptr;
+  st->fn_create_fence             = nullptr;
+  st->fn_destroy_fence            = nullptr;
+  st->fn_reset_fences             = nullptr;
+  st->fn_wait_for_fences          = nullptr;
+  st->fn_create_query_pool        = nullptr;
+  st->fn_destroy_query_pool       = nullptr;
+  st->fn_cmd_reset_query_pool     = nullptr;
+  st->fn_cmd_write_timestamp      = nullptr;
+  st->fn_get_query_pool_results   = nullptr;
+  st->fn_map_memory               = nullptr;
+  st->fn_unmap_memory             = nullptr;
+  st->vk_desc_set_layout          = 0u;
+  st->vk_pipe_layout              = 0u;
+  st->vk_pipe_f32                 = 0u;
+  st->vk_pipe_i8                  = 0u;
+  st->vk_pipe_q8_0                = 0u;
+  st->vk_desc_pool                = 0u;
+  st->vk_cmd_pool                 = 0u;
+  st->vk_cmd_buf                  = nullptr;
+  st->vk_fence                    = 0u;
+  st->vk_query_pool               = 0u;
+  std::memset(st->desc_cache, 0, sizeof(st->desc_cache));
+  st->desc_use_seq                = 0u;
+  st->desc_update_gen             = 0u;
+  st->cached_cmd_valid            = 0;
+  st->cached_cmd_pipe             = 0u;
+  st->cached_cmd_desc_set         = 0u;
+  st->cached_cmd_desc_gen         = 0u;
+  st->cached_cmd_buf_a            = 0u;
+  st->cached_cmd_buf_b            = 0u;
+  st->cached_cmd_buf_c            = 0u;
+  st->cached_cmd_m                = 0u;
+  st->cached_cmd_k                = 0u;
+  st->cached_cmd_n                = 0u;
+  st->cached_cmd_act              = 0u;
 #endif
 
   fs_backend_ops_t ops;
@@ -1285,6 +2362,16 @@ fs_status_t fs_backend_vulkan_dmabuf_get_profile(const fs_context_t*         ctx
   out_profile->sync_fd_exports           = st->sync_fd_exports;
   std::snprintf(out_profile->driver_name, sizeof(out_profile->driver_name), "%.255s",
                 st->driver_name);
+  out_profile->is_freepvr                = st->is_freepvr;
+  out_profile->api_version               = st->api_version;
+  out_profile->timestamp_valid_bits      = st->timestamp_valid_bits;
+  out_profile->timestamp_period_ns       = st->timestamp_period_ns;
+  out_profile->gpu_dispatches            = st->gpu_dispatches;
+  out_profile->gpu_timestamp_deltas      = st->gpu_timestamp_deltas;
+  out_profile->gpu_hw_us                 = st->gpu_hw_us;
+  out_profile->gpu_wall_us               = st->gpu_wall_us;
+  out_profile->staging_copies            = st->staging_copies;
+  out_profile->mock_fallbacks            = st->mock_fallbacks;
   return FS_OK;
 }
 

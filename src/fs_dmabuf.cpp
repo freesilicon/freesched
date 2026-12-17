@@ -1012,6 +1012,8 @@ void fs_buffer_release(fs_context_t* ctx, fs_dmabuf_t* buf) {
   const int can_pool = !rec->is_imported && ((rec->pub.flags & FS_BUF_NO_POOL) == 0u) &&
                        (ctx->pooled_bytes + rec->alloc_size <= ctx->pool_max_bytes);
   if (can_pool) {
+    /* Clear backend imports keyed on the old buf_id/size before pooling. */
+    fs_release_backend_mappings_locked(ctx, rec);
     rec->in_pool = 1;
     ctx->pooled_bytes += rec->alloc_size;
     ctx->pooled_buffers.push_back(rec);

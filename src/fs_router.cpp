@@ -356,9 +356,9 @@ fs_status_t fs_plan_create(fs_context_t*       ctx,
 
     fs_dev_t prev_owner = FS_DEV_NONE;
     if (op.input_a) {
-      auto it = sim_owner.find(op.input_a->buf_id);
-      if (it != sim_owner.end()) {
-        prev_owner = it->second;
+      if (num_ops > 1u && !sim_owner.empty()) {
+        auto it = sim_owner.find(op.input_a->buf_id);
+        prev_owner = (it != sim_owner.end()) ? it->second : op.input_a->owner_dev;
       } else {
         prev_owner = op.input_a->owner_dev;
       }
@@ -533,11 +533,13 @@ fs_status_t fs_plan_create(fs_context_t*       ctx,
     }
 
     /* Update simulated ownership for subsequent pipeline stages */
-    if (op.input_a && (op.input_a->flags & FS_BUF_IMMUTABLE_WEIGHT) == 0u) {
-      sim_owner[op.input_a->buf_id] = chosen;
-    }
-    if (op.output) {
-      sim_owner[op.output->buf_id] = chosen;
+    if (num_ops > 1u) {
+      if (op.input_a && (op.input_a->flags & FS_BUF_IMMUTABLE_WEIGHT) == 0u) {
+        sim_owner[op.input_a->buf_id] = chosen;
+      }
+      if (op.output) {
+        sim_owner[op.output->buf_id] = chosen;
+      }
     }
   }
 

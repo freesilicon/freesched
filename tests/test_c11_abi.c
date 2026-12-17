@@ -347,6 +347,28 @@ int main(void) {
   CHECK(strcmp(fs_cell_role_name(FS_CELL_ROLE_PREFILL), "prefill") == 0);
   CHECK(fs_cell_router_create(NULL, NULL) == FS_ERR_INVALID_ARG);
 
+  /* Verify pure C11 ABI for FreePVR Vulkan & FreeTPU adapter observability profiles */
+  {
+    fs_context_t*              obs_ctx = NULL;
+    fs_vulkan_dmabuf_profile_t vk_prof;
+    fs_freetpu_profile_t       ft_prof;
+    memset(&vk_prof, 0, sizeof(vk_prof));
+    memset(&ft_prof, 0, sizeof(ft_prof));
+    CHECK(fs_context_create(&cfg, &obs_ctx) == FS_OK);
+    CHECK(fs_backend_register_vulkan_dmabuf(obs_ctx, NULL) == FS_OK);
+    CHECK(fs_backend_vulkan_dmabuf_get_profile(obs_ctx, &vk_prof) == FS_OK);
+    CHECK(vk_prof.is_freepvr == 0);
+    CHECK(vk_prof.gpu_dispatches == 0u);
+    CHECK(vk_prof.gpu_timestamp_deltas == 0u);
+    CHECK(vk_prof.staging_copies == 0u);
+    CHECK(fs_backend_register_freetpu(obs_ctx, NULL) == FS_OK);
+    CHECK(fs_backend_freetpu_get_profile(obs_ctx, &ft_prof) == FS_OK);
+    CHECK(ft_prof.dmabuf_w8a16_calls == 0u);
+    CHECK(ft_prof.mock_fallbacks == 0u);
+    CHECK(ft_prof.cpu_fallback_rejections == 0u);
+    fs_context_destroy(obs_ctx);
+  }
+
   printf("[PASS] test_c11_abi: pure C11 header + runtime ABI verified.\n");
   return 0;
 }
