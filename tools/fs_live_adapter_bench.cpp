@@ -269,7 +269,7 @@ double read_max_thermal_c() {
   struct dirent* ent = nullptr;
   while ((ent = readdir(dir)) != nullptr) {
     if (std::strncmp(ent->d_name, "thermal_zone", 12) != 0) continue;
-    char path[256];
+    char path[512];
     std::snprintf(path, sizeof(path), "/sys/class/thermal/%s/temp", ent->d_name);
     FILE* f = std::fopen(path, "r");
     if (!f) continue;
@@ -495,7 +495,7 @@ class DirectVkRunner {
         best_qf         = comp_qf;
         best_ext_fd     = has_fd;
         best_ext_dmabuf = has_dmabuf;
-        std::snprintf(driver_name_, sizeof(driver_name_), "%s", props.deviceName);
+        std::snprintf(driver_name_, sizeof(driver_name_), "%.255s", props.deviceName);
       }
     }
 
