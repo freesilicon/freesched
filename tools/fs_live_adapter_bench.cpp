@@ -19,16 +19,21 @@
 #include "freesched.h"
 #include "fs_iova_pool.h"
 #include "fs_vk_volcanic_spirv_embed.h"
+#include "volcanic_token_loop_util.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(__linux__)
@@ -49,23 +54,30 @@
 namespace {
 
 struct BenchOptions {
-  std::string mode;
-  std::string vk_loader;
-  std::string vk_driver;
-  std::string freetpu_lib;
-  uint32_t    requests;
-  uint32_t    warmup;
-  uint32_t    m;
-  uint32_t    k;
-  uint32_t    n;
-  int         require_dmabuf;
-  int         allow_vulkan_only_degrade;
-  int         allow_vulkan_only_degrade_set;
-  int         mock;
-  int         smoke;
-  int         negative_control;
-  int         json;
-  double      max_overhead_pct;
+  std::string     mode;
+  std::string     vk_loader;
+  std::string     vk_driver;
+  std::string     freetpu_lib;
+  std::string     odpm_root;
+  fs_hw_profile_t profile;
+  uint32_t        requests;
+  uint32_t        warmup;
+  uint32_t        decode_ops;
+  int             decode_ops_set;
+  uint32_t        m;
+  uint32_t        k;
+  uint32_t        n;
+  uint32_t        decode_k;
+  uint32_t        decode_n;
+  int             require_dmabuf;
+  int             allow_vulkan_only_degrade;
+  int             allow_vulkan_only_degrade_set;
+  int             mock;
+  int             smoke;
+  int             negative_control;
+  int             json;
+  double          max_overhead_pct;
+  double          odpm_unit_j;
 };
 
 struct DistStats {
@@ -274,9 +286,8 @@ double read_max_thermal_c() {
     FILE* f = std::fopen(path, "r");
     if (!f) continue;
     long raw = 0;
-    if (std::fscanf(f, "%ld", &raw) == 1 && raw > 0 && raw < 200000) {
-      const double deg_c = (raw >= 1000) ? (static_cast<double>(raw) / 1000.0)
-                                         : static_cast<double>(raw);
+    if (std::fscanf(f, "%ld", &raw) == 1 && raw >= 1000 && raw < 200000) {
+      const double deg_c = static_cast<double>(raw) / 1000.0;
       if (deg_c > max_c) max_c = deg_c;
     }
     std::fclose(f);
@@ -286,6 +297,93 @@ double read_max_thermal_c() {
 #else
   return -1.0;
 #endif
+}
+
+double read_named_thermal_c(const char* target_type) {
+#if defined(__linux__)
+  if (!target_type || !target_type[0]) return -1.0;
+  DIR* dir = opendir("/sys/class/thermal");
+  if (!dir) return -1.0;
+  double found_c = -1.0;
+  struct dirent* ent = nullptr;
+  while ((ent = readdir(dir)) != nullptr) {
+    if (std::strncmp(ent->d_name, "thermal_zone", 12) != 0) continue;
+    char tpath[512];
+    std::snprintf(tpath, sizeof(tpath), "/sys/class/thermal/%s/type", ent->d_name);
+    FILE* tf = std::fopen(tpath, "r");
+    if (!tf) continue;
+    char tbuf[128]{};
+    if (!std::fgets(tbuf, sizeof(tbuf), tf)) {
+      std::fclose(tf);
+      continue;
+    }
+    std::fclose(tf);
+    size_t len = std::strlen(tbuf);
+    while (len > 0u && (tbuf[len - 1u] == '\n' || tbuf[len - 1u] == '\r')) {
+      tbuf[--len] = '\0';
+    }
+    if (std::strcmp(tbuf, target_type) != 0) continue;
+
+    char path[512];
+    std::snprintf(path, sizeof(path), "/sys/class/thermal/%s/temp", ent->d_name);
+    FILE* f = std::fopen(path, "r");
+    if (!f) continue;
+    long raw = 0;
+    if (std::fscanf(f, "%ld", &raw) == 1 && raw >= 1000 && raw < 200000) {
+      found_c = static_cast<double>(raw) / 1000.0;
+    }
+    std::fclose(f);
+    break;
+  }
+  closedir(dir);
+  return found_c;
+#else
+  (void)target_type;
+  return -1.0;
+#endif
+}
+
+struct CoexecEnergy {
+  bool   available;
+  double gpu_j;
+  double tpu_j;
+  double vsys_j;
+  int    rails;
+};
+
+CoexecEnergy compute_coexec_energy(const fs_tokloop::OdpmSnapshot& before,
+                                   const fs_tokloop::OdpmSnapshot& after,
+                                   double unit_j) {
+  CoexecEnergy ce{};
+  const fs_tokloop::OdpmDelta dl = fs_tokloop::odpm_delta(before, after, unit_j);
+  ce.available = dl.available;
+  ce.rails     = dl.rails;
+  ce.gpu_j     = dl.gpu_j;
+  ce.tpu_j     = dl.tpu_j;
+  double vsys_all = std::numeric_limits<double>::quiet_NaN();
+  for (const auto& ar : after) {
+    const fs_tokloop::OdpmReading* br = nullptr;
+    for (const auto& b : before) {
+      if (b.device == ar.device) {
+        br = &b;
+        break;
+      }
+    }
+    if (!br || !ar.has_timestamp || !br->has_timestamp || ar.timestamp_ms <= br->timestamp_ms) {
+      continue;
+    }
+    for (const auto& rail : ar.rails) {
+      if (rail.name != "VSYS_ALL") continue;
+      for (const auto& brail : br->rails) {
+        if (brail.name == "VSYS_ALL") {
+          vsys_all = static_cast<double>(rail.energy - brail.energy) * unit_j;
+          break;
+        }
+      }
+    }
+  }
+  ce.vsys_j = std::isfinite(vsys_all) ? vsys_all : dl.total_j;
+  return ce;
 }
 
 void fill_f32_pattern(float* dst, size_t count, float scale, float phase) {
@@ -1044,12 +1142,17 @@ void print_usage(const char* argv0) {
   std::printf(
       "Usage: %s [options]\n"
       "  --mode <vulkan-only|coexec>    Execution mode (default: vulkan-only)\n"
+      "  --profile <auto|laguna|malibu|host_mock> Hardware topology profile (default: auto)\n"
       "  --requests <N>                 Measured requests per arm (default: 40, >=30)\n"
       "  --warmup <W>                   Warmup requests per arm (default: 5)\n"
+      "  --decode-ops <D>               Decode GEMVs paired per request in coexec (default: 8)\n"
       "  --m <M> --k <K> --n <N>        GEMM dimensions (default: 64 512 512)\n"
+      "  --decode-k <K> --decode-n <N>  Coexec decode GEMV dimensions (default: 512 512)\n"
       "  --vk-loader <path>             Vulkan loader or direct ICD .so path\n"
       "  --vk-driver <substr>           Preferred Vulkan ICD substring\n"
       "  --freetpu-lib <path>           Optional libfreetpu shared library path\n"
+      "  --odpm-root <dir>              IIO ODPM root (default: /sys/bus/iio/devices)\n"
+      "  --odpm-unit-j <x>              Joules per ODPM energy unit (default: 1e-6)\n"
       "  --require-dmabuf <0|1>         Require VK_EXT_external_memory_dma_buf (default: 1)\n"
       "  --allow-vulkan-only-degrade    Explicitly degrade offline TPU onto FreePVR Vulkan\n"
       "  --mock                         Run offline host mock validation\n"
@@ -1062,11 +1165,17 @@ void print_usage(const char* argv0) {
 
 int parse_args(int argc, char** argv, BenchOptions* opt) {
   opt->mode                          = "vulkan-only";
+  opt->odpm_root                     = "/sys/bus/iio/devices";
+  opt->profile                       = FS_PROFILE_AUTO;
   opt->requests                      = 40u;
   opt->warmup                        = 5u;
+  opt->decode_ops                    = 8u;
+  opt->decode_ops_set                = 0;
   opt->m                             = 64u;
   opt->k                             = 512u;
   opt->n                             = 512u;
+  opt->decode_k                      = 512u;
+  opt->decode_n                      = 512u;
   opt->require_dmabuf                = 1;
   opt->allow_vulkan_only_degrade     = 1;
   opt->allow_vulkan_only_degrade_set = 0;
@@ -1075,6 +1184,7 @@ int parse_args(int argc, char** argv, BenchOptions* opt) {
   opt->negative_control              = 0;
   opt->json                          = 0;
   opt->max_overhead_pct              = 5.0;
+  opt->odpm_unit_j                   = 1e-6;
 
   for (int i = 1; i < argc; ++i) {
     const char* a = argv[i];
@@ -1092,6 +1202,17 @@ int parse_args(int argc, char** argv, BenchOptions* opt) {
       const char* v = need_val(a);
       if (!v) return -1;
       opt->mode = v;
+    } else if (std::strcmp(a, "--profile") == 0) {
+      const char* v = need_val(a);
+      if (!v) return -1;
+      if (std::strcmp(v, "auto") == 0) opt->profile = FS_PROFILE_AUTO;
+      else if (std::strcmp(v, "laguna") == 0) opt->profile = FS_PROFILE_PIXEL10_LAGUNA;
+      else if (std::strcmp(v, "malibu") == 0) opt->profile = FS_PROFILE_PIXEL11_MALIBU;
+      else if (std::strcmp(v, "host_mock") == 0) opt->profile = FS_PROFILE_HOST_MOCK;
+      else {
+        std::fprintf(stderr, "Invalid --profile '%s'\n", v);
+        return -1;
+      }
     } else if (std::strcmp(a, "--requests") == 0) {
       const char* v = need_val(a);
       if (!v) return -1;
@@ -1100,6 +1221,11 @@ int parse_args(int argc, char** argv, BenchOptions* opt) {
       const char* v = need_val(a);
       if (!v) return -1;
       opt->warmup = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+    } else if (std::strcmp(a, "--decode-ops") == 0) {
+      const char* v = need_val(a);
+      if (!v) return -1;
+      opt->decode_ops     = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+      opt->decode_ops_set = 1;
     } else if (std::strcmp(a, "--m") == 0) {
       const char* v = need_val(a);
       if (!v) return -1;
@@ -1112,6 +1238,14 @@ int parse_args(int argc, char** argv, BenchOptions* opt) {
       const char* v = need_val(a);
       if (!v) return -1;
       opt->n = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+    } else if (std::strcmp(a, "--decode-k") == 0) {
+      const char* v = need_val(a);
+      if (!v) return -1;
+      opt->decode_k = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+    } else if (std::strcmp(a, "--decode-n") == 0) {
+      const char* v = need_val(a);
+      if (!v) return -1;
+      opt->decode_n = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
     } else if (std::strcmp(a, "--vk-loader") == 0) {
       const char* v = need_val(a);
       if (!v) return -1;
@@ -1124,6 +1258,14 @@ int parse_args(int argc, char** argv, BenchOptions* opt) {
       const char* v = need_val(a);
       if (!v) return -1;
       opt->freetpu_lib = v;
+    } else if (std::strcmp(a, "--odpm-root") == 0) {
+      const char* v = need_val(a);
+      if (!v) return -1;
+      opt->odpm_root = v;
+    } else if (std::strcmp(a, "--odpm-unit-j") == 0) {
+      const char* v = need_val(a);
+      if (!v) return -1;
+      opt->odpm_unit_j = std::strtod(v, nullptr);
     } else if (std::strcmp(a, "--require-dmabuf") == 0) {
       const char* v = need_val(a);
       if (!v) return -1;
@@ -1157,16 +1299,25 @@ int parse_args(int argc, char** argv, BenchOptions* opt) {
   if (!opt->allow_vulkan_only_degrade_set && opt->mode == "coexec") {
     opt->allow_vulkan_only_degrade = 0;
   }
-  if (opt->m == 0u || opt->k == 0u || opt->n == 0u || opt->requests == 0u) {
-    std::fprintf(stderr, "Dimensions and --requests must be positive\n");
+  if (!opt->decode_ops_set && opt->smoke) {
+    opt->decode_ops = 2u;
+  }
+  if (opt->m == 0u || opt->k == 0u || opt->n == 0u || opt->requests == 0u ||
+      opt->decode_ops == 0u || opt->decode_k == 0u || opt->decode_n == 0u) {
+    std::fprintf(stderr, "Dimensions, --decode-ops, and --requests must be positive\n");
     return -1;
   }
   if (!opt->smoke && opt->requests < 30u) {
     std::fprintf(stderr, "--requests=%u rejected (<30 without --smoke)\n", opt->requests);
     return -1;
   }
-  if (opt->k % FS_QK8_0 != 0u) {
-    std::fprintf(stderr, "--k=%u must be divisible by %u\n", opt->k, FS_QK8_0);
+  if ((opt->k % FS_QK8_0) != 0u || (opt->decode_k % FS_QK8_0) != 0u) {
+    std::fprintf(stderr, "--k=%u and --decode-k=%u must be divisible by %u\n",
+                 opt->k, opt->decode_k, FS_QK8_0);
+    return -1;
+  }
+  if (!std::isfinite(opt->odpm_unit_j) || opt->odpm_unit_j <= 0.0) {
+    std::fprintf(stderr, "--odpm-unit-j must be finite and > 0\n");
     return -1;
   }
   return 0;
@@ -1283,7 +1434,7 @@ int main(int argc, char** argv) {
   if (!opt.mock) {
     fs_config_t pcfg = fs_config_default();
     pcfg.mock_mode   = 0;
-    pcfg.profile     = FS_PROFILE_PIXEL10_LAGUNA;
+    pcfg.profile     = opt.profile;
     fs_context_t* probe_ctx = nullptr;
     if (fs_context_create(&pcfg, &probe_ctx) == FS_OK && probe_ctx) {
       fs_freetpu_config_t ft_probe = fs_freetpu_config_default();
@@ -1312,7 +1463,7 @@ int main(int argc, char** argv) {
   /* Create primary FreeSched adapter context. */
   fs_config_t cfg = fs_config_default();
   cfg.mock_mode   = opt.mock ? 1 : 0;
-  cfg.profile     = FS_PROFILE_PIXEL10_LAGUNA;
+  cfg.profile     = opt.profile;
 
   fs_context_t* ctx = nullptr;
   fs_status_t rc = fs_context_create(&cfg, &ctx);
@@ -1371,7 +1522,7 @@ int main(int argc, char** argv) {
   if (opt.mock) {
     fs_config_t dcfg = fs_config_default();
     dcfg.mock_mode   = 1;
-    dcfg.profile     = FS_PROFILE_PIXEL10_LAGUNA;
+    dcfg.profile     = opt.profile;
     if (fs_context_create(&dcfg, &direct_mock_ctx) != FS_OK || !direct_mock_ctx) {
       std::fprintf(stderr, "FAIL: direct mock ctx failed\n");
       fs_context_destroy(ctx);
@@ -1677,11 +1828,39 @@ int main(int argc, char** argv) {
     fs_buffer_release(ctx, d_out_i);
   }
 
-  /* Mode: coexec 3-stage Stage0(GPU)->Stage1(TPU/degraded GPU)->Stage2(GPU) verification. */
+  /* Mode: coexec 3-stage Stage0(GPU)->Stage1(TPU/degraded GPU)->Stage2(GPU) verification
+   * plus simultaneous dual-engine vs single-engine baseline comparison. */
   int coexec_ok = 1;
   uint64_t coexec_zc_handoffs = 0u;
+  uint64_t coexec_tpu_hw_us = 0u;
+  uint64_t coexec_tpu_calls = 0u;
+  uint64_t coexec_w8a16_dmabuf_calls = 0u;
+
+  struct ArmBenchMetrics {
+    int      ran = 0;
+    DistStats lat{};
+    double   total_ms = 0.0;
+    double   gpu_j_per_req = std::numeric_limits<double>::quiet_NaN();
+    double   tpu_j_per_req = std::numeric_limits<double>::quiet_NaN();
+    double   accel_j_per_req = std::numeric_limits<double>::quiet_NaN();
+    double   vsys_j_per_req = std::numeric_limits<double>::quiet_NaN();
+    uint32_t energy_reqs = 0u;
+  };
+  ArmBenchMetrics arm_gpu_only{};
+  ArmBenchMetrics arm_gpu_dec_only{};
+  ArmBenchMetrics arm_tpu_only{};
+  ArmBenchMetrics arm_coexec_sim{};
+  uint32_t coexec_overlap_requests = 0u;
+  double coexec_overlap_us_mean = 0.0;
+  double coexec_p95_delta_pct = std::numeric_limits<double>::quiet_NaN();
+  double coexec_vsys_j_delta_pct = std::numeric_limits<double>::quiet_NaN();
+  double coexec_accel_j_delta_pct = std::numeric_limits<double>::quiet_NaN();
+  double tpu_vs_gpu_dec_p95_delta_pct = std::numeric_limits<double>::quiet_NaN();
+  double tpu_vs_gpu_dec_j_delta_pct = std::numeric_limits<double>::quiet_NaN();
+  int sim_parity_ok = 1;
+
   if (opt.mode == "coexec") {
-    const uint32_t cm = 32u, ck = 128u, cn = 128u, cn2 = 64u;
+    const uint32_t cm = 1u, ck = 128u, cn = 128u, cn2 = 64u;
     const uint32_t c_blks = ck / FS_QK8_0;
     fs_dmabuf_t* bx = nullptr;
     fs_dmabuf_t* bw0 = nullptr;
@@ -1723,6 +1902,7 @@ int main(int argc, char** argv) {
       cops[0].m_dim = cm; cops[0].k_dim = ck; cops[0].n_dim = ck;
       cops[0].act_dtype = FS_DTYPE_F32; cops[0].weight_dtype = FS_DTYPE_F32;
       cops[0].activation = FS_ACT_NONE;
+      cops[0].preferred_dev = FS_DEV_GPU_VK; cops[0].route_flags = FS_ROUTE_FORCE_DEVICE;
       cops[0].input_a = bx; cops[0].input_b = bw0; cops[0].output = bh0;
 
       cops[1].type = FS_OP_DECODE_GEMV; cops[1].phase = FS_PHASE_DECODE;
@@ -1736,6 +1916,7 @@ int main(int argc, char** argv) {
       cops[2].m_dim = cm; cops[2].k_dim = cn; cops[2].n_dim = cn2;
       cops[2].act_dtype = FS_DTYPE_F32; cops[2].weight_dtype = FS_DTYPE_F32;
       cops[2].activation = FS_ACT_NONE;
+      cops[2].preferred_dev = FS_DEV_GPU_VK; cops[2].route_flags = FS_ROUTE_FORCE_DEVICE;
       cops[2].input_a = bh1; cops[2].input_b = bw2; cops[2].output = bz;
 
       fs_plan_t* cplan = nullptr;
@@ -1788,16 +1969,376 @@ int main(int argc, char** argv) {
     fs_buffer_release(ctx, bx); fs_buffer_release(ctx, bw0); fs_buffer_release(ctx, bh0);
     fs_buffer_release(ctx, bw1); fs_buffer_release(ctx, bh1); fs_buffer_release(ctx, bw2);
     fs_buffer_release(ctx, bz);
+
+    /* Simultaneous Dual-Engine vs Single-Engine Baseline Comparison when TPU is active. */
+    if (coexec_ok && tpu_registered) {
+      const uint32_t dm = 1u, dk = opt.decode_k, dn = opt.decode_n;
+      fs_dmabuf_t* sg_a = nullptr;
+      fs_dmabuf_t* sg_b = nullptr;
+      fs_dmabuf_t* sg_c = nullptr;
+      fs_dmabuf_t* sd_a = nullptr;
+      fs_dmabuf_t* sd_b = nullptr;
+      fs_dmabuf_t* sd_cg = nullptr;
+      fs_dmabuf_t* sd_ct = nullptr;
+
+      fs_status_t src = FS_OK;
+      src = fs_buffer_alloc_reconciled(ctx, mk * sizeof(float), attrs, 1u, FS_DEV_CPU_NEON, 0u, &sg_a, &rec);
+      if (src == FS_OK) src = fs_buffer_alloc_reconciled(ctx, nk * sizeof(float), attrs, 1u, FS_DEV_CPU_NEON, FS_BUF_IMMUTABLE_WEIGHT, &sg_b, &rec);
+      if (src == FS_OK) src = fs_buffer_alloc_reconciled(ctx, mn * sizeof(float), attrs, 1u, FS_DEV_CPU_NEON, FS_BUF_ZERO_INIT, &sg_c, &rec);
+      if (src == FS_OK) src = fs_buffer_alloc_reconciled(ctx, dk * sizeof(float), attrs, attr_count, FS_DEV_CPU_NEON, 0u, &sd_a, &rec);
+      if (src == FS_OK) src = fs_buffer_alloc_reconciled(ctx, static_cast<size_t>(dn) * dk * sizeof(int8_t), attrs, attr_count, FS_DEV_CPU_NEON, FS_BUF_IMMUTABLE_WEIGHT, &sd_b, &rec);
+      if (src == FS_OK) src = fs_buffer_alloc_reconciled(ctx, dn * sizeof(float), attrs, 1u, FS_DEV_CPU_NEON, FS_BUF_ZERO_INIT, &sd_cg, &rec);
+      if (src == FS_OK) src = fs_buffer_alloc_reconciled(ctx, dn * sizeof(float), &attrs[1], 1u, FS_DEV_CPU_NEON, FS_BUF_ZERO_INIT, &sd_ct, &rec);
+
+      if (src != FS_OK) {
+        coexec_ok = 0;
+        std::fprintf(stderr, "coexec sim buffer alloc failed (%s)\n", fs_status_string(src));
+      } else {
+        fill_f32_pattern(static_cast<float*>(sg_a->host_ptr), mk, 0.25f, 0.1f);
+        fill_f32_pattern(static_cast<float*>(sg_b->host_ptr), nk, 0.25f, 0.7f);
+        fill_f32_pattern(static_cast<float*>(sd_a->host_ptr), dk, 0.25f, 0.3f);
+        fill_i8_pattern(static_cast<int8_t*>(sd_b->host_ptr), static_cast<size_t>(dn) * dk);
+        for (fs_dmabuf_t* b : {sg_a, sg_b, sd_a, sd_b}) {
+          (void)fs_buffer_dma_sync(ctx, b, FS_DMA_SYNC_START | FS_DMA_SYNC_WRITE);
+          (void)fs_buffer_dma_sync(ctx, b, FS_DMA_SYNC_END | FS_DMA_SYNC_WRITE);
+        }
+
+        std::vector<float> ref_dec(dn, 0.0f);
+        compute_ref_gemm_i8(dm, dk, dn, static_cast<const float*>(sd_a->host_ptr),
+                            static_cast<const int8_t*>(sd_b->host_ptr), ref_dec.data());
+
+        fs_op_desc_t op_gpu_pre{};
+        op_gpu_pre.type = FS_OP_PREFILL_GEMM; op_gpu_pre.phase = FS_PHASE_PREFILL;
+        op_gpu_pre.m_dim = opt.m; op_gpu_pre.k_dim = opt.k; op_gpu_pre.n_dim = opt.n;
+        op_gpu_pre.act_dtype = FS_DTYPE_F32; op_gpu_pre.weight_dtype = FS_DTYPE_F32;
+        op_gpu_pre.activation = FS_ACT_NONE;
+        op_gpu_pre.preferred_dev = FS_DEV_GPU_VK; op_gpu_pre.route_flags = FS_ROUTE_FORCE_DEVICE;
+        op_gpu_pre.input_a = sg_a; op_gpu_pre.input_b = sg_b; op_gpu_pre.output = sg_c;
+
+        fs_op_desc_t op_gpu_dec{};
+        op_gpu_dec.type = FS_OP_DECODE_GEMV; op_gpu_dec.phase = FS_PHASE_DECODE;
+        op_gpu_dec.m_dim = dm; op_gpu_dec.k_dim = dk; op_gpu_dec.n_dim = dn;
+        op_gpu_dec.act_dtype = FS_DTYPE_F32; op_gpu_dec.weight_dtype = FS_DTYPE_I8;
+        op_gpu_dec.activation = FS_ACT_NONE;
+        op_gpu_dec.preferred_dev = FS_DEV_GPU_VK; op_gpu_dec.route_flags = FS_ROUTE_FORCE_DEVICE;
+        op_gpu_dec.input_a = sd_a; op_gpu_dec.input_b = sd_b; op_gpu_dec.output = sd_cg;
+
+        fs_op_desc_t op_tpu_dec = op_gpu_dec;
+        op_tpu_dec.preferred_dev = FS_DEV_TPU;
+        op_tpu_dec.output = sd_ct;
+
+        fs_plan_t* p_gpu_pre = nullptr;
+        fs_plan_t* p_gpu_dec = nullptr;
+        fs_plan_t* p_tpu_dec = nullptr;
+        if (fs_plan_create(ctx, &op_gpu_pre, 1u, &p_gpu_pre) != FS_OK ||
+            fs_plan_create(ctx, &op_gpu_dec, 1u, &p_gpu_dec) != FS_OK ||
+            fs_plan_create(ctx, &op_tpu_dec, 1u, &p_tpu_dec) != FS_OK) {
+          coexec_ok = 0;
+          std::fprintf(stderr, "coexec sim fs_plan_create failed: %s\n", fs_context_last_error(ctx));
+        } else {
+          auto run_arm_with_odpm = [&](ArmBenchMetrics* out_m, auto&& fn_warmup, auto&& fn_one_req) -> int {
+            out_m->ran = 1;
+            for (uint32_t w = 0u; w < opt.warmup; ++w) {
+              if (!fn_warmup()) return 0;
+            }
+            std::vector<double> req_us;
+            req_us.reserve(opt.requests);
+            fs_tokloop::OdpmSnapshot e0{}, e1{};
+            if (!opt.mock) (void)fs_tokloop::odpm_read_all(opt.odpm_root.c_str(), &e0);
+            const uint64_t wall_t0 = now_ns();
+            for (uint32_t r = 0u; r < opt.requests; ++r) {
+              const uint64_t rt0 = now_ns();
+              if (!fn_one_req()) return 0;
+              const uint64_t rt1 = now_ns();
+              req_us.push_back(static_cast<double>(rt1 - rt0) / 1000.0);
+            }
+            uint32_t total_reqs = opt.requests;
+            if (!opt.mock) {
+              (void)fs_tokloop::odpm_read_all(opt.odpm_root.c_str(), &e1);
+              CoexecEnergy ce = compute_coexec_energy(e0, e1, opt.odpm_unit_j);
+              while (ce.available && !std::isfinite(ce.vsys_j) &&
+                     (now_ns() - wall_t0) < 500000000ULL) {
+                for (uint32_t ex = 0u; ex < 4u; ++ex) {
+                  if (!fn_one_req()) return 0;
+                  total_reqs++;
+                }
+                (void)fs_tokloop::odpm_read_all(opt.odpm_root.c_str(), &e1);
+                ce = compute_coexec_energy(e0, e1, opt.odpm_unit_j);
+              }
+              if (ce.available && std::isfinite(ce.vsys_j) && total_reqs > 0u) {
+                const double denom = static_cast<double>(total_reqs);
+                if (std::isfinite(ce.gpu_j)) out_m->gpu_j_per_req = ce.gpu_j / denom;
+                if (std::isfinite(ce.tpu_j)) out_m->tpu_j_per_req = ce.tpu_j / denom;
+                if (std::isfinite(ce.gpu_j) || std::isfinite(ce.tpu_j)) {
+                  const double gj = std::isfinite(ce.gpu_j) ? ce.gpu_j : 0.0;
+                  const double tj = std::isfinite(ce.tpu_j) ? ce.tpu_j : 0.0;
+                  out_m->accel_j_per_req = (gj + tj) / denom;
+                }
+                out_m->vsys_j_per_req = ce.vsys_j / denom;
+              }
+            }
+            const uint64_t wall_t1 = now_ns();
+            out_m->energy_reqs = total_reqs;
+            out_m->total_ms    = static_cast<double>(wall_t1 - wall_t0) / 1e6;
+            out_m->lat         = summarize_us(req_us);
+            return 1;
+          };
+
+          /* Arm 1: GPU-only (Prefill + DecodeOps on FreePVR Vulkan) */
+          if (!run_arm_with_odpm(
+                  &arm_gpu_only,
+                  [&]() -> int {
+                    if (fs_execute_plan(ctx, p_gpu_pre, &op_gpu_pre, 1u) != FS_OK) return 0;
+                    for (uint32_t d = 0u; d < opt.decode_ops; ++d) {
+                      if (fs_execute_plan(ctx, p_gpu_dec, &op_gpu_dec, 1u) != FS_OK) return 0;
+                    }
+                    return 1;
+                  },
+                  [&]() -> int {
+                    if (fs_execute_plan(ctx, p_gpu_pre, &op_gpu_pre, 1u) != FS_OK) return 0;
+                    for (uint32_t d = 0u; d < opt.decode_ops; ++d) {
+                      if (fs_execute_plan(ctx, p_gpu_dec, &op_gpu_dec, 1u) != FS_OK) return 0;
+                    }
+                    return 1;
+                  })) {
+            coexec_ok = 0;
+            std::fprintf(stderr, "coexec arm gpu_only failed: %s\n", fs_context_last_error(ctx));
+          }
+
+          /* Arm 1b: GPU decode-only (1:1 comparison vs TPU decode-only) */
+          if (coexec_ok && !run_arm_with_odpm(
+                  &arm_gpu_dec_only,
+                  [&]() -> int {
+                    for (uint32_t d = 0u; d < opt.decode_ops; ++d) {
+                      if (fs_execute_plan(ctx, p_gpu_dec, &op_gpu_dec, 1u) != FS_OK) return 0;
+                    }
+                    return 1;
+                  },
+                  [&]() -> int {
+                    for (uint32_t d = 0u; d < opt.decode_ops; ++d) {
+                      if (fs_execute_plan(ctx, p_gpu_dec, &op_gpu_dec, 1u) != FS_OK) return 0;
+                    }
+                    return 1;
+                  })) {
+            coexec_ok = 0;
+            std::fprintf(stderr, "coexec arm gpu_dec_only failed: %s\n", fs_context_last_error(ctx));
+          }
+
+          /* Arm 2: TPU-only decode (FreeTPU W8A16 DMA-BUF on /dev/edgetpu-soc) */
+          if (coexec_ok) {
+            if (sd_a->owner_dev != FS_DEV_TPU) {
+              (void)fs_buffer_handoff(ctx, sd_a, sd_a->owner_dev, FS_DEV_TPU, nullptr);
+            }
+            if (!run_arm_with_odpm(
+                    &arm_tpu_only,
+                    [&]() -> int {
+                      for (uint32_t d = 0u; d < opt.decode_ops; ++d) {
+                        if (fs_execute_plan(ctx, p_tpu_dec, &op_tpu_dec, 1u) != FS_OK) return 0;
+                      }
+                      return 1;
+                    },
+                    [&]() -> int {
+                      for (uint32_t d = 0u; d < opt.decode_ops; ++d) {
+                        if (fs_execute_plan(ctx, p_tpu_dec, &op_tpu_dec, 1u) != FS_OK) return 0;
+                      }
+                      return 1;
+                    })) {
+              coexec_ok = 0;
+              std::fprintf(stderr, "coexec arm tpu_only failed: %s\n", fs_context_last_error(ctx));
+            }
+          }
+
+          /* Arm 3: Simultaneous Dual-Engine Co-Execution (GPU prefill || TPU decode) */
+          if (coexec_ok) {
+            std::mutex              sync_mu;
+            std::condition_variable sync_cv;
+            uint64_t                gen = 0u;
+            bool                    stop = false;
+            int                     done_mask = 0;
+            int                     gpu_err = 0, tpu_err = 0;
+            uint64_t                g_t0 = 0u, g_t1 = 0u, t_t0 = 0u, t_t1 = 0u;
+
+            std::thread gpu_thr([&]() {
+              uint64_t seen = 0u;
+              for (;;) {
+                {
+                  std::unique_lock<std::mutex> lk(sync_mu);
+                  sync_cv.wait(lk, [&]() { return stop || gen > seen; });
+                  if (stop) break;
+                  seen = gen;
+                }
+                const uint64_t s0 = now_ns();
+                const int ok = (fs_execute_plan(ctx, p_gpu_pre, &op_gpu_pre, 1u) == FS_OK) ? 1 : 0;
+                const uint64_t s1 = now_ns();
+                {
+                  std::lock_guard<std::mutex> lk(sync_mu);
+                  g_t0 = s0; g_t1 = s1;
+                  if (!ok) gpu_err = 1;
+                  done_mask |= 1;
+                }
+                sync_cv.notify_all();
+              }
+            });
+
+            std::thread tpu_thr([&]() {
+              uint64_t seen = 0u;
+              for (;;) {
+                {
+                  std::unique_lock<std::mutex> lk(sync_mu);
+                  sync_cv.wait(lk, [&]() { return stop || gen > seen; });
+                  if (stop) break;
+                  seen = gen;
+                }
+                const uint64_t s0 = now_ns();
+                int ok = 1;
+                for (uint32_t d = 0u; d < opt.decode_ops; ++d) {
+                  if (fs_execute_plan(ctx, p_tpu_dec, &op_tpu_dec, 1u) != FS_OK) {
+                    ok = 0;
+                    break;
+                  }
+                }
+                const uint64_t s1 = now_ns();
+                {
+                  std::lock_guard<std::mutex> lk(sync_mu);
+                  t_t0 = s0; t_t1 = s1;
+                  if (!ok) tpu_err = 1;
+                  done_mask |= 2;
+                }
+                sync_cv.notify_all();
+              }
+            });
+
+            auto run_one_sim = [&](double* out_overlap_us) -> int {
+              {
+                std::lock_guard<std::mutex> lk(sync_mu);
+                done_mask = 0;
+                gpu_err = 0;
+                tpu_err = 0;
+                gen++;
+              }
+              sync_cv.notify_all();
+              {
+                std::unique_lock<std::mutex> lk(sync_mu);
+                sync_cv.wait(lk, [&]() { return done_mask == 3; });
+              }
+              if (gpu_err || tpu_err) return 0;
+              if (out_overlap_us) {
+                const uint64_t lo = std::max(g_t0, t_t0);
+                const uint64_t hi = std::min(g_t1, t_t1);
+                *out_overlap_us = (hi > lo) ? static_cast<double>(hi - lo) / 1000.0 : 0.0;
+              }
+              return 1;
+            };
+
+            double overlap_sum_us = 0.0;
+            uint32_t measured_idx = 0u;
+            if (!run_arm_with_odpm(
+                    &arm_coexec_sim,
+                    [&]() -> int { return run_one_sim(nullptr); },
+                    [&]() -> int {
+                      double ov = 0.0;
+                      if (!run_one_sim(&ov)) return 0;
+                      if (measured_idx < opt.requests) {
+                        if (ov > 0.0) coexec_overlap_requests++;
+                        overlap_sum_us += ov;
+                      }
+                      measured_idx++;
+                      return 1;
+                    })) {
+              coexec_ok = 0;
+              std::fprintf(stderr, "coexec arm simultaneous failed: %s\n", fs_context_last_error(ctx));
+            }
+            if (opt.requests > 0u) {
+              coexec_overlap_us_mean = overlap_sum_us / static_cast<double>(opt.requests);
+            }
+
+            {
+              std::lock_guard<std::mutex> lk(sync_mu);
+              stop = true;
+            }
+            sync_cv.notify_all();
+            gpu_thr.join();
+            tpu_thr.join();
+          }
+
+          /* Verify parity of both GPU decode and TPU decode outputs */
+          if (coexec_ok) {
+            if (sd_cg->owner_dev != FS_DEV_CPU_NEON) {
+              (void)fs_buffer_handoff(ctx, sd_cg, sd_cg->owner_dev, FS_DEV_CPU_NEON, nullptr);
+            }
+            if (sd_ct->owner_dev != FS_DEV_CPU_NEON) {
+              (void)fs_buffer_handoff(ctx, sd_ct, sd_ct->owner_dev, FS_DEV_CPU_NEON, nullptr);
+            }
+            (void)fs_buffer_dma_sync(ctx, sd_cg, FS_DMA_SYNC_START | FS_DMA_SYNC_READ);
+            (void)fs_buffer_dma_sync(ctx, sd_ct, FS_DMA_SYNC_START | FS_DMA_SYNC_READ);
+            float g_err = 0.0f, t_err = 0.0f;
+            double g_cos = 0.0, t_cos = 0.0;
+            const int g_ok = verify_parity(static_cast<const float*>(sd_cg->host_ptr),
+                                           ref_dec.data(), dn, 0.25f, 0.9995, &g_err, &g_cos);
+            const int t_ok = verify_parity(static_cast<const float*>(sd_ct->host_ptr),
+                                           ref_dec.data(), dn, 0.25f, 0.9995, &t_err, &t_cos);
+            (void)fs_buffer_dma_sync(ctx, sd_cg, FS_DMA_SYNC_END | FS_DMA_SYNC_READ);
+            (void)fs_buffer_dma_sync(ctx, sd_ct, FS_DMA_SYNC_END | FS_DMA_SYNC_READ);
+            if (!g_ok || !t_ok) {
+              sim_parity_ok = 0;
+              coexec_ok = 0;
+              std::fprintf(stderr, "coexec sim decode parity failed: gpu(ok=%d err=%g cos=%g) tpu(ok=%d err=%g cos=%g)\n",
+                           g_ok, static_cast<double>(g_err), g_cos,
+                           t_ok, static_cast<double>(t_err), t_cos);
+            }
+          }
+
+          if (arm_gpu_only.ran && arm_coexec_sim.ran && arm_gpu_only.lat.p95_us > 0.0) {
+            coexec_p95_delta_pct =
+                ((arm_coexec_sim.lat.p95_us - arm_gpu_only.lat.p95_us) / arm_gpu_only.lat.p95_us) * 100.0;
+          }
+          if (std::isfinite(arm_gpu_only.vsys_j_per_req) && std::isfinite(arm_coexec_sim.vsys_j_per_req) &&
+              arm_gpu_only.vsys_j_per_req > 0.0) {
+            coexec_vsys_j_delta_pct =
+                ((arm_coexec_sim.vsys_j_per_req - arm_gpu_only.vsys_j_per_req) / arm_gpu_only.vsys_j_per_req) * 100.0;
+          }
+          if (std::isfinite(arm_gpu_only.accel_j_per_req) && std::isfinite(arm_coexec_sim.accel_j_per_req) &&
+              arm_gpu_only.accel_j_per_req > 0.0) {
+            coexec_accel_j_delta_pct =
+                ((arm_coexec_sim.accel_j_per_req - arm_gpu_only.accel_j_per_req) / arm_gpu_only.accel_j_per_req) * 100.0;
+          }
+          if (arm_gpu_dec_only.ran && arm_tpu_only.ran && arm_gpu_dec_only.lat.p95_us > 0.0) {
+            tpu_vs_gpu_dec_p95_delta_pct =
+                ((arm_tpu_only.lat.p95_us - arm_gpu_dec_only.lat.p95_us) / arm_gpu_dec_only.lat.p95_us) * 100.0;
+          }
+          if (std::isfinite(arm_gpu_dec_only.accel_j_per_req) && std::isfinite(arm_tpu_only.accel_j_per_req) &&
+              arm_gpu_dec_only.accel_j_per_req > 0.0) {
+            tpu_vs_gpu_dec_j_delta_pct =
+                ((arm_tpu_only.accel_j_per_req - arm_gpu_dec_only.accel_j_per_req) / arm_gpu_dec_only.accel_j_per_req) * 100.0;
+          }
+        }
+        fs_plan_destroy(p_gpu_pre);
+        fs_plan_destroy(p_gpu_dec);
+        fs_plan_destroy(p_tpu_dec);
+      }
+
+      fs_buffer_release(ctx, sg_a); fs_buffer_release(ctx, sg_b); fs_buffer_release(ctx, sg_c);
+      fs_buffer_release(ctx, sd_a); fs_buffer_release(ctx, sd_b);
+      fs_buffer_release(ctx, sd_cg); fs_buffer_release(ctx, sd_ct);
+    }
   }
 
   /* Refresh final profiles after all phases. */
+  fs_freetpu_profile_t ft_prof{};
   (void)fs_backend_vulkan_dmabuf_get_profile(ctx, &vk_prof);
+  (void)fs_backend_freetpu_get_profile(ctx, &ft_prof);
   (void)fs_context_get_telemetry(ctx, &tel);
+  coexec_tpu_hw_us = ft_prof.hw_us;
+  coexec_tpu_calls = ft_prof.calls;
+  coexec_w8a16_dmabuf_calls = ft_prof.dmabuf_w8a16_calls;
 
   const double temp_post_c = read_max_thermal_c();
+  const double temp_gpu_c = read_named_thermal_c("GPU");
+  const double temp_tpu_c = read_named_thermal_c("TPU");
+  const double temp_soc_c = read_named_thermal_c("soc_therm");
 
   int overall_pass = fs_parity_ok && dir_parity_ok && degraded_q8_ok && degraded_i8_ok &&
-                     coexec_ok && neg_ctrl_pass;
+                     coexec_ok && sim_parity_ok && neg_ctrl_pass;
   if (!opt.mock) {
     overall_pass = overall_pass &&
                    (vk_prof.device_active == 1) &&
@@ -1809,12 +2350,21 @@ int main(int argc, char** argv) {
                     (vk_prof.has_ext_memory_dmabuf == 1 && vk_prof.staging_copies == 0u)) &&
                    (tel.fallback_copies == 0u) &&
                    (overhead_pct < opt.max_overhead_pct);
+    if (opt.mode == "coexec" && tpu_registered) {
+      overall_pass = overall_pass &&
+                     (ft_prof.hw_active == 1) &&
+                     (ft_prof.mock_fallbacks == 0u) &&
+                     (ft_prof.cpu_fallback_rejections == 0u) &&
+                     (ft_prof.hw_us > 0u) &&
+                     (coexec_overlap_requests > 0u);
+    }
   }
 
   if (opt.json) {
     std::printf(
-        "{\"mode\":\"%s\",\"mock\":%d,\"requests\":%u,\"warmup\":%u,"
-        "\"m\":%u,\"k\":%u,\"n\":%u,\"driver\":\"%s\",\"is_freepvr\":%d,"
+        "{\"mode\":\"%s\",\"mock\":%d,\"requests\":%u,\"warmup\":%u,\"decode_ops\":%u,"
+        "\"m\":%u,\"k\":%u,\"n\":%u,\"decode_k\":%u,\"decode_n\":%u,"
+        "\"driver\":\"%s\",\"is_freepvr\":%d,"
         "\"dmabuf_ext\":%d,\"tpu_registered\":%d,\"strict_tpu_probe_status\":\"%s\","
         "\"direct_p50_us\":%.3f,\"direct_p95_us\":%.3f,\"direct_iqr_us\":%.3f,"
         "\"adapter_p50_us\":%.3f,\"adapter_p95_us\":%.3f,\"adapter_iqr_us\":%.3f,"
@@ -1822,12 +2372,27 @@ int main(int argc, char** argv) {
         "\"fs_max_abs_err\":%.6g,\"fs_cos_sim\":%.8f,"
         "\"dir_max_abs_err\":%.6g,\"dir_cos_sim\":%.8f,"
         "\"gpu_dispatches\":%llu,\"gpu_timestamp_deltas\":%llu,\"gpu_hw_us\":%llu,"
+        "\"tpu_hw_active\":%d,\"tpu_calls\":%llu,\"tpu_dmabuf_w8a16_calls\":%llu,\"tpu_hw_us\":%llu,"
         "\"staging_copies\":%llu,\"vk_mock_fallbacks\":%llu,\"fallback_copies\":%llu,"
         "\"degraded_q8_ok\":%d,\"degraded_i8_ok\":%d,\"coexec_ok\":%d,"
         "\"coexec_zero_copy_handoffs\":%llu,\"negative_control_ok\":%d,"
-        "\"temp_pre_c\":%.2f,\"temp_post_c\":%.2f,\"pass\":%d}\n",
+        "\"coexec_overlap_requests\":%u,\"coexec_overlap_us_mean\":%.3f,"
+        "\"gpu_only_p50_us\":%.3f,\"gpu_only_p95_us\":%.3f,\"gpu_only_total_ms\":%.3f,"
+        "\"gpu_only_vsys_j_per_req\":%s,\"gpu_only_accel_j_per_req\":%s,\"gpu_only_gpu_j_per_req\":%s,"
+        "\"gpu_dec_p50_us\":%.3f,\"gpu_dec_p95_us\":%.3f,\"gpu_dec_vsys_j_per_req\":%s,\"gpu_dec_accel_j_per_req\":%s,"
+        "\"tpu_only_p50_us\":%.3f,\"tpu_only_p95_us\":%.3f,\"tpu_only_total_ms\":%.3f,"
+        "\"tpu_only_vsys_j_per_req\":%s,\"tpu_only_accel_j_per_req\":%s,\"tpu_only_tpu_j_per_req\":%s,"
+        "\"coexec_sim_p50_us\":%.3f,\"coexec_sim_p95_us\":%.3f,\"coexec_sim_total_ms\":%.3f,"
+        "\"coexec_sim_vsys_j_per_req\":%s,\"coexec_sim_accel_j_per_req\":%s,"
+        "\"coexec_sim_gpu_j_per_req\":%s,\"coexec_sim_tpu_j_per_req\":%s,"
+        "\"coexec_vs_gpu_only_p95_delta_pct\":%s,\"coexec_vs_gpu_only_vsys_j_delta_pct\":%s,"
+        "\"coexec_vs_gpu_only_accel_j_delta_pct\":%s,"
+        "\"tpu_vs_gpu_dec_p95_delta_pct\":%s,\"tpu_vs_gpu_dec_accel_j_delta_pct\":%s,"
+        "\"temp_pre_c\":%.2f,\"temp_post_c\":%.2f,\"temp_gpu_c\":%.2f,\"temp_tpu_c\":%.2f,\"temp_soc_c\":%.2f,"
+        "\"pass\":%d}\n",
         json_escape(opt.mode.c_str()).c_str(),
-        opt.mock, opt.requests, opt.warmup, opt.m, opt.k, opt.n,
+        opt.mock, opt.requests, opt.warmup, opt.decode_ops,
+        opt.m, opt.k, opt.n, opt.decode_k, opt.decode_n,
         json_escape(vk_prof.driver_name).c_str(),
         vk_prof.is_freepvr, vk_prof.has_ext_memory_dmabuf,
         tpu_registered, json_escape(fs_status_string(strict_tpu_probe_rc)).c_str(),
@@ -1839,24 +2404,55 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(vk_prof.gpu_dispatches),
         static_cast<unsigned long long>(vk_prof.gpu_timestamp_deltas),
         static_cast<unsigned long long>(vk_prof.gpu_hw_us),
+        ft_prof.hw_active,
+        static_cast<unsigned long long>(coexec_tpu_calls),
+        static_cast<unsigned long long>(coexec_w8a16_dmabuf_calls),
+        static_cast<unsigned long long>(coexec_tpu_hw_us),
         static_cast<unsigned long long>(vk_prof.staging_copies),
         static_cast<unsigned long long>(vk_prof.mock_fallbacks),
         static_cast<unsigned long long>(tel.fallback_copies),
         degraded_q8_ok, degraded_i8_ok, coexec_ok,
         static_cast<unsigned long long>(coexec_zc_handoffs),
-        neg_ctrl_pass, temp_pre_c, temp_post_c, overall_pass);
+        neg_ctrl_pass,
+        coexec_overlap_requests, coexec_overlap_us_mean,
+        arm_gpu_only.lat.p50_us, arm_gpu_only.lat.p95_us, arm_gpu_only.total_ms,
+        fs_tokloop::json_finite_or_null(arm_gpu_only.vsys_j_per_req).c_str(),
+        fs_tokloop::json_finite_or_null(arm_gpu_only.accel_j_per_req).c_str(),
+        fs_tokloop::json_finite_or_null(arm_gpu_only.gpu_j_per_req).c_str(),
+        arm_gpu_dec_only.lat.p50_us, arm_gpu_dec_only.lat.p95_us,
+        fs_tokloop::json_finite_or_null(arm_gpu_dec_only.vsys_j_per_req).c_str(),
+        fs_tokloop::json_finite_or_null(arm_gpu_dec_only.accel_j_per_req).c_str(),
+        arm_tpu_only.lat.p50_us, arm_tpu_only.lat.p95_us, arm_tpu_only.total_ms,
+        fs_tokloop::json_finite_or_null(arm_tpu_only.vsys_j_per_req).c_str(),
+        fs_tokloop::json_finite_or_null(arm_tpu_only.accel_j_per_req).c_str(),
+        fs_tokloop::json_finite_or_null(arm_tpu_only.tpu_j_per_req).c_str(),
+        arm_coexec_sim.lat.p50_us, arm_coexec_sim.lat.p95_us, arm_coexec_sim.total_ms,
+        fs_tokloop::json_finite_or_null(arm_coexec_sim.vsys_j_per_req).c_str(),
+        fs_tokloop::json_finite_or_null(arm_coexec_sim.accel_j_per_req).c_str(),
+        fs_tokloop::json_finite_or_null(arm_coexec_sim.gpu_j_per_req).c_str(),
+        fs_tokloop::json_finite_or_null(arm_coexec_sim.tpu_j_per_req).c_str(),
+        fs_tokloop::json_finite_or_null(coexec_p95_delta_pct, "%.3f").c_str(),
+        fs_tokloop::json_finite_or_null(coexec_vsys_j_delta_pct, "%.3f").c_str(),
+        fs_tokloop::json_finite_or_null(coexec_accel_j_delta_pct, "%.3f").c_str(),
+        fs_tokloop::json_finite_or_null(tpu_vs_gpu_dec_p95_delta_pct, "%.3f").c_str(),
+        fs_tokloop::json_finite_or_null(tpu_vs_gpu_dec_j_delta_pct, "%.3f").c_str(),
+        temp_pre_c, temp_post_c, temp_gpu_c, temp_tpu_c, temp_soc_c, overall_pass);
   } else {
     std::printf(
         "[%s] fs_live_adapter_bench mode=%s mock=%d driver=%s req=%u shape=%ux%ux%u "
         "direct_p50=%.2fus adapter_p50=%.2fus overhead=%.2f%% "
-        "ts_deltas=%llu gpu_hw_us=%llu err=%.3e neg=%d deg_q8=%d deg_i8=%d coexec=%d\n",
+        "ts_deltas=%llu gpu_hw_us=%llu tpu_hw_us=%llu err=%.3e neg=%d deg_q8=%d deg_i8=%d coexec=%d "
+        "overlap=%u/%u gpu_only_p95=%.2fus coexec_p95=%.2fus\n",
         overall_pass ? "PASS" : "FAIL",
         opt.mode.c_str(), opt.mock, vk_prof.driver_name, opt.requests,
         opt.m, opt.k, opt.n, dir_stats.p50_us, fs_stats.p50_us, overhead_pct,
         static_cast<unsigned long long>(vk_prof.gpu_timestamp_deltas),
         static_cast<unsigned long long>(vk_prof.gpu_hw_us),
+        static_cast<unsigned long long>(coexec_tpu_hw_us),
         static_cast<double>(fs_max_err),
-        neg_ctrl_pass, degraded_q8_ok, degraded_i8_ok, coexec_ok);
+        neg_ctrl_pass, degraded_q8_ok, degraded_i8_ok, coexec_ok,
+        coexec_overlap_requests, opt.requests,
+        arm_gpu_only.lat.p95_us, arm_coexec_sim.lat.p95_us);
   }
 
   cleanup_abba();
