@@ -55,6 +55,7 @@ SRCS := \
 CSRCS := \
 	$(THIS_DIR)/src/fs_vk_adreno_caps.c \
 	$(THIS_DIR)/src/fs_vk_adreno_spirv_embed.c \
+	$(THIS_DIR)/src/fs_vk_volcanic_spirv_embed.c \
 	$(THIS_DIR)/src/freehexagon_session.c \
 	$(THIS_DIR)/src/freehexagon_vlut.c \
 	$(THIS_DIR)/src/freehexagon_fastrpc.c \
@@ -76,6 +77,7 @@ HDRS := \
 	$(THIS_DIR)/include/fs_thermal_calendar.h \
 	$(THIS_DIR)/include/fs_iova_pool.h \
 	$(THIS_DIR)/include/fs_vk_adreno_spirv.h \
+	$(THIS_DIR)/src/fs_vk_volcanic_spirv_embed.h \
 	$(THIS_DIR)/include/freehexagon.h \
 	$(THIS_DIR)/include/freehexagon_vlut.h \
 	$(THIS_DIR)/include/freehexagon_fastrpc.h \
@@ -138,6 +140,8 @@ SWEEP_BIN  := $(BUILD_DIR)/fs_coherency_sweep
 TEST_PATCH := $(BUILD_DIR)/test_freesched_patch
 TEST_CELL  := $(BUILD_DIR)/test_cell_router
 CELL_BENCH := $(BUILD_DIR)/fs_cell_bench
+TEST_LIVE  := $(BUILD_DIR)/test_live_adapter
+LIVE_BENCH := $(BUILD_DIR)/fs_live_adapter_bench
 EXP_DIR    := $(BUILD_DIR)/exp
 EXP_LIB    := $(EXP_DIR)/libfreesched_exp.a
 EXP_OBJS   := $(EXP_DIR)/fs_mte.o $(EXP_DIR)/fs_dmabuf_contpte.o $(EXP_DIR)/fs_governor.o
@@ -163,7 +167,7 @@ ANDROID_OBJS     := $(patsubst $(THIS_DIR)/src/%.cpp,$(ANDROID_BUILD)/obj/%.o,$(
 
 .PHONY: all lib test twin-test smoke bench verify-headers audit verify sanitize android-arm64 clean
 
-all: lib $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_AHB) $(TEST_ADV) $(TEST_TC) $(FUZZ_TC) $(TEST_IOVA) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) $(SWEEP_BIN) $(TEST_PATCH) $(TEST_CELL) $(CELL_BENCH) $(EXP_PATCH) $(PROBE_BIN) $(STB_C_BIN) $(STB_CPP_BIN)
+all: lib $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_AHB) $(TEST_ADV) $(TEST_TC) $(FUZZ_TC) $(TEST_IOVA) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) $(SWEEP_BIN) $(TEST_PATCH) $(TEST_CELL) $(CELL_BENCH) $(TEST_LIVE) $(LIVE_BENCH) $(EXP_PATCH) $(PROBE_BIN) $(STB_C_BIN) $(STB_CPP_BIN)
 
 lib: $(LIB)
 
@@ -368,6 +372,14 @@ $(CELL_BENCH): $(THIS_DIR)/tools/fs_cell_bench.cpp $(LIB) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
 
+$(TEST_LIVE): $(THIS_DIR)/tests/test_live_adapter.cpp $(LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
+
+$(LIVE_BENCH): $(THIS_DIR)/tools/fs_live_adapter_bench.cpp $(LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
+
 $(EXP_DIR)/fs_mte.o: $(THIS_DIR)/src/fs_mte.c $(THIS_DIR)/include/freesched/fs_mte.h
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(CFLAGS) -DFS_GOV_EXPERIMENTAL=1 -c $< -o $@
@@ -457,7 +469,7 @@ verify-headers: $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/fs_vk_adreno
 	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freesched/fs_cell_router.h
 	$(THIS_DIR)/scripts/audit-no-async-ring.sh
 
-test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_AHB) $(TEST_ADV) $(TEST_TC) $(FUZZ_TC) $(TEST_IOVA) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) $(SWEEP_BIN) $(TEST_PATCH) $(TEST_CELL) $(CELL_BENCH) $(EXP_PATCH) $(PROBE_BIN) $(STB_C_BIN) $(STB_CPP_BIN) twin-test
+test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_AHB) $(TEST_ADV) $(TEST_TC) $(FUZZ_TC) $(TEST_IOVA) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) $(SWEEP_BIN) $(TEST_PATCH) $(TEST_CELL) $(CELL_BENCH) $(TEST_LIVE) $(LIVE_BENCH) $(EXP_PATCH) $(PROBE_BIN) $(STB_C_BIN) $(STB_CPP_BIN) twin-test
 	FREESCHED_MOCK=1 $(TEST_C11)
 	FREESCHED_MOCK=1 $(TEST_CXX)
 	FREESCHED_MOCK=1 $(TEST_IQ)
@@ -504,6 +516,9 @@ test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(T
 	$(TEST_PATCH)
 	$(TEST_CELL)
 	$(CELL_BENCH) --sessions 8 --turns 3 --time-scale 0.01 --json > /dev/null
+	FREESCHED_MOCK=1 $(TEST_LIVE)
+	$(LIVE_BENCH) --mode vulkan-only --mock --smoke --requests 4 --warmup 1 --m 16 --k 64 --n 64 --negative-control --json > /dev/null
+	$(LIVE_BENCH) --mode coexec --mock --smoke --requests 4 --warmup 1 --m 16 --k 64 --n 64 --negative-control --json > /dev/null
 	$(EXP_PATCH)
 	$(STB_C_BIN)
 	$(STB_CPP_BIN)

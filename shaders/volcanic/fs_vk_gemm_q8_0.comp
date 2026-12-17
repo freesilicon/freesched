@@ -1,0 +1,127 @@
+#version 450
+/*
+ * Clean-room PowerVR Volcanic Vulkan 1.1+ FP32 x Q8_0 GEMM Compute Shader.
+ * Copyright 2026 FreeSilicon Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Computes C[M, N] = apply_act(A[M, K] @ B_q8[N, K/32]^T) over raw packed
+ * 34-byte fs_block_q8_0_t blocks (uint16_t fp16 d + int8_t qs[32]), read via
+ * 32-bit std430 uint words (requires K % 32 == 0, zero 8/16-bit storage ext).
+ */
+layout(local_size_x = 16, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufA {
+  float A[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer BufB {
+  uint B_q8_words[];
+};
+layout(std430, set = 0, binding = 2) writeonly buffer BufC {
+  float C[];
+};
+
+layout(push_constant) uniform PushConsts {
+  uint M;
+  uint K;
+  uint N;
+  uint act_kind;
+  uint reserved;
+} pc;
+
+float apply_act(float x, uint act_kind) {
+  if (act_kind == 1u) {
+    return max(x, 0.0);
+  }
+  if (act_kind == 3u) {
+    return clamp(x, 0.0, 6.0);
+  }
+  if (act_kind == 4u) {
+    if (x < -80.0) {
+      return 0.0;
+    }
+    return x / (1.0 + exp(-x));
+  }
+  if (act_kind == 5u) {
+    if (x <= -10.0) {
+      return 0.0;
+    }
+    if (x >= 10.0) {
+      return x;
+    }
+    float inner = 0.7978845608 * (x + 0.044715 * x * x * x);
+    return 0.5 * x * (1.0 + tanh(inner));
+  }
+  return x;
+}
+
+float fp16_to_f32(uint h) {
+  uint sign = (h & 0x8000u) << 16u;
+  uint exp  = (h >> 10u) & 0x1Fu;
+  uint mant = h & 0x03FFu;
+  if (exp == 0u) {
+    if (mant == 0u) {
+      return uintBitsToFloat(sign);
+    }
+    float v = float(mant) * 5.9604644775390625e-8;
+    return (sign != 0u) ? -v : v;
+  }
+  if (exp == 31u) {
+    return uintBitsToFloat(sign | 0x7F800000u | (mant << 13u));
+  }
+  return uintBitsToFloat(sign | ((exp + 112u) << 23u) | (mant << 13u));
+}
+
+float s8_byte(uint w, uint shift) {
+  return float((int((w >> shift) & 0xffu) ^ 128) - 128);
+}
+
+void main() {
+  uint col = gl_GlobalInvocationID.x;
+  uint row = gl_GlobalInvocationID.y;
+  if (row >= pc.M || col >= pc.N) {
+    return;
+  }
+  float acc = 0.0;
+  uint nblocks = pc.K >> 5u;
+  uint a_row_base = row * pc.K;
+  uint b_blk_base = col * nblocks;
+
+  for (uint blk = 0u; blk < nblocks; ++blk) {
+    uint blk_byte = (b_blk_base + blk) * 34u;
+    uint w_idx = blk_byte >> 2u;
+    uint a_base = a_row_base + (blk << 5u);
+
+    if ((blk_byte & 2u) == 0u) {
+      uint w0 = B_q8_words[w_idx];
+      float scale = fp16_to_f32(w0 & 0xffffu);
+      float bacc = A[a_base]      * s8_byte(w0, 16u)
+                 + A[a_base + 1u] * s8_byte(w0, 24u);
+      for (uint wi = 0u; wi < 7u; ++wi) {
+        uint w = B_q8_words[w_idx + 1u + wi];
+        uint k_off = a_base + 2u + (wi << 2u);
+        bacc += A[k_off]      * s8_byte(w, 0u)
+              + A[k_off + 1u] * s8_byte(w, 8u)
+              + A[k_off + 2u] * s8_byte(w, 16u)
+              + A[k_off + 3u] * s8_byte(w, 24u);
+      }
+      uint w8 = B_q8_words[w_idx + 8u];
+      bacc += A[a_base + 30u] * s8_byte(w8, 0u)
+            + A[a_base + 31u] * s8_byte(w8, 8u);
+      acc += scale * bacc;
+    } else {
+      uint w0 = B_q8_words[w_idx];
+      float scale = fp16_to_f32((w0 >> 16u) & 0xffffu);
+      float bacc = 0.0;
+      for (uint wi = 0u; wi < 8u; ++wi) {
+        uint w = B_q8_words[w_idx + 1u + wi];
+        uint k_off = a_base + (wi << 2u);
+        bacc += A[k_off]      * s8_byte(w, 0u)
+              + A[k_off + 1u] * s8_byte(w, 8u)
+              + A[k_off + 2u] * s8_byte(w, 16u)
+              + A[k_off + 3u] * s8_byte(w, 24u);
+      }
+      acc += scale * bacc;
+    }
+  }
+  C[row * pc.N + col] = apply_act(acc, pc.act_kind);
+}

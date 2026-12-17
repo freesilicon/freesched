@@ -1,0 +1,76 @@
+#version 450
+/*
+ * Clean-room PowerVR Volcanic Vulkan 1.1+ FP32 GEMM Compute Shader.
+ * Copyright 2026 FreeSilicon Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Computes C[M, N] = apply_act(A[M, K] @ B[N, K]^T) in std430 storage buffers.
+ */
+layout(local_size_x = 16, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufA {
+  float A[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer BufB {
+  float B[];
+};
+layout(std430, set = 0, binding = 2) writeonly buffer BufC {
+  float C[];
+};
+
+layout(push_constant) uniform PushConsts {
+  uint M;
+  uint K;
+  uint N;
+  uint act_kind;
+  uint reserved;
+} pc;
+
+float apply_act(float x, uint act_kind) {
+  if (act_kind == 1u) {
+    return max(x, 0.0);
+  }
+  if (act_kind == 3u) {
+    return clamp(x, 0.0, 6.0);
+  }
+  if (act_kind == 4u) {
+    if (x < -80.0) {
+      return 0.0;
+    }
+    return x / (1.0 + exp(-x));
+  }
+  if (act_kind == 5u) {
+    if (x <= -10.0) {
+      return 0.0;
+    }
+    if (x >= 10.0) {
+      return x;
+    }
+    float inner = 0.7978845608 * (x + 0.044715 * x * x * x);
+    return 0.5 * x * (1.0 + tanh(inner));
+  }
+  return x;
+}
+
+void main() {
+  uint col = gl_GlobalInvocationID.x;
+  uint row = gl_GlobalInvocationID.y;
+  if (row >= pc.M || col >= pc.N) {
+    return;
+  }
+  float acc = 0.0;
+  uint a_base = row * pc.K;
+  uint b_base = col * pc.K;
+  uint k = 0u;
+  uint k4 = pc.K & ~3u;
+  for (; k < k4; k += 4u) {
+    acc += A[a_base + k]      * B[b_base + k];
+    acc += A[a_base + k + 1u] * B[b_base + k + 1u];
+    acc += A[a_base + k + 2u] * B[b_base + k + 2u];
+    acc += A[a_base + k + 3u] * B[b_base + k + 3u];
+  }
+  for (; k < pc.K; ++k) {
+    acc += A[a_base + k] * B[b_base + k];
+  }
+  C[row * pc.N + col] = apply_act(acc, pc.act_kind);
+}

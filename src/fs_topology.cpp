@@ -457,10 +457,11 @@ fs_status_t fs_topology_probe_mode(fs_hw_profile_t profile_hint,
 
 #ifdef __linux__
   if (!is_mock) {
-    if (access("/dev/edgetpu-soc", F_OK) != 0) {
+    if (access("/dev/edgetpu-soc", R_OK | W_OK) != 0) {
       out_topo->devices[FS_DEV_TPU].available = 0;
     }
-    if (access("/dev/dri/renderD128", F_OK) != 0 && access("/dev/kgsl-3d0", F_OK) != 0) {
+    if (access("/dev/dri/renderD128", F_OK) != 0 && access("/dev/kgsl-3d0", F_OK) != 0 &&
+        access("/dev/pvrsrvkm", F_OK) != 0 && access("/dev/pvr_sync", F_OK) != 0) {
       out_topo->devices[FS_DEV_GPU_VK].available = 0;
     }
     if (access("/dev/dma_heap/system", F_OK) != 0) {

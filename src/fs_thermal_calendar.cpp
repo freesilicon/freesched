@@ -14,7 +14,7 @@
 #include <cstring>
 #include <new>
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) && defined(__ANDROID_API__) && (__ANDROID_API__ >= 31)
 #include <android/thermal.h>
 #endif
 
@@ -494,7 +494,7 @@ const char* fs_dispatch_phase_name(fs_dispatch_phase_t phase) {
  * Optional Android NDK adapter
  * ========================================================================= */
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) && defined(__ANDROID_API__) && (__ANDROID_API__ >= 31)
 namespace {
 struct AndroidThermalCtx {
   AThermalManager* manager;

@@ -543,6 +543,9 @@ typedef struct fs_freetpu_profile {
   uint64_t weight_cache_bytes;
   uint64_t weight_cache_peak_bytes;
   uint64_t weight_cache_budget_bytes;
+  uint64_t dmabuf_w8a16_calls;
+  uint64_t mock_fallbacks;
+  uint64_t cpu_fallback_rejections;
 } fs_freetpu_profile_t;
 
 typedef struct fs_vulkan_dmabuf_config {
@@ -576,6 +579,16 @@ typedef struct fs_vulkan_dmabuf_profile {
   uint64_t sync_fd_imports;
   uint64_t sync_fd_exports;
   char     driver_name[256];
+  int      is_freepvr;
+  uint32_t api_version;
+  uint32_t timestamp_valid_bits;
+  float    timestamp_period_ns;
+  uint64_t gpu_dispatches;
+  uint64_t gpu_timestamp_deltas;
+  uint64_t gpu_hw_us;
+  uint64_t gpu_wall_us;
+  uint64_t staging_copies;
+  uint64_t mock_fallbacks;
 } fs_vulkan_dmabuf_profile_t;
 
 /* =========================================================================

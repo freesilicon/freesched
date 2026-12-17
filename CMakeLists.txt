@@ -25,6 +25,7 @@ add_library(freesched STATIC
   src/fs_backend_vulkan_dmabuf.cpp
   src/fs_vk_adreno_caps.c
   src/fs_vk_adreno_spirv_embed.c
+  src/fs_vk_volcanic_spirv_embed.c
   src/ggml_freesilicon.cpp
   src/pc_gguf.cpp
   src/pc_kv_ring.cpp
@@ -53,13 +54,17 @@ if (ANDROID)
   target_link_libraries(freesched_jni PRIVATE freesched log)
   target_compile_features(freesched_jni PRIVATE cxx_std_17)
   target_compile_options(freesched_jni PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
-  target_link_options(freesched_jni PRIVATE -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
+  target_link_options(freesched_jni PRIVATE
+    -Wl,-z,max-page-size=16384
+    -Wl,-z,common-page-size=16384
+    -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/android/src/main/cpp/freesched.map)
   set_target_properties(freesched_jni PROPERTIES OUTPUT_NAME freesched)
 endif()
 
 target_compile_features(freesched PRIVATE cxx_std_17 c_std_11)
 set_source_files_properties(src/freehexagon_session.c src/freehexagon_vlut.c
   src/freehexagon_fastrpc.c src/fs_vk_adreno_spirv_embed.c
+  src/fs_vk_volcanic_spirv_embed.c
   src/fs_mte.c src/fs_dmabuf_contpte.cpp src/fs_governor.cpp
   PROPERTIES COMPILE_OPTIONS "-Wpedantic")
 target_compile_definitions(freesched
@@ -98,7 +103,7 @@ if (_FREESCHED_TPU_DIR)
       "${_FREESCHED_TPU_DIR}/include"
       "${_FREESCHED_TPU_DIR}/libfreetpu/include"
       "${_FREESCHED_TPU_DIR}"
-    NO_DEFAULT_PATH)
+    NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
   if (APPLE)
     set(_FREESCHED_FREETPU_LIB_PATHS
       "${_FREESCHED_TPU_DIR}/lib"
@@ -108,6 +113,7 @@ if (_FREESCHED_TPU_DIR)
   else()
     set(_FREESCHED_FREETPU_LIB_PATHS
       "${_FREESCHED_TPU_DIR}/lib"
+      "${_FREESCHED_TPU_DIR}/build/android-arm64"
       "${_FREESCHED_TPU_DIR}/build/linux-arm64"
       "${_FREESCHED_TPU_DIR}/build/host"
       "${_FREESCHED_TPU_DIR}/build"
@@ -116,7 +122,7 @@ if (_FREESCHED_TPU_DIR)
   find_library(_FREESCHED_FREETPU_LIB
     NAMES freetpu
     PATHS ${_FREESCHED_FREETPU_LIB_PATHS}
-    NO_DEFAULT_PATH)
+    NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
   if (_FREESCHED_FREETPU_INCLUDE AND _FREESCHED_FREETPU_LIB)
     message(STATUS "freesched: linking static libfreetpu (${_FREESCHED_FREETPU_LIB})")
     target_compile_definitions(freesched PRIVATE FREESCHED_HAVE_LIBFREETPU=1)
@@ -153,6 +159,19 @@ if (_FREESCHED_FREETPU_INCLUDE AND _FREESCHED_FREETPU_LIB)
 endif()
 if (ANDROID)
   target_link_options(volcanic_tpu_token_loop_bench PRIVATE -static-libstdc++ -Wl,-z,max-page-size=16384)
+endif()
+
+add_executable(fs_live_adapter_bench tools/fs_live_adapter_bench.cpp)
+target_link_libraries(fs_live_adapter_bench PRIVATE freesched)
+target_include_directories(fs_live_adapter_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_features(fs_live_adapter_bench PRIVATE cxx_std_17)
+target_compile_options(fs_live_adapter_bench PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+if (_FREESCHED_FREETPU_INCLUDE AND _FREESCHED_FREETPU_LIB)
+  target_compile_definitions(fs_live_adapter_bench PRIVATE FREESCHED_HAVE_LIBFREETPU=1)
+  target_include_directories(fs_live_adapter_bench PRIVATE "${_FREESCHED_FREETPU_INCLUDE}")
+endif()
+if (ANDROID)
+  target_link_options(fs_live_adapter_bench PRIVATE -static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
 endif()
 
 add_executable(adreno663_vk_dmabuf_probe
@@ -711,9 +730,19 @@ if (FREESCHED_BUILD_TESTS)
   target_compile_options(test_cell_router PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
   add_test(NAME test_cell_router COMMAND test_cell_router)
 
+  add_executable(test_live_adapter tests/test_live_adapter.cpp)
+  target_link_libraries(test_live_adapter PRIVATE freesched)
+  target_compile_features(test_live_adapter PRIVATE cxx_std_17)
+  target_compile_options(test_live_adapter PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+  add_test(NAME test_live_adapter COMMAND test_live_adapter)
+
   if (FREESCHED_BUILD_TOOLS)
     add_test(NAME fs_cell_bench_smoke
       COMMAND fs_cell_bench --sessions 8 --turns 3 --time-scale 0.01 --json)
+    add_test(NAME fs_live_adapter_bench_vulkan_smoke
+      COMMAND fs_live_adapter_bench --mode vulkan-only --mock --smoke --requests 4 --warmup 1 --m 16 --k 64 --n 64 --negative-control --json)
+    add_test(NAME fs_live_adapter_bench_coexec_smoke
+      COMMAND fs_live_adapter_bench --mode coexec --mock --smoke --requests 4 --warmup 1 --m 16 --k 64 --n 64 --negative-control --json)
   endif()
 
   if (FREESCHED_BUILD_TOOLS)
@@ -726,7 +755,7 @@ if (FREESCHED_BUILD_TESTS)
   endif()
 
   set_tests_properties(test_c11_abi test_freesched test_adreno663_iq9075 test_pocketcoder test_moe_stream test_slot_retirement test_route_replay
-    test_android_sdk test_android_ahb_nnapi test_adversarial test_thermal_calendar fuzz_thermal_calendar test_iova_pinning_coherency test_ggml_zerocopy_hardening
+    test_android_sdk test_android_ahb_nnapi test_adversarial test_thermal_calendar fuzz_thermal_calendar test_iova_pinning_coherency test_ggml_zerocopy_hardening test_live_adapter
     PROPERTIES ENVIRONMENT "FREESCHED_MOCK=1")
 
   add_executable(bench_heterogeneous tests/bench_heterogeneous.cpp)
