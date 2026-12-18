@@ -102,6 +102,27 @@ jobs:
       - name: Run clean-room audit
         run: ./scripts/clean-room-audit.sh
 
+  tla-model-check:
+    name: Bounded TLA+ / TLC Model Check (DMA-BUF & Fence Ownership)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: "temurin"
+
+      - name: Cache pinned tla2tools.jar (v1.8.0)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/freesched
+          key: tla2tools-v1.8.0-b6cd3c35
+
+      - name: Run bounded TLC safety & liveness verification
+        run: TLA_FETCH=1 ./scripts/verify-tla.sh
+
   android-16k-aar:
     name: Android arm64-v8a 16 KiB AAR Verification
     runs-on: ubuntu-latest

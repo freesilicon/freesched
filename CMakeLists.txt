@@ -707,6 +707,12 @@ if (FREESCHED_BUILD_TESTS)
   target_compile_options(test_iova_pinning_coherency PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
   add_test(NAME test_iova_pinning_coherency COMMAND test_iova_pinning_coherency)
 
+  add_executable(test_dmabuf_fence_faults tests/test_dmabuf_fence_faults.cpp)
+  target_link_libraries(test_dmabuf_fence_faults PRIVATE freesched)
+  target_compile_features(test_dmabuf_fence_faults PRIVATE cxx_std_17)
+  target_compile_options(test_dmabuf_fence_faults PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+  add_test(NAME test_dmabuf_fence_faults COMMAND test_dmabuf_fence_faults)
+
   add_executable(test_android_ahb_nnapi tests/test_android_ahb_nnapi.cpp)
   target_link_libraries(test_android_ahb_nnapi PRIVATE freesched)
   target_compile_features(test_android_ahb_nnapi PRIVATE cxx_std_17)
@@ -755,7 +761,7 @@ if (FREESCHED_BUILD_TESTS)
   endif()
 
   set_tests_properties(test_c11_abi test_freesched test_adreno663_iq9075 test_pocketcoder test_moe_stream test_slot_retirement test_route_replay
-    test_android_sdk test_android_ahb_nnapi test_adversarial test_thermal_calendar fuzz_thermal_calendar test_iova_pinning_coherency test_ggml_zerocopy_hardening test_live_adapter
+    test_android_sdk test_android_ahb_nnapi test_adversarial test_thermal_calendar fuzz_thermal_calendar test_iova_pinning_coherency test_dmabuf_fence_faults test_ggml_zerocopy_hardening test_live_adapter
     PROPERTIES ENVIRONMENT "FREESCHED_MOCK=1")
 
   add_executable(bench_heterogeneous tests/bench_heterogeneous.cpp)

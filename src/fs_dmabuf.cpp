@@ -85,6 +85,26 @@ uint64_t fs_dmabuf_next_fence_seq_internal(fs_context_t* ctx) {
   return fs_next_fence_seq(ctx);
 }
 
+static int fs_dup_fd_cloexec(int fd) {
+  if (fd < 0) {
+    return -1;
+  }
+#ifdef F_DUPFD_CLOEXEC
+  int dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+  if (dup_fd >= 0) {
+    return dup_fd;
+  }
+#endif
+  int dup_fd2 = dup(fd);
+  if (dup_fd2 >= 0) {
+    int flags = fcntl(dup_fd2, F_GETFD, 0);
+    if (flags >= 0) {
+      (void)fcntl(dup_fd2, F_SETFD, flags | FD_CLOEXEC);
+    }
+  }
+  return dup_fd2;
+}
+
 static size_t fs_page_size(void) {
   long pg = sysconf(_SC_PAGESIZE);
   return (pg > 0) ? static_cast<size_t>(pg) : 4096u;
@@ -792,6 +812,8 @@ fs_status_t fs_buffer_alloc(fs_context_t* ctx,
         rec->in_pool             = 0;
         rec->active_accessor     = FS_DEV_NONE;
         rec->active_access_count = 0u;
+        rec->last_fence          = fs_fence_init(initial_owner);
+        rec->last_fence.state    = FS_FENCE_SIGNALED;
         rec->cacheability        = FS_CACHE_CACHED;
         rec->coherency_policy    = FS_COHERENCY_POLICY_DEFAULT;
         std::memset(rec->importer_coherency, 0, sizeof(rec->importer_coherency));
@@ -1012,9 +1034,15 @@ void fs_buffer_release(fs_context_t* ctx, fs_dmabuf_t* buf) {
   const int can_pool = !rec->is_imported && ((rec->pub.flags & FS_BUF_NO_POOL) == 0u) &&
                        (ctx->pooled_bytes + rec->alloc_size <= ctx->pool_max_bytes);
   if (can_pool) {
-    /* Clear backend imports keyed on the old buf_id/size before pooling. */
+    /* Clear backend imports and attached fence fd before pooling. */
     fs_release_backend_mappings_locked(ctx, rec);
-    rec->in_pool = 1;
+    if (rec->last_fence.sync_file_fd >= 0 &&
+        rec->last_fence.sync_file_fd != rec->pub.dmabuf_fd) {
+      close(rec->last_fence.sync_file_fd);
+    }
+    rec->last_fence       = fs_fence_init(FS_DEV_NONE);
+    rec->pub.sync_file_fd = -1;
+    rec->in_pool          = 1;
     ctx->pooled_bytes += rec->alloc_size;
     ctx->pooled_buffers.push_back(rec);
   } else {
@@ -1034,11 +1062,12 @@ fs_status_t fs_buffer_handoff(fs_context_t* ctx,
   const uint64_t t0 = fs_now_us();
 
   /* Snapshot taken under lock before any mutation so rollback can restore
-   * the pre-handoff fence, not the overwritten one. */
-  fs_dev_t   prev_owner = from_dev;
-  uint64_t   prev_gen   = 1u;
-  fs_fence_t prev_fence = fs_fence_init(from_dev);
-  bool       have_prev  = false;
+   * the pre-handoff fence with its still-open sync_file_fd. */
+  fs_dev_t   prev_owner     = from_dev;
+  uint64_t   prev_gen       = 1u;
+  fs_fence_t prev_fence     = fs_fence_init(from_dev);
+  int        prev_dmabuf_fd = -1;
+  bool       have_prev      = false;
 
   {
     std::lock_guard<std::mutex> lock(ctx->mu);
@@ -1047,10 +1076,11 @@ fs_status_t fs_buffer_handoff(fs_context_t* ctx,
       fs_set_error(ctx, "handoff called on invalid or released buffer");
       return FS_ERR_INVALID_ARG;
     }
-    prev_owner = rec->pub.owner_dev;
-    prev_gen   = rec->pub.generation;
-    prev_fence = rec->last_fence;
-    have_prev  = true;
+    prev_owner     = rec->pub.owner_dev;
+    prev_gen       = rec->pub.generation;
+    prev_fence     = rec->last_fence;
+    prev_dmabuf_fd = rec->pub.dmabuf_fd;
+    have_prev      = true;
 
     /* Strict single-owner invariant: catches use-after-handoff and wrong owner */
     if (rec->pub.owner_dev != from_dev) {
@@ -1129,7 +1159,7 @@ fs_status_t fs_buffer_handoff(fs_context_t* ctx,
       }
     }
 
-    /* Validate / advance explicit sync_file fence */
+    /* Validate explicit sync_file fence (without mutating state before fallible ops) */
     if (io_fence) {
       if (io_fence->sync_file_fd < -1) {
         fs_set_error(ctx, "invalid fence fd on buf %llu", static_cast<unsigned long long>(rec->pub.buf_id));
@@ -1162,35 +1192,6 @@ fs_status_t fs_buffer_handoff(fs_context_t* ctx,
           return wst;
         }
       }
-      if (io_fence->state == FS_FENCE_UNSIGNALED || io_fence->seq == 0u) {
-        io_fence->producer_dev   = from_dev;
-        io_fence->seq            = fs_next_fence_seq(ctx);
-        io_fence->state          = FS_FENCE_SIGNALED;
-        io_fence->signaled_at_us = fs_now_us();
-      } else if (io_fence->seq > ctx->next_fence_seq) {
-        ctx->next_fence_seq = io_fence->seq;
-      }
-      if (rec->last_fence.sync_file_fd >= 0 &&
-          rec->last_fence.sync_file_fd != io_fence->sync_file_fd) {
-        close(rec->last_fence.sync_file_fd);
-      }
-      rec->last_fence       = *io_fence;
-      if (io_fence->sync_file_fd >= 0) {
-        int dup_fd = dup(io_fence->sync_file_fd);
-        if (dup_fd >= 0) {
-          rec->last_fence.sync_file_fd = dup_fd;
-        }
-      }
-      rec->pub.sync_file_fd = rec->last_fence.sync_file_fd;
-    } else {
-      if (rec->last_fence.sync_file_fd >= 0) {
-        close(rec->last_fence.sync_file_fd);
-      }
-      rec->last_fence                = fs_fence_init(from_dev);
-      rec->last_fence.seq            = fs_next_fence_seq(ctx);
-      rec->last_fence.state          = FS_FENCE_SIGNALED;
-      rec->last_fence.signaled_at_us = fs_now_us();
-      rec->pub.sync_file_fd          = -1;
     }
 
     /* Policy-governed DMA-BUF cache maintenance:
@@ -1250,7 +1251,18 @@ fs_status_t fs_buffer_handoff(fs_context_t* ctx,
         }
       }
     }
+
+    int next_last_fd = -1;
+    if (io_fence && io_fence->sync_file_fd >= 0) {
+      next_last_fd = fs_dup_fd_cloexec(io_fence->sync_file_fd);
+      if (next_last_fd < 0) {
+        fs_set_error(ctx, "dup(sync_file_fd) failed on buf %llu",
+                     static_cast<unsigned long long>(rec->pub.buf_id));
+        return FS_ERR_IO;
+      }
+    }
 #ifdef __linux__
+    int exported_sync_fd = -1;
     if (!fs_dev_is_cpu(from_dev) && !fs_dev_is_cpu(to_dev) &&
         (rec->pub.backing == FS_BACKING_DMA_HEAP || rec->pub.backing == FS_BACKING_IMPORTED) &&
         rec->pub.dmabuf_fd >= 0 && io_fence && io_fence->sync_file_fd < 0) {
@@ -1258,9 +1270,14 @@ fs_status_t fs_buffer_handoff(fs_context_t* ctx,
       if (fs_linux_export_sync_file(rec->pub.dmabuf_fd, static_cast<uint32_t>(FS_DMA_SYNC_RW),
                                     &exp_fd) == FS_OK &&
           exp_fd >= 0) {
-        io_fence->sync_file_fd = exp_fd;
-        rec->pub.sync_file_fd  = exp_fd;
-        ctx->telemetry.sync_file_exports++;
+        next_last_fd = fs_dup_fd_cloexec(exp_fd);
+        if (next_last_fd < 0) {
+          close(exp_fd);
+          fs_set_error(ctx, "dup(exported sync_file) failed on buf %llu",
+                       static_cast<unsigned long long>(rec->pub.buf_id));
+          return FS_ERR_IO;
+        }
+        exported_sync_fd = exp_fd;
       }
     }
 #endif
@@ -1270,6 +1287,14 @@ fs_status_t fs_buffer_handoff(fs_context_t* ctx,
       if (rec->pub.host_ptr && rec->pub.size > 0u) {
         void* tmp = std::malloc(rec->pub.size);
         if (!tmp) {
+          if (next_last_fd >= 0) {
+            close(next_last_fd);
+          }
+#ifdef __linux__
+          if (exported_sync_fd >= 0) {
+            close(exported_sync_fd);
+          }
+#endif
           return FS_ERR_NO_MEMORY;
         }
         std::memcpy(tmp, rec->pub.host_ptr, rec->pub.size);
@@ -1279,6 +1304,33 @@ fs_status_t fs_buffer_handoff(fs_context_t* ctx,
       ctx->telemetry.fallback_copies++;
     } else {
       ctx->telemetry.zero_copy_handoffs++;
+    }
+
+    /* Commit new fence metadata; prev_fence.sync_file_fd stays open until map commits */
+    if (io_fence) {
+#ifdef __linux__
+      if (exported_sync_fd >= 0) {
+        io_fence->sync_file_fd = exported_sync_fd;
+        ctx->telemetry.sync_file_exports++;
+      }
+#endif
+      if (io_fence->state == FS_FENCE_UNSIGNALED || io_fence->seq == 0u) {
+        io_fence->producer_dev   = from_dev;
+        io_fence->seq            = fs_next_fence_seq(ctx);
+        io_fence->state          = FS_FENCE_SIGNALED;
+        io_fence->signaled_at_us = fs_now_us();
+      } else if (io_fence->seq > ctx->next_fence_seq) {
+        ctx->next_fence_seq = io_fence->seq;
+      }
+      rec->last_fence              = *io_fence;
+      rec->last_fence.sync_file_fd = next_last_fd;
+      rec->pub.sync_file_fd        = next_last_fd;
+    } else {
+      rec->last_fence                = fs_fence_init(from_dev);
+      rec->last_fence.seq            = fs_next_fence_seq(ctx);
+      rec->last_fence.state          = FS_FENCE_SIGNALED;
+      rec->last_fence.signaled_at_us = fs_now_us();
+      rec->pub.sync_file_fd          = -1;
     }
 
     rec->pub.owner_dev       = to_dev;
@@ -1291,6 +1343,7 @@ fs_status_t fs_buffer_handoff(fs_context_t* ctx,
 
   /* Ensure target device has zero-copy mapping (EDGETPU_MAP_DMABUF / VK_KHR_external_memory_fd) */
   fs_status_t map_st = fs_dmabuf_ensure_mapped(ctx, buf, to_dev);
+  int         fd_to_close = -1;
   if (map_st != FS_OK) {
     /* Roll back ownership, generation, and fence atomically if backend import
      * rejects the buffer. Use current-state guard so a concurrent successful
@@ -1299,14 +1352,25 @@ fs_status_t fs_buffer_handoff(fs_context_t* ctx,
     fs_dmabuf_record*           rec = fs_record_from_pub(buf);
     if (have_prev && rec && rec->owner_ctx == ctx && rec->pub.owner_dev == to_dev &&
         rec->pub.generation == prev_gen + 1u) {
-      if (rec->last_fence.sync_file_fd >= 0) {
+      if (rec->last_fence.sync_file_fd >= 0 &&
+          rec->last_fence.sync_file_fd != rec->pub.dmabuf_fd &&
+          rec->last_fence.sync_file_fd != prev_fence.sync_file_fd) {
         close(rec->last_fence.sync_file_fd);
       }
-      rec->pub.owner_dev   = prev_owner;
-      rec->pub.generation  = prev_gen;
-      rec->last_fence      = prev_fence;
+      rec->pub.owner_dev    = prev_owner;
+      rec->pub.generation   = prev_gen;
+      rec->last_fence       = prev_fence;
       rec->pub.sync_file_fd = prev_fence.sync_file_fd;
+    } else if (have_prev && prev_fence.sync_file_fd >= 0 &&
+               prev_fence.sync_file_fd != prev_dmabuf_fd) {
+      fd_to_close = prev_fence.sync_file_fd;
     }
+  } else if (have_prev && prev_fence.sync_file_fd >= 0 &&
+             prev_fence.sync_file_fd != prev_dmabuf_fd) {
+    fd_to_close = prev_fence.sync_file_fd;
+  }
+  if (fd_to_close >= 0) {
+    close(fd_to_close);
   }
   return map_st;
 }
