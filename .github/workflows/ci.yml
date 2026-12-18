@@ -132,18 +132,41 @@ jobs:
       - name: Audit Android SDK source (zero async-ring references)
         run: ./scripts/audit-no-async-ring.sh
 
-      - name: Build 16 KiB-aligned arm64 shared library with preinstalled NDK
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build and verify 16 KiB-aligned arm64 .so and Gradle release AAR
         run: |
           set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
           NDK_ROOT="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
           if [ -z "$NDK_ROOT" ] || [ ! -d "$NDK_ROOT" ]; then
-            NDK_ROOT="$(ls -d "$ANDROID_SDK_ROOT"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+            NDK_ROOT="$(find "$SDK_ROOT/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)"
           fi
           if [ -z "$NDK_ROOT" ] || [ ! -d "$NDK_ROOT" ]; then
             echo "::warning::No Android NDK found on runner; skipping AAR ELF build"
             exit 0
           fi
           echo "Using NDK: $NDK_ROOT"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -mindepth 3 -maxdepth 3 -path '*/bin/sdkmanager' -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$SDKMANAGER" ] && [ -x "$SDKMANAGER" ]; then
+            MISSING=""
+            [ -d "$SDK_ROOT/cmake/3.22.1" ] || MISSING="$MISSING cmake;3.22.1"
+            [ -d "$SDK_ROOT/platforms/android-35" ] || MISSING="$MISSING platforms;android-35"
+            if [ -n "$MISSING" ]; then
+              (yes || true) | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+              # shellcheck disable=SC2086
+              "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install $MISSING
+            fi
+          fi
           cmake -S android/src/main/cpp -B build-android-aar \
             -DCMAKE_TOOLCHAIN_FILE="$NDK_ROOT/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
@@ -153,16 +176,12 @@ jobs:
           cmake --build build-android-aar -j"$(nproc)"
           SO="$(find build-android-aar -name 'libfreesched.so' | head -n 1)"
           test -n "$SO"
-          ./scripts/verify-android-16k-aar.sh "$SO"
-          # Assemble a minimal uncompressed AAR layout and verify it too.
-          mkdir -p aar-staging/jni/arm64-v8a
-          cp "$SO" aar-staging/jni/arm64-v8a/libfreesched.so
-          cp android/src/main/AndroidManifest.xml aar-staging/AndroidManifest.xml
-          python3 - <<'PYEOF'
-          import zipfile
-          with zipfile.ZipFile("freesched.aar", "w", compression=zipfile.ZIP_STORED) as z:
-              z.write("aar-staging/AndroidManifest.xml", "AndroidManifest.xml")
-              z.write("aar-staging/jni/arm64-v8a/libfreesched.so", "jni/arm64-v8a/libfreesched.so")
-          PYEOF
-          ./scripts/verify-android-16k-aar.sh freesched.aar
+          READELF="$(find "$NDK_ROOT/toolchains/llvm/prebuilt" -maxdepth 3 -path '*/bin/llvm-readelf' \( -type f -o -type l \) 2>/dev/null | head -n 1 || true)"
+          ZIPALIGN="$(find "$SDK_ROOT/build-tools" -maxdepth 2 -name 'zipalign' -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+          READELF="$READELF" ZIPALIGN="$ZIPALIGN" ./scripts/verify-android-16k-aar.sh "$SO"
+          ANDROID_HOME="$SDK_ROOT" ANDROID_SDK_ROOT="$SDK_ROOT" ANDROID_NDK_HOME="$NDK_ROOT" \
+            gradle -p android assembleRelease --no-daemon
+          AAR="$(find android/build/outputs/aar -name '*-release.aar' | head -n 1)"
+          test -n "$AAR"
+          READELF="$READELF" ZIPALIGN="$ZIPALIGN" ./scripts/verify-android-16k-aar.sh "$AAR"
 

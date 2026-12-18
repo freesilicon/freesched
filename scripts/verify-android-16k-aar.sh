@@ -85,28 +85,35 @@ EOF
         FAIL=1
       fi
       # Native libs must be stored (method 0 = Stored), not deflated,
-      # so the platform can mmap them directly at 16 KiB alignment.
-      if command -v zipinfo >/dev/null 2>&1; then
-        while IFS= read -r line; do
-          case "$line" in
-            *"defN"*".so"*|*"defX"*".so"*|*"bzip2"*".so"*)
-              echo "ERROR: compressed native library in $artifact: $line" >&2
-              FAIL=1
-              ;;
-          esac
-        done <<EOF
-$(zipinfo -v "$artifact" 2>/dev/null | grep -E 'file security status|compression method:' || true)
-EOF
-        # Simpler authoritative check via python zipfile metadata.
-        python3 - "$artifact" <<'PY' || FAIL=1
-import sys, zipfile
-bad = [i.filename for i in zipfile.ZipFile(sys.argv[1]).infolist()
-       if i.filename.endswith(".so") and i.compress_type != zipfile.ZIP_STORED]
-for name in bad:
-    print(f"ERROR: .so not stored uncompressed: {name}", file=sys.stderr)
+      # and start at a 16 KiB-aligned payload offset in the archive so the
+      # platform can mmap them directly on 16 KiB-page devices.
+      python3 - "$artifact" <<'PY' || FAIL=1
+import struct, sys, zipfile
+path = sys.argv[1]
+bad = []
+with open(path, "rb") as raw, zipfile.ZipFile(path) as zf:
+    for info in zf.infolist():
+        if not info.filename.endswith(".so"):
+            continue
+        if info.compress_type != zipfile.ZIP_STORED:
+            bad.append(f"ERROR: .so not stored uncompressed: {info.filename}")
+            continue
+        raw.seek(info.header_offset)
+        lfh = raw.read(30)
+        if len(lfh) != 30 or lfh[:4] != b"PK\x03\x04":
+            bad.append(f"ERROR: invalid local file header for {info.filename}")
+            continue
+        name_len, extra_len = struct.unpack_from("<HH", lfh, 26)
+        data_offset = info.header_offset + 30 + name_len + extra_len
+        if data_offset % 16384 != 0:
+            bad.append(
+                f"ERROR: .so data offset {data_offset} (0x{data_offset:x}) "
+                f"not 16 KiB aligned: {info.filename}"
+            )
+for msg in bad:
+    print(msg, file=sys.stderr)
 sys.exit(1 if bad else 0)
 PY
-      fi
       ZIPALIGN="${ZIPALIGN:-}"
       if [ -z "$ZIPALIGN" ] && command -v zipalign >/dev/null 2>&1; then
         ZIPALIGN=zipalign
