@@ -1826,6 +1826,9 @@ static fs_status_t fs_vulkan_dmabuf_execute(void*               user_data,
   if (!st || !op) {
     return FS_ERR_INVALID_ARG;
   }
+  if (wait_fence && wait_fence->state == FS_FENCE_ERROR) {
+    return FS_ERR_FENCE;
+  }
   if (!fs_vulkan_check_buf_compatible(st, op->input_a) ||
       !fs_vulkan_check_buf_compatible(st, op->input_b) ||
       !fs_vulkan_check_buf_compatible(st, op->output)) {

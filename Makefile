@@ -108,6 +108,7 @@ TEST_ADV     := $(BUILD_DIR)/test_adversarial
 TEST_TC    := $(BUILD_DIR)/test_thermal_calendar
 FUZZ_TC    := $(BUILD_DIR)/fuzz_thermal_calendar
 TEST_IOVA  := $(BUILD_DIR)/test_iova_pinning_coherency
+TEST_DMAF  := $(BUILD_DIR)/test_dmabuf_fence_faults
 TEST_GGML  := $(BUILD_DIR)/test_ggml_zerocopy_hardening
 TEST_FSB   := $(BUILD_DIR)/test_fsbench
 TEST_FH    := $(BUILD_DIR)/test_freehexagon
@@ -165,9 +166,9 @@ ANDROID_SRCS     := \
 	$(THIS_DIR)/src/fs_iova_pool.cpp
 ANDROID_OBJS     := $(patsubst $(THIS_DIR)/src/%.cpp,$(ANDROID_BUILD)/obj/%.o,$(ANDROID_SRCS))
 
-.PHONY: all lib test twin-test smoke bench verify-headers audit verify sanitize android-arm64 clean
+.PHONY: all lib test twin-test smoke bench verify-headers audit verify sanitize tsan tla-check android-arm64 clean
 
-all: lib $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_AHB) $(TEST_ADV) $(TEST_TC) $(FUZZ_TC) $(TEST_IOVA) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) $(SWEEP_BIN) $(TEST_PATCH) $(TEST_CELL) $(CELL_BENCH) $(TEST_LIVE) $(LIVE_BENCH) $(EXP_PATCH) $(PROBE_BIN) $(STB_C_BIN) $(STB_CPP_BIN)
+all: lib $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_AHB) $(TEST_ADV) $(TEST_TC) $(FUZZ_TC) $(TEST_IOVA) $(TEST_DMAF) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) $(SWEEP_BIN) $(TEST_PATCH) $(TEST_CELL) $(CELL_BENCH) $(TEST_LIVE) $(LIVE_BENCH) $(EXP_PATCH) $(PROBE_BIN) $(STB_C_BIN) $(STB_CPP_BIN)
 
 lib: $(LIB)
 
@@ -299,6 +300,10 @@ $(FUZZ_TC): $(THIS_DIR)/tests/fuzz_thermal_calendar.cpp $(LIB) $(HDRS)
 	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
 
 $(TEST_IOVA): $(THIS_DIR)/tests/test_iova_pinning_coherency.cpp $(LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
+
+$(TEST_DMAF): $(THIS_DIR)/tests/test_dmabuf_fence_faults.cpp $(LIB) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
 
@@ -469,7 +474,7 @@ verify-headers: $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/fs_vk_adreno
 	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freesched/fs_cell_router.h
 	$(THIS_DIR)/scripts/audit-no-async-ring.sh
 
-test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_AHB) $(TEST_ADV) $(TEST_TC) $(FUZZ_TC) $(TEST_IOVA) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) $(SWEEP_BIN) $(TEST_PATCH) $(TEST_CELL) $(CELL_BENCH) $(TEST_LIVE) $(LIVE_BENCH) $(EXP_PATCH) $(PROBE_BIN) $(STB_C_BIN) $(STB_CPP_BIN) twin-test
+test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_AHB) $(TEST_ADV) $(TEST_TC) $(FUZZ_TC) $(TEST_IOVA) $(TEST_DMAF) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) $(SWEEP_BIN) $(TEST_PATCH) $(TEST_CELL) $(CELL_BENCH) $(TEST_LIVE) $(LIVE_BENCH) $(EXP_PATCH) $(PROBE_BIN) $(STB_C_BIN) $(STB_CPP_BIN) twin-test
 	FREESCHED_MOCK=1 $(TEST_C11)
 	FREESCHED_MOCK=1 $(TEST_CXX)
 	FREESCHED_MOCK=1 $(TEST_IQ)
@@ -502,6 +507,7 @@ test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(T
 	FREESCHED_MOCK=1 $(TEST_TC)
 	FREESCHED_MOCK=1 $(FUZZ_TC)
 	FREESCHED_MOCK=1 $(TEST_IOVA)
+	FREESCHED_MOCK=1 $(TEST_DMAF)
 	$(SWEEP_BIN) --mock --profile laguna --min-kib 4 --max-kib 1024 --warmup 1 --iters 2 --json > /dev/null
 	FREESCHED_MOCK=1 $(TEST_GGML)
 	FSBENCH_BIN=$(FSB_BIN) $(TEST_FSB)
@@ -543,6 +549,33 @@ sanitize:
 	$(HOST_CXX) $(CXXFLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -c $(THIS_DIR)/src/fs_cell_router.cpp -o $(BUILD_DIR)/san/fs_cell_router.o
 	$(HOST_CXX) $(CXXFLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer $(THIS_DIR)/tests/test_cell_router.cpp $(BUILD_DIR)/san/fs_cell_router.o -o $(BUILD_DIR)/san/test_cell_router $(LDFLAGS)
 	$(BUILD_DIR)/san/test_cell_router
+	@mkdir -p $(BUILD_DIR)/san/dmabuf
+	@for src in $(CSRCS); do \
+		base="$$(basename "$$src" .c)"; \
+		$(HOST_CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -I$(THIS_DIR)/include -c "$$src" -o "$(BUILD_DIR)/san/dmabuf/$$base.o"; \
+	done
+	@for src in $(SRCS); do \
+		base="$$(basename "$$src" .cpp)"; \
+		$(HOST_CXX) $(CXXFLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -c "$$src" -o "$(BUILD_DIR)/san/dmabuf/$$base.o"; \
+	done
+	$(HOST_CXX) $(CXXFLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer $(THIS_DIR)/tests/test_dmabuf_fence_faults.cpp $(BUILD_DIR)/san/dmabuf/*.o -o $(BUILD_DIR)/san/test_dmabuf_fence_faults $(LDFLAGS)
+	FREESCHED_MOCK=1 $(BUILD_DIR)/san/test_dmabuf_fence_faults
+
+tsan:
+	@mkdir -p $(BUILD_DIR)/tsan/dmabuf
+	@for src in $(CSRCS); do \
+		base="$$(basename "$$src" .c)"; \
+		$(HOST_CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=thread -I$(THIS_DIR)/include -c "$$src" -o "$(BUILD_DIR)/tsan/dmabuf/$$base.o"; \
+	done
+	@for src in $(SRCS); do \
+		base="$$(basename "$$src" .cpp)"; \
+		$(HOST_CXX) $(CXXFLAGS) -O1 -g -fsanitize=thread -c "$$src" -o "$(BUILD_DIR)/tsan/dmabuf/$$base.o"; \
+	done
+	$(HOST_CXX) $(CXXFLAGS) -O1 -g -fsanitize=thread $(THIS_DIR)/tests/test_dmabuf_fence_faults.cpp $(BUILD_DIR)/tsan/dmabuf/*.o -o $(BUILD_DIR)/tsan/test_dmabuf_fence_faults $(LDFLAGS)
+	FREESCHED_MOCK=1 $(BUILD_DIR)/tsan/test_dmabuf_fence_faults
+
+tla-check:
+	$(THIS_DIR)/scripts/verify-tla.sh
 
 smoke: $(SMOKE_BIN)
 	$(SMOKE_BIN) --profile laguna --json
