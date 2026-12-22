@@ -170,7 +170,9 @@ ANDROID_SRCS     := \
 	$(THIS_DIR)/src/fs_android_ahb_nnapi.cpp \
 	$(THIS_DIR)/src/fs_thermal_calendar.cpp \
 	$(THIS_DIR)/src/fs_iova_pool.cpp
-ANDROID_OBJS     := $(patsubst $(THIS_DIR)/src/%.cpp,$(ANDROID_BUILD)/obj/%.o,$(ANDROID_SRCS))
+ANDROID_CSRCS    := $(THIS_DIR)/src/fs_vk_adreno_caps.c
+ANDROID_OBJS     := $(patsubst $(THIS_DIR)/src/%.cpp,$(ANDROID_BUILD)/obj/%.o,$(ANDROID_SRCS)) \
+	$(patsubst $(THIS_DIR)/src/%.c,$(ANDROID_BUILD)/obj/%.o,$(ANDROID_CSRCS))
 
 .PHONY: all lib test twin-test smoke bench verify-headers audit verify sanitize tsan tla-check android-arm64 clean
 
@@ -610,20 +612,28 @@ android-arm64:
 		echo "ERROR: set NDK or ANDROID_NDK_HOME to your Android NDK path" >&2; \
 		exit 1; \
 	fi
-	@TOOLCHAIN="$$(ls -d "$(ANDROID_NDK_ROOT)"/toolchains/llvm/prebuilt/* 2>/dev/null | head -n 1)"; \
+	@set -e; \
+	TOOLCHAIN="$$(ls -d "$(ANDROID_NDK_ROOT)"/toolchains/llvm/prebuilt/* 2>/dev/null | head -n 1)"; \
 	if [ -z "$$TOOLCHAIN" ] || [ ! -x "$$TOOLCHAIN/bin/aarch64-linux-android$(ANDROID_API)-clang++" ]; then \
 		echo "ERROR: Android NDK clang++ not found under $(ANDROID_NDK_ROOT)" >&2; \
 		exit 1; \
 	fi; \
 	CXX="$$TOOLCHAIN/bin/aarch64-linux-android$(ANDROID_API)-clang++"; \
+	CC="$$TOOLCHAIN/bin/aarch64-linux-android$(ANDROID_API)-clang"; \
 	AR="$$TOOLCHAIN/bin/llvm-ar"; \
 	AFLAGS="-std=c++17 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti $(INCS) -fPIE"; \
+	ACFLAGS="$(CFLAGS) -fPIE"; \
 	ALDFLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -pie -static-libstdc++ -lm -ldl"; \
 	mkdir -p "$(ANDROID_BUILD)/obj"; \
 	for src in $(ANDROID_SRCS); do \
 		base="$$(basename "$$src" .cpp)"; \
 		echo "  NDK CXX $$base.o"; \
 		"$$CXX" $$AFLAGS -c "$$src" -o "$(ANDROID_BUILD)/obj/$$base.o"; \
+	done; \
+	for src in $(ANDROID_CSRCS); do \
+		base="$$(basename "$$src" .c)"; \
+		echo "  NDK CC $$base.o"; \
+		"$$CC" $$ACFLAGS -c "$$src" -o "$(ANDROID_BUILD)/obj/$$base.o"; \
 	done; \
 	"$$AR" rcs "$(ANDROID_BUILD)/libfreesched_wedge.a" $(ANDROID_OBJS); \
 	echo "  NDK LINK $(ANDROID_BUILD)/fs_route_replay"; \

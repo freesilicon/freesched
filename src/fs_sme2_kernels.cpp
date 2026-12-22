@@ -140,6 +140,58 @@ void fs_sme2_transpose_words(const void* src, size_t src_stride, size_t src_row_
       : FS_SME2_CLOBBERS);
 }
 
+void fs_sme2_transpose_q8_0(const void* src, size_t src_stride, size_t blocks, size_t rows,
+                            float* dst, size_t dst_stride) {
+  if (blocks == 0u || rows == 0u) {
+    return;
+  }
+  __asm__ volatile(
+      FS_SME2_ASM
+      "smstart\n\t"
+      "ptrue   p0.s\n\t"
+      /* x8: byte offset of the next q within the 34-byte block; x11: min(SVL/4, 32). */
+      "mov     x10, #34\n\t"
+      "mov     x11, #32\n\t"
+      "cntw    x9\n\t"
+      "cmp     x9, x11\n\t"
+      "csel    x11, x9, x11, lo\n\t"
+      "1:\n\t"
+      "mov     x8, #2\n\t"
+      "2:\n\t"
+      "whilelo p1.s, x8, x10\n\t"
+      "zero    {za0.s}\n\t"
+      "mov     x9, %[src]\n\t"
+      "mov     x12, #0\n\t"
+      "3:\n\t"
+      "ld1rh   {z1.s}, p0/z, [x9]\n\t"
+      "ld1sb   {z0.s}, p1/z, [x9, x8]\n\t"
+      "fcvt    z1.s, p0/m, z1.h\n\t"
+      "scvtf   z0.s, p0/m, z0.s\n\t"
+      "fmul    z0.s, z0.s, z1.s\n\t"
+      "mova    za0h.s[w12, 0], p0/m, z0.s\n\t"
+      "add     x9, x9, %[sstride]\n\t"
+      "add     x12, x12, #1\n\t"
+      "cmp     x12, %[rows]\n\t"
+      "b.lo    3b\n\t"
+      "mov     x12, #0\n\t"
+      "4:\n\t"
+      "st1w    {za0v.s[w12, 0]}, p0, [%[dst]]\n\t"
+      "add     %[dst], %[dst], %[dstride]\n\t"
+      "add     x12, x12, #1\n\t"
+      "cmp     x12, x11\n\t"
+      "b.lo    4b\n\t"
+      "add     x8, x8, x11\n\t"
+      "cmp     x8, x10\n\t"
+      "b.lo    2b\n\t"
+      "add     %[src], %[src], #34\n\t"
+      "subs    %[blocks], %[blocks], #1\n\t"
+      "b.ne    1b\n\t"
+      "smstop\n\t"
+      : [src] "+&r"(src), [blocks] "+&r"(blocks), [dst] "+&r"(dst)
+      : [sstride] "r"(src_stride), [rows] "r"(rows), [dstride] "r"(dst_stride)
+      : FS_SME2_CLOBBERS);
+}
+
 void fs_sme2_fmopa_tile(size_t k, const float* a, const float* b, float* out, size_t out_stride,
                         size_t rows, size_t cols) {
   __asm__ volatile(
@@ -271,6 +323,8 @@ bool fs_sme2_thread_ready(void) { return false; }
 size_t fs_sme2_svl_bytes(void) { return 0u; }
 
 void fs_sme2_transpose_words(const void*, size_t, size_t, size_t, void*, size_t) {}
+
+void fs_sme2_transpose_q8_0(const void*, size_t, size_t, size_t, float*, size_t) {}
 
 void fs_sme2_fmopa_tile(size_t, const float*, const float*, float*, size_t, size_t, size_t) {}
 

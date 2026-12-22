@@ -6,11 +6,12 @@
  *
  * GEMM shapes C[M,N] = A[M,K] @ B[N,K]^T map onto ZA outer products:
  *
- *   - F32 / F16 / Q4_0 weights: FMOPA on FP32 panels (1 row panel x 4 column panels).
- *   - I8 / Q8_0 weights: 4-way SMOPA (4 row panels x 1 column panel). Activations
- *     arrive as F32/F16, so each row is split into signed base-256 digits times a
- *     power-of-two unit. One digit is enough when the row already holds INT8
- *     values; otherwise four digits carry 30 bits below the row maximum.
+ *   - F32 / F16 / Q4_0 weights, and Q8_0 with float activations: FMOPA on FP32
+ *     panels (1 row panel x 4 column panels). Q8_0 dequantizes while it packs.
+ *   - I8 weights, and Q8_0 with INT8-valued activations: 4-way SMOPA (4 row panels x
+ *     1 column panel). Activations arrive as F32/F16, so each row is split into
+ *     signed base-256 digits times a power-of-two unit. One digit is enough when the
+ *     row already holds INT8 values; I8 uses four digits (30 bits) otherwise.
  *
  * I8 results are bit-identical to the reference: SMOPA is used only when the
  * digit split is lossless, and the remaining rows take an FP64 lane kernel that
@@ -96,11 +97,25 @@ void store_act(const fs_op_desc_t* op, fs_activation_t act, size_t first, const 
   }
 }
 
+/* Largest |a[i]| as raw FP32 bits; >= kInfBits when any value is Inf or NaN. */
+constexpr uint32_t kInfBits = 0x7f800000u;
+
+uint32_t max_abs_bits(const float* a, size_t count) {
+  uint32_t max_bits = 0u;
+  for (size_t i = 0; i < count; ++i) {
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &a[i], sizeof(bits));
+    bits &= 0x7fffffffu;
+    max_bits = bits > max_bits ? bits : max_bits;
+  }
+  return max_bits;
+}
+
 /* -------------------------------------------------------------------------
  * FP32 FMOPA GEMM
  * ------------------------------------------------------------------------- */
 
-/* FP32 view of weight rows [n0, n0 + rows); dequantizes through tmp when needed. */
+/* FP32 view of F32/F16/Q4_0 weight rows [n0, n0 + rows); converts through tmp when needed. */
 const float* load_weight_rows(const fs_op_desc_t* op, size_t n0, size_t rows, float* tmp) {
   const size_t k_dim = op->k_dim;
   if (op->weight_dtype == FS_DTYPE_F32) {
@@ -128,38 +143,61 @@ const float* load_weight_rows(const fs_op_desc_t* op, size_t n0, size_t rows, fl
   return tmp;
 }
 
-bool gemm_fmopa(const fs_op_desc_t* op, size_t svl) {
+/* Packs weight rows [n0, n0 + nc) as K groups of kTiles FP32 vectors. */
+void pack_f32_weights(const fs_op_desc_t* op, size_t n0, size_t nc, size_t svl, float* row_tmp,
+                      float* b_pack) {
+  const size_t k_dim = op->k_dim;
+  const size_t lanes = svl / 4u;
+  if (op->weight_dtype == FS_DTYPE_Q8_0) {
+    const size_t           blocks = k_dim / FS_QK8_0;
+    const fs_block_q8_0_t* blk =
+        static_cast<const fs_block_q8_0_t*>(op->input_b->host_ptr) + n0 * blocks;
+    for (size_t c = 0; c < nc; c += lanes) {
+      fs_sme2_transpose_q8_0(blk + c * blocks, blocks * sizeof(*blk), blocks,
+                             min_size(lanes, nc - c), b_pack + c, kTiles * svl);
+    }
+    return;
+  }
+  const float* b = load_weight_rows(op, n0, nc, row_tmp);
+  for (size_t c = 0; c < nc; c += lanes) {
+    fs_sme2_transpose_words(b + c * k_dim, k_dim * 4u, k_dim * 4u, min_size(lanes, nc - c),
+                            b_pack + c, kTiles * svl);
+  }
+}
+
+/* Computes output rows [m_begin, M). */
+bool gemm_fmopa(const fs_op_desc_t* op, size_t svl, size_t m_begin) {
   const size_t lanes   = svl / 4u;
   const size_t cols    = kTiles * lanes;
   const size_t m_dim   = op->m_dim;
   const size_t n_dim   = op->n_dim;
   const size_t k_dim   = op->k_dim;
-  const size_t chunk   = min_size(kChunkPanels * lanes, m_dim);
+  const size_t chunk   = min_size(kChunkPanels * lanes, m_dim - m_begin);
   const bool   f16_act = op->act_dtype == FS_DTYPE_F16;
+  const bool   b_conv  = op->weight_dtype == FS_DTYPE_F16 || op->weight_dtype == FS_DTYPE_Q4_0;
 
   scratch<float> a_pack(div_ceil(chunk, lanes) * lanes * k_dim);
   scratch<float> b_pack(cols * k_dim);
   scratch<float> a_tmp(f16_act ? chunk * k_dim : 0u);
-  scratch<float> b_tmp(op->weight_dtype != FS_DTYPE_F32 ? min_size(cols, n_dim) * k_dim : 0u);
+  scratch<float> b_tmp(b_conv ? min_size(cols, n_dim) * k_dim : 0u);
   scratch<float> c_tmp(f16_act ? lanes * cols : 0u);
   if (!a_pack.data || !b_pack.data || !a_tmp.data || !b_tmp.data || !c_tmp.data) {
     return false;
   }
 
-  for (size_t m0 = 0; m0 < m_dim; m0 += chunk) {
+  for (size_t m0 = m_begin; m0 < m_dim; m0 += chunk) {
     const size_t rows = min_size(chunk, m_dim - m0);
     const float* a    = load_act(op->input_a, op->act_dtype, m0 * k_dim, rows * k_dim, a_tmp.data);
+    if (op->weight_dtype == FS_DTYPE_Q8_0 && max_abs_bits(a, rows * k_dim) >= kInfBits) {
+      return false; /* NaN/Inf activations: the reference defines propagation */
+    }
     for (size_t r = 0; r < rows; r += lanes) {
       fs_sme2_transpose_words(a + r * k_dim, k_dim * 4u, k_dim * 4u, min_size(lanes, rows - r),
                               a_pack.data + r * k_dim, svl);
     }
     for (size_t n0 = 0; n0 < n_dim; n0 += cols) {
       const size_t nc = min_size(cols, n_dim - n0);
-      const float* b  = load_weight_rows(op, n0, nc, b_tmp.data);
-      for (size_t c = 0; c < nc; c += lanes) {
-        fs_sme2_transpose_words(b + c * k_dim, k_dim * 4u, k_dim * 4u, min_size(lanes, nc - c),
-                                b_pack.data + c, kTiles * svl);
-      }
+      pack_f32_weights(op, n0, nc, svl, b_tmp.data, b_pack.data);
       for (size_t r = 0; r < rows; r += lanes) {
         const size_t nr    = min_size(lanes, rows - r);
         const size_t first = (m0 + r) * n_dim + n0;
@@ -187,20 +225,12 @@ bool gemm_fmopa(const fs_op_desc_t* op, size_t svl) {
 
 /*
  * Splits one row into `limbs` signed base-256 digit rows of k_dim bytes:
- *   a[k] ~= unit * sum(digits[l][k] * 256^l)
- * Returns false for non-finite input, or when `exact` is set and any value
- * would be rounded.
+ *   a[k] == unit * sum(digits[l][k] * 256^l)
+ * Returns false for non-finite input or when any value would be rounded.
  */
-bool split_row(const float* a, size_t k_dim, size_t limbs, bool exact, int8_t* digits,
-               double* unit) {
-  uint32_t max_bits = 0u;
-  for (size_t k = 0; k < k_dim; ++k) {
-    uint32_t bits = 0u;
-    std::memcpy(&bits, &a[k], sizeof(bits));
-    bits &= 0x7fffffffu;
-    max_bits = bits > max_bits ? bits : max_bits;
-  }
-  if (max_bits >= 0x7f800000u) {
+bool split_row(const float* a, size_t k_dim, size_t limbs, int8_t* digits, double* unit) {
+  const uint32_t max_bits = max_abs_bits(a, k_dim);
+  if (max_bits >= kInfBits) {
     return false;
   }
   float max_abs = 0.0f;
@@ -232,7 +262,7 @@ bool split_row(const float* a, size_t k_dim, size_t limbs, bool exact, int8_t* d
         q                       = (q - d) / 256;
       }
     }
-    if (lossy == 0 || !exact) {
+    if (lossy == 0) {
       *unit = std::ldexp(1.0, -shift);
       return true;
     }
@@ -240,10 +270,10 @@ bool split_row(const float* a, size_t k_dim, size_t limbs, bool exact, int8_t* d
   return false;
 }
 
-bool split_rows(const float* a, size_t rows, size_t k_dim, size_t limbs, bool exact,
-                int8_t* digits, double* units) {
+bool split_rows(const float* a, size_t rows, size_t k_dim, size_t limbs, int8_t* digits,
+                double* units) {
   for (size_t m = 0; m < rows; ++m) {
-    if (!split_row(a + m * k_dim, k_dim, limbs, exact, digits + m * limbs * k_dim, &units[m])) {
+    if (!split_row(a + m * k_dim, k_dim, limbs, digits + m * limbs * k_dim, &units[m])) {
       return false;
     }
   }
@@ -319,21 +349,13 @@ void combine_i32(const int32_t* const* tile, size_t limbs, double unit, size_t c
   }
 }
 
-void combine_f32(const float* const* tile, size_t limbs, double unit, size_t cols, float* out) {
-  if (limbs == 1u) {
-    for (size_t n = 0; n < cols; ++n) {
-      out[n] = static_cast<float>(static_cast<double>(tile[0][n]) * unit);
-    }
-    return;
-  }
+void scale_f32(const float* tile, double unit, size_t cols, float* out) {
   for (size_t n = 0; n < cols; ++n) {
-    const double sum = static_cast<double>(tile[0][n]) + static_cast<double>(tile[1][n]) * 256.0 +
-                       static_cast<double>(tile[2][n]) * 65536.0 +
-                       static_cast<double>(tile[3][n]) * 16777216.0;
-    out[n] = static_cast<float>(sum * unit);
+    out[n] = static_cast<float>(static_cast<double>(tile[n]) * unit);
   }
 }
 
+/* Q8_0 chunks whose activations are not INT8-valued continue on gemm_fmopa(). */
 bool gemm_smopa(const fs_op_desc_t* op, size_t svl, fs_sme2_path_t* path) {
   const size_t lanes  = svl / 4u;
   const size_t m_dim  = op->m_dim;
@@ -344,11 +366,12 @@ bool gemm_smopa(const fs_op_desc_t* op, size_t svl, fs_sme2_path_t* path) {
   const size_t chunk  = min_size(kChunkPanels * lanes, m_dim);
   const bool   is_q8  = op->weight_dtype == FS_DTYPE_Q8_0;
   const size_t blocks = is_q8 ? k_dim / FS_QK8_0 : 0u;
+  const size_t planes = is_q8 ? 1u : kMaxLimbs;
 
   scratch<float>   a_tmp(op->act_dtype == FS_DTYPE_F16 ? chunk * k_dim : 0u);
-  scratch<int8_t>  digits(chunk * kMaxLimbs * k_dim);
+  scratch<int8_t>  digits(chunk * planes * k_dim);
   scratch<double>  units(chunk);
-  scratch<int8_t>  a_pack(div_ceil(chunk * kMaxLimbs, panel) * kTiles * svl * words);
+  scratch<int8_t>  a_pack(div_ceil(chunk * planes, panel) * kTiles * svl * words);
   scratch<int8_t>  b_tmp(is_q8 ? min_size(lanes, n_dim) * k_dim : 0u);
   scratch<int8_t>  b_pack(svl * words);
   scratch<float>   scales(blocks * lanes);
@@ -360,20 +383,22 @@ bool gemm_smopa(const fs_op_desc_t* op, size_t svl, fs_sme2_path_t* path) {
     return false;
   }
 
+  /* Offset of digit row v in the kernels' out[row][tile][lane] layout. */
+  const auto tile_row = [lanes](size_t v) { return ((v % lanes) * kTiles + v / lanes) * lanes; };
+
   *path = FS_SME2_PATH_SMOPA;
   for (size_t m0 = 0; m0 < m_dim; m0 += chunk) {
     const size_t rows  = min_size(chunk, m_dim - m0);
     const float* a     = load_act(op->input_a, op->act_dtype, m0 * k_dim, rows * k_dim, a_tmp.data);
     size_t       limbs = 1u;
     if ((!is_q8 && k_dim > kMaxExactK) ||
-        !split_rows(a, rows, k_dim, limbs, true, digits.data, units.data)) {
-      limbs = kMaxLimbs;
+        !split_rows(a, rows, k_dim, limbs, digits.data, units.data)) {
       if (is_q8) {
-        if (!split_rows(a, rows, k_dim, limbs, false, digits.data, units.data)) {
-          return false; /* NaN/Inf activations: the reference defines propagation */
-        }
-      } else if (k_dim > kMaxExactK ||
-                 !split_rows(a, rows, k_dim, limbs, true, digits.data, units.data)) {
+        *path = FS_SME2_PATH_FMOPA;
+        return gemm_fmopa(op, svl, m0);
+      }
+      limbs = kMaxLimbs;
+      if (k_dim > kMaxExactK || !split_rows(a, rows, k_dim, limbs, digits.data, units.data)) {
         gemm_i8_exact_lanes(op, a, m0, rows);
         *path = FS_SME2_PATH_EXACT_LANES;
         continue;
@@ -404,18 +429,15 @@ bool gemm_smopa(const fs_op_desc_t* op, size_t svl, fs_sme2_path_t* path) {
           fs_sme2_smopa_tile_i32(words, ap, b_pack.data, acc_i32.data, tile_rows);
         }
         for (size_t v = 0; v < nv; v += limbs) {
-          const size_t   m               = (v0 + v) / limbs;
-          const int32_t* i32[kMaxLimbs]  = {};
-          const float*   f32[kMaxLimbs]  = {};
-          for (size_t l = 0; l < limbs; ++l) {
-            const size_t at = (((v + l) % lanes) * kTiles + (v + l) / lanes) * lanes;
-            i32[l]          = acc_i32.data + (is_q8 ? 0u : at);
-            f32[l]          = acc_f32.data + (is_q8 ? at : 0u);
-          }
+          const size_t m = (v0 + v) / limbs;
           if (is_q8) {
-            combine_f32(f32, limbs, units.data[m], nc, out.data);
+            scale_f32(acc_f32.data + tile_row(v), units.data[m], nc, out.data);
           } else {
-            combine_i32(i32, limbs, units.data[m], nc, out.data);
+            const int32_t* digit[kMaxLimbs] = {};
+            for (size_t l = 0; l < limbs; ++l) {
+              digit[l] = acc_i32.data + tile_row(v + l);
+            }
+            combine_i32(digit, limbs, units.data[m], nc, out.data);
           }
           store_act(op, op->activation, (m0 + m) * n_dim + n0, out.data, nc);
         }
@@ -442,7 +464,7 @@ bool run_gemm(const fs_op_desc_t* op, fs_sme2_path_t* path) {
     case FS_DTYPE_F16:
     case FS_DTYPE_Q4_0:
       *path = FS_SME2_PATH_FMOPA;
-      return gemm_fmopa(op, svl);
+      return gemm_fmopa(op, svl, 0u);
     case FS_DTYPE_I8:
     case FS_DTYPE_Q8_0:
       return gemm_smopa(op, svl, path);
