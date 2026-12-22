@@ -45,17 +45,15 @@ constexpr size_t kChunkPanels  = 16u;  /* row panels sharing one packing of B */
 constexpr size_t kExactLanes   = 8u;
 
 /*
- * Limits that depend on the core. Arm's SME2 unit converts and scales vectors beside MOPA for
- * free, so kernels dequantize for every row panel. On Apple cores those operations take the
- * place of outer products, so only a single row panel is worth it; larger ops widen each
- * column panel to FP32 once, while packing.
+ * Most row panels for which kernels dequantize in the loop. Arm's SME2 unit converts and scales
+ * vectors beside MOPA for free, so there is no limit. On Apple cores those operations take the
+ * place of outer products, so only a single row panel is worth it; larger ops widen each column
+ * panel to FP32 once, while packing.
  */
 #if defined(__APPLE__)
 constexpr size_t kFusedPanels = 1u;
-constexpr size_t kDotRowsF32  = 1u;
 #else
 constexpr size_t kFusedPanels = SIZE_MAX;
-constexpr size_t kDotRowsF32  = 4u;
 #endif
 
 /* Bounds both the INT32 ZA accumulator and the 53-bit FP64 recombination. */
@@ -811,6 +809,12 @@ FS_DOTPROD float dot_q8_0(const int8_t* a, const fs_block_q8_0_t* b, size_t bloc
 }
 
 /* Most activation rows for which reading B in order beats packing it. */
+#if defined(__APPLE__)
+constexpr size_t kDotRowsF32 = 1u;
+#else
+constexpr size_t kDotRowsF32 = 4u;
+#endif
+
 size_t dot_row_limit(fs_dtype_t weights) {
   switch (weights) {
     case FS_DTYPE_F32:  return kDotRowsF32;
