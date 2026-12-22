@@ -90,6 +90,21 @@ fs_status_t fs_install_builtin_backends(fs_context_t* ctx);
 void        fs_shutdown_backends(fs_context_t* ctx);
 fs_status_t fs_ref_execute_any_internal(const fs_op_desc_t* op);
 fs_status_t fs_ref_check_op_bounds(const fs_op_desc_t* op);
+float       fs_ref_apply_activation(float x, fs_activation_t act);
+
+/* SME2 CPU backend (fs_backend_sme2.cpp) */
+enum fs_sme2_path_t {
+  FS_SME2_PATH_REFERENCE   = 0, /* Scalar reference handled the op */
+  FS_SME2_PATH_FMOPA       = 1, /* FP32 ZA outer products */
+  FS_SME2_PATH_SMOPA       = 2, /* INT8 4-way ZA outer products */
+  FS_SME2_PATH_EXACT_LANES = 3, /* Some I8 rows needed the bit-exact FP64 lane kernel */
+  FS_SME2_PATH_VECTOR      = 4  /* Softmax / RMSNorm / RoPE fast path */
+};
+
+/* Runs op on the calling thread; out_path (optional) reports the kernel used. */
+fs_status_t fs_sme2_execute(const fs_op_desc_t* op, fs_sme2_path_t* out_path);
+/* Reference-backed ops when !allow_native or the CPU lacks SME2. */
+fs_backend_ops_t fs_backend_sme2_ops(bool allow_native);
 
 /* Router & topology internal helpers */
 fs_status_t fs_topology_probe_mode(fs_hw_profile_t profile_hint,

@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "fs_internal.h"
+#include "fs_sme2_kernels.h"
 #include "fs_vk_adreno.h"
 
 #include <cmath>
@@ -16,12 +17,6 @@
 
 #ifdef __linux__
 #include <unistd.h>
-#if defined(__aarch64__)
-#include <sys/auxv.h>
-#ifndef HWCAP2_SME2
-#define HWCAP2_SME2 (1UL << 37)
-#endif
-#endif
 #endif
 
 uint64_t fs_now_us(void) {
@@ -475,13 +470,15 @@ fs_status_t fs_topology_probe_mode(fs_hw_profile_t profile_hint,
         out_topo->devices[FS_DEV_HTP1].available = 0;
       }
     }
-#if defined(__aarch64__)
-    unsigned long hwcap2 = getauxval(AT_HWCAP2);
-    if ((hwcap2 & HWCAP2_SME2) != 0UL) {
-      out_topo->devices[FS_DEV_CPU_SME2].available = 1;
-      out_topo->devices[FS_DEV_CPU_SME2].caps |= FS_CAP_SME2_MATMUL;
+    fs_dev_info_t& sme2 = out_topo->devices[FS_DEV_CPU_SME2];
+    if (fs_sme2_probe().usable) {
+      sme2.available = 1;
+      sme2.caps |= FS_CAP_SME2_MATMUL;
+    } else {
+      sme2.available = 0;
+      sme2.caps &= ~static_cast<uint32_t>(FS_CAP_SME2_MATMUL);
+      out_topo->global_caps &= ~static_cast<uint32_t>(FS_CAP_SME2_MATMUL);
     }
-#endif
   }
 #endif
 
