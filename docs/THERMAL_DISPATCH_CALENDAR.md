@@ -3,7 +3,7 @@
 Implements freesilicon/freesched issue 22. Header:
 `include/fs_thermal_calendar.h`, implementation:
 `src/fs_thermal_calendar.cpp`, host tests:
-`tests/test_thermal_calendar.cpp`.
+`tests/test_thermal_calendar.cpp`, `tests/test_calendar_schedule.cpp`.
 
 ## Problem
 
@@ -97,6 +97,66 @@ samples resume, the source returns to headroom immediately, but pressure
 only steps down after the normal exit dwell — recovery is deliberately
 asymmetric so one cool-looking sample cannot reopen the queues right
 before a trip.
+
+## Calibrated schedule tables
+
+The calendar decides *how hot* the device is. A schedule table adds *where
+the work should run* at that heat. It is a JSON file produced by an external
+calibration tool and loaded at run time, so routing policy can change without
+rebuilding. Without a table, freesched routes exactly as before.
+
+```c
+fs_thermal_calendar_load_schedule(cal, json, json_len);
+fs_context_set_thermal_calendar(ctx, cal);   /* plans and execution now follow it */
+
+fs_dispatch_hint_t hint;                     /* or ask directly, before chunking a prompt */
+if (fs_thermal_calendar_route(cal, &swiglu_op, &hint) == FS_OK && hint.chunk_tokens > 0) {
+  /* split the prompt into hint.chunk_tokens rows per op */
+}
+```
+
+Format: [schemas/fs_thermal_calendar.schema.json](../schemas/fs_thermal_calendar.schema.json).
+Example: [tests/fixtures/malibu_thermal_calendar.json](../tests/fixtures/malibu_thermal_calendar.json).
+In the example, the `nominal` and `light` rows are backed by on-device runs. The
+`moderate` and `severe` rows are conservative extrapolations.
+
+**Matching.** Rows are tried in order and the first match wins. A row matches
+on thermal state, phase, objective (`low_power` when the op sets
+`FS_ROUTE_PREFER_LOW_POWER`, otherwise `speed`), prompt length, and fused-FFN
+GMAC per chunk. If no row matches, the built-in cost model decides.
+
+| State | Applies when (the hottest match wins) |
+| --- | --- |
+| `nominal` | status `NONE` and pressure NORMAL |
+| `light` | status `LIGHT`, or pressure THROTTLED |
+| `moderate` | status `MODERATE` |
+| `severe` | status `SEVERE` or above, or pressure SEVERE |
+
+**Overlapped rows.** A row with two different engines runs the FFN of one
+chunk on the accelerator while the CPU works on the next chunk. Run back to
+back, the same split can be slower than one engine, so freesched uses such a
+row only when the ops really can overlap: a fused FFN must be followed by an
+op that shares no buffer with it. Order the ops
+`attention(c0) ffn(c0) attention(c1) ffn(c1) ...` with one state buffer per
+chunk. `fs_execute_plan()` then runs the FFN on a helper thread and joins it
+before any dependent op. An unchunked op list falls through to the
+single-engine row. State that freesched cannot see, such as a KV cache outside
+the op buffers, must also be safe to use from the two ops at once.
+
+**Core tiers.** `little`, `mid` and `prime` are resolved from the kernel's
+per-CPU capacity. The calling thread is pinned for each CPU op and restored
+afterwards. A tier is a hint: it never leaves the process cpuset, and it does
+nothing on uniform cores or outside Linux and Android. `cpu_threads` is
+advisory, because the built-in CPU backends use one thread. It is capped by the
+thread budget above.
+
+**Excluded engines** are skipped for prefill and decode ops unless nothing else
+can run them. Vision ops and `FS_ROUTE_FORCE_DEVICE` are unaffected.
+
+**Bad tables fail closed.** Unknown, missing or repeated keys, unknown names,
+NaN, infinities, out-of-range numbers, more than 64 rows or 64 KiB, and
+trailing bytes all return `FS_ERR_INVALID_ARG`. The previous table stays
+active. A table for another SoC profile is never applied.
 
 ## Android integration
 

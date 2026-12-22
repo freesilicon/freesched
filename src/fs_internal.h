@@ -9,6 +9,7 @@
 
 #include "freesched.h"
 #include "fs_iova_pool.h"
+#include "fs_thermal_calendar.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -69,6 +70,7 @@ struct fs_context {
   std::vector<fs_dmabuf_record*> live_buffers;
   std::vector<fs_dmabuf_record*> pooled_buffers;
   fs_backend_slot backends[FS_DEV_COUNT];
+  const fs_thermal_calendar_t* calendar; /* Borrowed; NULL = built-in heuristics only */
 };
 
 /* Utility helpers implemented in fs_topology.cpp / fs_executor.cpp */
@@ -120,5 +122,39 @@ float fs_estimate_op_internal(const fs_context_t* ctx, const fs_dev_info_t* dev,
 int fs_backend_supports_op_internal(const fs_context_t* ctx,
                                     fs_dev_t            dev,
                                     const fs_op_desc_t* op);
+
+/* Calibrated schedule table (fs_thermal_calendar.cpp) */
+enum fs_calendar_match_t {
+  FS_CALENDAR_WHOLE  = 0, /* op covers the whole prompt; the caller may still chunk it */
+  FS_CALENDAR_CHUNK  = 1, /* op is already one chunk of an overlapped pipeline */
+  FS_CALENDAR_SINGLE = 2  /* only single-engine rows */
+};
+/* FS_PHASE_PREFILL or FS_PHASE_DECODE when a table may route op, else FS_PHASE_AUTO. */
+fs_phase_t fs_calendar_phase_internal(const fs_op_desc_t* op, uint32_t prefill_threshold);
+double     fs_op_gmac_internal(const fs_op_desc_t* op);
+bool       fs_calendar_lookup_internal(const fs_thermal_calendar_t* calendar, const fs_op_desc_t* op,
+                                       fs_phase_t phase, fs_calendar_match_t match,
+                                       fs_dispatch_hint_t* out_hint);
+bool       fs_calendar_active_internal(const fs_thermal_calendar_t* calendar, fs_hw_profile_t profile);
+bool       fs_calendar_targets_other_internal(const fs_thermal_calendar_t* calendar, fs_hw_profile_t profile);
+bool       fs_calendar_excludes_internal(const fs_thermal_calendar_t* calendar, fs_dev_t dev);
+
+/* Per-op outcome of applying the table to an op list (fs_router.cpp). */
+struct fs_calendar_step {
+  fs_dev_t       dev;     /* FS_DEV_NONE: not routed by the table */
+  fs_core_tier_t tier;
+  bool           overlap; /* FFN that may run beside the ops that follow it */
+  bool           covered; /* Phase belongs to an active table, so exclusions apply */
+};
+std::vector<fs_calendar_step> fs_calendar_resolve_internal(const fs_context_t*          ctx,
+                                                           const fs_thermal_calendar_t* calendar,
+                                                           const fs_topology_t&         topo,
+                                                           const fs_op_desc_t*          ops,
+                                                           uint32_t                     num_ops);
+/* True when a and b can run at the same time: no shared or aliased mutable buffer. */
+bool fs_ops_independent_internal(const fs_op_desc_t* a, const fs_op_desc_t* b);
+
+/* Core tiers (fs_executor.cpp). Bit i of the result is CPU i; 0 means "do not pin". */
+uint64_t fs_core_tier_mask_internal(const uint32_t* capacity, uint32_t count, fs_core_tier_t tier);
 
 #endif /* FS_INTERNAL_H_ */

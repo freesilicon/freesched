@@ -12,6 +12,7 @@
 #include "fs_moe_stream.h"
 #include "fs_android_sdk.h"
 #include "fs_route_replay.h"
+#include "fs_thermal_calendar.h"
 #include "ggml_freesilicon.h"
 #include "pocketcoder_runner.h"
 
@@ -367,6 +368,28 @@ int main(void) {
     CHECK(ft_prof.mock_fallbacks == 0u);
     CHECK(ft_prof.cpu_fallback_rejections == 0u);
     fs_context_destroy(obs_ctx);
+  }
+
+  /* Schedule table API from plain C */
+  {
+    static const char kTable[] =
+        "{\"schema\": \"fs_thermal_calendar.v1\", \"target\": \"host_mock\", \"exclude_engines\": [],"
+        " \"entries\": [{\"thermal_state\": \"nominal\", \"phase\": \"decode\", \"objective\": \"any\","
+        " \"min_tokens\": 1, \"min_gmac_per_chunk\": 0, \"ffn_engine\": \"cpu_sme2\", \"ffn_dtype\": \"i8\","
+        " \"companion_engine\": \"cpu_sme2\", \"chunk_tokens\": 0, \"cpu_threads\": 1, \"cpu_tier\": \"mid\"}]}";
+    fs_thermal_calendar_t* cal = NULL;
+    fs_dispatch_hint_t     hint;
+    fs_op_desc_t           op;
+    memset(&op, 0, sizeof(op));
+    op.type  = FS_OP_DECODE_GEMV;
+    op.m_dim = 1u;
+    CHECK(fs_thermal_calendar_create(NULL, NULL, &cal) == FS_OK);
+    CHECK(fs_thermal_calendar_route(cal, &op, &hint) == FS_ERR_NOT_FOUND);
+    CHECK(fs_thermal_calendar_load_schedule(cal, kTable, sizeof(kTable) - 1u) == FS_OK);
+    CHECK(fs_thermal_calendar_route(cal, &op, &hint) == FS_OK);
+    CHECK(hint.ffn_dev == FS_DEV_CPU_SME2 && hint.cpu_tier == FS_CORE_TIER_MID && hint.cpu_threads == 1u);
+    CHECK(fs_thermal_calendar_load_schedule(cal, kTable, sizeof(kTable) - 2u) == FS_ERR_INVALID_ARG);
+    fs_thermal_calendar_destroy(cal);
   }
 
   printf("[PASS] test_c11_abi: pure C11 header + runtime ABI verified.\n");

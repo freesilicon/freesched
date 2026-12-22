@@ -13,6 +13,11 @@
 #include <cstring>
 #include <vector>
 
+#include <pthread.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
+
 /* =========================================================================
  * IEEE-754 FP16 <-> FP32 & Quantized Block Math (1:1 with freetpu.h / ggml)
  * ========================================================================= */
@@ -799,6 +804,7 @@ static fs_status_t fs_execute_single_step(fs_context_t*       ctx,
   }
   if (!ctx->topo.devices[target_dev].available || !ctx->backends[target_dev].registered ||
       !ctx->backends[target_dev].ops.execute_op) {
+    std::lock_guard<std::mutex> lock(ctx->mu);
     fs_set_error(ctx, "backend %s is offline or unregistered", fs_dev_name(target_dev));
     return FS_ERR_NO_BACKEND;
   }
@@ -877,6 +883,7 @@ static fs_status_t fs_execute_single_step(fs_context_t*       ctx,
   fs_fence_close(&sig_fence);
 
   if (exec_st != FS_OK) {
+    std::lock_guard<std::mutex> lock(ctx->mu);
     fs_set_error(ctx, "backend %s execute_op failed (%s)", fs_dev_name(target_dev),
                  fs_status_string(exec_st));
     return exec_st;
@@ -923,6 +930,162 @@ static fs_status_t fs_execute_single_step(fs_context_t*       ctx,
 
   return FS_OK;
 }
+
+/* -------------------------------------------------------------------------
+ * Schedule-table execution: core-tier pinning and one overlapped FFN
+ * ------------------------------------------------------------------------- */
+
+uint64_t fs_core_tier_mask_internal(const uint32_t* capacity, uint32_t count, fs_core_tier_t tier) {
+  uint32_t lo = UINT32_MAX;
+  uint32_t hi = 0u;
+  count       = count < 64u ? count : 64u;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (capacity[i] == 0u) continue; /* Offline or unreadable */
+    lo = capacity[i] < lo ? capacity[i] : lo;
+    hi = capacity[i] > hi ? capacity[i] : hi;
+  }
+  if (tier == FS_CORE_TIER_ANY || lo >= hi) {
+    return 0u; /* Uniform cores have no tiers */
+  }
+  uint64_t little = 0u;
+  uint64_t mid    = 0u;
+  uint64_t prime  = 0u;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (capacity[i] == 0u) continue;
+    uint64_t& group = capacity[i] == lo ? little : capacity[i] == hi ? prime : mid;
+    group |= 1ull << i;
+  }
+  switch (tier) {
+    case FS_CORE_TIER_LITTLE: return little;
+    case FS_CORE_TIER_MID: return mid != 0u ? mid : little; /* Two-tier SoC: stay efficient */
+    case FS_CORE_TIER_PRIME: return prime;
+    default: return 0u;
+  }
+}
+
+namespace {
+
+#if defined(__linux__)
+struct CpuCapacities {
+  uint32_t value[64] = {};
+  CpuCapacities() {
+    static const char* const kFiles[] = {"cpu_capacity", "cpufreq/cpuinfo_max_freq"};
+    for (const char* file : kFiles) {
+      bool any = false;
+      for (uint32_t cpu = 0; cpu < 64u; ++cpu) {
+        char path[96];
+        std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/%s", cpu, file);
+        unsigned v = 0u;
+        if (FILE* f = std::fopen(path, "re")) {
+          if (std::fscanf(f, "%u", &v) != 1) v = 0u;
+          std::fclose(f);
+        }
+        value[cpu] = v;
+        any        = any || v != 0u;
+      }
+      if (any) return;
+    }
+  }
+};
+#endif
+
+/* Pins the calling thread for one op. A tier is a hint: any failure leaves the
+ * thread where it was, and cores outside the current cpuset are never added. */
+class ScopedCoreTier {
+ public:
+  explicit ScopedCoreTier(fs_core_tier_t tier) {
+#if defined(__linux__)
+    if (tier == FS_CORE_TIER_ANY || sched_getaffinity(0, sizeof(saved_), &saved_) != 0) return;
+    static const CpuCapacities capacities;
+    const uint64_t mask = fs_core_tier_mask_internal(capacities.value, 64u, tier);
+    cpu_set_t      want;
+    CPU_ZERO(&want);
+    for (int cpu = 0; cpu < 64; ++cpu) {
+      if (((mask >> cpu) & 1u) != 0u && CPU_ISSET(cpu, &saved_)) CPU_SET(cpu, &want);
+    }
+    pinned_ = CPU_COUNT(&want) > 0 && sched_setaffinity(0, sizeof(want), &want) == 0;
+#else
+    (void)tier;
+#endif
+  }
+  ~ScopedCoreTier() {
+#if defined(__linux__)
+    if (pinned_) sched_setaffinity(0, sizeof(saved_), &saved_);
+#endif
+  }
+  ScopedCoreTier(const ScopedCoreTier&)            = delete;
+  ScopedCoreTier& operator=(const ScopedCoreTier&) = delete;
+
+ private:
+#if defined(__linux__)
+  cpu_set_t saved_;
+  bool      pinned_ = false;
+#endif
+};
+
+struct InflightOp {
+  fs_context_t*       ctx;
+  const fs_op_desc_t* op = nullptr; /* nullptr: nothing in flight */
+  fs_dev_t            dev;
+  fs_status_t         status;
+  pthread_t           thread;
+
+  static void* run(void* self) {
+    auto* f   = static_cast<InflightOp*>(self);
+    f->status = fs_execute_single_step(f->ctx, f->op, f->dev);
+    return nullptr;
+  }
+  bool start(const fs_op_desc_t* next, fs_dev_t next_dev) {
+    op  = next;
+    dev = next_dev;
+    if (pthread_create(&thread, nullptr, run, this) != 0) op = nullptr;
+    return op != nullptr;
+  }
+  fs_status_t join() {
+    if (op == nullptr) return FS_OK;
+    pthread_join(thread, nullptr);
+    op = nullptr;
+    return status;
+  }
+};
+
+fs_status_t execute_with_calendar(fs_context_t* ctx, const fs_thermal_calendar_t* calendar,
+                                  const fs_plan_t* plan, const fs_op_desc_t* ops, uint32_t num_ops) {
+  const std::vector<fs_calendar_step> routes =
+      fs_calendar_resolve_internal(ctx, calendar, ctx->topo, ops, num_ops);
+  InflightOp inflight;
+  inflight.ctx = ctx;
+  for (uint32_t i = 0; i < num_ops; ++i) {
+    const fs_op_desc_t&     op    = ops[plan->steps[i].op_index];
+    const fs_calendar_step& route = routes[plan->steps[i].op_index];
+    const fs_dev_t          dev   = plan->steps[i].assigned_dev;
+    /* The state may have moved since planning. The plan still decides the device. */
+    const bool follows = route.dev == dev;
+    if (inflight.op != nullptr &&
+        (inflight.dev == dev || !fs_ops_independent_internal(inflight.op, &op))) {
+      const fs_status_t st = inflight.join();
+      if (st != FS_OK) return st;
+    }
+    if (follows && route.overlap && i + 1u < num_ops && plan->steps[i + 1u].assigned_dev != dev &&
+        fs_ops_independent_internal(&op, &ops[plan->steps[i + 1u].op_index]) &&
+        inflight.start(&op, dev)) {
+      continue;
+    }
+    fs_status_t st;
+    {
+      const ScopedCoreTier pin(follows ? route.tier : FS_CORE_TIER_ANY);
+      st = fs_execute_single_step(ctx, &op, dev);
+    }
+    if (st != FS_OK) {
+      /* The in-flight op comes first in plan order, so its error wins. */
+      const fs_status_t first = inflight.join();
+      return first != FS_OK ? first : st;
+    }
+  }
+  return inflight.join();
+}
+
+} /* namespace */
 
 float fs_resolve_device_watts_internal(const fs_context_t* ctx, const fs_dev_info_t* dev) {
   if (!dev) {
@@ -992,6 +1155,7 @@ fs_status_t fs_context_create(const fs_config_t* cfg, fs_context_t** out_ctx) {
   ctx->hot_loop_unmap_count      = 0u;
   ctx->hot_loop_map_rejections   = 0u;
   ctx->hot_loop_unmap_rejections = 0u;
+  ctx->calendar                  = nullptr;
   ctx->last_error[0]             = '\0';
   std::memset(&ctx->telemetry, 0, sizeof(ctx->telemetry));
   std::memset(&ctx->backends, 0, sizeof(ctx->backends));
@@ -1178,16 +1342,38 @@ fs_status_t fs_execute_plan(fs_context_t*       ctx,
   if (!ctx || !plan || !ops || num_ops == 0u || plan->num_steps != num_ops) {
     return FS_ERR_INVALID_ARG;
   }
+  const fs_thermal_calendar_t* calendar;
+  {
+    std::lock_guard<std::mutex> lock(ctx->mu);
+    calendar = ctx->calendar;
+  }
+  const bool calendar_active = fs_calendar_active_internal(calendar, ctx->topo.profile);
   for (uint32_t i = 0; i < num_ops; ++i) {
     const fs_plan_step_t& step = plan->steps[i];
     if (step.op_index >= num_ops) {
       return FS_ERR_INVALID_ARG;
+    }
+    if (calendar_active) {
+      continue; /* Validate every index first; the steps run below. */
     }
     fs_status_t st = fs_execute_single_step(ctx, &ops[step.op_index], step.assigned_dev);
     if (st != FS_OK) {
       return st;
     }
   }
+  return calendar_active ? execute_with_calendar(ctx, calendar, plan, ops, num_ops) : FS_OK;
+}
+
+fs_status_t fs_context_set_thermal_calendar(fs_context_t*                ctx,
+                                            const fs_thermal_calendar_t* calendar) {
+  if (!ctx) {
+    return FS_ERR_INVALID_ARG;
+  }
+  std::lock_guard<std::mutex> lock(ctx->mu);
+  if (fs_calendar_targets_other_internal(calendar, ctx->topo.profile)) {
+    return FS_ERR_UNSUPPORTED;
+  }
+  ctx->calendar = calendar;
   return FS_OK;
 }
 

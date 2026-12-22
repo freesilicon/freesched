@@ -259,6 +259,71 @@ uint32_t fs_thermal_calendar_cpu_threads(const fs_thermal_calendar_t* calendar,
                                          fs_dispatch_phase_t          phase);
 
 /* =========================================================================
+ * Calibrated schedule table (optional)
+ *
+ * A calendar may carry a JSON table that maps (thermal state, phase,
+ * objective, workload size) to an engine route. Format and matching rules:
+ * docs/THERMAL_DISPATCH_CALENDAR.md, schemas/fs_thermal_calendar.schema.json.
+ * Without a table, or when no row matches, routing is unchanged.
+ * ========================================================================= */
+
+/* CPU core class, resolved from the kernel's per-CPU capacity at run time. */
+typedef enum fs_core_tier {
+  FS_CORE_TIER_ANY    = 0, /* Do not pin */
+  FS_CORE_TIER_LITTLE = 1,
+  FS_CORE_TIER_MID    = 2,
+  FS_CORE_TIER_PRIME  = 3
+} fs_core_tier_t;
+
+typedef struct fs_dispatch_hint {
+  fs_dev_t       ffn_dev;       /* Engine for the fused FFN (FS_OP_SWIGLU) */
+  fs_dtype_t     ffn_dtype;     /* Precision the FFN was calibrated at */
+  fs_dev_t       companion_dev; /* Engine for every other op in the phase */
+  uint32_t       chunk_tokens;  /* > 0: split the prompt into chunks this long and overlap
+                                 * the FFN of one chunk with companion ops of the next.
+                                 * 0: single engine, no chunking. */
+  uint32_t       cpu_threads;   /* Advisory; already capped by the active thread budget */
+  fs_core_tier_t cpu_tier;      /* Core class for CPU ops */
+} fs_dispatch_hint_t;
+
+/*
+ * Parses `json` (not NUL-terminated, `json_len` bytes) and replaces the
+ * table. The parser is strict: unknown, missing or repeated keys, unknown
+ * names, non-finite or out-of-range numbers and trailing bytes all return
+ * FS_ERR_INVALID_ARG and leave the previous table in place. json == NULL
+ * with json_len == 0 removes the table. The table survives
+ * fs_thermal_calendar_reset().
+ */
+fs_status_t fs_thermal_calendar_load_schedule(fs_thermal_calendar_t* calendar,
+                                              const char*            json,
+                                              size_t                 json_len);
+
+/*
+ * Route for a whole, not yet chunked op at the current thermal state. Ask
+ * with the fused FFN op: its GMAC selects the size bucket, and
+ * FS_ROUTE_PREFER_LOW_POWER selects the low_power objective. Returns
+ * FS_ERR_NOT_FOUND when there is no table or no matching row.
+ */
+fs_status_t fs_thermal_calendar_route(const fs_thermal_calendar_t* calendar,
+                                      const fs_op_desc_t*          op,
+                                      fs_dispatch_hint_t*          out_hint);
+
+/*
+ * Makes fs_plan_create() and fs_execute_plan() follow the calendar's table.
+ * NULL detaches. The context borrows the calendar: keep it alive, and
+ * serialize polling and loading with planning and execution on `ctx`.
+ * Returns FS_ERR_UNSUPPORTED if the loaded table targets another SoC profile;
+ * a mismatching table loaded later is ignored.
+ *
+ * An overlapped row is used only when the op list is chunked so that a fused
+ * FFN is followed by an op that shares no buffer with it. Those two then run
+ * concurrently. Otherwise the plan uses the matching single-engine row,
+ * because the same split run back to back is slower than one engine.
+ */
+fs_status_t fs_context_set_thermal_calendar(fs_context_t*                ctx,
+                                            const fs_thermal_calendar_t* calendar);
+
+/* =========================================================================
  * Helpers
  * ========================================================================= */
 
