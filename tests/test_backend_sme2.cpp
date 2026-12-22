@@ -81,8 +81,14 @@ enum act_kind {
   ACT_UNIT,  /* [-1, 1) on a 2^-23 grid */
   ACT_INT8,  /* integers in [-128, 127] */
   ACT_FIXED, /* Q3.12 fixed point */
+  ACT_SPLIT, /* {-1, 0, 1} in the first kSplitRow rows, then ACT_UNIT */
   ACT_WIDE   /* full FP32 mantissas over many binades; not representable on any one grid */
 };
+
+/* Worst |error| allowed against FP64 over the Q8_0 sweep. */
+constexpr double kQ8Limit = 2.1e-5;
+
+constexpr size_t kSplitRow = 256u; /* a row-chunk boundary at every SVL up to 512 bits */
 
 size_t weight_bytes(fs_dtype_t dtype, size_t n, size_t k) {
   switch (dtype) {
@@ -193,7 +199,9 @@ void check_gemm(fs_op_type_t type, uint32_t m, uint32_t n, uint32_t k, fs_dtype_
   guarded      c(static_cast<size_t>(m) * n * elem);
   guarded      ref(static_cast<size_t>(m) * n * elem);
   for (size_t i = 0; i < static_cast<size_t>(m) * k; ++i) {
-    set_act(a.buf.host_ptr, act_dtype, i, act_value(kind, &r));
+    const bool ternary = kind == ACT_SPLIT && i / k < kSplitRow;
+    set_act(a.buf.host_ptr, act_dtype, i,
+            ternary ? static_cast<float>(static_cast<int>(r.next() % 3u) - 1) : act_value(kind, &r));
   }
   fill_weights(b.buf.host_ptr, weight_dtype, n, k, &r);
 
@@ -294,9 +302,9 @@ void test_gemm_sweep() {
         if (k % FS_QK8_0 == 0u) {
           for (fs_activation_t act : acts) {
             check_gemm(type, m, n, k, FS_DTYPE_F32, FS_DTYPE_Q8_0, act, ACT_UNIT,
-                       FS_SME2_PATH_SMOPA, false, &q8_float);
+                       FS_SME2_PATH_FMOPA, false, &q8_float);
           }
-          check_gemm(type, m, n, k, FS_DTYPE_F16, FS_DTYPE_Q8_0, fn, ACT_UNIT, FS_SME2_PATH_SMOPA,
+          check_gemm(type, m, n, k, FS_DTYPE_F16, FS_DTYPE_Q8_0, fn, ACT_UNIT, FS_SME2_PATH_FMOPA,
                      false, &other);
           check_gemm(type, m, n, k, FS_DTYPE_F32, FS_DTYPE_Q4_0, fn, ACT_UNIT, FS_SME2_PATH_FMOPA,
                      false, &other);
@@ -313,7 +321,12 @@ void test_gemm_sweep() {
   check_gemm(FS_OP_PREFILL_GEMM, 270u, 70u, 97u, FS_DTYPE_F32, FS_DTYPE_I8, FS_ACT_NONE, ACT_INT8,
              FS_SME2_PATH_SMOPA, true, &i8_int);
   check_gemm(FS_OP_PREFILL_GEMM, 270u, 70u, 96u, FS_DTYPE_F32, FS_DTYPE_Q8_0, FS_ACT_NONE,
-             ACT_UNIT, FS_SME2_PATH_SMOPA, false, &q8_float);
+             ACT_UNIT, FS_SME2_PATH_FMOPA, false, &q8_float);
+  /* INT8-valued rows start on SMOPA; the first float chunk moves the rest to FMOPA. */
+  check_gemm(FS_OP_PREFILL_GEMM, 270u, 70u, 96u, FS_DTYPE_F32, FS_DTYPE_Q8_0, FS_ACT_NONE,
+             ACT_SPLIT, FS_SME2_PATH_FMOPA, false, &q8_float);
+  CHECK(q8_float.max_abs_err <= kQ8Limit);
+  CHECK(q8_int.max_abs_err <= kQ8Limit);
 
   const struct {
     const char*        name;
@@ -325,6 +338,42 @@ void test_gemm_sweep() {
   for (const auto& row : rows) {
     std::printf("%-18s cases=%llu max_abs_err=%.3g\n", row.name,
                 static_cast<unsigned long long>(row.s->cases), row.s->max_abs_err);
+  }
+}
+
+/* The streaming Q8_0 packer must equal scale * q bit for bit at every row count and scale class. */
+void test_q8_0_pack_kernel() {
+  if (!fs_sme2_probe().usable) {
+    return;
+  }
+  /* Zero, subnormal (min, max), min normal, 1/3, -1.5, max finite. */
+  const uint16_t scales[] = {0x0000u, 0x0001u, 0x03ffu, 0x0400u, 0x3555u, 0xbe00u, 0x7bffu};
+  const size_t   lanes    = fs_sme2_svl_bytes() / 4u;
+  rng            r{31337u};
+  for (size_t blocks = 1u; blocks <= 3u; ++blocks) {
+    for (size_t rows = 1u; rows <= lanes; ++rows) {
+      const size_t     k_dim = blocks * FS_QK8_0;
+      guarded          src(rows * blocks * sizeof(fs_block_q8_0_t)), dst(k_dim * lanes * 4u);
+      fs_block_q8_0_t* blk = src.as<fs_block_q8_0_t>();
+      for (size_t i = 0; i < rows * blocks; ++i) {
+        blk[i].d = scales[r.next() % 7u];
+        for (int8_t& q : blk[i].qs) q = static_cast<int8_t>(r.i8());
+      }
+      std::memset(dst.buf.host_ptr, 0xa5, dst.buf.size);
+      fs_sme2_transpose_q8_0(blk, blocks * sizeof(*blk), blocks, rows, dst.as<float>(), lanes * 4u);
+      size_t bad = 0u;
+      for (size_t k = 0; k < k_dim; ++k) {
+        for (size_t n = 0; n < lanes; ++n) {
+          float want = 0.0f;
+          if (n < rows) {
+            const fs_block_q8_0_t& b = blk[n * blocks + k / FS_QK8_0];
+            want                     = fs_f16_to_f32(b.d) * static_cast<float>(b.qs[k % FS_QK8_0]);
+          }
+          bad += std::memcmp(&want, dst.as<float>() + k * lanes + n, sizeof(want)) != 0 ? 1u : 0u;
+        }
+      }
+      CHECK(bad == 0u);
+    }
   }
 }
 
@@ -688,6 +737,7 @@ int main() {
   test_probe();
   test_registration();
   test_gemm_sweep();
+  test_q8_0_pack_kernel();
   test_int8_extremes();
   test_edge_semantics();
   test_attention_ops();

@@ -57,6 +57,16 @@ void fs_sme2_transpose_words(const void* src, size_t src_stride, size_t src_row_
                              size_t rows, void* dst, size_t dst_stride);
 
 /*
+ * Dequantizes and transposes Q8_0 rows through ZA in one pass:
+ *   dst[(k * dst_stride) + 4 * r] = float(d) * float(q) of row r, element k
+ * for 32 * blocks elements per row and rows <= SVL/4. Each source row is `blocks`
+ * packed {binary16 d; int8_t q[32]} records; rows are src_stride bytes apart.
+ * Missing rows are written as zero; every destination column receives SVL bytes.
+ */
+void fs_sme2_transpose_q8_0(const void* src, size_t src_stride, size_t blocks, size_t rows,
+                            float* dst, size_t dst_stride);
+
+/*
  * FP32 GEMM tile: out[rows, cols] = Apanel^T @ Bpanel over ZA0-ZA3.
  *   a: k vectors of SVL bytes, b: k groups of 4 vectors.
  *   rows <= SVL/4, cols <= SVL, out rows are out_stride bytes apart.
