@@ -1,0 +1,139 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://freesilicon.org/schemas/fs_thermal_calendar.schema.json",
+  "title": "FreeSched calibrated schedule table (v1)",
+  "description": "Engine routes by thermal state, phase, objective and workload size. Rows are tried in order and the first match wins.",
+  "type": "object",
+  "required": [
+    "schema",
+    "target",
+    "exclude_engines",
+    "entries"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": "fs_thermal_calendar.v1"
+    },
+    "target": {
+      "enum": [
+        "host_mock",
+        "laguna",
+        "malibu",
+        "iq9075"
+      ],
+      "description": "SoC profile the table was calibrated for. Ignored on any other profile."
+    },
+    "exclude_engines": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/engine"
+      },
+      "description": "Engines to avoid for prefill and decode ops unless nothing else can run them."
+    },
+    "entries": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "required": [
+          "thermal_state",
+          "phase",
+          "objective",
+          "min_tokens",
+          "min_gmac_per_chunk",
+          "ffn_engine",
+          "ffn_dtype",
+          "companion_engine",
+          "chunk_tokens",
+          "cpu_threads",
+          "cpu_tier"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "thermal_state": {
+            "enum": [
+              "nominal",
+              "light",
+              "moderate",
+              "severe"
+            ],
+            "description": "nominal: status NONE and NORMAL pressure. light: status LIGHT or THROTTLED pressure. moderate: status MODERATE. severe: status SEVERE or hotter, or SEVERE pressure. The hottest match applies."
+          },
+          "phase": {
+            "enum": [
+              "prefill",
+              "decode"
+            ]
+          },
+          "objective": {
+            "enum": [
+              "any",
+              "speed",
+              "low_power"
+            ],
+            "description": "low_power matches ops with FS_ROUTE_PREFER_LOW_POWER; speed matches the others."
+          },
+          "min_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1048576,
+            "description": "Smallest prompt (rows M) this row serves."
+          },
+          "min_gmac_per_chunk": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1000000,
+            "description": "Smallest fused-FFN work per chunk, in 1e9 multiply-accumulates."
+          },
+          "ffn_engine": {
+            "$ref": "#/$defs/engine"
+          },
+          "ffn_dtype": {
+            "enum": [
+              "f32",
+              "f16",
+              "i8"
+            ]
+          },
+          "companion_engine": {
+            "$ref": "#/$defs/engine",
+            "description": "Engine for every other op in the phase. Equal to ffn_engine for a single-engine row."
+          },
+          "chunk_tokens": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65536,
+            "description": "Non-zero exactly when the two engines differ."
+          },
+          "cpu_threads": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1024
+          },
+          "cpu_tier": {
+            "enum": [
+              "any",
+              "little",
+              "mid",
+              "prime"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "engine": {
+      "enum": [
+        "tpu",
+        "gpu_vk",
+        "cpu_neon",
+        "cpu_sme2",
+        "htp0",
+        "htp1"
+      ]
+    }
+  }
+}

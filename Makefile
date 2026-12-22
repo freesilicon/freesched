@@ -109,6 +109,7 @@ TEST_ANDROID := $(BUILD_DIR)/test_android_sdk
 TEST_AHB     := $(BUILD_DIR)/test_android_ahb_nnapi
 TEST_ADV     := $(BUILD_DIR)/test_adversarial
 TEST_TC    := $(BUILD_DIR)/test_thermal_calendar
+TEST_CS    := $(BUILD_DIR)/test_calendar_schedule
 FUZZ_TC    := $(BUILD_DIR)/fuzz_thermal_calendar
 TEST_IOVA  := $(BUILD_DIR)/test_iova_pinning_coherency
 TEST_DMAF  := $(BUILD_DIR)/test_dmabuf_fence_faults
@@ -173,7 +174,7 @@ ANDROID_OBJS     := $(patsubst $(THIS_DIR)/src/%.cpp,$(ANDROID_BUILD)/obj/%.o,$(
 
 .PHONY: all lib test twin-test smoke bench verify-headers audit verify sanitize tsan tla-check android-arm64 clean
 
-all: lib $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_AHB) $(TEST_ADV) $(TEST_TC) $(FUZZ_TC) $(TEST_IOVA) $(TEST_DMAF) $(TEST_SME2) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) $(SWEEP_BIN) $(TEST_PATCH) $(TEST_CELL) $(CELL_BENCH) $(TEST_LIVE) $(LIVE_BENCH) $(EXP_PATCH) $(PROBE_BIN) $(STB_C_BIN) $(STB_CPP_BIN)
+all: lib $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_AHB) $(TEST_ADV) $(TEST_TC) $(TEST_CS) $(FUZZ_TC) $(TEST_IOVA) $(TEST_DMAF) $(TEST_SME2) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) $(SWEEP_BIN) $(TEST_PATCH) $(TEST_CELL) $(CELL_BENCH) $(TEST_LIVE) $(LIVE_BENCH) $(EXP_PATCH) $(PROBE_BIN) $(STB_C_BIN) $(STB_CPP_BIN)
 
 lib: $(LIB)
 
@@ -297,6 +298,10 @@ $(TEST_ADV): $(THIS_DIR)/tests/test_adversarial.cpp $(LIB) $(HDRS)
 	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
 
 $(TEST_TC): $(THIS_DIR)/tests/test_thermal_calendar.cpp $(LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
+
+$(TEST_CS): $(THIS_DIR)/tests/test_calendar_schedule.cpp $(THIS_DIR)/tests/fixtures/malibu_thermal_calendar.json $(LIB) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
 
@@ -483,7 +488,7 @@ verify-headers: $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/fs_vk_adreno
 	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freesched/fs_cell_router.h
 	$(THIS_DIR)/scripts/audit-no-async-ring.sh
 
-test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_AHB) $(TEST_ADV) $(TEST_TC) $(FUZZ_TC) $(TEST_IOVA) $(TEST_DMAF) $(TEST_SME2) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) $(SWEEP_BIN) $(TEST_PATCH) $(TEST_CELL) $(CELL_BENCH) $(TEST_LIVE) $(LIVE_BENCH) $(EXP_PATCH) $(PROBE_BIN) $(STB_C_BIN) $(STB_CPP_BIN) twin-test
+test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_AHB) $(TEST_ADV) $(TEST_TC) $(TEST_CS) $(FUZZ_TC) $(TEST_IOVA) $(TEST_DMAF) $(TEST_SME2) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) $(SWEEP_BIN) $(TEST_PATCH) $(TEST_CELL) $(CELL_BENCH) $(TEST_LIVE) $(LIVE_BENCH) $(EXP_PATCH) $(PROBE_BIN) $(STB_C_BIN) $(STB_CPP_BIN) twin-test
 	FREESCHED_MOCK=1 $(TEST_C11)
 	FREESCHED_MOCK=1 $(TEST_CXX)
 	FREESCHED_MOCK=1 $(TEST_IQ)
@@ -514,6 +519,7 @@ test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(T
 	FREESCHED_MOCK=1 $(TEST_AHB)
 	FREESCHED_MOCK=1 $(TEST_ADV)
 	FREESCHED_MOCK=1 $(TEST_TC)
+	FREESCHED_MOCK=1 $(TEST_CS)
 	FREESCHED_MOCK=1 $(FUZZ_TC)
 	FREESCHED_MOCK=1 $(TEST_IOVA)
 	FREESCHED_MOCK=1 $(TEST_DMAF)
@@ -572,6 +578,8 @@ sanitize:
 	FREESCHED_MOCK=1 $(BUILD_DIR)/san/test_dmabuf_fence_faults
 	$(HOST_CXX) $(CXXFLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer $(THIS_DIR)/tests/test_backend_sme2.cpp $(BUILD_DIR)/san/dmabuf/*.o -o $(BUILD_DIR)/san/test_backend_sme2 $(LDFLAGS)
 	$(BUILD_DIR)/san/test_backend_sme2
+	$(HOST_CXX) $(CXXFLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer $(THIS_DIR)/tests/test_calendar_schedule.cpp $(BUILD_DIR)/san/dmabuf/*.o -o $(BUILD_DIR)/san/test_calendar_schedule $(LDFLAGS)
+	FREESCHED_MOCK=1 $(BUILD_DIR)/san/test_calendar_schedule
 
 tsan:
 	@mkdir -p $(BUILD_DIR)/tsan/dmabuf
@@ -585,6 +593,8 @@ tsan:
 	done
 	$(HOST_CXX) $(CXXFLAGS) -O1 -g -fsanitize=thread $(THIS_DIR)/tests/test_dmabuf_fence_faults.cpp $(BUILD_DIR)/tsan/dmabuf/*.o -o $(BUILD_DIR)/tsan/test_dmabuf_fence_faults $(LDFLAGS)
 	FREESCHED_MOCK=1 $(BUILD_DIR)/tsan/test_dmabuf_fence_faults
+	$(HOST_CXX) $(CXXFLAGS) -O1 -g -fsanitize=thread $(THIS_DIR)/tests/test_calendar_schedule.cpp $(BUILD_DIR)/tsan/dmabuf/*.o -o $(BUILD_DIR)/tsan/test_calendar_schedule $(LDFLAGS)
+	FREESCHED_MOCK=1 $(BUILD_DIR)/tsan/test_calendar_schedule
 
 tla-check:
 	$(THIS_DIR)/scripts/verify-tla.sh

@@ -1,0 +1,28 @@
+{
+  "schema": "fs_thermal_calendar.v1",
+  "target": "malibu",
+  "exclude_engines": ["gpu_vk"],
+  "entries": [
+    {"thermal_state": "nominal", "phase": "prefill", "objective": "speed", "min_tokens": 256, "min_gmac_per_chunk": 0.5, "ffn_engine": "tpu", "ffn_dtype": "f16", "companion_engine": "cpu_sme2", "chunk_tokens": 128, "cpu_threads": 2, "cpu_tier": "mid"},
+    {"thermal_state": "nominal", "phase": "prefill", "objective": "speed", "min_tokens": 128, "min_gmac_per_chunk": 0.5, "ffn_engine": "tpu", "ffn_dtype": "f16", "companion_engine": "cpu_sme2", "chunk_tokens": 64, "cpu_threads": 2, "cpu_tier": "mid"},
+    {"thermal_state": "nominal", "phase": "prefill", "objective": "speed", "min_tokens": 1, "min_gmac_per_chunk": 0.0, "ffn_engine": "cpu_sme2", "ffn_dtype": "i8", "companion_engine": "cpu_sme2", "chunk_tokens": 0, "cpu_threads": 1, "cpu_tier": "prime"},
+    {"thermal_state": "nominal", "phase": "prefill", "objective": "low_power", "min_tokens": 256, "min_gmac_per_chunk": 0.5, "ffn_engine": "tpu", "ffn_dtype": "f16", "companion_engine": "cpu_sme2", "chunk_tokens": 128, "cpu_threads": 2, "cpu_tier": "mid"},
+    {"thermal_state": "nominal", "phase": "prefill", "objective": "low_power", "min_tokens": 128, "min_gmac_per_chunk": 0.5, "ffn_engine": "tpu", "ffn_dtype": "f16", "companion_engine": "cpu_sme2", "chunk_tokens": 64, "cpu_threads": 2, "cpu_tier": "mid"},
+    {"thermal_state": "nominal", "phase": "prefill", "objective": "low_power", "min_tokens": 1, "min_gmac_per_chunk": 0.0, "ffn_engine": "cpu_sme2", "ffn_dtype": "i8", "companion_engine": "cpu_sme2", "chunk_tokens": 0, "cpu_threads": 1, "cpu_tier": "mid"},
+    {"thermal_state": "nominal", "phase": "decode", "objective": "speed", "min_tokens": 1, "min_gmac_per_chunk": 0.0, "ffn_engine": "cpu_neon", "ffn_dtype": "i8", "companion_engine": "cpu_neon", "chunk_tokens": 0, "cpu_threads": 4, "cpu_tier": "any"},
+    {"thermal_state": "nominal", "phase": "decode", "objective": "low_power", "min_tokens": 1, "min_gmac_per_chunk": 0.0, "ffn_engine": "cpu_sme2", "ffn_dtype": "i8", "companion_engine": "cpu_sme2", "chunk_tokens": 0, "cpu_threads": 1, "cpu_tier": "prime"},
+    {"thermal_state": "light", "phase": "prefill", "objective": "speed", "min_tokens": 256, "min_gmac_per_chunk": 0.5, "ffn_engine": "tpu", "ffn_dtype": "f16", "companion_engine": "cpu_sme2", "chunk_tokens": 128, "cpu_threads": 2, "cpu_tier": "mid"},
+    {"thermal_state": "light", "phase": "prefill", "objective": "speed", "min_tokens": 128, "min_gmac_per_chunk": 0.5, "ffn_engine": "tpu", "ffn_dtype": "f16", "companion_engine": "cpu_sme2", "chunk_tokens": 64, "cpu_threads": 2, "cpu_tier": "mid"},
+    {"thermal_state": "light", "phase": "prefill", "objective": "speed", "min_tokens": 1, "min_gmac_per_chunk": 0.0, "ffn_engine": "cpu_sme2", "ffn_dtype": "i8", "companion_engine": "cpu_sme2", "chunk_tokens": 0, "cpu_threads": 1, "cpu_tier": "prime"},
+    {"thermal_state": "light", "phase": "prefill", "objective": "low_power", "min_tokens": 128, "min_gmac_per_chunk": 0.5, "ffn_engine": "tpu", "ffn_dtype": "f16", "companion_engine": "cpu_sme2", "chunk_tokens": 64, "cpu_threads": 2, "cpu_tier": "mid"},
+    {"thermal_state": "light", "phase": "prefill", "objective": "low_power", "min_tokens": 1, "min_gmac_per_chunk": 0.0, "ffn_engine": "cpu_sme2", "ffn_dtype": "i8", "companion_engine": "cpu_sme2", "chunk_tokens": 0, "cpu_threads": 1, "cpu_tier": "mid"},
+    {"thermal_state": "light", "phase": "decode", "objective": "speed", "min_tokens": 1, "min_gmac_per_chunk": 0.0, "ffn_engine": "cpu_neon", "ffn_dtype": "i8", "companion_engine": "cpu_neon", "chunk_tokens": 0, "cpu_threads": 4, "cpu_tier": "any"},
+    {"thermal_state": "light", "phase": "decode", "objective": "low_power", "min_tokens": 1, "min_gmac_per_chunk": 0.0, "ffn_engine": "cpu_sme2", "ffn_dtype": "i8", "companion_engine": "cpu_sme2", "chunk_tokens": 0, "cpu_threads": 1, "cpu_tier": "mid"},
+    {"thermal_state": "moderate", "phase": "prefill", "objective": "any", "min_tokens": 128, "min_gmac_per_chunk": 0.5, "ffn_engine": "tpu", "ffn_dtype": "f16", "companion_engine": "cpu_sme2", "chunk_tokens": 64, "cpu_threads": 2, "cpu_tier": "mid"},
+    {"thermal_state": "moderate", "phase": "prefill", "objective": "any", "min_tokens": 1, "min_gmac_per_chunk": 0.0, "ffn_engine": "cpu_sme2", "ffn_dtype": "i8", "companion_engine": "cpu_sme2", "chunk_tokens": 0, "cpu_threads": 1, "cpu_tier": "mid"},
+    {"thermal_state": "moderate", "phase": "decode", "objective": "any", "min_tokens": 1, "min_gmac_per_chunk": 0.0, "ffn_engine": "cpu_sme2", "ffn_dtype": "i8", "companion_engine": "cpu_sme2", "chunk_tokens": 0, "cpu_threads": 1, "cpu_tier": "mid"},
+    {"thermal_state": "severe", "phase": "prefill", "objective": "any", "min_tokens": 128, "min_gmac_per_chunk": 0.5, "ffn_engine": "tpu", "ffn_dtype": "f16", "companion_engine": "cpu_sme2", "chunk_tokens": 64, "cpu_threads": 2, "cpu_tier": "little"},
+    {"thermal_state": "severe", "phase": "prefill", "objective": "any", "min_tokens": 1, "min_gmac_per_chunk": 0.0, "ffn_engine": "cpu_sme2", "ffn_dtype": "i8", "companion_engine": "cpu_sme2", "chunk_tokens": 0, "cpu_threads": 1, "cpu_tier": "little"},
+    {"thermal_state": "severe", "phase": "decode", "objective": "any", "min_tokens": 1, "min_gmac_per_chunk": 0.0, "ffn_engine": "cpu_sme2", "ffn_dtype": "i8", "companion_engine": "cpu_sme2", "chunk_tokens": 0, "cpu_threads": 1, "cpu_tier": "mid"}
+  ]
+}

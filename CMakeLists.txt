@@ -697,6 +697,13 @@ if (FREESCHED_BUILD_TESTS)
   target_compile_options(test_thermal_calendar PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
   add_test(NAME test_thermal_calendar COMMAND test_thermal_calendar)
 
+  add_executable(test_calendar_schedule tests/test_calendar_schedule.cpp)
+  target_link_libraries(test_calendar_schedule PRIVATE freesched)
+  target_include_directories(test_calendar_schedule PRIVATE src)
+  target_compile_features(test_calendar_schedule PRIVATE cxx_std_17)
+  target_compile_options(test_calendar_schedule PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+  add_test(NAME test_calendar_schedule COMMAND test_calendar_schedule)
+
   add_executable(fuzz_thermal_calendar tests/fuzz_thermal_calendar.cpp)
   target_link_libraries(fuzz_thermal_calendar PRIVATE freesched)
   target_compile_features(fuzz_thermal_calendar PRIVATE cxx_std_17)
@@ -770,7 +777,7 @@ if (FREESCHED_BUILD_TESTS)
   endif()
 
   set_tests_properties(test_c11_abi test_freesched test_adreno663_iq9075 test_pocketcoder test_moe_stream test_slot_retirement test_route_replay
-    test_android_sdk test_android_ahb_nnapi test_adversarial test_thermal_calendar fuzz_thermal_calendar test_iova_pinning_coherency test_dmabuf_fence_faults test_ggml_zerocopy_hardening test_live_adapter
+    test_android_sdk test_android_ahb_nnapi test_adversarial test_thermal_calendar test_calendar_schedule fuzz_thermal_calendar test_iova_pinning_coherency test_dmabuf_fence_faults test_ggml_zerocopy_hardening test_live_adapter
     PROPERTIES ENVIRONMENT "FREESCHED_MOCK=1")
 
   add_executable(bench_heterogeneous tests/bench_heterogeneous.cpp)

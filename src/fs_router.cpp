@@ -317,6 +317,99 @@ static int fs_check_handoff_reconcile(const fs_topology_t* topo,
   return zc_ok;
 }
 
+bool fs_ops_independent_internal(const fs_op_desc_t* a, const fs_op_desc_t* b) {
+  const fs_dmabuf_t* lhs[] = {a->input_a, a->input_b, a->input_c, a->input_d, a->output};
+  const fs_dmabuf_t* rhs[] = {b->input_a, b->input_b, b->input_c, b->input_d, b->output};
+  const auto         ranges_overlap = [](uint64_t x, uint64_t xn, uint64_t y, uint64_t yn) {
+    return x < y ? y - x < xn : x - y < yn;
+  };
+  for (const fs_dmabuf_t* x : lhs) {
+    for (const fs_dmabuf_t* y : rhs) {
+      if (!x || !y) continue;
+      if ((x->flags & y->flags & FS_BUF_IMMUTABLE_WEIGHT) != 0u) continue;
+      if (x == y || x->buf_id == y->buf_id) return false;
+      /* Two descriptors may still alias one allocation. */
+      if (x->dmabuf_fd >= 0 && x->dmabuf_fd == y->dmabuf_fd &&
+          ranges_overlap(x->offset, x->size, y->offset, y->size)) {
+        return false;
+      }
+      if (x->host_ptr && y->host_ptr &&
+          ranges_overlap(reinterpret_cast<uintptr_t>(x->host_ptr), x->size,
+                         reinterpret_cast<uintptr_t>(y->host_ptr), y->size)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+std::vector<fs_calendar_step> fs_calendar_resolve_internal(const fs_context_t*          ctx,
+                                                           const fs_thermal_calendar_t* calendar,
+                                                           const fs_topology_t&         topo,
+                                                           const fs_op_desc_t*          ops,
+                                                           uint32_t                     num_ops) {
+  std::vector<fs_calendar_step> steps(num_ops,
+                                      fs_calendar_step{FS_DEV_NONE, FS_CORE_TIER_ANY, false, false});
+  if (!fs_calendar_active_internal(calendar, topo.profile)) {
+    return steps;
+  }
+  const uint32_t threshold =
+      topo.prefill_m_threshold > 0u ? topo.prefill_m_threshold : FS_DEFAULT_PREFILL_M;
+  const auto usable = [&](fs_dev_t dev, const fs_op_desc_t& op) {
+    return topo.devices[dev].available && fs_backend_supports_op_internal(ctx, dev, &op);
+  };
+
+  for (const fs_phase_t phase : {FS_PHASE_PREFILL, FS_PHASE_DECODE}) {
+    const auto in_phase = [&](uint32_t i) {
+      return i < num_ops && fs_calendar_phase_internal(&ops[i], threshold) == phase;
+    };
+    /* A split only pays off if some FFN has work to overlap with. */
+    bool chunked = false;
+    for (uint32_t i = 0; i < num_ops && !chunked; ++i) {
+      chunked = in_phase(i) && ops[i].type == FS_OP_SWIGLU && i + 1u < num_ops &&
+                ops[i + 1u].type != FS_OP_SWIGLU && fs_ops_independent_internal(&ops[i], &ops[i + 1u]);
+    }
+
+    /* The largest FFN decides the bucket for the rest of its phase. */
+    fs_dispatch_hint_t anchor;
+    double             anchor_gmac = -1.0;
+    for (uint32_t i = 0; i < num_ops; ++i) {
+      if (!in_phase(i)) continue;
+      steps[i].covered = true;
+      if (ops[i].type != FS_OP_SWIGLU) continue;
+      fs_dispatch_hint_t hint;
+      bool found = chunked &&
+                   fs_calendar_lookup_internal(calendar, &ops[i], phase, FS_CALENDAR_CHUNK, &hint) &&
+                   usable(hint.ffn_dev, ops[i]) && topo.devices[hint.companion_dev].available;
+      found = found ||
+              (fs_calendar_lookup_internal(calendar, &ops[i], phase, FS_CALENDAR_SINGLE, &hint) &&
+               usable(hint.ffn_dev, ops[i]));
+      if (!found) continue;
+      steps[i].dev     = hint.ffn_dev;
+      steps[i].overlap = hint.chunk_tokens != 0u;
+      steps[i].tier    = fs_dev_is_cpu(hint.ffn_dev) ? hint.cpu_tier : FS_CORE_TIER_ANY;
+      const double gmac = fs_op_gmac_internal(&ops[i]);
+      if (gmac > anchor_gmac) {
+        anchor      = hint;
+        anchor_gmac = gmac;
+      }
+    }
+    for (uint32_t i = 0; i < num_ops; ++i) {
+      if (!in_phase(i) || ops[i].type == FS_OP_SWIGLU) continue;
+      fs_dispatch_hint_t hint;
+      if (anchor_gmac >= 0.0) {
+        hint = anchor;
+      } else if (!fs_calendar_lookup_internal(calendar, &ops[i], phase, FS_CALENDAR_SINGLE, &hint)) {
+        continue;
+      }
+      if (!usable(hint.companion_dev, ops[i])) continue;
+      steps[i].dev  = hint.companion_dev;
+      steps[i].tier = fs_dev_is_cpu(hint.companion_dev) ? hint.cpu_tier : FS_CORE_TIER_ANY;
+    }
+  }
+  return steps;
+}
+
 extern "C" {
 
 fs_status_t fs_plan_create(fs_context_t*       ctx,
@@ -341,11 +434,15 @@ fs_status_t fs_plan_create(fs_context_t*       ctx,
   }
   plan->num_steps = num_ops;
 
-  fs_topology_t topo;
+  fs_topology_t                topo;
+  const fs_thermal_calendar_t* calendar;
   {
     std::lock_guard<std::mutex> lock(ctx->mu);
-    topo = ctx->topo;
+    topo     = ctx->topo;
+    calendar = ctx->calendar;
   }
+  const std::vector<fs_calendar_step> routes =
+      fs_calendar_resolve_internal(ctx, calendar, topo, ops, num_ops);
   const float continuity_bonus =
       ctx->config.continuity_bonus_us > 0.0f ? ctx->config.continuity_bonus_us : 45.0f;
 
@@ -378,16 +475,20 @@ fs_status_t fs_plan_create(fs_context_t*       ctx,
     int            best_zc   = 1;
     const char*    reason    = "cost_model";
 
-    /* 1. Explicit device override */
-    if ((op.route_flags & FS_ROUTE_FORCE_DEVICE) != 0u) {
-      if (!fs_dev_is_valid(op.preferred_dev) || !topo.devices[op.preferred_dev].available ||
+    /* 1. Explicit device override, then the calibrated schedule table */
+    const bool forced = (op.route_flags & FS_ROUTE_FORCE_DEVICE) != 0u;
+    if (forced || routes[i].dev != FS_DEV_NONE) {
+      if (!forced) {
+        chosen = routes[i].dev;
+      } else if (!fs_dev_is_valid(op.preferred_dev) || !topo.devices[op.preferred_dev].available ||
           !fs_backend_supports_op_internal(ctx, op.preferred_dev, &op)) {
         fs_set_error(ctx, "forced device %s unavailable or unsupported for op %u (%s)",
                      fs_dev_name(op.preferred_dev), i, fs_op_type_name(op.type));
         fs_plan_destroy(plan);
         return FS_ERR_NO_BACKEND;
+      } else {
+        chosen = op.preferred_dev;
       }
-      chosen = op.preferred_dev;
       const fs_dev_info_t& di       = topo.devices[chosen];
       float                extra_us = 0.0f;
       best_zc   = fs_check_handoff_reconcile(&topo, &op, prev_owner, chosen, &extra_us);
@@ -398,13 +499,21 @@ fs_status_t fs_plan_create(fs_context_t*       ctx,
                                    ? (base_ho_us + extra_us)
                                    : 0.0f;
       best_mj           = (best_comp * 1e-6f) * watts * 1000.0f;
-      reason            = best_zc ? "forced_override" : "layout_convert_copy";
+      reason            = !best_zc            ? "layout_convert_copy"
+                          : forced            ? "forced_override"
+                          : routes[i].overlap ? "calendar_overlap"
+                                              : "calendar";
     } else {
-      /* 2. Evaluate all online backends supporting this op */
-      for (int d = FS_DEV_TPU; d < FS_DEV_COUNT; ++d) {
-        const fs_dev_t       dev = static_cast<fs_dev_t>(d);
-        const fs_dev_info_t& di  = topo.devices[d];
-        if (!di.available) {
+      /* 2. Evaluate all online backends supporting this op. Devices the table
+       * excludes come second and are scored only if nothing else can run it. */
+      for (int d = FS_DEV_TPU; d < 2 * FS_DEV_COUNT; ++d) {
+        const fs_dev_t       dev = static_cast<fs_dev_t>(d % FS_DEV_COUNT);
+        const fs_dev_info_t& di  = topo.devices[dev];
+        const bool last_resort   = routes[i].covered && fs_calendar_excludes_internal(calendar, dev);
+        if (d == FS_DEV_COUNT && chosen != FS_DEV_NONE) {
+          break;
+        }
+        if (!di.available || last_resort != (d >= FS_DEV_COUNT)) {
           continue;
         }
         if (!fs_backend_supports_op_internal(ctx, dev, &op)) {
@@ -486,6 +595,8 @@ fs_status_t fs_plan_create(fs_context_t*       ctx,
         step.degraded = 1;
         plan->degraded_ops++;
         reason = "degraded_fallback";
+      } else if (routes[i].covered) {
+        reason = "calendar_fallback"; /* No usable row for this op */
       } else if (prev_owner == chosen && (op.route_flags & FS_ROUTE_NO_CONTINUITY_BONUS) == 0u &&
                  chosen != ideal_dev) {
         reason = "continuity_keep";

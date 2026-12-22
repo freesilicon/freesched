@@ -6,7 +6,7 @@
  * Copyright 2026 FreeSilicon Contributors
  * SPDX-License-Identifier: Apache-2.0
  */
-#include "fs_thermal_calendar.h"
+#include "fs_internal.h"
 
 #include <chrono>
 #include <cmath>
@@ -39,6 +39,32 @@ uint32_t budget_clamped(uint32_t v, uint32_t fallback) {
   return (r > kMaxThreads) ? kMaxThreads : r;
 }
 
+constexpr size_t   kMaxScheduleBytes = 64u * 1024u;
+constexpr uint32_t kMaxScheduleRows  = 64u;
+constexpr uint32_t kMaxPromptTokens  = 1u << 20;
+constexpr uint32_t kMaxChunkTokens   = 1u << 16;
+constexpr double   kMaxGmac          = 1e6;
+
+/* Ordered cool to hot. */
+enum ThermalState : uint32_t { kNominal = 0, kLight = 1, kModerate = 2, kSevere = 3 };
+enum Objective : uint32_t { kAnyObjective = 0, kSpeed = 1, kLowPower = 2 };
+
+struct ScheduleRow {
+  uint32_t           state;
+  fs_phase_t         phase;
+  uint32_t           objective;
+  uint32_t           min_tokens;
+  double             min_gmac_per_chunk;
+  fs_dispatch_hint_t hint;
+};
+
+struct Schedule {
+  fs_hw_profile_t target;
+  uint32_t        excluded; /* Bitmask of (1u << fs_dev_t) */
+  uint32_t        num_rows;
+  ScheduleRow     rows[kMaxScheduleRows];
+};
+
 struct CalendarState {
   fs_thermal_calendar_config_t cfg;
   fs_thermal_sensors_t         sensors;
@@ -55,6 +81,9 @@ struct CalendarState {
   fs_thermal_decision_t decision;
   int                   has_sample = 0;
   uint64_t              last_sample_ms = 0u;
+
+  Schedule schedule;
+  bool     has_schedule = false;
 };
 
 fs_phase_thread_budget_t threads_for(const fs_thermal_calendar_config_t& cfg,
@@ -298,7 +327,337 @@ const CalendarState* as_state(const fs_thermal_calendar_t* p) {
   return reinterpret_cast<const CalendarState*>(p);
 }
 
+/* -------------------------------------------------------------------------
+ * Schedule table parser
+ *
+ * Schema-directed, so nesting is fixed and nothing recurses. Strings are
+ * only ever compared with known names; escapes are therefore not needed and
+ * are rejected.
+ * ------------------------------------------------------------------------- */
+
+struct Text {
+  const char* data;
+  size_t      len;
+  bool is(const char* s) const { return std::strlen(s) == len && std::memcmp(s, data, len) == 0; }
+};
+
+struct Reader {
+  const char* p;
+  const char* end;
+
+  void skip_ws() {
+    while (p != end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
+  }
+  bool take(char c) {
+    skip_ws();
+    if (p == end || *p != c) return false;
+    ++p;
+    return true;
+  }
+  bool text(Text* out) {
+    if (!take('"')) return false;
+    out->data = p;
+    while (p != end && *p != '"') {
+      if (static_cast<unsigned char>(*p) < 0x20u || *p == '\\') return false;
+      ++p;
+    }
+    if (p == end) return false;
+    out->len = static_cast<size_t>(p - out->data);
+    ++p;
+    return true;
+  }
+  bool digit() const { return p != end && *p >= '0' && *p <= '9'; }
+
+  /* Non-negative JSON number. Hand-written because strtod depends on the locale. */
+  bool number(double* out) {
+    skip_ws();
+    if (!digit()) return false;
+    const bool leading_zero = (*p == '0');
+    double     v            = 0.0;
+    int        digits       = 0;
+    int        scale        = 0;
+    for (; digit(); ++p, ++digits) v = v * 10.0 + (*p - '0');
+    if (leading_zero && digits > 1) return false;
+    if (p != end && *p == '.') {
+      ++p;
+      if (!digit()) return false;
+      for (; digit(); ++p, ++digits, --scale) v = v * 10.0 + (*p - '0');
+    }
+    if (p != end && (*p == 'e' || *p == 'E')) {
+      ++p;
+      const bool negative = (p != end && *p == '-');
+      if (p != end && (*p == '-' || *p == '+')) ++p;
+      if (!digit()) return false;
+      int exponent = 0;
+      for (; digit(); ++p) exponent = exponent < 1000 ? exponent * 10 + (*p - '0') : exponent;
+      scale += negative ? -exponent : exponent;
+    }
+    if (digits > 32) return false;
+    v = scale < 0 ? v / std::pow(10.0, -scale) : v * std::pow(10.0, scale);
+    if (!std::isfinite(v)) return false;
+    *out = v;
+    return true;
+  }
+  bool integer(uint32_t lo, uint32_t hi, uint32_t* out) {
+    double v = 0.0;
+    if (!number(&v) || v < static_cast<double>(lo) || v > static_cast<double>(hi)) return false;
+    *out = static_cast<uint32_t>(v);
+    return static_cast<double>(*out) == v;
+  }
+  template <size_t N>
+  bool name(const char* const (&names)[N], uint32_t* out) {
+    Text t;
+    if (!text(&t)) return false;
+    for (uint32_t i = 0; i < N; ++i) {
+      if (t.is(names[i])) {
+        *out = i;
+        return true;
+      }
+    }
+    return false;
+  }
+  bool engine(fs_dev_t* out) {
+    static const char* const kNames[] = {"tpu", "gpu_vk", "cpu_neon", "cpu_sme2", "htp0", "htp1"};
+    static const fs_dev_t kDevs[] = {FS_DEV_TPU,      FS_DEV_GPU_VK, FS_DEV_CPU_NEON,
+                                     FS_DEV_CPU_SME2, FS_DEV_HTP0,   FS_DEV_HTP1};
+    uint32_t i = 0u;
+    if (!name(kNames, &i)) return false;
+    *out = kDevs[i];
+    return true;
+  }
+  /* Reads `"key":` and rejects unknown and repeated keys. */
+  template <size_t N>
+  bool key(const char* const (&names)[N], uint32_t* seen, uint32_t* out) {
+    if (!name(names, out) || !take(':') || (*seen & (1u << *out)) != 0u) return false;
+    *seen |= 1u << *out;
+    return true;
+  }
+};
+
+bool cpu_dev(fs_dev_t dev) { return dev == FS_DEV_CPU_NEON || dev == FS_DEV_CPU_SME2; }
+
+bool parse_row(Reader* r, ScheduleRow* row) {
+  static const char* const kKeys[] = {"thermal_state", "phase", "objective", "min_tokens",
+                                      "min_gmac_per_chunk", "ffn_engine", "ffn_dtype",
+                                      "companion_engine", "chunk_tokens", "cpu_threads", "cpu_tier"};
+  static const char* const kStates[]     = {"nominal", "light", "moderate", "severe"};
+  static const char* const kPhases[]     = {"prefill", "decode"};
+  static const char* const kObjectives[] = {"any", "speed", "low_power"};
+  static const char* const kDtypes[]     = {"f32", "f16", "i8"};
+  static const char* const kTiers[]      = {"any", "little", "mid", "prime"};
+  constexpr uint32_t       kAllKeys      = (1u << (sizeof(kKeys) / sizeof(kKeys[0]))) - 1u;
+
+  std::memset(row, 0, sizeof(*row));
+  if (!r->take('{')) return false;
+  uint32_t seen = 0u;
+  do {
+    uint32_t k = 0u;
+    uint32_t v = 0u;
+    if (!r->key(kKeys, &seen, &k)) return false;
+    bool ok = false;
+    switch (k) {
+      case 0u: ok = r->name(kStates, &row->state); break;
+      case 1u:
+        ok         = r->name(kPhases, &v);
+        row->phase = v == 0u ? FS_PHASE_PREFILL : FS_PHASE_DECODE;
+        break;
+      case 2u: ok = r->name(kObjectives, &row->objective); break;
+      case 3u: ok = r->integer(1u, kMaxPromptTokens, &row->min_tokens); break;
+      case 4u: ok = r->number(&row->min_gmac_per_chunk) && row->min_gmac_per_chunk <= kMaxGmac; break;
+      case 5u: ok = r->engine(&row->hint.ffn_dev); break;
+      case 6u:
+        ok                  = r->name(kDtypes, &v);
+        row->hint.ffn_dtype = v == 0u ? FS_DTYPE_F32 : v == 1u ? FS_DTYPE_F16 : FS_DTYPE_I8;
+        break;
+      case 7u: ok = r->engine(&row->hint.companion_dev); break;
+      case 8u: ok = r->integer(0u, kMaxChunkTokens, &row->hint.chunk_tokens); break;
+      case 9u: ok = r->integer(1u, kMaxThreads, &row->hint.cpu_threads); break;
+      case 10u:
+        ok                 = r->name(kTiers, &v);
+        row->hint.cpu_tier = static_cast<fs_core_tier_t>(v);
+        break;
+      default: break;
+    }
+    if (!ok) return false;
+  } while (r->take(','));
+  if (!r->take('}') || seen != kAllKeys) return false;
+
+  const bool split = row->hint.ffn_dev != row->hint.companion_dev;
+  if (split != (row->hint.chunk_tokens != 0u)) return false;
+  /* A split overlaps an accelerator with the calling CPU thread. */
+  if (split && (cpu_dev(row->hint.ffn_dev) || !cpu_dev(row->hint.companion_dev))) return false;
+  return row->hint.cpu_tier == FS_CORE_TIER_ANY || cpu_dev(row->hint.companion_dev);
+}
+
+bool parse_schedule(const char* json, size_t len, Schedule* out) {
+  static const char* const kKeys[] = {"schema", "target", "exclude_engines", "entries"};
+  static const fs_hw_profile_t kTargets[] = {FS_PROFILE_HOST_MOCK, FS_PROFILE_PIXEL10_LAGUNA,
+                                             FS_PROFILE_PIXEL11_MALIBU, FS_PROFILE_QCOM_IQ9075};
+  std::memset(out, 0, sizeof(*out));
+  Reader   r    = {json, json + len};
+  uint32_t seen = 0u;
+  if (!r.take('{')) return false;
+  do {
+    uint32_t k = 0u;
+    Text     t;
+    if (!r.key(kKeys, &seen, &k)) return false;
+    if (k == 0u) {
+      if (!r.text(&t) || !t.is("fs_thermal_calendar.v1")) return false;
+    } else if (k == 1u) {
+      if (!r.text(&t)) return false;
+      for (fs_hw_profile_t target : kTargets) {
+        if (t.is(fs_profile_name(target))) out->target = target;
+      }
+      if (out->target == FS_PROFILE_AUTO) return false;
+    } else {
+      if (!r.take('[')) return false;
+      if (k == 2u && r.take(']')) continue;
+      do {
+        if (k == 2u) {
+          fs_dev_t dev = FS_DEV_NONE;
+          if (!r.engine(&dev)) return false;
+          out->excluded |= 1u << static_cast<uint32_t>(dev);
+        } else if (out->num_rows == kMaxScheduleRows ||
+                   !parse_row(&r, &out->rows[out->num_rows++])) {
+          return false;
+        }
+      } while (r.take(','));
+      if (!r.take(']')) return false;
+    }
+  } while (r.take(','));
+  if (!r.take('}') || seen != 0xFu) return false;
+  r.skip_ws();
+  if (r.p != r.end) return false;
+  for (uint32_t i = 0; i < out->num_rows; ++i) {
+    const fs_dispatch_hint_t& h = out->rows[i].hint;
+    const uint32_t used = (1u << static_cast<uint32_t>(h.ffn_dev)) | (1u << static_cast<uint32_t>(h.companion_dev));
+    if ((used & out->excluded) != 0u) return false;
+  }
+  return true;
+}
+
+/* The hotter of the reported status and the hysteresis state wins. */
+uint32_t thermal_state(const fs_thermal_decision_t& d) {
+  uint32_t by_status = kSevere;
+  switch (d.status) {
+    case FS_THERMAL_STATUS_NONE: by_status = kNominal; break;
+    case FS_THERMAL_STATUS_LIGHT: by_status = kLight; break;
+    case FS_THERMAL_STATUS_MODERATE: by_status = kModerate; break;
+    default: break;
+  }
+  const uint32_t by_pressure = d.pressure == FS_PRESSURE_NORMAL      ? kNominal
+                               : d.pressure == FS_PRESSURE_THROTTLED ? kLight
+                                                                     : kSevere;
+  return by_status > by_pressure ? by_status : by_pressure;
+}
+
 } /* namespace */
+
+fs_phase_t fs_calendar_phase_internal(const fs_op_desc_t* op, uint32_t prefill_threshold) {
+  if (op->phase != FS_PHASE_AUTO) {
+    return op->phase == FS_PHASE_PREFILL || op->phase == FS_PHASE_DECODE ? op->phase : FS_PHASE_AUTO;
+  }
+  switch (op->type) {
+    case FS_OP_PREFILL_GEMM: return FS_PHASE_PREFILL;
+    case FS_OP_DECODE_GEMV: return FS_PHASE_DECODE;
+    case FS_OP_GEMM:
+    case FS_OP_SWIGLU: return op->m_dim >= prefill_threshold ? FS_PHASE_PREFILL : FS_PHASE_DECODE;
+    default: return FS_PHASE_AUTO;
+  }
+}
+
+double fs_op_gmac_internal(const fs_op_desc_t* op) {
+  const double m = op->m_dim, k = op->k_dim, n = op->n_dim;
+  const double h = op->h_dim > 0u ? op->h_dim : n;
+  switch (op->type) {
+    case FS_OP_SWIGLU: return m * (2.0 * k * h + h * n) / 1e9;
+    case FS_OP_GEMM:
+    case FS_OP_PREFILL_GEMM:
+    case FS_OP_DECODE_GEMV: return m * k * n / 1e9;
+    default: return 0.0;
+  }
+}
+
+bool fs_calendar_active_internal(const fs_thermal_calendar_t* calendar, fs_hw_profile_t profile) {
+  const CalendarState* s = as_state(calendar);
+  return s != nullptr && s->has_schedule && s->schedule.target == profile;
+}
+
+bool fs_calendar_targets_other_internal(const fs_thermal_calendar_t* calendar, fs_hw_profile_t profile) {
+  const CalendarState* s = as_state(calendar);
+  return s != nullptr && s->has_schedule && s->schedule.target != profile;
+}
+
+bool fs_calendar_excludes_internal(const fs_thermal_calendar_t* calendar, fs_dev_t dev) {
+  const CalendarState* s = as_state(calendar);
+  return s != nullptr && s->has_schedule &&
+         (s->schedule.excluded & (1u << static_cast<uint32_t>(dev))) != 0u;
+}
+
+bool fs_calendar_lookup_internal(const fs_thermal_calendar_t* calendar, const fs_op_desc_t* op,
+                                 fs_phase_t phase, fs_calendar_match_t match,
+                                 fs_dispatch_hint_t* out_hint) {
+  const CalendarState* s = as_state(calendar);
+  if (s == nullptr || !s->has_schedule || op->m_dim == 0u) return false;
+  const uint32_t state = thermal_state(s->decision);
+  const uint32_t want  = (op->route_flags & FS_ROUTE_PREFER_LOW_POWER) != 0u ? kLowPower : kSpeed;
+  const double   gmac  = fs_op_gmac_internal(op);
+  for (uint32_t i = 0; i < s->schedule.num_rows; ++i) {
+    const ScheduleRow& row   = s->schedule.rows[i];
+    const uint32_t     chunk = row.hint.chunk_tokens;
+    if (row.state != state || row.phase != phase) continue;
+    if (row.objective != kAnyObjective && row.objective != want) continue;
+    double gmac_per_chunk = gmac;
+    if (chunk != 0u && match == FS_CALENDAR_CHUNK) {
+      if (op->m_dim > chunk) continue; /* Longer than the calibrated chunk */
+    } else if (chunk != 0u) {
+      /* One chunk has nothing to overlap with. */
+      if (match == FS_CALENDAR_SINGLE || op->m_dim < row.min_tokens || op->m_dim / 2u < chunk) continue;
+      gmac_per_chunk = gmac * chunk / op->m_dim;
+    } else if (op->m_dim < row.min_tokens) {
+      continue;
+    }
+    if (gmac_per_chunk < row.min_gmac_per_chunk) continue;
+    *out_hint = row.hint;
+    const uint32_t budget = phase == FS_PHASE_PREFILL ? s->decision.cpu_threads.prefill
+                                                      : s->decision.cpu_threads.decode_compute_bound;
+    if (out_hint->cpu_threads > budget) out_hint->cpu_threads = budget;
+    return true;
+  }
+  return false;
+}
+
+fs_status_t fs_thermal_calendar_load_schedule(fs_thermal_calendar_t* calendar, const char* json,
+                                              size_t json_len) {
+  CalendarState* s = as_state(calendar);
+  if (s == nullptr) return FS_ERR_INVALID_ARG;
+  if (json == nullptr && json_len == 0u) {
+    s->has_schedule = false;
+    return FS_OK;
+  }
+  if (json == nullptr || json_len > kMaxScheduleBytes) return FS_ERR_INVALID_ARG;
+  Schedule* parsed = new (std::nothrow) Schedule();
+  if (parsed == nullptr) return FS_ERR_NO_MEMORY;
+  const bool ok = parse_schedule(json, json_len, parsed);
+  if (ok) {
+    s->schedule     = *parsed;
+    s->has_schedule = true;
+  }
+  delete parsed;
+  return ok ? FS_OK : FS_ERR_INVALID_ARG;
+}
+
+fs_status_t fs_thermal_calendar_route(const fs_thermal_calendar_t* calendar, const fs_op_desc_t* op,
+                                      fs_dispatch_hint_t* out_hint) {
+  if (calendar == nullptr || op == nullptr || out_hint == nullptr) return FS_ERR_INVALID_ARG;
+  std::memset(out_hint, 0, sizeof(*out_hint));
+  const fs_phase_t phase = fs_calendar_phase_internal(op, FS_DEFAULT_PREFILL_M);
+  if (phase == FS_PHASE_AUTO ||
+      !fs_calendar_lookup_internal(calendar, op, phase, FS_CALENDAR_WHOLE, out_hint)) {
+    return FS_ERR_NOT_FOUND;
+  }
+  return FS_OK;
+}
 
 fs_thermal_calendar_config_t fs_thermal_calendar_config_default(void) {
   fs_thermal_calendar_config_t c;
