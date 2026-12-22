@@ -1,0 +1,706 @@
+/*
+ * SME2 CPU backend tests: probe, registration, kernel parity and zero-copy handoff.
+ *
+ * Copyright 2026 FreeSilicon Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * On CPUs with SME2 the parity sweep executes the real ZA kernels and asserts
+ * which kernel ran; elsewhere the same sweep pins the reference fallback.
+ * Tensors end flush against a PROT_NONE page because sanitizers do not see
+ * loads and stores issued by assembly.
+ */
+#include "fs_internal.h"
+#include "fs_sme2_kernels.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <sys/mman.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+int      g_fails  = 0;
+uint64_t g_checks = 0;
+
+#define CHECK(cond)                                                        \
+  do {                                                                     \
+    ++g_checks;                                                            \
+    if (!(cond)) {                                                         \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      ++g_fails;                                                           \
+    }                                                                      \
+  } while (0)
+
+/* Mapping whose last usable byte is followed by an inaccessible page. */
+struct guarded {
+  uint8_t*    base   = nullptr;
+  size_t      mapped = 0u;
+  fs_dmabuf_t buf;
+
+  explicit guarded(size_t bytes) {
+    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const size_t body = fs_align_up(bytes == 0u ? 1u : bytes, page);
+    mapped            = body + page;
+    void* map = mmap(nullptr, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (map == MAP_FAILED || mprotect(static_cast<uint8_t*>(map) + body, page, PROT_NONE) != 0) {
+      std::fprintf(stderr, "guard mapping failed\n");
+      std::abort();
+    }
+    base = static_cast<uint8_t*>(map);
+    std::memset(&buf, 0, sizeof(buf));
+    buf.size     = bytes;
+    buf.host_ptr = base + (body - bytes);
+  }
+  ~guarded() { munmap(base, mapped); }
+  guarded(const guarded&)            = delete;
+  guarded& operator=(const guarded&) = delete;
+
+  template <typename T>
+  T* as() {
+    return static_cast<T*>(buf.host_ptr);
+  }
+};
+
+struct rng {
+  uint32_t state;
+  uint32_t next() {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return state;
+  }
+  float unit() { return static_cast<float>(next() >> 8) / 8388608.0f - 1.0f; } /* [-1, 1) */
+  int   i8() { return static_cast<int>(next() & 0xffu) - 128; }
+};
+
+enum act_kind {
+  ACT_UNIT,  /* [-1, 1) on a 2^-23 grid */
+  ACT_INT8,  /* integers in [-128, 127] */
+  ACT_FIXED, /* Q3.12 fixed point */
+  ACT_WIDE   /* full FP32 mantissas over many binades; not representable on any one grid */
+};
+
+size_t weight_bytes(fs_dtype_t dtype, size_t n, size_t k) {
+  switch (dtype) {
+    case FS_DTYPE_F16:  return n * k * 2u;
+    case FS_DTYPE_I8:   return n * k;
+    case FS_DTYPE_Q8_0: return n * (k / FS_QK8_0) * sizeof(fs_block_q8_0_t);
+    case FS_DTYPE_Q4_0: return n * (k / FS_QK8_0) * sizeof(fs_block_q4_0_t);
+    default:            return n * k * 4u;
+  }
+}
+
+void fill_weights(void* dst, fs_dtype_t dtype, size_t n, size_t k, rng* r) {
+  if (dtype == FS_DTYPE_F32) {
+    for (size_t i = 0; i < n * k; ++i) static_cast<float*>(dst)[i] = r->unit();
+  } else if (dtype == FS_DTYPE_F16) {
+    for (size_t i = 0; i < n * k; ++i) static_cast<uint16_t*>(dst)[i] = fs_f32_to_f16(r->unit());
+  } else if (dtype == FS_DTYPE_I8) {
+    for (size_t i = 0; i < n * k; ++i) static_cast<int8_t*>(dst)[i] = static_cast<int8_t>(r->i8());
+  } else if (dtype == FS_DTYPE_Q8_0) {
+    fs_block_q8_0_t* blk = static_cast<fs_block_q8_0_t*>(dst);
+    for (size_t i = 0; i < n * (k / FS_QK8_0); ++i) {
+      blk[i].d = fs_f32_to_f16((0.25f + 0.75f * std::fabs(r->unit())) / 127.0f);
+      for (int8_t& q : blk[i].qs) q = static_cast<int8_t>(r->i8());
+    }
+  } else {
+    fs_block_q4_0_t* blk = static_cast<fs_block_q4_0_t*>(dst);
+    for (size_t i = 0; i < n * (k / FS_QK8_0); ++i) {
+      blk[i].d = fs_f32_to_f16((0.25f + 0.75f * std::fabs(r->unit())) / 8.0f);
+      for (uint8_t& q : blk[i].qs) q = static_cast<uint8_t>(r->next());
+    }
+  }
+}
+
+float act_value(act_kind kind, rng* r) {
+  switch (kind) {
+    case ACT_INT8:  return static_cast<float>(r->i8());
+    case ACT_FIXED: return static_cast<float>(static_cast<int>(r->next() % 65536u) - 32768) / 4096.0f;
+    case ACT_WIDE: {
+      const float u = r->unit();
+      return u * u * u;
+    }
+    default: return r->unit();
+  }
+}
+
+void set_act(void* dst, fs_dtype_t dtype, size_t i, float v) {
+  if (dtype == FS_DTYPE_F16) {
+    static_cast<uint16_t*>(dst)[i] = fs_f32_to_f16(v);
+  } else {
+    static_cast<float*>(dst)[i] = v;
+  }
+}
+
+float get_act(const void* src, fs_dtype_t dtype, size_t i) {
+  return dtype == FS_DTYPE_F16 ? fs_f16_to_f32(static_cast<const uint16_t*>(src)[i])
+                               : static_cast<const float*>(src)[i];
+}
+
+/* Test-local FP64 weight decode, independent of the library's reference path. */
+double weight_at(const void* b, fs_dtype_t dtype, size_t n, size_t k, size_t k_dim) {
+  switch (dtype) {
+    case FS_DTYPE_F16: return fs_f16_to_f32(static_cast<const uint16_t*>(b)[n * k_dim + k]);
+    case FS_DTYPE_I8:  return static_cast<const int8_t*>(b)[n * k_dim + k];
+    case FS_DTYPE_Q8_0: {
+      const fs_block_q8_0_t& blk =
+          static_cast<const fs_block_q8_0_t*>(b)[n * (k_dim / FS_QK8_0) + k / FS_QK8_0];
+      return static_cast<double>(fs_f16_to_f32(blk.d)) * blk.qs[k % FS_QK8_0];
+    }
+    case FS_DTYPE_Q4_0: {
+      const fs_block_q4_0_t& blk =
+          static_cast<const fs_block_q4_0_t*>(b)[n * (k_dim / FS_QK8_0) + k / FS_QK8_0];
+      const size_t j      = k % FS_QK8_0;
+      const int    packed = blk.qs[j % 16u];
+      return static_cast<double>(fs_f16_to_f32(blk.d)) * ((j < 16u ? packed & 15 : packed >> 4) - 8);
+    }
+    default: return static_cast<const float*>(b)[n * k_dim + k];
+  }
+}
+
+fs_op_desc_t make_op(fs_op_type_t type, uint32_t m, uint32_t n, uint32_t k) {
+  fs_op_desc_t op;
+  std::memset(&op, 0, sizeof(op));
+  op.type          = type;
+  op.phase         = FS_PHASE_DECODE;
+  op.m_dim         = m;
+  op.n_dim         = n;
+  op.k_dim         = k;
+  op.act_dtype     = FS_DTYPE_F32;
+  op.weight_dtype  = FS_DTYPE_F32;
+  op.route_flags   = FS_ROUTE_FORCE_DEVICE;
+  op.preferred_dev = FS_DEV_CPU_SME2;
+  return op;
+}
+
+struct sweep_stats {
+  uint64_t cases       = 0u;
+  double   max_abs_err = 0.0;
+};
+
+/* Runs one GEMM and compares it to an FP64 evaluation; exact cases also match the reference. */
+void check_gemm(fs_op_type_t type, uint32_t m, uint32_t n, uint32_t k, fs_dtype_t act_dtype,
+                fs_dtype_t weight_dtype, fs_activation_t activation, act_kind kind,
+                fs_sme2_path_t native_path, bool exact, sweep_stats* stats) {
+  rng          r{0x9e3779b9u ^ (m * 73856093u) ^ (n * 19349663u) ^ (k * 83492791u)};
+  const size_t elem = act_dtype == FS_DTYPE_F16 ? 2u : 4u;
+  guarded      a(static_cast<size_t>(m) * k * elem);
+  guarded      b(weight_bytes(weight_dtype, n, k));
+  guarded      c(static_cast<size_t>(m) * n * elem);
+  guarded      ref(static_cast<size_t>(m) * n * elem);
+  for (size_t i = 0; i < static_cast<size_t>(m) * k; ++i) {
+    set_act(a.buf.host_ptr, act_dtype, i, act_value(kind, &r));
+  }
+  fill_weights(b.buf.host_ptr, weight_dtype, n, k, &r);
+
+  fs_op_desc_t op = make_op(type, m, n, k);
+  op.act_dtype    = act_dtype;
+  op.weight_dtype = weight_dtype;
+  op.activation   = activation;
+  op.input_a      = &a.buf;
+  op.input_b      = &b.buf;
+  op.output       = &c.buf;
+
+  fs_sme2_path_t path = FS_SME2_PATH_VECTOR;
+  CHECK(fs_sme2_execute(&op, &path) == FS_OK);
+  CHECK(path == (fs_sme2_probe().usable ? native_path : FS_SME2_PATH_REFERENCE));
+
+  double worst = 0.0;
+  for (size_t i = 0; i < m; ++i) {
+    for (size_t j = 0; j < n; ++j) {
+      double acc = 0.0;
+      for (size_t x = 0; x < k; ++x) {
+        acc += static_cast<double>(get_act(a.buf.host_ptr, act_dtype, i * k + x)) *
+               weight_at(b.buf.host_ptr, weight_dtype, j, x, k);
+      }
+      float want = fs_ref_apply_activation(static_cast<float>(acc), activation);
+      if (act_dtype == FS_DTYPE_F16) {
+        want = fs_f16_to_f32(fs_f32_to_f16(want));
+      }
+      const double err = std::fabs(static_cast<double>(want) - get_act(c.buf.host_ptr, act_dtype, i * n + j));
+      worst            = err > worst || std::isnan(err) ? err : worst;
+    }
+  }
+  /* An FP32 difference below 1e-4 can still cross one F16 rounding boundary (|c| < 64). */
+  const double limit = exact ? 0.0 : (act_dtype == FS_DTYPE_F16 ? 1e-4 + 0.03125 : 1e-4);
+  if (!(worst <= limit)) {
+    std::fprintf(stderr, "  M=%u N=%u K=%u act=%d weight=%d fn=%d err=%g\n", m, n, k,
+                 static_cast<int>(act_dtype), static_cast<int>(weight_dtype),
+                 static_cast<int>(activation), worst);
+  }
+  CHECK(worst <= limit);
+  if (exact) {
+    op.output = &ref.buf;
+    CHECK(fs_ref_execute_any_internal(&op) == FS_OK);
+    CHECK(std::memcmp(c.buf.host_ptr, ref.buf.host_ptr, c.buf.size) == 0);
+  }
+  stats->cases++;
+  if (act_dtype != FS_DTYPE_F16) {
+    stats->max_abs_err = worst > stats->max_abs_err ? worst : stats->max_abs_err;
+  }
+}
+
+void test_probe() {
+  const fs_sme2_caps& caps = fs_sme2_probe();
+  std::printf("sme2 probe: compiled=%d sme=%d sme2=%d f32f32=%d i8i32=%d i16i64=%d usable=%d\n",
+              caps.compiled, caps.sme, caps.sme2, caps.f32f32, caps.i8i32, caps.i16i64,
+              caps.usable);
+  if (!caps.usable) {
+    return;
+  }
+  const size_t svl = fs_sme2_svl_bytes();
+  std::printf("streaming vector length: %zu bits\n", svl * 8u);
+  CHECK(svl >= 16u && svl <= 256u && (svl & (svl - 1u)) == 0u);
+  CHECK(fs_sme2_thread_ready());
+}
+
+void test_gemm_sweep() {
+  const uint32_t        ms[]   = {1u, 3u, 15u, 16u, 17u, 33u, 64u};
+  const uint32_t        ns[]   = {1u, 7u, 16u, 31u, 64u};
+  const uint32_t        ks[]   = {1u, 5u, 32u, 64u, 128u};
+  const fs_activation_t acts[] = {FS_ACT_NONE, FS_ACT_RELU, FS_ACT_RELU6, FS_ACT_SILU, FS_ACT_GELU};
+  const fs_op_type_t types[] = {FS_OP_GEMM, FS_OP_PREFILL_GEMM, FS_OP_DECODE_GEMV};
+
+  sweep_stats f32, i8_int, i8_fixed, i8_wide, q8_float, q8_int, other;
+  uint32_t    turn = 0u;
+  for (uint32_t m : ms) {
+    for (uint32_t n : ns) {
+      for (uint32_t k : ks) {
+        const fs_op_type_t    type = types[turn % 3u];
+        const fs_activation_t fn   = acts[turn % 5u];
+        ++turn;
+        for (fs_activation_t act : acts) {
+          check_gemm(type, m, n, k, FS_DTYPE_F32, FS_DTYPE_F32, act, ACT_UNIT, FS_SME2_PATH_FMOPA,
+                     false, &f32);
+          check_gemm(type, m, n, k, FS_DTYPE_F32, FS_DTYPE_I8, act, ACT_INT8, FS_SME2_PATH_SMOPA,
+                     true, &i8_int);
+        }
+        check_gemm(type, m, n, k, FS_DTYPE_F32, FS_DTYPE_I8, fn, ACT_FIXED, FS_SME2_PATH_SMOPA,
+                   true, &i8_fixed);
+        check_gemm(type, m, n, k, FS_DTYPE_F16, FS_DTYPE_F32, fn, ACT_UNIT, FS_SME2_PATH_FMOPA,
+                   false, &other);
+        check_gemm(type, m, n, k, FS_DTYPE_F32, FS_DTYPE_F16, fn, ACT_UNIT, FS_SME2_PATH_FMOPA,
+                   false, &other);
+        check_gemm(type, m, n, k, FS_DTYPE_F32, FS_DTYPE_I8, fn, ACT_UNIT, FS_SME2_PATH_SMOPA,
+                   true, &i8_fixed);
+        if (k >= 64u) { /* grids are per row, so K sets how many values can miss */
+          check_gemm(type, m, n, k, FS_DTYPE_F32, FS_DTYPE_I8, fn, ACT_WIDE,
+                     FS_SME2_PATH_EXACT_LANES, true, &i8_wide);
+        }
+        if (k % FS_QK8_0 == 0u) {
+          for (fs_activation_t act : acts) {
+            check_gemm(type, m, n, k, FS_DTYPE_F32, FS_DTYPE_Q8_0, act, ACT_UNIT,
+                       FS_SME2_PATH_SMOPA, false, &q8_float);
+          }
+          check_gemm(type, m, n, k, FS_DTYPE_F16, FS_DTYPE_Q8_0, fn, ACT_UNIT, FS_SME2_PATH_SMOPA,
+                     false, &other);
+          check_gemm(type, m, n, k, FS_DTYPE_F32, FS_DTYPE_Q4_0, fn, ACT_UNIT, FS_SME2_PATH_FMOPA,
+                     false, &other);
+          /* INT8-valued activations reach |c| ~ 1e3, so compare after RELU6 clamps to 6. */
+          check_gemm(type, m, n, k, FS_DTYPE_F32, FS_DTYPE_Q8_0, FS_ACT_RELU6, ACT_INT8,
+                     FS_SME2_PATH_SMOPA, false, &q8_int);
+        }
+      }
+    }
+  }
+  /* Crosses the row-chunk and column-panel boundaries at every SVL up to 512 bits. */
+  check_gemm(FS_OP_PREFILL_GEMM, 270u, 70u, 96u, FS_DTYPE_F32, FS_DTYPE_F32, FS_ACT_NONE, ACT_UNIT,
+             FS_SME2_PATH_FMOPA, false, &f32);
+  check_gemm(FS_OP_PREFILL_GEMM, 270u, 70u, 97u, FS_DTYPE_F32, FS_DTYPE_I8, FS_ACT_NONE, ACT_INT8,
+             FS_SME2_PATH_SMOPA, true, &i8_int);
+  check_gemm(FS_OP_PREFILL_GEMM, 270u, 70u, 96u, FS_DTYPE_F32, FS_DTYPE_Q8_0, FS_ACT_NONE,
+             ACT_UNIT, FS_SME2_PATH_SMOPA, false, &q8_float);
+
+  const struct {
+    const char*        name;
+    const sweep_stats* s;
+  } rows[] = {{"F32 x F32", &f32},           {"INT8 x I8", &i8_int},
+              {"fixed-point x I8", &i8_fixed}, {"wide FP32 x I8", &i8_wide},
+              {"F32 x Q8_0", &q8_float},     {"INT8 x Q8_0", &q8_int},
+              {"F16 / Q4_0 mixes", &other}};
+  for (const auto& row : rows) {
+    std::printf("%-18s cases=%llu max_abs_err=%.3g\n", row.name,
+                static_cast<unsigned long long>(row.s->cases), row.s->max_abs_err);
+  }
+}
+
+/* Saturated INT8 extremes: -128 * -128 over a long K is the INT32 accumulator's worst case. */
+void test_int8_extremes() {
+  const uint32_t k = 65535u;
+  guarded        a(static_cast<size_t>(k) * 4u);
+  guarded        b(static_cast<size_t>(k) * 2u);
+  guarded        c(2u * sizeof(float));
+  for (uint32_t i = 0; i < k; ++i) {
+    a.as<float>()[i]      = -128.0f;
+    b.as<int8_t>()[i]     = -128;
+    b.as<int8_t>()[k + i] = 127;
+  }
+  fs_op_desc_t op = make_op(FS_OP_DECODE_GEMV, 1u, 2u, k);
+  op.weight_dtype = FS_DTYPE_I8;
+  op.input_a      = &a.buf;
+  op.input_b      = &b.buf;
+  op.output       = &c.buf;
+  CHECK(fs_sme2_execute(&op, nullptr) == FS_OK);
+  CHECK(c.as<float>()[0] == static_cast<float>(65535.0 * 16384.0));
+  CHECK(c.as<float>()[1] == static_cast<float>(65535.0 * -16256.0));
+}
+
+void test_edge_semantics() {
+  const float special[] = {INFINITY, -INFINITY, NAN};
+  for (fs_dtype_t dtype : {FS_DTYPE_I8, FS_DTYPE_Q8_0}) {
+    for (float v : special) {
+      rng     r{77u};
+      guarded a(2u * 32u * 4u), b(weight_bytes(dtype, 5u, 32u)), c(2u * 5u * 4u), ref(2u * 5u * 4u);
+      for (size_t i = 0; i < 64u; ++i) a.as<float>()[i] = r.unit();
+      a.as<float>()[40] = v;
+      fill_weights(b.buf.host_ptr, dtype, 5u, 32u, &r);
+      fs_op_desc_t op = make_op(FS_OP_GEMM, 2u, 5u, 32u);
+      op.weight_dtype = dtype;
+      op.input_a      = &a.buf;
+      op.input_b      = &b.buf;
+      op.output       = &c.buf;
+      CHECK(fs_sme2_execute(&op, nullptr) == FS_OK);
+      op.output = &ref.buf;
+      CHECK(fs_ref_execute_any_internal(&op) == FS_OK);
+      for (size_t i = 0; i < 10u; ++i) {
+        const float got = c.as<float>()[i], want = ref.as<float>()[i];
+        CHECK(std::isnan(want) ? std::isnan(got) : got == want);
+      }
+    }
+  }
+
+  /* An outlier 10^4 times its neighbours must not swamp Q8_0 results that exclude it. */
+  {
+    guarded a(32u * 4u), b(sizeof(fs_block_q8_0_t)), c(4u);
+    for (size_t i = 0; i < 32u; ++i) a.as<float>()[i] = 0.3f;
+    a.as<float>()[7]       = 1e4f;
+    fs_block_q8_0_t* blk = b.as<fs_block_q8_0_t>();
+    blk->d               = fs_f32_to_f16(1.0f / 128.0f);
+    for (int8_t& q : blk->qs) q = 64;
+    blk->qs[7]      = 0;
+    fs_op_desc_t op = make_op(FS_OP_DECODE_GEMV, 1u, 1u, 32u);
+    op.weight_dtype = FS_DTYPE_Q8_0;
+    op.input_a      = &a.buf;
+    op.input_b      = &b.buf;
+    op.output       = &c.buf;
+    CHECK(fs_sme2_execute(&op, nullptr) == FS_OK);
+    CHECK(std::fabs(c.as<float>()[0] - 31.0f * 0.15f) <= 1e-4f);
+  }
+
+  guarded      a(64u * 4u), b(64u * 4u), c(16u * 4u);
+  fs_op_desc_t op = make_op(FS_OP_GEMM, 1u, 1u, 33u);
+  op.weight_dtype = FS_DTYPE_Q8_0;
+  op.input_a      = &a.buf;
+  op.input_b      = &b.buf;
+  op.output       = &c.buf;
+  CHECK(fs_sme2_execute(&op, nullptr) == FS_ERR_INVALID_ARG); /* K not block aligned */
+  op = make_op(FS_OP_GEMM, 1u, 17u, 1u);
+  op.input_a = &a.buf;
+  op.input_b = &b.buf;
+  op.output  = &c.buf;
+  CHECK(fs_sme2_execute(&op, nullptr) == FS_ERR_OVERFLOW); /* output too small */
+  op.n_dim          = 4u;
+  c.buf.host_ptr    = nullptr;
+  CHECK(fs_sme2_execute(&op, nullptr) == FS_ERR_INVALID_ARG);
+}
+
+void test_attention_ops() {
+  for (fs_dtype_t dtype : {FS_DTYPE_F32, FS_DTYPE_F16}) {
+    const size_t elem = dtype == FS_DTYPE_F16 ? 2u : 4u;
+    for (uint32_t m : {0u, 1u, 3u, 17u}) {
+      for (uint32_t n : {1u, 2u, 7u, 16u, 34u, 130u}) {
+        for (fs_op_type_t type : {FS_OP_ATTN_SOFTMAX, FS_OP_RMS_NORM, FS_OP_ROPE}) {
+          if (type == FS_OP_ROPE && (n % 2u) != 0u) {
+            continue;
+          }
+          rng          r{1234567u + m * 131u + n};
+          const size_t count = static_cast<size_t>(m > 0u ? m : 1u) * n;
+          guarded      x(count * elem), w(n * elem), got(count * elem), want(count * elem);
+          for (size_t i = 0; i < count; ++i) set_act(x.buf.host_ptr, dtype, i, 4.0f * r.unit());
+          for (size_t i = 0; i < n; ++i) set_act(w.buf.host_ptr, dtype, i, r.unit());
+          fs_op_desc_t op = make_op(type, m, n, 0u);
+          op.act_dtype    = dtype;
+          op.weight_dtype = dtype;
+          op.pos_offset   = 1021u;
+          op.h_dim        = type == FS_OP_ROPE && n >= 34u ? 16u : 0u;
+          op.aux_param    = type == FS_OP_ATTN_SOFTMAX ? 0.125f : 0.0f;
+          op.input_a      = &x.buf;
+          op.input_b      = type == FS_OP_RMS_NORM && (n % 2u) == 0u ? &w.buf : nullptr;
+          op.output       = &want.buf;
+          CHECK(fs_ref_execute_any_internal(&op) == FS_OK);
+          op.output           = &got.buf;
+          fs_sme2_path_t path = FS_SME2_PATH_FMOPA;
+          CHECK(fs_sme2_execute(&op, &path) == FS_OK);
+          CHECK(path == (fs_sme2_probe().usable ? FS_SME2_PATH_VECTOR : FS_SME2_PATH_REFERENCE));
+          CHECK(std::memcmp(got.buf.host_ptr, want.buf.host_ptr, count * elem) == 0);
+          op.output = &x.buf; /* in place */
+          CHECK(fs_sme2_execute(&op, nullptr) == FS_OK);
+          CHECK(std::memcmp(x.buf.host_ptr, want.buf.host_ptr, count * elem) == 0);
+        }
+      }
+    }
+  }
+}
+
+/* Kernels must not run over a caller's live ZA, and must leave SM/ZA off afterwards. */
+void test_za_hygiene() {
+#if FS_SME2_KERNELS_COMPILED
+  if (!fs_sme2_probe().usable) {
+    return;
+  }
+  guarded a(16u * 4u), b(16u * 4u), c(4u);
+  for (size_t i = 0; i < 16u; ++i) {
+    a.as<float>()[i] = 1.0f;
+    b.as<float>()[i] = 2.0f;
+  }
+  fs_op_desc_t op = make_op(FS_OP_GEMM, 1u, 1u, 16u);
+  op.input_a      = &a.buf;
+  op.input_b      = &b.buf;
+  op.output       = &c.buf;
+
+  fs_sme2_path_t path = FS_SME2_PATH_VECTOR;
+  __asm__ volatile(".arch_extension sme2\n\tsmstart za\n\t" ::: "memory");
+  const bool        ready = fs_sme2_thread_ready();
+  const fs_status_t st    = fs_sme2_execute(&op, &path);
+  __asm__ volatile(".arch_extension sme2\n\tsmstop za\n\t" ::: "memory");
+  CHECK(!ready);
+  CHECK(st == FS_OK && path == FS_SME2_PATH_REFERENCE && c.as<float>()[0] == 32.0f);
+
+  CHECK(fs_sme2_execute(&op, &path) == FS_OK);
+  CHECK(path == FS_SME2_PATH_FMOPA && c.as<float>()[0] == 32.0f);
+  CHECK(fs_sme2_thread_ready());
+#endif
+}
+
+void test_registration() {
+  setenv("FREESCHED_MOCK", "1", 1);
+  fs_config_t cfg = fs_config_default();
+  cfg.profile     = FS_PROFILE_PIXEL11_MALIBU;
+  cfg.mock_mode   = 1;
+
+  fs_context_t* ctx = nullptr;
+  CHECK(fs_context_create(&cfg, &ctx) == FS_OK);
+  const fs_topology_t* topo = fs_context_topology(ctx);
+  CHECK(topo->devices[FS_DEV_CPU_SME2].available == 1);
+  CHECK((topo->devices[FS_DEV_CPU_SME2].caps & FS_CAP_SME2_MATMUL) != 0u);
+  CHECK((topo->global_caps & FS_CAP_SME2_MATMUL) != 0u);
+  /* Mock contexts stay deterministic: reference execution even on SME2 hosts. */
+  CHECK(std::strcmp(ctx->backends[FS_DEV_CPU_SME2].ops.name, "builtin_cpu_sme2_fallback") == 0);
+  CHECK(ctx->backends[FS_DEV_CPU_SME2].registered == 1);
+  fs_context_destroy(ctx);
+
+  cfg.enable_sme2 = 0;
+  ctx             = nullptr;
+  CHECK(fs_context_create(&cfg, &ctx) == FS_OK);
+  CHECK(fs_topology_has_device(fs_context_topology(ctx), FS_DEV_CPU_SME2) == 0);
+  fs_dmabuf_t* x = nullptr;
+  fs_dmabuf_t* y = nullptr;
+  CHECK(fs_buffer_alloc(ctx, 64u, FS_DEV_CPU_NEON, FS_BUF_ZERO_INIT, &x) == FS_OK);
+  CHECK(fs_buffer_alloc(ctx, 64u, FS_DEV_CPU_NEON, FS_BUF_ZERO_INIT, &y) == FS_OK);
+  fs_op_desc_t op = make_op(FS_OP_ATTN_SOFTMAX, 1u, 16u, 0u);
+  op.input_a      = x;
+  op.output       = y;
+  CHECK(fs_execute_op(ctx, &op, nullptr) != FS_OK); /* forced onto a disabled device */
+  op.route_flags = FS_ROUTE_AUTO;
+  fs_plan_step_t step;
+  CHECK(fs_execute_op(ctx, &op, &step) == FS_OK);
+  CHECK(step.assigned_dev == FS_DEV_CPU_NEON);
+  fs_buffer_release(ctx, x);
+  fs_buffer_release(ctx, y);
+  fs_context_destroy(ctx);
+
+  /* Outside mock mode the advertised capability follows the runtime probe. */
+  unsetenv("FREESCHED_MOCK");
+  fs_topology_t live;
+  CHECK(fs_topology_probe(FS_PROFILE_PIXEL11_MALIBU, &live) == FS_OK);
+  const int usable = fs_sme2_probe().usable ? 1 : 0;
+  if ((live.global_caps & FS_CAP_MOCK) == 0u) {
+    CHECK(live.devices[FS_DEV_CPU_SME2].available == usable);
+    CHECK(((live.devices[FS_DEV_CPU_SME2].caps & FS_CAP_SME2_MATMUL) != 0u) == (usable == 1));
+    cfg             = fs_config_default();
+    cfg.profile     = FS_PROFILE_PIXEL11_MALIBU;
+    cfg.enable_sme2 = -1;
+    ctx             = nullptr;
+    CHECK(fs_context_create(&cfg, &ctx) == FS_OK);
+    CHECK(std::strcmp(ctx->backends[FS_DEV_CPU_SME2].ops.name,
+                      usable ? "builtin_cpu_sme2" : "builtin_cpu_sme2_fallback") == 0);
+    fs_context_destroy(ctx);
+  }
+  setenv("FREESCHED_MOCK", "1", 1);
+  CHECK(fs_backend_sme2_ops(false).dev == FS_DEV_CPU_SME2);
+}
+
+/* GPU -> SME2 -> TPU -> SME2 through the scheduler on one set of zero-copy buffers. */
+void test_zero_copy_handoff() {
+  constexpr uint32_t kM = 19u, kD = 32u;
+  fs_config_t        cfg = fs_config_default();
+  cfg.profile            = FS_PROFILE_HOST_MOCK;
+  cfg.mock_mode          = 1;
+  fs_context_t* ctx      = nullptr;
+  CHECK(fs_context_create(&cfg, &ctx) == FS_OK);
+  /* Mock GPU/TPU peers, but the real SME2 kernels when this CPU has them. */
+  const fs_backend_ops_t ops = fs_backend_sme2_ops(true);
+  CHECK(fs_context_register_backend(ctx, &ops) == FS_OK);
+
+  const size_t act_bytes = static_cast<size_t>(kM) * kD * sizeof(float);
+  /* Imported view 64 bytes into a larger allocation: host_ptr already includes offset. */
+  std::vector<float> backing(16u + static_cast<size_t>(kM) * kD + 16u, 7.5f);
+  fs_dmabuf_t *      x = nullptr, *w = nullptr, *h0 = nullptr, *h1 = nullptr, *y = nullptr;
+  CHECK(fs_buffer_import_dmabuf(ctx, -1, act_bytes, 64u, backing.data() + 16, FS_DEV_CPU_NEON, 0u,
+                                &x) == FS_OK);
+  CHECK(fs_buffer_alloc(ctx, weight_bytes(FS_DTYPE_Q8_0, kD, kD), FS_DEV_CPU_NEON,
+                        FS_BUF_IMMUTABLE_WEIGHT, &w) == FS_OK);
+  CHECK(fs_buffer_alloc(ctx, act_bytes, FS_DEV_CPU_NEON, 0u, &h0) == FS_OK);
+  CHECK(fs_buffer_alloc(ctx, act_bytes, FS_DEV_CPU_NEON, 0u, &h1) == FS_OK);
+  CHECK(fs_buffer_alloc(ctx, act_bytes, FS_DEV_CPU_NEON, 0u, &y) == FS_OK);
+  rng r{4242u};
+  for (size_t i = 0; i < static_cast<size_t>(kM) * kD; ++i) {
+    static_cast<float*>(x->host_ptr)[i] = r.unit();
+  }
+  fill_weights(w->host_ptr, FS_DTYPE_Q8_0, kD, kD, &r);
+
+  fs_op_desc_t   chain[4];
+  const fs_dev_t devs[4]    = {FS_DEV_GPU_VK, FS_DEV_CPU_SME2, FS_DEV_TPU, FS_DEV_CPU_SME2};
+  fs_dmabuf_t*   buffers[5] = {x, h0, h1, y, x};
+  for (size_t i = 0; i < 4u; ++i) {
+    chain[i]               = make_op(FS_OP_GEMM, kM, kD, kD);
+    chain[i].op_id         = static_cast<uint32_t>(i);
+    chain[i].preferred_dev = devs[i];
+    chain[i].weight_dtype  = FS_DTYPE_Q8_0;
+    chain[i].input_a       = buffers[i];
+    chain[i].input_b       = w;
+    chain[i].output        = buffers[i + 1u];
+  }
+  std::vector<float> want(backing.begin() + 16, backing.begin() + 16 + kM * kD);
+  std::vector<float> next(want.size());
+  for (size_t i = 0; i < 4u; ++i) {
+    fs_dmabuf_t in = *x, out = *h0;
+    in.host_ptr       = want.data();
+    out.host_ptr      = next.data();
+    fs_op_desc_t host = chain[i];
+    host.input_a      = &in;
+    host.output       = &out;
+    CHECK(fs_ref_execute_any_internal(&host) == FS_OK);
+    want.swap(next);
+  }
+
+  fs_plan_t* plan = nullptr;
+  CHECK(fs_plan_create(ctx, chain, 4u, &plan) == FS_OK);
+  CHECK(plan->planned_fallback_copies == 0u);
+  CHECK(fs_execute_plan(ctx, plan, chain, 4u) == FS_OK);
+  for (size_t i = 0; i < 4u; ++i) {
+    CHECK(plan->steps[i].assigned_dev == devs[i]);
+  }
+  fs_plan_destroy(plan);
+
+  fs_telemetry_t tel;
+  CHECK(fs_context_get_telemetry(ctx, &tel) == FS_OK);
+  CHECK(tel.fallback_copies == 0u);
+  CHECK(tel.zero_copy_handoffs >= 4u);
+  CHECK(tel.cpu_ops == 2u && tel.gpu_ops == 1u && tel.tpu_ops == 1u);
+  CHECK(tel.dma_sync_calls > 0u);
+  CHECK(x->owner_dev == FS_DEV_CPU_SME2 && x->host_ptr == backing.data() + 16);
+  fs_parity_t parity;
+  CHECK(fs_compute_parity_f32(static_cast<const float*>(x->host_ptr), want.data(), want.size(),
+                              &parity) == FS_OK);
+  CHECK(parity.max_abs_err <= 1e-3f); /* four chained layers amplify each 1e-4 bound */
+  for (size_t i = 0; i < 16u; ++i) {
+    CHECK(backing[i] == 7.5f && backing[backing.size() - 1u - i] == 7.5f);
+  }
+
+  /* Explicit handoffs keep one owner, bump the generation and never move the pages. */
+  void* const    ptr  = x->host_ptr;
+  const fs_dev_t hops[] = {FS_DEV_GPU_VK, FS_DEV_CPU_SME2, FS_DEV_TPU, FS_DEV_CPU_SME2};
+  for (fs_dev_t to : hops) {
+    const fs_dev_t from  = x->owner_dev;
+    const uint64_t gen   = x->generation;
+    const uint64_t syncs = x->dma_sync_count;
+    fs_fence_t     fence = fs_fence_init(from);
+    CHECK(fs_buffer_handoff(ctx, x, from, to, &fence) == FS_OK);
+    CHECK(x->owner_dev == to && x->generation == gen + 1u && x->host_ptr == ptr);
+    CHECK(x->dma_sync_count > syncs);
+    CHECK(fs_buffer_handoff(ctx, x, from, to, nullptr) == FS_ERR_OWNERSHIP);
+    CHECK(fs_buffer_acquire_access(ctx, x, from, 0u) == FS_ERR_OWNERSHIP);
+    fs_fence_close(&fence);
+  }
+  CHECK(fs_buffer_acquire_access(ctx, x, FS_DEV_CPU_SME2, 0u) == FS_OK);
+  CHECK(fs_buffer_handoff(ctx, x, FS_DEV_CPU_SME2, FS_DEV_TPU, nullptr) == FS_ERR_OWNERSHIP);
+  CHECK(fs_buffer_release_access(ctx, x, FS_DEV_CPU_SME2) == FS_OK);
+  CHECK(fs_context_get_telemetry(ctx, &tel) == FS_OK);
+  CHECK(tel.fallback_copies == 0u);
+
+  /* The vtable rejects an errored wait fence and signals its own on success. */
+  fs_fence_t bad = fs_fence_init(FS_DEV_GPU_VK);
+  bad.state      = FS_FENCE_ERROR;
+  CHECK(ops.execute_op(ops.user_data, &chain[1], &bad, nullptr, nullptr) != FS_OK);
+  fs_fence_t done  = fs_fence_init(FS_DEV_NONE);
+  uint64_t   hw_us = 0u;
+  CHECK(ops.execute_op(ops.user_data, &chain[1], nullptr, &done, &hw_us) == FS_OK);
+  CHECK(done.state == FS_FENCE_SIGNALED && done.producer_dev == FS_DEV_CPU_SME2 && hw_us > 0u);
+  fs_fence_close(&done);
+
+  for (fs_dmabuf_t* b : {x, w, h0, h1, y}) {
+    fs_buffer_release(ctx, b);
+  }
+  fs_context_destroy(ctx);
+}
+
+/* ZA is per-thread state: concurrent kernels must not disturb each other. */
+void test_concurrent_kernels() {
+  constexpr uint32_t kM = 33u, kN = 40u, kK = 96u;
+  rng                r{99u};
+  guarded            a(kM * kK * 4u), b(weight_bytes(FS_DTYPE_Q8_0, kN, kK)), want(kM * kN * 4u);
+  for (size_t i = 0; i < kM * kK; ++i) a.as<float>()[i] = r.unit();
+  fill_weights(b.buf.host_ptr, FS_DTYPE_Q8_0, kN, kK, &r);
+  fs_op_desc_t op = make_op(FS_OP_GEMM, kM, kN, kK);
+  op.weight_dtype = FS_DTYPE_Q8_0;
+  op.input_a      = &a.buf;
+  op.input_b      = &b.buf;
+  op.output       = &want.buf;
+  CHECK(fs_sme2_execute(&op, nullptr) == FS_OK);
+
+  int                      bad[4] = {0, 0, 0, 0};
+  std::vector<std::thread> pool;
+  for (int& slot : bad) {
+    pool.emplace_back([&slot, &op, &want]() {
+      guarded      c(kM * kN * 4u);
+      fs_op_desc_t mine = op;
+      mine.output       = &c.buf;
+      for (int it = 0; it < 50; ++it) {
+        if (fs_sme2_execute(&mine, nullptr) != FS_OK ||
+            std::memcmp(c.buf.host_ptr, want.buf.host_ptr, c.buf.size) != 0) {
+          ++slot;
+        }
+      }
+    });
+  }
+  for (std::thread& t : pool) t.join();
+  for (int slot : bad) CHECK(slot == 0);
+}
+
+} /* namespace */
+
+int main() {
+  test_probe();
+  test_registration();
+  test_gemm_sweep();
+  test_int8_extremes();
+  test_edge_semantics();
+  test_attention_ops();
+  test_za_hygiene();
+  test_zero_copy_handoff();
+  test_concurrent_kernels();
+  if (g_fails != 0) {
+    std::fprintf(stderr, "test_backend_sme2: %d of %llu checks FAILED\n", g_fails,
+                 static_cast<unsigned long long>(g_checks));
+    return 1;
+  }
+  std::printf("test_backend_sme2: %llu checks PASS (%s)\n",
+              static_cast<unsigned long long>(g_checks),
+              fs_sme2_probe().usable ? "SME2 kernels executed" : "reference fallback");
+  return 0;
+}

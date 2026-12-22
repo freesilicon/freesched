@@ -36,6 +36,8 @@ SRCS := \
 	$(THIS_DIR)/src/fs_executor.cpp \
 	$(THIS_DIR)/src/fs_backend_freetpu.cpp \
 	$(THIS_DIR)/src/fs_backend_vulkan_dmabuf.cpp \
+	$(THIS_DIR)/src/fs_backend_sme2.cpp \
+	$(THIS_DIR)/src/fs_sme2_kernels.cpp \
 	$(THIS_DIR)/src/ggml_freesilicon.cpp \
 	$(THIS_DIR)/src/pc_gguf.cpp \
 	$(THIS_DIR)/src/pc_kv_ring.cpp \
@@ -88,7 +90,8 @@ HDRS := \
 	$(THIS_DIR)/include/freehexagon_v81_hmx_abi.h \
 	$(THIS_DIR)/include/freehexagon_v81_tiled_abi.h \
 	$(THIS_DIR)/include/freehexagon_vla_abi.h \
-	$(THIS_DIR)/src/fs_internal.h
+	$(THIS_DIR)/src/fs_internal.h \
+	$(THIS_DIR)/src/fs_sme2_kernels.h
 
 OBJS := $(patsubst $(THIS_DIR)/src/%.cpp,$(BUILD_DIR)/obj/%.o,$(SRCS)) \
 	$(patsubst $(THIS_DIR)/src/%.c,$(BUILD_DIR)/obj/%.o,$(CSRCS))
@@ -109,6 +112,7 @@ TEST_TC    := $(BUILD_DIR)/test_thermal_calendar
 FUZZ_TC    := $(BUILD_DIR)/fuzz_thermal_calendar
 TEST_IOVA  := $(BUILD_DIR)/test_iova_pinning_coherency
 TEST_DMAF  := $(BUILD_DIR)/test_dmabuf_fence_faults
+TEST_SME2  := $(BUILD_DIR)/test_backend_sme2
 TEST_GGML  := $(BUILD_DIR)/test_ggml_zerocopy_hardening
 TEST_FSB   := $(BUILD_DIR)/test_fsbench
 TEST_FH    := $(BUILD_DIR)/test_freehexagon
@@ -157,6 +161,7 @@ ANDROID_NDK_ROOT := $(if $(NDK),$(NDK),$(ANDROID_NDK_HOME))
 ANDROID_BUILD    := $(BUILD_DIR)/android-arm64
 ANDROID_SRCS     := \
 	$(THIS_DIR)/src/fs_topology.cpp \
+	$(THIS_DIR)/src/fs_sme2_kernels.cpp \
 	$(THIS_DIR)/src/fs_fspack.cpp \
 	$(THIS_DIR)/src/fs_moe_stream.cpp \
 	$(THIS_DIR)/src/fs_route_replay.cpp \
@@ -168,7 +173,7 @@ ANDROID_OBJS     := $(patsubst $(THIS_DIR)/src/%.cpp,$(ANDROID_BUILD)/obj/%.o,$(
 
 .PHONY: all lib test twin-test smoke bench verify-headers audit verify sanitize tsan tla-check android-arm64 clean
 
-all: lib $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_AHB) $(TEST_ADV) $(TEST_TC) $(FUZZ_TC) $(TEST_IOVA) $(TEST_DMAF) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) $(SWEEP_BIN) $(TEST_PATCH) $(TEST_CELL) $(CELL_BENCH) $(TEST_LIVE) $(LIVE_BENCH) $(EXP_PATCH) $(PROBE_BIN) $(STB_C_BIN) $(STB_CPP_BIN)
+all: lib $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_AHB) $(TEST_ADV) $(TEST_TC) $(FUZZ_TC) $(TEST_IOVA) $(TEST_DMAF) $(TEST_SME2) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) $(SWEEP_BIN) $(TEST_PATCH) $(TEST_CELL) $(CELL_BENCH) $(TEST_LIVE) $(LIVE_BENCH) $(EXP_PATCH) $(PROBE_BIN) $(STB_C_BIN) $(STB_CPP_BIN)
 
 lib: $(LIB)
 
@@ -304,6 +309,10 @@ $(TEST_IOVA): $(THIS_DIR)/tests/test_iova_pinning_coherency.cpp $(LIB) $(HDRS)
 	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
 
 $(TEST_DMAF): $(THIS_DIR)/tests/test_dmabuf_fence_faults.cpp $(LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
+
+$(TEST_SME2): $(THIS_DIR)/tests/test_backend_sme2.cpp $(LIB) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS) $< $(LIB) -o $@ $(LDFLAGS)
 
@@ -474,7 +483,7 @@ verify-headers: $(THIS_DIR)/include/freesched.h $(THIS_DIR)/include/fs_vk_adreno
 	$(HOST_CXX) -x c++ -std=c++17 -pedantic -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/include $(THIS_DIR)/include/freesched/fs_cell_router.h
 	$(THIS_DIR)/scripts/audit-no-async-ring.sh
 
-test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_AHB) $(TEST_ADV) $(TEST_TC) $(FUZZ_TC) $(TEST_IOVA) $(TEST_DMAF) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) $(SWEEP_BIN) $(TEST_PATCH) $(TEST_CELL) $(CELL_BENCH) $(TEST_LIVE) $(LIVE_BENCH) $(EXP_PATCH) $(PROBE_BIN) $(STB_C_BIN) $(STB_CPP_BIN) twin-test
+test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_AHB) $(TEST_ADV) $(TEST_TC) $(FUZZ_TC) $(TEST_IOVA) $(TEST_DMAF) $(TEST_SME2) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) $(SWEEP_BIN) $(TEST_PATCH) $(TEST_CELL) $(CELL_BENCH) $(TEST_LIVE) $(LIVE_BENCH) $(EXP_PATCH) $(PROBE_BIN) $(STB_C_BIN) $(STB_CPP_BIN) twin-test
 	FREESCHED_MOCK=1 $(TEST_C11)
 	FREESCHED_MOCK=1 $(TEST_CXX)
 	FREESCHED_MOCK=1 $(TEST_IQ)
@@ -508,6 +517,7 @@ test: $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(T
 	FREESCHED_MOCK=1 $(FUZZ_TC)
 	FREESCHED_MOCK=1 $(TEST_IOVA)
 	FREESCHED_MOCK=1 $(TEST_DMAF)
+	$(TEST_SME2)
 	$(SWEEP_BIN) --mock --profile laguna --min-kib 4 --max-kib 1024 --warmup 1 --iters 2 --json > /dev/null
 	FREESCHED_MOCK=1 $(TEST_GGML)
 	FSBENCH_BIN=$(FSB_BIN) $(TEST_FSB)
@@ -560,6 +570,8 @@ sanitize:
 	done
 	$(HOST_CXX) $(CXXFLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer $(THIS_DIR)/tests/test_dmabuf_fence_faults.cpp $(BUILD_DIR)/san/dmabuf/*.o -o $(BUILD_DIR)/san/test_dmabuf_fence_faults $(LDFLAGS)
 	FREESCHED_MOCK=1 $(BUILD_DIR)/san/test_dmabuf_fence_faults
+	$(HOST_CXX) $(CXXFLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer $(THIS_DIR)/tests/test_backend_sme2.cpp $(BUILD_DIR)/san/dmabuf/*.o -o $(BUILD_DIR)/san/test_backend_sme2 $(LDFLAGS)
+	$(BUILD_DIR)/san/test_backend_sme2
 
 tsan:
 	@mkdir -p $(BUILD_DIR)/tsan/dmabuf

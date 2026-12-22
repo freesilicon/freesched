@@ -84,7 +84,7 @@ static uint16_t fs_f32_to_f16_impl(float f) {
   return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
 }
 
-static float fs_apply_activation(float x, fs_activation_t act) {
+float fs_ref_apply_activation(float x, fs_activation_t act) {
   switch (act) {
     case FS_ACT_RELU:
       return x > 0.0f ? x : 0.0f;
@@ -192,7 +192,7 @@ static fs_status_t fs_ref_execute_gemm(const fs_op_desc_t* op) {
     for (uint32_t n = 0; n < op->n_dim; ++n) {
       float val = fs_dot_row(a_row, op->act_dtype, op->input_b->host_ptr, op->weight_dtype, n,
                              op->k_dim);
-      val       = fs_apply_activation(val, op->activation);
+      val       = fs_ref_apply_activation(val, op->activation);
       fs_write_act(op->output->host_ptr, op->act_dtype, static_cast<size_t>(m) * op->n_dim + n, val);
     }
   }
@@ -225,7 +225,7 @@ static fs_status_t fs_ref_execute_swiglu(const fs_op_desc_t* op) {
                                  op->k_dim);
       const float u = fs_dot_row(a_row, op->act_dtype, op->input_c->host_ptr, op->weight_dtype, h,
                                  op->k_dim);
-      mid[h]        = fs_apply_activation(g, FS_ACT_SILU) * u;
+      mid[h]        = fs_ref_apply_activation(g, FS_ACT_SILU) * u;
     }
     for (uint32_t n = 0; n < op->n_dim; ++n) {
       const float out = fs_dot_row(mid.data(), FS_DTYPE_F32, op->input_d->host_ptr,
@@ -337,7 +337,7 @@ static fs_status_t fs_ref_execute_elementwise(const fs_op_desc_t* op) {
     if (b_ptr) {
       v += fs_read_act(b_ptr, op->act_dtype, i);
     }
-    v = fs_apply_activation(v, op->activation);
+    v = fs_ref_apply_activation(v, op->activation);
     fs_write_act(op->output->host_ptr, op->act_dtype, i, v);
   }
   return FS_OK;
@@ -719,7 +719,6 @@ fs_status_t fs_install_builtin_backends(fs_context_t* ctx) {
       {FS_DEV_TPU, "builtin_mock_tpu", fs_builtin_tpu_supports, fs_builtin_tpu_import},
       {FS_DEV_GPU_VK, "builtin_mock_gpu_vk", fs_builtin_gpu_supports, fs_builtin_gpu_import},
       {FS_DEV_CPU_NEON, "builtin_cpu_neon_ref", fs_builtin_cpu_supports, nullptr},
-      {FS_DEV_CPU_SME2, "builtin_cpu_sme2_ref", fs_builtin_cpu_supports, nullptr},
       {FS_DEV_HTP0, "builtin_mock_htp0", fs_builtin_htp_supports, nullptr},
       {FS_DEV_HTP1, "builtin_mock_htp1", fs_builtin_htp_supports, nullptr},
   };
@@ -737,6 +736,13 @@ fs_status_t fs_install_builtin_backends(fs_context_t* ctx) {
     slot.registered        = 1;
     slot.is_builtin        = 1;
   }
+
+  /* Mock contexts and enable_sme2 == 0 stay on the deterministic reference path. */
+  fs_backend_slot& sme2 = ctx->backends[FS_DEV_CPU_SME2];
+  std::memset(&sme2, 0, sizeof(sme2));
+  sme2.ops        = fs_backend_sme2_ops(ctx->mock_mode == 0 && ctx->config.enable_sme2 != 0);
+  sme2.registered = 1;
+  sme2.is_builtin = 1;
 
   return FS_OK;
 }

@@ -23,6 +23,8 @@ add_library(freesched STATIC
   src/fs_executor.cpp
   src/fs_backend_freetpu.cpp
   src/fs_backend_vulkan_dmabuf.cpp
+  src/fs_backend_sme2.cpp
+  src/fs_sme2_kernels.cpp
   src/fs_vk_adreno_caps.c
   src/fs_vk_adreno_spirv_embed.c
   src/fs_vk_volcanic_spirv_embed.c
@@ -712,6 +714,13 @@ if (FREESCHED_BUILD_TESTS)
   target_compile_features(test_dmabuf_fence_faults PRIVATE cxx_std_17)
   target_compile_options(test_dmabuf_fence_faults PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
   add_test(NAME test_dmabuf_fence_faults COMMAND test_dmabuf_fence_faults)
+
+  add_executable(test_backend_sme2 tests/test_backend_sme2.cpp)
+  target_link_libraries(test_backend_sme2 PRIVATE freesched)
+  target_include_directories(test_backend_sme2 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_features(test_backend_sme2 PRIVATE cxx_std_17)
+  target_compile_options(test_backend_sme2 PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+  add_test(NAME test_backend_sme2 COMMAND test_backend_sme2)
 
   add_executable(test_android_ahb_nnapi tests/test_android_ahb_nnapi.cpp)
   target_link_libraries(test_android_ahb_nnapi PRIVATE freesched)

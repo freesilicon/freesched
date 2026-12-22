@@ -18,6 +18,8 @@ add_library(freesched SHARED
   ${FS_ROOT}/src/fs_executor.cpp
   ${FS_ROOT}/src/fs_backend_freetpu.cpp
   ${FS_ROOT}/src/fs_backend_vulkan_dmabuf.cpp
+  ${FS_ROOT}/src/fs_backend_sme2.cpp
+  ${FS_ROOT}/src/fs_sme2_kernels.cpp
   ${FS_ROOT}/src/fs_vk_adreno_caps.c
   ${FS_ROOT}/src/fs_vk_adreno_spirv_embed.c
   ${FS_ROOT}/src/fs_vk_volcanic_spirv_embed.c
