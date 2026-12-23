@@ -80,6 +80,7 @@ struct rng {
 enum act_kind {
   ACT_UNIT,  /* [-1, 1) on a 2^-23 grid */
   ACT_INT8,  /* integers in [-128, 127] */
+  ACT_GRID8, /* 8-bit integers on a power-of-two grid that differs per row */
   ACT_FIXED, /* Q3.12 fixed point */
   ACT_SPLIT, /* {-1, 0, 1} in the first kSplitRow rows, then ACT_UNIT */
   ACT_WIDE   /* full FP32 mantissas over many binades; not representable on any one grid */
@@ -125,6 +126,7 @@ void fill_weights(void* dst, fs_dtype_t dtype, size_t n, size_t k, rng* r) {
 float act_value(act_kind kind, rng* r) {
   switch (kind) {
     case ACT_INT8:  return static_cast<float>(r->i8());
+    case ACT_GRID8: return static_cast<float>(r->i8() | 1) / 64.0f; /* never -128 */
     case ACT_FIXED: return static_cast<float>(static_cast<int>(r->next() % 65536u) - 32768) / 4096.0f;
     case ACT_WIDE: {
       const float u = r->unit();
@@ -188,6 +190,21 @@ struct sweep_stats {
   double   max_abs_err = 0.0;
 };
 
+/* Few-row ops leave ZA, except integer weights whose activations are not INT8-valued. */
+bool uses_dot(uint32_t m, fs_dtype_t weight_dtype, act_kind kind) {
+  switch (weight_dtype) {
+#if defined(__APPLE__)
+    case FS_DTYPE_F32:  return m == 1u;
+#else
+    case FS_DTYPE_F32:  return m <= 4u;
+#endif
+    case FS_DTYPE_F16:  return m == 1u;
+    case FS_DTYPE_I8:
+    case FS_DTYPE_Q8_0: return m == 1u && kind == ACT_INT8;
+    default:            return false;
+  }
+}
+
 /* Runs one GEMM and compares it to an FP64 evaluation; exact cases also match the reference. */
 void check_gemm(fs_op_type_t type, uint32_t m, uint32_t n, uint32_t k, fs_dtype_t act_dtype,
                 fs_dtype_t weight_dtype, fs_activation_t activation, act_kind kind,
@@ -200,8 +217,10 @@ void check_gemm(fs_op_type_t type, uint32_t m, uint32_t n, uint32_t k, fs_dtype_
   guarded      ref(static_cast<size_t>(m) * n * elem);
   for (size_t i = 0; i < static_cast<size_t>(m) * k; ++i) {
     const bool ternary = kind == ACT_SPLIT && i / k < kSplitRow;
+    const float grid = kind == ACT_GRID8 ? std::ldexp(1.0f, -static_cast<int>(i / k % 3u)) : 1.0f;
     set_act(a.buf.host_ptr, act_dtype, i,
-            ternary ? static_cast<float>(static_cast<int>(r.next() % 3u) - 1) : act_value(kind, &r));
+            ternary ? static_cast<float>(static_cast<int>(r.next() % 3u) - 1)
+                    : grid * act_value(kind, &r));
   }
   fill_weights(b.buf.host_ptr, weight_dtype, n, k, &r);
 
@@ -215,7 +234,8 @@ void check_gemm(fs_op_type_t type, uint32_t m, uint32_t n, uint32_t k, fs_dtype_
 
   fs_sme2_path_t path = FS_SME2_PATH_VECTOR;
   CHECK(fs_sme2_execute(&op, &path) == FS_OK);
-  CHECK(path == (fs_sme2_probe().usable ? native_path : FS_SME2_PATH_REFERENCE));
+  const fs_sme2_path_t native = uses_dot(m, weight_dtype, kind) ? FS_SME2_PATH_DOT : native_path;
+  CHECK(path == (fs_sme2_probe().usable ? native : FS_SME2_PATH_REFERENCE));
 
   double worst = 0.0;
   for (size_t i = 0; i < m; ++i) {
@@ -273,7 +293,7 @@ void test_gemm_sweep() {
   const fs_activation_t acts[] = {FS_ACT_NONE, FS_ACT_RELU, FS_ACT_RELU6, FS_ACT_SILU, FS_ACT_GELU};
   const fs_op_type_t types[] = {FS_OP_GEMM, FS_OP_PREFILL_GEMM, FS_OP_DECODE_GEMV};
 
-  sweep_stats f32, i8_int, i8_fixed, i8_wide, q8_float, q8_int, other;
+  sweep_stats f32, i8_int, i8_fixed, i8_wide, q8_float, q8_int, other, long_k;
   uint32_t    turn = 0u;
   for (uint32_t m : ms) {
     for (uint32_t n : ns) {
@@ -287,14 +307,18 @@ void test_gemm_sweep() {
           check_gemm(type, m, n, k, FS_DTYPE_F32, FS_DTYPE_I8, act, ACT_INT8, FS_SME2_PATH_SMOPA,
                      true, &i8_int);
         }
-        check_gemm(type, m, n, k, FS_DTYPE_F32, FS_DTYPE_I8, fn, ACT_FIXED, FS_SME2_PATH_SMOPA,
-                   true, &i8_fixed);
+        for (act_kind kind : {ACT_GRID8, ACT_FIXED}) {
+          check_gemm(type, m, n, k, FS_DTYPE_F32, FS_DTYPE_I8, fn, kind, FS_SME2_PATH_SMOPA, true,
+                     &i8_fixed);
+        }
         check_gemm(type, m, n, k, FS_DTYPE_F16, FS_DTYPE_F32, fn, ACT_UNIT, FS_SME2_PATH_FMOPA,
                    false, &other);
         check_gemm(type, m, n, k, FS_DTYPE_F32, FS_DTYPE_F16, fn, ACT_UNIT, FS_SME2_PATH_FMOPA,
                    false, &other);
         check_gemm(type, m, n, k, FS_DTYPE_F32, FS_DTYPE_I8, fn, ACT_UNIT, FS_SME2_PATH_SMOPA,
                    true, &i8_fixed);
+        check_gemm(type, m, n, k, FS_DTYPE_F16, FS_DTYPE_F16, fn, ACT_UNIT, FS_SME2_PATH_FMOPA,
+                   false, &other);
         if (k >= 64u) { /* grids are per row, so K sets how many values can miss */
           check_gemm(type, m, n, k, FS_DTYPE_F32, FS_DTYPE_I8, fn, ACT_WIDE,
                      FS_SME2_PATH_EXACT_LANES, true, &i8_wide);
@@ -306,8 +330,12 @@ void test_gemm_sweep() {
           }
           check_gemm(type, m, n, k, FS_DTYPE_F16, FS_DTYPE_Q8_0, fn, ACT_UNIT, FS_SME2_PATH_FMOPA,
                      false, &other);
-          check_gemm(type, m, n, k, FS_DTYPE_F32, FS_DTYPE_Q4_0, fn, ACT_UNIT, FS_SME2_PATH_FMOPA,
-                     false, &other);
+          for (fs_dtype_t act_dtype : {FS_DTYPE_F32, FS_DTYPE_F16}) {
+            check_gemm(type, m, n, k, act_dtype, FS_DTYPE_Q4_0, fn, ACT_UNIT, FS_SME2_PATH_FMOPA,
+                       false, &other);
+          }
+          check_gemm(type, m, n, k, FS_DTYPE_F32, FS_DTYPE_Q8_0, fn, ACT_GRID8, FS_SME2_PATH_SMOPA,
+                     false, &q8_int);
           /* INT8-valued activations reach |c| ~ 1e3, so compare after RELU6 clamps to 6. */
           check_gemm(type, m, n, k, FS_DTYPE_F32, FS_DTYPE_Q8_0, FS_ACT_RELU6, ACT_INT8,
                      FS_SME2_PATH_SMOPA, false, &q8_int);
@@ -325,6 +353,16 @@ void test_gemm_sweep() {
   /* INT8-valued rows start on SMOPA; the first float chunk moves the rest to FMOPA. */
   check_gemm(FS_OP_PREFILL_GEMM, 270u, 70u, 96u, FS_DTYPE_F32, FS_DTYPE_Q8_0, FS_ACT_NONE,
              ACT_SPLIT, FS_SME2_PATH_FMOPA, false, &q8_float);
+  /* K beyond one block: partial sums resume from the output, or from scratch for F16 outputs. */
+  for (uint32_t m : {1u, 5u, 18u}) {
+    for (fs_dtype_t weights : {FS_DTYPE_F32, FS_DTYPE_F16, FS_DTYPE_Q8_0, FS_DTYPE_Q4_0}) {
+      for (fs_dtype_t acts16 : {FS_DTYPE_F32, FS_DTYPE_F16}) {
+        const uint32_t k = weights == FS_DTYPE_F32 || weights == FS_DTYPE_F16 ? 2083u : 2592u;
+        check_gemm(FS_OP_PREFILL_GEMM, m, 70u, k, acts16, weights, FS_ACT_RELU, ACT_UNIT,
+                   FS_SME2_PATH_FMOPA, false, &long_k);
+      }
+    }
+  }
   CHECK(q8_float.max_abs_err <= kQ8Limit);
   CHECK(q8_int.max_abs_err <= kQ8Limit);
 
@@ -334,10 +372,120 @@ void test_gemm_sweep() {
   } rows[] = {{"F32 x F32", &f32},           {"INT8 x I8", &i8_int},
               {"fixed-point x I8", &i8_fixed}, {"wide FP32 x I8", &i8_wide},
               {"F32 x Q8_0", &q8_float},     {"INT8 x Q8_0", &q8_int},
-              {"F16 / Q4_0 mixes", &other}};
+              {"F16 / Q4_0 mixes", &other},     {"K > one block", &long_k}};
   for (const auto& row : rows) {
     std::printf("%-18s cases=%llu max_abs_err=%.3g\n", row.name,
                 static_cast<unsigned long long>(row.s->cases), row.s->max_abs_err);
+  }
+}
+
+/* ZA packers against scalar transposition, at every row count and partial word. */
+void test_pack_kernels() {
+  if (!fs_sme2_probe().usable) {
+    return;
+  }
+  const size_t svl = fs_sme2_svl_bytes();
+  rng          r{31337u};
+  for (size_t kind = 0; kind < 4u; ++kind) { /* x1, x4, bytes, x4 for long rows */
+    const size_t max_rows = kind == 0u ? svl / 4u : svl;
+    const size_t word     = kind == 2u ? 1u : 4u;
+    const size_t width    = kind == 0u ? svl : (kind == 2u ? svl : 4u * svl);
+    for (size_t rows = 1u; rows <= max_rows; ++rows) {
+      const size_t         row_bytes = 1u + r.next() % (6u * svl + 5u);
+      const size_t         stride    = row_bytes + r.next() % 7u;
+      const size_t         groups    = (row_bytes + word - 1u) / word;
+      guarded              src((rows - 1u) * stride + row_bytes);
+      std::vector<uint8_t> dst(fs_align_up(groups, 4u) * width, 0xa5u);
+      for (size_t i = 0; i < src.buf.size; ++i) {
+        src.as<uint8_t>()[i] = static_cast<uint8_t>(r.next());
+      }
+      const auto pack = kind == 0u   ? fs_sme2_pack_words_x1
+                        : kind == 1u ? fs_sme2_pack_words_x4
+                        : kind == 2u ? fs_sme2_pack_bytes
+                                     : fs_sme2_pack_f32_x4;
+      pack(src.buf.host_ptr, stride, row_bytes, rows, dst.data());
+      size_t bad = 0u;
+      for (size_t g = 0; g < groups; ++g) {
+        for (size_t i = 0; i < width; ++i) {
+          const size_t  row    = i / word;
+          const size_t  col    = g * word + i % word;
+          const bool    inside = row < rows && col < row_bytes;
+          const uint8_t want   = inside ? src.as<uint8_t>()[row * stride + col] : 0u;
+          bad += dst[g * width + i] != want ? 1u : 0u;
+        }
+      }
+      CHECK(bad == 0u);
+    }
+  }
+}
+
+/* The INT8 packer accepts exactly the integers in [-128, 127], wherever the odd value sits. */
+void test_pack_int8() {
+  if (!fs_sme2_probe().usable) {
+    return;
+  }
+  const size_t        svl = fs_sme2_svl_bytes();
+  const size_t        k = svl + 7u, rows = 3u;
+  rng                 r{4711u};
+  guarded             src(rows * k * 4u);
+  std::vector<int8_t> dst(fs_align_up((k + 3u) / 4u, 4u) * svl);
+  for (size_t i = 0; i < rows * k; ++i) src.as<float>()[i] = static_cast<float>(r.i8());
+  src.as<float>()[1] = -0.0f;
+  CHECK(fs_sme2_pack_int8_x1(src.as<float>(), k * 4u, k, rows, dst.data()));
+  size_t bad = 0u;
+  for (size_t row = 0; row < rows; ++row) {
+    for (size_t i = 0; i < k; ++i) {
+      const float got = static_cast<float>(dst[(i / 4u) * svl + row * 4u + i % 4u]);
+      bad += got != src.as<float>()[row * k + i] ? 1u : 0u;
+    }
+  }
+  CHECK(bad == 0u);
+  for (float v : {0.5f, 127.5f, 128.0f, -129.0f, 1e-30f, 3e9f, INFINITY, -INFINITY, NAN}) {
+    for (size_t at : {size_t{0}, k - 1u, rows * k - 1u}) {
+      const float keep    = src.as<float>()[at];
+      src.as<float>()[at] = v;
+      CHECK(!fs_sme2_pack_int8_x1(src.as<float>(), k * 4u, k, rows, dst.data()));
+      src.as<float>()[at] = keep;
+    }
+  }
+}
+
+/* The fused kernels must scale with exactly float(d) * q, for every class of binary16 scale. */
+void test_block_scales() {
+  if (!fs_sme2_probe().usable) {
+    return;
+  }
+  /* Zero, subnormal (min, max), min normal, 1/3, -1.5, max finite. */
+  const uint16_t scales[] = {0x0000u, 0x0001u, 0x03ffu, 0x0400u, 0x3555u, 0xbe00u, 0x7bffu};
+  rng            r{99u};
+  for (fs_dtype_t dtype : {FS_DTYPE_Q8_0, FS_DTYPE_Q4_0}) {
+    for (uint32_t hot = 0; hot < 64u; ++hot) { /* one-hot rows read single elements back */
+      const uint32_t m = 6u, n = 70u, k = 64u;
+      guarded        a(m * k * 4u), b(weight_bytes(dtype, n, k)), c(m * n * 4u);
+      std::memset(a.buf.host_ptr, 0, a.buf.size);
+      for (uint32_t i = 0; i < m; ++i) a.as<float>()[i * k + (hot + 11u * i) % k] = 1.5f;
+      fill_weights(b.buf.host_ptr, dtype, n, k, &r);
+      const size_t rec = dtype == FS_DTYPE_Q8_0 ? sizeof(fs_block_q8_0_t) : sizeof(fs_block_q4_0_t);
+      for (size_t i = 0; i < n * 2u; ++i) {
+        std::memcpy(b.as<uint8_t>() + i * rec, &scales[r.next() % 7u], 2u);
+      }
+      for (uint32_t rows : {m, 1u}) {
+        fs_op_desc_t op = make_op(FS_OP_GEMM, rows, n, k);
+        op.weight_dtype = dtype;
+        op.input_a      = &a.buf;
+        op.input_b      = &b.buf;
+        op.output       = &c.buf;
+        CHECK(fs_sme2_execute(&op, nullptr) == FS_OK);
+        size_t bad = 0u;
+        for (uint32_t i = 0; i < rows; ++i) {
+          for (uint32_t j = 0; j < n; ++j) {
+            const double w = weight_at(b.buf.host_ptr, dtype, j, (hot + 11u * i) % k, k);
+            bad += c.as<float>()[i * n + j] != static_cast<float>(1.5 * w) ? 1u : 0u;
+          }
+        }
+        CHECK(bad == 0u);
+      }
+    }
   }
 }
 
@@ -377,25 +525,95 @@ void test_q8_0_pack_kernel() {
   }
 }
 
-/* Saturated INT8 extremes: -128 * -128 over a long K is the INT32 accumulator's worst case. */
-void test_int8_extremes() {
-  const uint32_t k = 65535u;
-  guarded        a(static_cast<size_t>(k) * 4u);
-  guarded        b(static_cast<size_t>(k) * 2u);
-  guarded        c(2u * sizeof(float));
-  for (uint32_t i = 0; i < k; ++i) {
-    a.as<float>()[i]      = -128.0f;
-    b.as<int8_t>()[i]     = -128;
-    b.as<int8_t>()[k + i] = 127;
+/* The Q4_0 expander must hold float(d) * nibble bit for bit, whichever path the core uses. */
+void test_q4_0_expand_kernel() {
+  if (!fs_sme2_probe().usable) {
+    return;
   }
-  fs_op_desc_t op = make_op(FS_OP_DECODE_GEMV, 1u, 2u, k);
-  op.weight_dtype = FS_DTYPE_I8;
+  const uint16_t scales[] = {0x0000u, 0x0001u, 0x03ffu, 0x0400u, 0x3555u, 0xbe00u, 0x7bffu};
+  const size_t   svl      = fs_sme2_svl_bytes();
+  const size_t   rec      = sizeof(fs_block_q4_0_t);
+  rng            r{5150u};
+  for (size_t blocks = 1u; blocks <= 3u; ++blocks) {
+    for (size_t rows : {size_t{1}, svl / 4u + 1u, svl}) {
+      const size_t k = blocks * 32u;
+      guarded      src(rows * blocks * rec), dst(k * 4u * svl);
+      fill_weights(src.buf.host_ptr, FS_DTYPE_Q4_0, rows, k, &r);
+      for (size_t i = 0; i < rows * blocks; ++i) {
+        src.as<fs_block_q4_0_t>()[i].d = scales[r.next() % 7u];
+      }
+      std::vector<uint8_t> packed(fs_align_up(blocks * rec, 4u) * svl);
+      fs_sme2_pack_q4_0(src.buf.host_ptr, blocks * rec, blocks * rec, rows, packed.data());
+      fs_sme2_expand_q4_0(blocks, packed.data(), dst.as<float>());
+      size_t bad = 0u;
+      for (size_t x = 0; x < k; ++x) {
+        for (size_t row = 0; row < svl; ++row) {
+          const float want =
+              row < rows ? static_cast<float>(weight_at(src.buf.host_ptr, FS_DTYPE_Q4_0, row, x, k))
+                         : 0.0f;
+          bad += dst.as<float>()[x * svl + row] != want ? 1u : 0u;
+        }
+      }
+      CHECK(bad == 0u);
+    }
+  }
+}
+
+/* F16 outputs must round like the reference: ties away from zero, subnormals, overflow. */
+void test_f16_output_rounding() {
+  if (!fs_sme2_probe().usable) {
+    return;
+  }
+  const uint32_t n = 4099u, m = 8u;
+  guarded        a(m * 2u), b(n * 4u), c(m * n * 2u);
+  rng            r{2718u};
+  for (uint32_t i = 0; i < m; ++i) a.as<uint16_t>()[i] = 0x3c00u; /* 1.0 */
+  const uint32_t edges[] = {0x00000000u, 0x32ffffffu, 0x33000000u, 0x33000001u, 0x387fe000u,
+                            0x387fffffu, 0x38800000u, 0x3f801000u, 0x3f803000u, 0x477fe000u,
+                            0x477fefffu, 0x477ff000u, 0x47800000u, 0x7f800000u, 0xff800000u};
+  for (uint32_t i = 0; i < n; ++i) {
+    /* Random bits with exponents around the binary16 range, half of them exact ties. */
+    uint32_t bits = i < 15u ? edges[i]
+                            : ((r.next() & 0x807fffffu) | ((100u + r.next() % 46u) << 23));
+    if (i >= 15u && (i & 1u) != 0u) bits = (bits & ~0x1fffu) | 0x1000u;
+    std::memcpy(&b.as<float>()[i], &bits, sizeof(bits));
+  }
+  fs_op_desc_t op = make_op(FS_OP_GEMM, m, n, 1u);
+  op.act_dtype    = FS_DTYPE_F16;
   op.input_a      = &a.buf;
   op.input_b      = &b.buf;
   op.output       = &c.buf;
   CHECK(fs_sme2_execute(&op, nullptr) == FS_OK);
-  CHECK(c.as<float>()[0] == static_cast<float>(65535.0 * 16384.0));
-  CHECK(c.as<float>()[1] == static_cast<float>(65535.0 * -16256.0));
+  size_t bad = 0u;
+  for (uint32_t i = 0; i < m * n; ++i) {
+    bad += c.as<uint16_t>()[i] != fs_f32_to_f16(b.as<float>()[i % n]) ? 1u : 0u;
+  }
+  CHECK(bad == 0u);
+}
+
+/* Saturated INT8 extremes: -128 * -128 over a long K is the INT32 accumulator's worst case. */
+void test_int8_extremes() {
+  const uint32_t k = 65535u;
+  for (uint32_t m : {1u, 5u}) { /* dot product, ZA tiles */
+    guarded a(static_cast<size_t>(m) * k * 4u);
+    guarded b(static_cast<size_t>(k) * 2u);
+    guarded c(m * 2u * sizeof(float));
+    for (size_t i = 0; i < static_cast<size_t>(m) * k; ++i) a.as<float>()[i] = -128.0f;
+    for (uint32_t i = 0; i < k; ++i) {
+      b.as<int8_t>()[i]     = -128;
+      b.as<int8_t>()[k + i] = 127;
+    }
+    fs_op_desc_t op = make_op(FS_OP_GEMM, m, 2u, k);
+    op.weight_dtype = FS_DTYPE_I8;
+    op.input_a      = &a.buf;
+    op.input_b      = &b.buf;
+    op.output       = &c.buf;
+    CHECK(fs_sme2_execute(&op, nullptr) == FS_OK);
+    for (uint32_t i = 0; i < m; ++i) {
+      CHECK(c.as<float>()[2u * i] == static_cast<float>(65535.0 * 16384.0));
+      CHECK(c.as<float>()[2u * i + 1u] == static_cast<float>(65535.0 * -16256.0));
+    }
+  }
 }
 
 void test_edge_semantics() {
@@ -501,12 +719,11 @@ void test_za_hygiene() {
   if (!fs_sme2_probe().usable) {
     return;
   }
-  guarded a(16u * 4u), b(16u * 4u), c(4u);
-  for (size_t i = 0; i < 16u; ++i) {
-    a.as<float>()[i] = 1.0f;
-    b.as<float>()[i] = 2.0f;
-  }
-  fs_op_desc_t op = make_op(FS_OP_GEMM, 1u, 1u, 16u);
+  constexpr uint32_t kRows = 8u; /* enough rows to need a ZA kernel */
+  guarded            a(kRows * 16u * 4u), b(16u * 4u), c(kRows * 4u);
+  for (size_t i = 0; i < kRows * 16u; ++i) a.as<float>()[i] = 1.0f;
+  for (size_t i = 0; i < 16u; ++i) b.as<float>()[i] = 2.0f;
+  fs_op_desc_t op = make_op(FS_OP_GEMM, kRows, 1u, 16u);
   op.input_a      = &a.buf;
   op.input_b      = &b.buf;
   op.output       = &c.buf;
@@ -737,7 +954,12 @@ int main() {
   test_probe();
   test_registration();
   test_gemm_sweep();
+  test_pack_kernels();
+  test_pack_int8();
+  test_block_scales();
   test_q8_0_pack_kernel();
+  test_q4_0_expand_kernel();
+  test_f16_output_rounding();
   test_int8_extremes();
   test_edge_semantics();
   test_attention_ops();

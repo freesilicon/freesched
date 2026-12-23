@@ -29,6 +29,7 @@ struct fs_sme2_caps {
   bool sme;      /* FEAT_SME */
   bool sme2;     /* FEAT_SME2 */
   bool f32f32;   /* FMOPA  ZA.S <- F32 x F32 */
+  bool f16f32;   /* FMOPA  ZA.S <- 2-way F16 x F16; the F16 kernel is optional */
   bool i8i32;    /* SMOPA  ZA.S <- 4-way I8 x I8 */
   bool i16i64;   /* Reported for diagnostics; no kernel depends on it */
   bool usable;   /* compiled && every feature the kernels need is present */
@@ -47,14 +48,69 @@ bool fs_sme2_thread_ready(void);
 size_t fs_sme2_svl_bytes(void);
 
 /*
- * Transposes a matrix of 32-bit words through ZA:
- *   dst[(c * dst_stride) + 4 * r] = src[(r * src_stride) + 4 * c]
- * for rows <= SVL/4. Missing rows and the bytes past src_row_bytes in a partial
- * last word are written as zero; no byte past src_row_bytes is read. Every
- * destination column receives one full vector (SVL bytes).
+ * Panel packing through ZA. L = SVL/4 is the number of 32-bit lanes. Missing rows and the
+ * bytes past row_bytes are written as zero; no byte past row_bytes is read. Destinations are
+ * written in groups of four vectors per tile, so they need the size rounded up accordingly.
+ *
+ *   x1:    rows <= L.    dst[w][r] = 32-bit word w of row r; one vector per word.
+ *   x4:    rows <= 4 L.  dst[w][r] = 32-bit word w of row r; four vectors per word.
+ *   bytes: rows <= SVL.  dst[c][r] = byte c of row r; one vector per byte column.
  */
-void fs_sme2_transpose_words(const void* src, size_t src_stride, size_t src_row_bytes,
-                             size_t rows, void* dst, size_t dst_stride);
+void fs_sme2_pack_words_x1(const void* src, size_t src_stride, size_t row_bytes, size_t rows,
+                           void* dst);
+void fs_sme2_pack_words_x4(const void* src, size_t src_stride, size_t row_bytes, size_t rows,
+                           void* dst);
+void fs_sme2_pack_bytes(const void* src, size_t src_stride, size_t row_bytes, size_t rows,
+                        void* dst);
+/* Same result as x4 from fewer, longer row reads: faster for FP32 rows that stream from memory. */
+void fs_sme2_pack_f32_x4(const void* src, size_t src_stride, size_t row_bytes, size_t rows,
+                         void* dst);
+/*
+ * fs_sme2_pack_bytes() for Q4_0 records, with the 16 nibble columns of each block regrouped as
+ * eight vectors for elements 0-15 and eight for 16-31. Each vector holds two elements of every
+ * row, one nibble per row, in the order LUTI4 consumes them.
+ */
+void fs_sme2_pack_q4_0(const void* src, size_t src_stride, size_t row_bytes, size_t rows,
+                       void* dst);
+
+/*
+ * fs_sme2_pack_words_x1() of FP32 rows narrowed to INT8 on the way. Returns false, with dst
+ * unspecified, unless every one of the count values per row is an integer in [-128, 127].
+ */
+bool fs_sme2_pack_int8_x1(const float* src, size_t src_stride, size_t count, size_t rows,
+                          void* dst);
+
+/*
+ * GEMM kernels: out[rows, cols] = A @ B^T for any number of rows and cols <= SVL.
+ *   a: ceil(rows / L) consecutive x1 panels of `steps` vectors each.
+ *   b: one x4 panel of `steps` groups of four vectors.
+ * A step is one FP32 element, two F16 elements or four INT8 elements of K.
+ * Output rows are out_stride bytes apart. Each call is one streaming-mode region. With `resume`
+ * the FP32 kernels add to what out already holds, so K can be processed in blocks.
+ *
+ * f16f16 needs caps.f16f32. f16 widens B in place and takes FP32 A, two vectors per step.
+ * i8 writes float(dot) * units[row] (units may be null); i8_i32 writes the raw dot.
+ */
+void fs_sme2_gemm_f32(size_t steps, const void* a, const void* b, float* out, size_t out_stride,
+                      size_t rows, size_t cols, bool resume);
+void fs_sme2_gemm_f16f16(size_t steps, const void* a, const void* b, float* out,
+                         size_t out_stride, size_t rows, size_t cols, bool resume);
+void fs_sme2_gemm_f16(size_t steps, const void* a, const void* b, float* out, size_t out_stride,
+                      size_t rows, size_t cols, bool resume);
+void fs_sme2_gemm_i8(size_t steps, const void* a, const void* b, const float* units, float* out,
+                     size_t out_stride, size_t rows, size_t cols);
+void fs_sme2_gemm_i8_i32(size_t steps, const void* a, const void* b, int32_t* out,
+                         size_t out_stride, size_t rows, size_t cols);
+
+/*
+ * Same contract with quantized B. `steps` counts 32-element blocks, a holds 32 FP32 vectors per
+ * block and b is one fs_sme2_pack_bytes() (Q8_0) or fs_sme2_pack_q4_0() panel of the ggml
+ * records. Dequantization runs beside the outer products and forms exactly float(d) * float(q).
+ */
+void fs_sme2_gemm_q8_0(size_t steps, const void* a, const void* b, float* out, size_t out_stride,
+                       size_t rows, size_t cols, bool resume);
+void fs_sme2_gemm_q4_0(size_t steps, const void* a, const void* b, float* out, size_t out_stride,
+                       size_t rows, size_t cols, bool resume);
 
 /*
  * Dequantizes and transposes Q8_0 rows through ZA in one pass:
@@ -67,28 +123,24 @@ void fs_sme2_transpose_q8_0(const void* src, size_t src_stride, size_t blocks, s
                             float* dst, size_t dst_stride);
 
 /*
- * FP32 GEMM tile: out[rows, cols] = Apanel^T @ Bpanel over ZA0-ZA3.
- *   a: k vectors of SVL bytes, b: k groups of 4 vectors.
- *   rows <= SVL/4, cols <= SVL, out rows are out_stride bytes apart.
+ * Expands a fs_sme2_pack_q4_0() panel into the FP32 x4 panel of 32 * blocks steps that
+ * fs_sme2_gemm_f32() takes.
  */
-void fs_sme2_fmopa_tile(size_t k, const float* a, const float* b, float* out, size_t out_stride,
-                        size_t rows, size_t cols);
+void fs_sme2_expand_q4_0(size_t blocks, const void* packed, float* dst);
 
 /*
- * INT8 GEMM tile: four row panels (one per ZA tile) against one column panel.
- *   a: words groups of 4 vectors, b: words vectors (4 consecutive K per word).
- *   out: tile_rows groups of 4 INT32 vectors, out[r][tile][lane].
+ * One activation row x[32 * blocks] against the same packed panel: out[c] = sum(x[k] * B[c][k]).
+ * Block sums are formed before the scale is applied, as in the packed records.
  */
-void fs_sme2_smopa_tile_i32(size_t words, const int8_t* a, const int8_t* b, int32_t* out,
-                            size_t tile_rows);
+void fs_sme2_gemv_q8_0(size_t blocks, const float* x, const void* b, float* out, size_t cols);
+void fs_sme2_gemv_q4_0(size_t blocks, const float* x, const void* b, float* out, size_t cols);
 
 /*
- * Block-scaled INT8 GEMM tile. Same panels as fs_sme2_smopa_tile_i32, but ZA is
- * drained every block_words words and accumulated into FP32:
- *   acc[r][tile][lane] += float(ZA[r][tile][lane]) * scale[block][lane]
+ * Q8_0 with INT8 A (x1 panels of 8 vectors per block): exact INT32 block sums, accumulated in
+ * FP32 as acc += float(sum) * float(d), then out = acc * units[row]. acc is scratch for 4 L
+ * vectors.
  */
-void fs_sme2_smopa_tile_scaled(size_t blocks, size_t block_words, const int8_t* a,
-                               const int8_t* b, const float* scale, float* acc,
-                               size_t tile_rows);
+void fs_sme2_gemm_q8_0_i8(size_t steps, const void* a, const void* b, const float* units,
+                          float* acc, float* out, size_t out_stride, size_t rows, size_t cols);
 
 #endif /* FS_SME2_KERNELS_H_ */

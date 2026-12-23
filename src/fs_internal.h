@@ -100,7 +100,8 @@ enum fs_sme2_path_t {
   FS_SME2_PATH_FMOPA       = 1, /* FP32 ZA outer products */
   FS_SME2_PATH_SMOPA       = 2, /* INT8 4-way ZA outer products */
   FS_SME2_PATH_EXACT_LANES = 3, /* Some I8 rows needed the bit-exact FP64 lane kernel */
-  FS_SME2_PATH_VECTOR      = 4  /* Softmax / RMSNorm / RoPE fast path */
+  FS_SME2_PATH_VECTOR      = 4, /* Softmax / RMSNorm / RoPE fast path */
+  FS_SME2_PATH_DOT         = 5  /* Few-row GEMM as in-order dot products, no ZA */
 };
 
 /* Runs op on the calling thread; out_path (optional) reports the kernel used. */
