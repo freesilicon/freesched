@@ -128,9 +128,11 @@ bool test_buckets_follow_size_and_heat() {
   const fs_phase_t dec = FS_PHASE_DECODE, pre = FS_PHASE_PREFILL;
 
   /* Nominal. The calendar has never been sampled, which counts as nominal. */
-  CHECK(route_is(c, ffn(512), tpu, sme2, 128, 2, FS_CORE_TIER_MID));
-  CHECK(route_is(c, ffn(256), tpu, sme2, 128, 2, FS_CORE_TIER_MID));
-  CHECK(route_is(c, ffn(255), tpu, sme2, 64, 2, FS_CORE_TIER_MID));
+  for (uint32_t flags : {0u, kLow}) {
+    CHECK(route_is(c, ffn(512, pre, flags), tpu, sme2, 128, 3, FS_CORE_TIER_MID));
+    CHECK(route_is(c, ffn(256, pre, flags), tpu, sme2, 128, 3, FS_CORE_TIER_MID));
+    CHECK(route_is(c, ffn(255, pre, flags), tpu, sme2, 64, 2, FS_CORE_TIER_MID));
+  }
   CHECK(route_is(c, ffn(128), tpu, sme2, 64, 2, FS_CORE_TIER_MID));
   CHECK(route_is(c, ffn(127), sme2, sme2, 0, 1, FS_CORE_TIER_PRIME));
   CHECK(route_is(c, ffn(32, pre, kLow), sme2, sme2, 0, 1, FS_CORE_TIER_MID));
@@ -143,7 +145,8 @@ bool test_buckets_follow_size_and_heat() {
   narrow.h_dim                = 1536u;
   CHECK(route_is(c, narrow, sme2, sme2, 0, 1, FS_CORE_TIER_PRIME));
 
-  /* LIGHT (about 39 C skin) comes from the status even with healthy headroom. */
+  /* LIGHT (about 39 C skin) comes from the status even with healthy headroom.
+   * The third mid core is a nominal-only choice. */
   CHECK(c.observe(0.40f, FS_THERMAL_STATUS_LIGHT, 1));
   CHECK(route_is(c, ffn(512), tpu, sme2, 128, 2, FS_CORE_TIER_MID));
   CHECK(route_is(c, ffn(512, pre, kLow), tpu, sme2, 64, 2, FS_CORE_TIER_MID));
@@ -162,7 +165,7 @@ bool test_buckets_follow_size_and_heat() {
   CHECK(c.observe(0.60f, FS_THERMAL_STATUS_NONE, 3));
   CHECK(route_is(c, ffn(512, pre, kLow), tpu, sme2, 64, 2, FS_CORE_TIER_MID));
   CHECK(c.observe(0.20f, FS_THERMAL_STATUS_NONE, 8));
-  CHECK(route_is(c, ffn(512, pre, kLow), tpu, sme2, 128, 2, FS_CORE_TIER_MID));
+  CHECK(route_is(c, ffn(512, pre, kLow), tpu, sme2, 128, 3, FS_CORE_TIER_MID));
 
   /* Headroom alone raises the state too. */
   CHECK(c.observe(0.80f, FS_THERMAL_STATUS_NONE, 4));
@@ -260,7 +263,7 @@ bool test_plan_never_runs_a_split_back_to_back() {
     CHECK(Plan(c, {ffn(m)}).dev(0) == FS_DEV_CPU_SME2);
   }
   /* The caller still learns from route() that chunking would help. */
-  CHECK(route_is(cal, ffn(512), FS_DEV_TPU, FS_DEV_CPU_SME2, 128, 2, FS_CORE_TIER_MID));
+  CHECK(route_is(cal, ffn(512), FS_DEV_TPU, FS_DEV_CPU_SME2, 128, 3, FS_CORE_TIER_MID));
   return true;
 }
 
@@ -689,9 +692,9 @@ bool test_rejected_table_keeps_the_previous_one() {
   Calendar          c;
   const std::string bad = swapped("\"chunk_tokens\": 128", "\"chunk_tokens\": -1");
   CHECK(fs_thermal_calendar_load_schedule(c.cal, bad.data(), bad.size()) == FS_ERR_INVALID_ARG);
-  CHECK(route_is(c, ffn(512), FS_DEV_TPU, FS_DEV_CPU_SME2, 128, 2, FS_CORE_TIER_MID));
+  CHECK(route_is(c, ffn(512), FS_DEV_TPU, FS_DEV_CPU_SME2, 128, 3, FS_CORE_TIER_MID));
   fs_thermal_calendar_reset(c.cal);
-  CHECK(route_is(c, ffn(512), FS_DEV_TPU, FS_DEV_CPU_SME2, 128, 2, FS_CORE_TIER_MID));
+  CHECK(route_is(c, ffn(512), FS_DEV_TPU, FS_DEV_CPU_SME2, 128, 3, FS_CORE_TIER_MID));
   return true;
 }
 
