@@ -118,7 +118,9 @@ if (fs_thermal_calendar_route(cal, &swiglu_op, &hint) == FS_OK && hint.chunk_tok
 Format: [schemas/fs_thermal_calendar.schema.json](../schemas/fs_thermal_calendar.schema.json).
 Example: [tests/fixtures/malibu_thermal_calendar.json](../tests/fixtures/malibu_thermal_calendar.json).
 In the example, the `nominal` and `light` rows are backed by on-device runs. The
-`moderate` and `severe` rows are conservative extrapolations.
+`moderate` and `severe` rows are conservative extrapolations. The three-thread
+`nominal` rows (prompts of 256 tokens or more) rest on one on-device comparison
+at 512 tokens, where a third mid core used less energy at about the same p95 latency.
 
 **Matching.** Rows are tried in order and the first match wins. A row matches
 on thermal state, phase, objective (`low_power` when the op sets
