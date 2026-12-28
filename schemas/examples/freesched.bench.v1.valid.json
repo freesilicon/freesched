@@ -1,0 +1,197 @@
+{
+  "schema": "freesched.bench.v1",
+  "schema_version": "1.0.0",
+  "receipt_id": "11111111-2222-4333-8444-555555555555",
+  "generated_at_utc": "2026-12-28T18:00:00Z",
+  "validity": {
+    "status": "valid",
+    "reasons": [],
+    "is_diagnostic_only": false
+  },
+  "app": {
+    "name": "FreeSched Workbench",
+    "version": "0.1.0-phase1",
+    "build_type": "release",
+    "sdk_version": "0.1.0",
+    "runtime_name": "llama.cpp",
+    "runtime_commit": "7c3a2127f64eb579177cd73ac1a3d83f01a1d545",
+    "freepvr_release_tag": "freepvr-android-079c657e",
+    "freepvr_so_sha256": "dd8bbbd48c27e1cd8fbf32eef6f47782f6f71cfed2feb806dfefa1419fe35ad6"
+  },
+  "device": {
+    "model": "Pixel 11 Pro XL",
+    "soc": "Tensor G6",
+    "abi": "arm64-v8a",
+    "android_release": "17",
+    "sdk_int": 37,
+    "build_type": "user",
+    "build_fingerprint_class": "google/pixel-11-class/17/user/release-keys",
+    "ram_gb_class": 16,
+    "ram_total_mib": 15600,
+    "device_page_size_bytes": 16384,
+    "artifact_16k_aligned": true,
+    "privilege_state": "unrooted_app",
+    "cpu_features": ["asimd", "asimddp", "i8mm", "fp16"]
+  },
+  "model": {
+    "id": "qwen3-4b-instruct-2507-q4km",
+    "display_name": "Qwen3-4B-Instruct-2507 Q4_K_M",
+    "quantization": "Q4_K_M",
+    "size_bytes": 2497281120,
+    "sha256": "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
+    "is_reference_model": true,
+    "hash_verified": true,
+    "source_kind": "saf_picker"
+  },
+  "workload": {
+    "profile": "phase1_gate",
+    "prompt_id": "unified_memory_3_bullets_v1",
+    "prompt_tokens": 20,
+    "max_tokens": 32,
+    "context_length": 512,
+    "threads": 4,
+    "seed": 42,
+    "temperature": 0.0,
+    "top_k": 1,
+    "top_p": 1.0,
+    "reps": 1,
+    "warmup_reps": 0
+  },
+  "policy": {
+    "requested_mode": "compare_all",
+    "auto_selected_backend": "cpu",
+    "auto_reason": "cpu_default_measured_fastest_v0_1",
+    "promotion_table_version": "0.1.0"
+  },
+  "tpu": {
+    "direct_transport_status": "eacces_unrooted",
+    "southbound_status": "disabled_default"
+  },
+  "legs": [
+    {
+      "leg_id": "cpu",
+      "actual_backend": "cpu",
+      "status": "ok",
+      "failure_reason": null,
+      "isolated_process": ":worker_cpu",
+      "gpu_layers_requested": 0,
+      "gpu_layers_offloaded": 0,
+      "driver": {
+        "loader_mode": "none",
+        "driver_name": "CPU",
+        "driver_info": "ggml-cpu arm64",
+        "device_name": "ARMv9.2 CPU",
+        "vendor_id": null,
+        "device_id": null,
+        "vulkan_api_version": null,
+        "driver_version": null,
+        "vk_is_freepvr": false,
+        "vk_has_ext_memory_dmabuf": false,
+        "vk_has_ext_semaphore_fd": false,
+        "vk_gpu_dispatches": 0,
+        "vk_queue_submits": 0,
+        "vk_mock_fallbacks": 0,
+        "identity_verified": true
+      },
+      "timing": {
+        "model_load_ms": 1400.0,
+        "ttft_ms_samples": [900.0],
+        "ttft_ms_median": 900.0,
+        "ttft_ms_p95": 900.0,
+        "prefill_tps_median": 22.0,
+        "decode_tps_median": 10.0,
+        "tokens_generated": 32,
+        "total_wall_ms": 4100.0
+      },
+      "parity": {
+        "reference_leg": null,
+        "status": "reference",
+        "output_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "matching_prefix_tokens": 32,
+        "total_compared_tokens": 32
+      },
+      "telemetry": {
+        "thermal_headroom_before": 0.45,
+        "thermal_headroom_after": 0.47,
+        "thermal_status_before": "NONE",
+        "thermal_status_after": "NONE",
+        "battery_temp_c_before": 27.0,
+        "battery_temp_c_after": 27.5,
+        "battery_level_pct_before": 80,
+        "battery_level_pct_after": 80,
+        "energy_j_per_tok": null,
+        "energy_measurement_source": "unvalidated_battery_manager_only",
+        "energy_unvalidated_reason": "battery_manager_insufficient_for_d12_energy"
+      },
+      "fallback_events": []
+    },
+    {
+      "leg_id": "freepvr",
+      "actual_backend": "freepvr",
+      "status": "ok",
+      "failure_reason": null,
+      "isolated_process": ":worker_freepvr",
+      "gpu_layers_requested": 999,
+      "gpu_layers_offloaded": 37,
+      "driver": {
+        "loader_mode": "explicit_icd_bridge",
+        "driver_name": "FreePVR",
+        "driver_info": "Mesa 27.0.0-devel",
+        "device_name": "PowerVR CXTP-48-1536",
+        "vendor_id": "0x1010",
+        "device_id": "0x71244812",
+        "vulkan_api_version": "1.4.368",
+        "driver_version": "0x6863063",
+        "vk_is_freepvr": true,
+        "vk_has_ext_memory_dmabuf": true,
+        "vk_has_ext_semaphore_fd": true,
+        "vk_gpu_dispatches": 1024,
+        "vk_queue_submits": 64,
+        "vk_mock_fallbacks": 0,
+        "identity_verified": true
+      },
+      "timing": {
+        "model_load_ms": 2400.0,
+        "ttft_ms_samples": [5200.0],
+        "ttft_ms_median": 5200.0,
+        "ttft_ms_p95": 5200.0,
+        "prefill_tps_median": 4.1,
+        "decode_tps_median": 2.9,
+        "tokens_generated": 32,
+        "total_wall_ms": 16200.0
+      },
+      "parity": {
+        "reference_leg": "cpu",
+        "status": "char_exact",
+        "output_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "matching_prefix_tokens": 32,
+        "total_compared_tokens": 32
+      },
+      "telemetry": {
+        "thermal_headroom_before": 0.47,
+        "thermal_headroom_after": 0.51,
+        "thermal_status_before": "NONE",
+        "thermal_status_after": "NONE",
+        "battery_temp_c_before": 27.5,
+        "battery_temp_c_after": 28.0,
+        "battery_level_pct_before": 80,
+        "battery_level_pct_after": 80,
+        "energy_j_per_tok": null,
+        "energy_measurement_source": "unvalidated_battery_manager_only",
+        "energy_unvalidated_reason": "battery_manager_insufficient_for_d12_energy"
+      },
+      "fallback_events": []
+    }
+  ],
+  "redaction": {
+    "pii_excluded": true,
+    "excluded_fields": [
+      "device_serial",
+      "android_id",
+      "imei",
+      "user_paths",
+      "conversation_text",
+      "raw_prompt_text"
+    ]
+  }
+}

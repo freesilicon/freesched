@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Copyright 2026 FreeSilicon Contributors - SPDX-License-Identifier: Apache-2.0 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:label="FreeSched Sample Consumer">
+        <activity
+            android:name=".SampleActivity"
+            android:exported="false" />
+    </application>
+</manifest>
