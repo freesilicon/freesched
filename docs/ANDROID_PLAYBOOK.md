@@ -32,17 +32,21 @@ NDK=<path-to-ndk> make android-arm64
 ls build/android-arm64/   # fsbench  fs_route_replay  libfreesched_wedge.a
 
 # 16 KiB-aligned arm64-v8a Android AAR native library (CI-verified in android-16k-aar)
-cmake -S android/src/main/cpp -B build-android-aar \
+cmake -S android/freesched-sdk/src/main/cpp -B build-android-aar \
   -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
   -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
   -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release
 cmake --build build-android-aar -j
 ./scripts/verify-android-16k-aar.sh build-android-aar/libfreesched.so
+
+# Or build the standalone SDK AAR via Gradle (multi-module root under android/)
+gradle -p android :freesched-sdk:testDebugUnitTest :freesched-sdk:assembleRelease --no-daemon
+./scripts/verify-android-16k-aar.sh android/freesched-sdk/build/outputs/aar/freesched-sdk-release.aar
 ```
 
 Facts from the shipped build targets:
 
-- **`android/` AAR & Kotlin/JNI SDK (`#19` / `#26`)**: [android/build.gradle.kts](../android/build.gradle.kts) and [android/src/main/cpp/CMakeLists.txt](../android/src/main/cpp/CMakeLists.txt) build `arm64-v8a` `libfreesched.so` with `-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384`, `ANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON`, and uncompressed `.so` packaging (`useLegacyPackaging = false`). Verified in GitHub Actions (`android-16k-aar`) with [scripts/verify-android-16k-aar.sh](../scripts/verify-android-16k-aar.sh) and [scripts/audit-no-async-ring.sh](../scripts/audit-no-async-ring.sh). No custom Ed25519 or OTA profile loader is bundled.
+- **`android/freesched-sdk/` AAR & Kotlin/JNI SDK (`#19` / `#26`)**: [android/build.gradle.kts](../android/build.gradle.kts), [android/freesched-sdk/build.gradle.kts](../android/freesched-sdk/build.gradle.kts), and [android/freesched-sdk/src/main/cpp/CMakeLists.txt](../android/freesched-sdk/src/main/cpp/CMakeLists.txt) build `arm64-v8a` `libfreesched.so` with `-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384`, `ANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON`, and uncompressed `.so` packaging (`useLegacyPackaging = false`). Verified in GitHub Actions (`android-16k-aar`) with [scripts/verify-android-16k-aar.sh](../scripts/verify-android-16k-aar.sh) and [scripts/audit-no-async-ring.sh](../scripts/audit-no-async-ring.sh). No custom Ed25519 or OTA profile loader is bundled.
 - **`make android-arm64` CLI wedge**: compiles `fs_topology`, `fs_fspack`, `fs_moe_stream`, `fs_route_replay`, `fs_android_sdk`, and `fs_thermal_calendar` as `aarch64-linux-android<API>-clang++ -fPIE`, links `-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -pie -static-libstdc++`, and emits `fsbench` and `fs_route_replay`. There is no static-musl target; the shipped CLI artifact is a Bionic dynamic PIE (see release checklist in section 5).
 
 ## 2. Tier 1 — Unrooted, locked stock Android (zero root, zero unlock)
@@ -54,7 +58,7 @@ Facts from the shipped build targets:
 - **Format & slot retirement (`#18`)**: per-layer fixed-stride `.fspack` (`fs_fspack_pack_layer`, 16-byte sub-tensor alignment, 4 KiB page stride) with a generation-safe exclusive-lease LFU slot cache (16/24/32 slots, default 24). Raw quantized bytes are preserved; nothing is requantized.
 - **I/O**: both the route-replay wedge (`fs_route_replay`) and the Android SDK (`include/fs_android_sdk.h`, `src/fs_android_sdk.cpp`) use a bounded 64-bit `pread`/`preadv` pthread pool (1..16 threads, default 4) with configurable byte budget and optional `POSIX_FADV_DONTNEED` advisory eviction, and **never probe `io_uring`** — enforced statically by [scripts/audit-no-async-ring.sh](../scripts/audit-no-async-ring.sh) and dynamically via `io_uring_probed: false` and `drain_violations: 0` in every result card. For the lower-level streamer API (`fs_moe_stream_config_t`), select `FS_IO_PREAD_BUFFERED` on Android; the `FS_IO_URING_*` modes are Linux-host modes that fall back to `pread`.
 - **Storage**: **zero shared-storage path assumptions.** Keep packs in app-private storage (`getNoBackupFilesDir()` or `getFilesDir()`), or open a user-picked document through `ContentResolver` / Storage Access Framework and pass the seekable `(fd, offset, length)` slice to `fs_android_session_open()` / `fs_fspack_open_fd(fd, base_offset, byte_length, take_ownership)`. On failure the caller keeps the fd; with `take_ownership != 0`, closing the session closes the fd. Tag runs honestly: `--storage-class app_private|saf_fd|host_path`.
-- **Kotlin/JNI facade (`#26`)**: Android apps can depend directly on the `android/` Gradle library ([FreeSchedSession.kt](../android/src/main/java/com/freesilicon/freesched/FreeSchedSession.kt) over [fs_jni.cpp](../android/src/main/cpp/fs_jni.cpp)), using `FreeSchedSession.openPrivateFile(...)`, `FreeSchedSession.openContentUri(...)`, explicit `close()`, `cancel()`, and `checkpoint()` / `resume()` — no filesystem pathname is ever opened natively.
+- **Kotlin/JNI facade (`#26`)**: Android apps can depend directly on the `:freesched-sdk` Gradle library ([FreeSchedSession.kt](../android/freesched-sdk/src/main/java/com/freesilicon/freesched/FreeSchedSession.kt) over [fs_jni.cpp](../android/freesched-sdk/src/main/cpp/fs_jni.cpp)), using `FreeSchedSession.openPrivateFile(...)`, `FreeSchedSession.openContentUri(...)`, explicit `close()`, `cancel()`, and `checkpoint()` / `resume()` — no filesystem pathname is ever opened natively.
 
 Run the CLI benchmark (Termux lane shown; same binary, same flags):
 
@@ -88,7 +92,7 @@ Lanes are never mixed: `adb_shell` is the UID 2000 control lane (`/data/local/tm
 
 ### 2.3 Multi-Vendor Stock-Android GPU <-> NPU Async Pipeline (`AHardwareBuffer` + `1x1 CONV_2D` / `FULLY_CONNECTED` NNAPI + `sync_file`)
 
-For zero-permission `untrusted_app` stock unrooted Android workloads that combine Vulkan GPU compute with a stock NNAPI accelerator without opening device nodes, use [include/fs_android_ahb_nnapi.h](../include/fs_android_ahb_nnapi.h) and its Kotlin AAR facade ([FreeSchedAhbNnapiPipeline.kt](../android/src/main/java/com/freesilicon/freesched/FreeSchedAhbNnapiPipeline.kt)):
+For zero-permission `untrusted_app` stock unrooted Android workloads that combine Vulkan GPU compute with a stock NNAPI accelerator without opening device nodes, use [include/fs_android_ahb_nnapi.h](../include/fs_android_ahb_nnapi.h) and its Kotlin AAR facade ([FreeSchedAhbNnapiPipeline.kt](../android/freesched-sdk/src/main/java/com/freesilicon/freesched/FreeSchedAhbNnapiPipeline.kt)):
 
 - **Vendor-agnostic NPU discovery & multi-vendor selection**: `fs_ahb_nnapi_discover_devices()` and `FreeSchedAhbNnapiPipeline.discoverDevices()` enumerate stock NNAPI devices at runtime and rank accelerators across all three major mobile NPU families, degrading cleanly to `SERIAL_FALLBACK` when no NPU accelerator is present:
   - **Google Tensor EdgeTPU (`google-edgetpu`)**: pre-pinned `AHardwareBuffer (0x1000000)` + `1x1 CONV_2D` + `startComputeWithDependencies` `sync_file`.

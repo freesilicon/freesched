@@ -188,6 +188,154 @@ class Phase1GateRunner(
         )
         recordAssertion("oom_guard_passed", eligibility.allowed, eligibility.reason)
 
+        if (!eligibility.allowed) {
+            val snap = snapshotThermalBattery()
+            val skippedReasons = buildList {
+                if (!hashMatch) add("model_hash_mismatch")
+                add("oom_guard_refused")
+            }
+            val skippedLeg = LegInfo(
+                legId = "cpu",
+                actualBackend = "cpu",
+                status = "skipped",
+                failureReason = "oom_guard_refused:${eligibility.reason}",
+                isolatedProcess = ":worker_cpu",
+                gpuLayersRequested = 0,
+                gpuLayersOffloaded = 0,
+                driver = DriverInfo(
+                    loaderMode = "none",
+                    driverName = "CPU",
+                    driverInfo = "skipped_pre_load",
+                    deviceName = "ARMv9.2 CPU",
+                    vendorId = null,
+                    deviceId = null,
+                    vulkanApiVersion = null,
+                    driverVersion = null,
+                    vkIsFreePvr = false,
+                    vkHasExtMemoryDmabuf = false,
+                    vkHasExtSemaphoreFd = false,
+                    vkGpuDispatches = 0L,
+                    vkQueueSubmits = 0L,
+                    vkMockFallbacks = 0L,
+                    identityVerified = false,
+                ),
+                timing = TimingInfo(
+                    modelLoadMs = null,
+                    ttftMsSamples = emptyList(),
+                    ttftMsMedian = null,
+                    ttftMsP95 = null,
+                    prefillTpsMedian = null,
+                    decodeTpsMedian = null,
+                    tokensGenerated = 0,
+                    totalWallMs = null,
+                ),
+                parity = ParityInfo(null, "not_evaluated", null, null, null),
+                telemetry = TelemetryInfo(
+                    thermalHeadroomBefore = snap.headroom,
+                    thermalHeadroomAfter = snap.headroom,
+                    thermalStatusBefore = snap.thermalStatus,
+                    thermalStatusAfter = snap.thermalStatus,
+                    batteryTempCBefore = snap.batteryTempC,
+                    batteryTempCAfter = snap.batteryTempC,
+                    batteryLevelPctBefore = snap.batteryPct,
+                    batteryLevelPctAfter = snap.batteryPct,
+                    energyJPerTok = null,
+                    energyMeasurementSource = "unvalidated_battery_manager_only",
+                    energyUnvalidatedReason = "battery_manager_insufficient_for_d12_energy",
+                ),
+                fallbackEvents = listOf(FallbackEvent("oom_guard_refused", eligibility.reason)),
+            )
+            val autoDecision = SchedulingPolicy.selectAutoBackend(Build.MODEL, refEntry?.id ?: "custom")
+            val refusalReceipt = BenchReceiptV1(
+                receiptId = UUID.randomUUID().toString(),
+                generatedAtUtc = nowUtcIso(),
+                validity = Validity(
+                    status = "invalid",
+                    reasons = skippedReasons,
+                    isDiagnosticOnly = true,
+                ),
+                app = AppInfo(
+                    version = "0.1.0-phase1",
+                    buildType = "release",
+                    sdkVersion = "0.1.0",
+                    runtimeCommit = LlamaCppRuntime.PINNED_LLAMACPP_COMMIT,
+                    freepvrReleaseTag = FreePvrIcdProvider.RELEASE_TAG,
+                    freepvrSoSha256 = FreePvrIcdProvider.SO_SHA256,
+                ),
+                device = DeviceInfo(
+                    model = Build.MODEL,
+                    soc = socName,
+                    androidRelease = Build.VERSION.RELEASE,
+                    sdkInt = Build.VERSION.SDK_INT,
+                    buildType = Build.TYPE,
+                    buildFingerprintClass = BenchReceiptV1.redactFingerprintClass(
+                        Build.BRAND,
+                        Build.DEVICE,
+                        Build.VERSION.RELEASE,
+                        Build.TYPE,
+                        Build.TAGS,
+                    ),
+                    ramGbClass = ramGbClass,
+                    ramTotalMib = ramTotalMib,
+                    devicePageSizeBytes = pageSize,
+                    artifact16kAligned = true,
+                    cpuFeatures = cpuFeatures,
+                ),
+                model = ModelInfo(
+                    id = refEntry?.id ?: "custom",
+                    displayName = refEntry?.displayName ?: "Custom GGUF",
+                    quantization = refEntry?.quantization ?: "unknown",
+                    sizeBytes = actualSize,
+                    sha256 = modelSha,
+                    isReferenceModel = refEntry != null,
+                    hashVerified = hashMatch,
+                    sourceKind = sourceKind,
+                ),
+                workload = WorkloadInfo(
+                    profile = "phase1_gate",
+                    promptId = PROMPT_ID,
+                    promptTokens = 0,
+                    maxTokens = MAX_TOKENS,
+                    contextLength = CTX_LEN,
+                    threads = THREADS,
+                    seed = SEED,
+                    temperature = 0.0,
+                    topK = 1,
+                    topP = 1.0,
+                    reps = 1,
+                    warmupReps = 0,
+                ),
+                policy = PolicyInfo(
+                    requestedMode = "compare_all",
+                    autoSelectedBackend = autoDecision.selectedBackend.wireId,
+                    autoReason = autoDecision.reason,
+                    promotionTableVersion = autoDecision.promotionTableVersion,
+                ),
+                tpu = TpuInfo(directTransportStatus = tpuDirectStatus),
+                legs = listOf(skippedLeg),
+            )
+            val schemaErrors = BenchReceiptV1.validate(refusalReceipt)
+            recordAssertion(
+                "receipt_v1_valid",
+                schemaErrors.isEmpty(),
+                if (schemaErrors.isEmpty()) "0 errors" else schemaErrors.joinToString("; "),
+            )
+            val receiptFile = File(proofDir, "freesched_bench_v1_receipt.json")
+            receiptFile.writeText(refusalReceipt.toJson(2))
+
+            report.put("refused_before_load", true)
+            report.put("refusal_reason", eligibility.reason)
+            report.put("legs", JSONArray())
+            report.put("overall_pass", false)
+            report.put("phase1_cpu_freepvr_gate_pass", false)
+            report.put("assertions", assertions)
+            report.put("receipt_filename", receiptFile.name)
+            val reportFile = File(proofDir, "phase1_gate_report.json")
+            reportFile.writeText(report.toString(2))
+            onProgress("PHASE 1 GATE: REFUSED BEFORE LOAD (${eligibility.reason})")
+            return reportFile
+        }
+
         val requestJson = JSONObject().apply {
             put("prompt", GATE_PROMPT)
             put("prompt_id", PROMPT_ID)

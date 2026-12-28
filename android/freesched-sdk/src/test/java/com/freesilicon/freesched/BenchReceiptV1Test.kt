@@ -179,4 +179,44 @@ class BenchReceiptV1Test {
         val r4 = sampleReceipt(identityVerified = false)
         assertTrue(BenchReceiptV1.validate(r4).any { it.contains("identity_verified") })
     }
+
+    @Test
+    fun rejectsFrozenSchemaStructuralViolations() {
+        val base = sampleReceipt()
+        assertTrue(
+            BenchReceiptV1.validate(base.copy(schemaVersion = "garbage"))
+                .any { it.contains("schema_version") },
+        )
+        assertTrue(
+            BenchReceiptV1.validate(base.copy(receiptId = "not-a-uuid"))
+                .any { it.contains("receipt_id") },
+        )
+        assertTrue(
+            BenchReceiptV1.validate(base.copy(generatedAtUtc = "2026-12-28"))
+                .any { it.contains("generated_at_utc") },
+        )
+        assertTrue(
+            BenchReceiptV1.validate(base.copy(workload = base.workload.copy(contextLength = -1)))
+                .any { it.contains("workload.context_length") },
+        )
+        assertTrue(
+            BenchReceiptV1.validate(base.copy(workload = base.workload.copy(topP = 1.5)))
+                .any { it.contains("workload.top_p") },
+        )
+        assertTrue(
+            BenchReceiptV1.validate(base.copy(device = base.device.copy(sdkInt = 28, devicePageSizeBytes = 1024)))
+                .let { errs -> errs.any { it.contains("device.sdk_int") } && errs.any { it.contains("device.device_page_size_bytes") } },
+        )
+        assertTrue(
+            BenchReceiptV1.validate(base.copy(model = base.model.copy(sha256 = "short", sizeBytes = 0)))
+                .let { errs -> errs.any { it.contains("model.sha256") } && errs.any { it.contains("model.size_bytes") } },
+        )
+        val badLeg = base.legs.first().copy(
+            telemetry = base.legs.first().telemetry.copy(batteryLevelPctAfter = 101),
+        )
+        assertTrue(
+            BenchReceiptV1.validate(base.copy(legs = listOf(badLeg)))
+                .any { it.contains("battery_level_pct_after") },
+        )
+    }
 }

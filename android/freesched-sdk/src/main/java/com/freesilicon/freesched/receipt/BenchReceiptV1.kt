@@ -356,20 +356,243 @@ data class BenchReceiptV1(
             return "$cleanBrand/$cleanModel/$cleanRel/$cleanType/$cleanTags"
         }
 
+        private val SEMVER_RE = Regex("^[0-9]+\\.[0-9]+\\.[0-9]+$")
+        private val UUID_V4_RE = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+        private val UTC_ISO_RE = Regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
+        private val HEX_COMMIT_RE = Regex("^[0-9a-f]{7,40}$")
+        private val SHA256_RE = Regex("^[0-9a-f]{64}$")
+
+        private val VALIDITY_STATUSES = setOf("valid", "invalid", "partial")
+        private val APP_BUILD_TYPES = setOf("release", "debug", "release_candidate")
+        private val PRIVILEGE_STATES = setOf("unrooted_app", "other")
+        private val MODEL_SOURCE_KINDS = setOf("saf_picker", "app_private_test")
+        private val WORKLOAD_PROFILES = setOf("quick", "proof", "phase1_gate")
+        private val POLICY_MODES = setOf("auto", "cpu", "stock_vulkan", "freepvr", "compare_all")
+        private val BACKENDS = setOf("cpu", "stock_vulkan", "freepvr")
+        private val LEG_IDS = setOf("cpu", "stock_vulkan", "freepvr", "auto")
+        private val LEG_STATUSES = setOf("ok", "failed", "unsupported", "skipped")
+        private val LOADER_MODES = setOf("none", "system_vulkan", "explicit_icd_bridge")
+        private val PARITY_STATUSES = setOf(
+            "reference",
+            "char_exact",
+            "token_exact",
+            "within_tolerance",
+            "mismatch",
+            "not_evaluated",
+        )
+        private val ENERGY_SOURCES = setOf(
+            "unvalidated_battery_manager_only",
+            "validated_power_rail",
+            "unavailable",
+        )
+        private val TPU_DIRECT_STATUSES = setOf("eacces_unrooted", "absent", "available")
+        private val TPU_SOUTHBOUND_STATUSES = setOf(
+            "disabled_default",
+            "library_present_inactive",
+            "initialized",
+            "executing",
+        )
+
         fun validate(receipt: BenchReceiptV1): List<String> {
             val errors = mutableListOf<String>()
+
+            // Top-level structural constraints matching schemas/freesched.bench.v1.schema.json
             if (receipt.schema != SCHEMA_ID) errors += "schema must be $SCHEMA_ID"
+            if (!SEMVER_RE.matches(receipt.schemaVersion)) {
+                errors += "schema_version must match semver X.Y.Z"
+            }
+            if (!UUID_V4_RE.matches(receipt.receiptId)) {
+                errors += "receipt_id must be a lowercase UUIDv4"
+            }
+            if (!UTC_ISO_RE.matches(receipt.generatedAtUtc)) {
+                errors += "generated_at_utc must match YYYY-MM-DDTHH:MM:SSZ"
+            }
+
+            // validity
+            if (receipt.validity.status !in VALIDITY_STATUSES) {
+                errors += "validity.status invalid: ${receipt.validity.status}"
+            }
+            receipt.validity.reasons.forEachIndexed { i, r ->
+                if (r.isEmpty()) errors += "validity.reasons[$i] must be non-empty"
+            }
+
+            // app
+            if (receipt.app.name != "FreeSched Workbench") {
+                errors += "app.name must be FreeSched Workbench"
+            }
+            if (receipt.app.version.isEmpty()) errors += "app.version must be non-empty"
+            if (receipt.app.buildType !in APP_BUILD_TYPES) {
+                errors += "app.build_type invalid: ${receipt.app.buildType}"
+            }
+            if (receipt.app.sdkVersion.isEmpty()) errors += "app.sdk_version must be non-empty"
+            if (receipt.app.runtimeName != "llama.cpp") {
+                errors += "app.runtime_name must be llama.cpp"
+            }
+            if (!HEX_COMMIT_RE.matches(receipt.app.runtimeCommit)) {
+                errors += "app.runtime_commit must be 7-40 lowercase hex chars"
+            }
+            if (receipt.app.freepvrReleaseTag != null && receipt.app.freepvrReleaseTag.isEmpty()) {
+                errors += "app.freepvr_release_tag must be null or non-empty"
+            }
+            if (receipt.app.freepvrSoSha256 != null && !SHA256_RE.matches(receipt.app.freepvrSoSha256)) {
+                errors += "app.freepvr_so_sha256 must be 64 lowercase hex chars"
+            }
+
+            // device
+            if (receipt.device.model.isEmpty()) errors += "device.model must be non-empty"
+            if (receipt.device.soc.isEmpty()) errors += "device.soc must be non-empty"
+            if (receipt.device.abi != "arm64-v8a") errors += "device.abi must be arm64-v8a"
+            if (receipt.device.androidRelease.isEmpty()) {
+                errors += "device.android_release must be non-empty"
+            }
+            if (receipt.device.sdkInt < 29) errors += "device.sdk_int must be >= 29"
+            if (receipt.device.buildType.isEmpty()) errors += "device.build_type must be non-empty"
+            if (receipt.device.buildFingerprintClass.isEmpty()) {
+                errors += "device.build_fingerprint_class must be non-empty"
+            }
+            if (receipt.device.ramGbClass < 1) errors += "device.ram_gb_class must be >= 1"
+            if (receipt.device.ramTotalMib < 1L) errors += "device.ram_total_mib must be >= 1"
+            if (receipt.device.devicePageSizeBytes < 4096) {
+                errors += "device.device_page_size_bytes must be >= 4096"
+            }
+            if (receipt.device.privilegeState !in PRIVILEGE_STATES) {
+                errors += "device.privilege_state invalid: ${receipt.device.privilegeState}"
+            }
+            receipt.device.cpuFeatures.forEachIndexed { i, f ->
+                if (f.isEmpty()) errors += "device.cpu_features[$i] must be non-empty"
+            }
+
+            // model
+            if (receipt.model.id.isEmpty()) errors += "model.id must be non-empty"
+            if (receipt.model.displayName.isEmpty()) errors += "model.display_name must be non-empty"
+            if (receipt.model.quantization.isEmpty()) errors += "model.quantization must be non-empty"
+            if (receipt.model.sizeBytes < 1L) errors += "model.size_bytes must be >= 1"
+            if (!SHA256_RE.matches(receipt.model.sha256)) {
+                errors += "model.sha256 must be 64 lowercase hex chars"
+            }
+            if (receipt.model.sourceKind !in MODEL_SOURCE_KINDS) {
+                errors += "model.source_kind invalid: ${receipt.model.sourceKind}"
+            }
+
+            // workload
+            if (receipt.workload.profile !in WORKLOAD_PROFILES) {
+                errors += "workload.profile invalid: ${receipt.workload.profile}"
+            }
+            if (receipt.workload.promptId.isEmpty()) errors += "workload.prompt_id must be non-empty"
+            if (receipt.workload.promptTokens < 0) errors += "workload.prompt_tokens must be >= 0"
+            if (receipt.workload.maxTokens < 1) errors += "workload.max_tokens must be >= 1"
+            if (receipt.workload.contextLength < 1) errors += "workload.context_length must be >= 1"
+            if (receipt.workload.threads < 1) errors += "workload.threads must be >= 1"
+            if (!receipt.workload.temperature.isFinite() || receipt.workload.temperature < 0.0) {
+                errors += "workload.temperature must be finite and >= 0"
+            }
+            if (receipt.workload.topK < 0) errors += "workload.top_k must be >= 0"
+            if (!receipt.workload.topP.isFinite() || receipt.workload.topP < 0.0 || receipt.workload.topP > 1.0) {
+                errors += "workload.top_p must be finite in [0, 1]"
+            }
+            if (receipt.workload.reps < 1) errors += "workload.reps must be >= 1"
+            if (receipt.workload.warmupReps < 0) errors += "workload.warmup_reps must be >= 0"
+
+            // policy
+            if (receipt.policy.requestedMode !in POLICY_MODES) {
+                errors += "policy.requested_mode invalid: ${receipt.policy.requestedMode}"
+            }
+            if (receipt.policy.autoSelectedBackend != null && receipt.policy.autoSelectedBackend !in BACKENDS) {
+                errors += "policy.auto_selected_backend invalid: ${receipt.policy.autoSelectedBackend}"
+            }
+            if (receipt.policy.promotionTableVersion.isEmpty()) {
+                errors += "policy.promotion_table_version must be non-empty"
+            }
+
+            // tpu
+            if (receipt.tpu.directTransportStatus !in TPU_DIRECT_STATUSES) {
+                errors += "tpu.direct_transport_status invalid: ${receipt.tpu.directTransportStatus}"
+            }
+            if (receipt.tpu.southboundStatus !in TPU_SOUTHBOUND_STATUSES) {
+                errors += "tpu.southbound_status invalid: ${receipt.tpu.southboundStatus}"
+            }
+
+            // redaction
             if (!receipt.redaction.piiExcluded) errors += "redaction.pii_excluded must be true"
+            receipt.redaction.excludedFields.forEachIndexed { i, f ->
+                if (f.isEmpty()) errors += "redaction.excluded_fields[$i] must be non-empty"
+            }
+
+            // legs
             if (receipt.legs.isEmpty()) errors += "legs must be non-empty"
 
-            val serialized = receipt.toJson(0)
-            for (pat in FORBIDDEN_PATH_PATTERNS) {
-                if (pat.containsMatchIn(serialized)) {
-                    errors += "redaction violation: matched ${pat.pattern}"
+            fun checkNonNegDouble(v: Double?, label: String) {
+                if (v != null && (!v.isFinite() || v < 0.0)) {
+                    errors += "$label must be finite and >= 0"
                 }
             }
 
             receipt.legs.forEachIndexed { idx, leg ->
+                if (leg.legId !in LEG_IDS) errors += "legs[$idx].leg_id invalid: ${leg.legId}"
+                if (leg.actualBackend !in BACKENDS) {
+                    errors += "legs[$idx].actual_backend invalid: ${leg.actualBackend}"
+                }
+                if (leg.status !in LEG_STATUSES) errors += "legs[$idx].status invalid: ${leg.status}"
+                if (leg.isolatedProcess.isEmpty()) {
+                    errors += "legs[$idx].isolated_process must be non-empty"
+                }
+                if (leg.gpuLayersRequested < 0) errors += "legs[$idx].gpu_layers_requested must be >= 0"
+                if (leg.gpuLayersOffloaded < 0) errors += "legs[$idx].gpu_layers_offloaded must be >= 0"
+
+                if (leg.driver.loaderMode !in LOADER_MODES) {
+                    errors += "legs[$idx].driver.loader_mode invalid: ${leg.driver.loaderMode}"
+                }
+                if (leg.driver.vkGpuDispatches < 0L) errors += "legs[$idx].driver.vk_gpu_dispatches must be >= 0"
+                if (leg.driver.vkQueueSubmits < 0L) errors += "legs[$idx].driver.vk_queue_submits must be >= 0"
+                if (leg.driver.vkMockFallbacks < 0L) errors += "legs[$idx].driver.vk_mock_fallbacks must be >= 0"
+
+                checkNonNegDouble(leg.timing.modelLoadMs, "legs[$idx].timing.model_load_ms")
+                leg.timing.ttftMsSamples.forEachIndexed { sIdx, v ->
+                    checkNonNegDouble(v, "legs[$idx].timing.ttft_ms_samples[$sIdx]")
+                }
+                checkNonNegDouble(leg.timing.ttftMsMedian, "legs[$idx].timing.ttft_ms_median")
+                checkNonNegDouble(leg.timing.ttftMsP95, "legs[$idx].timing.ttft_ms_p95")
+                checkNonNegDouble(leg.timing.prefillTpsMedian, "legs[$idx].timing.prefill_tps_median")
+                checkNonNegDouble(leg.timing.decodeTpsMedian, "legs[$idx].timing.decode_tps_median")
+                if (leg.timing.tokensGenerated < 0) errors += "legs[$idx].timing.tokens_generated must be >= 0"
+                checkNonNegDouble(leg.timing.totalWallMs, "legs[$idx].timing.total_wall_ms")
+
+                if (leg.parity.status !in PARITY_STATUSES) {
+                    errors += "legs[$idx].parity.status invalid: ${leg.parity.status}"
+                }
+                if (leg.parity.outputSha256 != null && !SHA256_RE.matches(leg.parity.outputSha256)) {
+                    errors += "legs[$idx].parity.output_sha256 must be 64 lowercase hex chars"
+                }
+                if (leg.parity.matchingPrefixTokens != null && leg.parity.matchingPrefixTokens < 0) {
+                    errors += "legs[$idx].parity.matching_prefix_tokens must be >= 0"
+                }
+                if (leg.parity.totalComparedTokens != null && leg.parity.totalComparedTokens < 0) {
+                    errors += "legs[$idx].parity.total_compared_tokens must be >= 0"
+                }
+
+                checkNonNegDouble(leg.telemetry.thermalHeadroomBefore, "legs[$idx].telemetry.thermal_headroom_before")
+                checkNonNegDouble(leg.telemetry.thermalHeadroomAfter, "legs[$idx].telemetry.thermal_headroom_after")
+                if (leg.telemetry.batteryTempCBefore != null && !leg.telemetry.batteryTempCBefore.isFinite()) {
+                    errors += "legs[$idx].telemetry.battery_temp_c_before must be finite"
+                }
+                if (leg.telemetry.batteryTempCAfter != null && !leg.telemetry.batteryTempCAfter.isFinite()) {
+                    errors += "legs[$idx].telemetry.battery_temp_c_after must be finite"
+                }
+                if (leg.telemetry.batteryLevelPctBefore != null && leg.telemetry.batteryLevelPctBefore !in 0..100) {
+                    errors += "legs[$idx].telemetry.battery_level_pct_before must be in 0..100"
+                }
+                if (leg.telemetry.batteryLevelPctAfter != null && leg.telemetry.batteryLevelPctAfter !in 0..100) {
+                    errors += "legs[$idx].telemetry.battery_level_pct_after must be in 0..100"
+                }
+                checkNonNegDouble(leg.telemetry.energyJPerTok, "legs[$idx].telemetry.energy_j_per_tok")
+                if (leg.telemetry.energyMeasurementSource !in ENERGY_SOURCES) {
+                    errors += "legs[$idx].telemetry.energy_measurement_source invalid: ${leg.telemetry.energyMeasurementSource}"
+                }
+
+                leg.fallbackEvents.forEachIndexed { fIdx, ev ->
+                    if (ev.code.isEmpty()) errors += "legs[$idx].fallback_events[$fIdx].code must be non-empty"
+                }
+
                 if (leg.telemetry.energyJPerTok != null &&
                     leg.telemetry.energyMeasurementSource != "validated_power_rail"
                 ) {
@@ -396,6 +619,16 @@ data class BenchReceiptV1(
                     }
                 }
             }
+
+            if (errors.none { it.contains("must be finite") }) {
+                val serialized = receipt.toJson(0)
+                for (pat in FORBIDDEN_PATH_PATTERNS) {
+                    if (pat.containsMatchIn(serialized)) {
+                        errors += "redaction violation: matched ${pat.pattern}"
+                    }
+                }
+            }
+
             return errors
         }
     }

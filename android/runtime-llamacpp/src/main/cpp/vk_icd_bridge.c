@@ -330,7 +330,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL bridge_vkEnumeratePhysicalDevices(
 
   g_is_freepvr = (str_contains_ci(g_driver_name, "FreePVR") ||
                   str_contains_ci(g_device_name, "FreePVR") ||
-                  str_contains_ci(g_driver_info, "Mesa"))
+                  str_contains_ci(g_driver_info, "FreePVR"))
                      ? 1
                      : 0;
 
