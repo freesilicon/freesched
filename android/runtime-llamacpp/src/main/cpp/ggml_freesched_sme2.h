@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 /*
  * FreeSched CPU_SME2 dynamic ggml backend plugin interface.
  *
@@ -32,6 +31,7 @@ typedef struct fs_sme2_plugin_telemetry {
 } fs_sme2_plugin_telemetry_t;
 
 int  fs_sme2_plugin_probe_available(void);
+int  fs_sme2_plugin_supports_weight_tensor(int ggml_type, int64_t k_dim, int64_t n_dim);
 void fs_sme2_plugin_set_decode_threads(int n_threads);
 void fs_sme2_plugin_get_telemetry(fs_sme2_plugin_telemetry_t* out);
 void fs_sme2_plugin_reset_counters(void);

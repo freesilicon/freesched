@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: Apache-2.0
 # Package and verify FreeSched Workbench v0.1.0 release artifacts locally.
 # Outputs versioned APK + 3 AARs + SHA256SUMS.txt + release-manifest.json into
 # gitignored runs/release-<version>/ without creating tags or publishing releases.

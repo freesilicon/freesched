@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 /*
  * FreeSched CPU_SME2 GGML_BACKEND_DEVICE_TYPE_ACCEL dynamic backend plugin.
  *
@@ -230,23 +229,13 @@ bool ggml_type_to_fs_act_dtype(enum ggml_type t, int32_t* out) {
   }
 }
 
-/* Read-only clean file-backed VMA cache for safe MADV_DONTNEED eviction. */
-struct CleanFileVma {
-  uintptr_t start;
-  uintptr_t end;
-};
-
-std::mutex g_vma_mu;
-std::vector<CleanFileVma> g_clean_vmas;
-bool g_vmas_loaded = false;
-
-void refresh_clean_vmas_locked() {
-  g_clean_vmas.clear();
+/* Inspect current /proc/self/maps directly (no process-lifetime VMA snapshot) so a
+ * subsequent non-mmap model reusing an unmapped VA range can never inherit eviction
+ * eligibility from a previously unloaded mmap model. Called only once per newly packed tensor. */
+bool is_clean_readonly_file_range(uintptr_t start, uintptr_t end) {
   FILE* fp = std::fopen("/proc/self/maps", "r");
-  if (!fp) {
-    g_vmas_loaded = true;
-    return;
-  }
+  if (!fp) return false;
+  bool match = false;
   char line[512];
   while (std::fgets(line, sizeof(line), fp)) {
     unsigned long long s = 0, e = 0, off = 0, ino = 0;
@@ -255,34 +244,25 @@ void refresh_clean_vmas_locked() {
     int path_pos = 0;
     const int n = std::sscanf(line, "%llx-%llx %7s %llx %15s %llu %n",
                               &s, &e, perms, &off, dev, &ino, &path_pos);
-    if (n >= 6 && perms[0] == 'r' && perms[1] == '-' && perms[2] == '-' && ino != 0) {
-      const char* p = line + path_pos;
-      while (*p == ' ' || *p == '\t') ++p;
-      if (*p == '/') {
-        g_clean_vmas.push_back({static_cast<uintptr_t>(s), static_cast<uintptr_t>(e)});
+    if (n < 6) continue;
+    const uintptr_t vma_start = static_cast<uintptr_t>(s);
+    const uintptr_t vma_end = static_cast<uintptr_t>(e);
+    if (vma_start > start) {
+      break;
+    }
+    if (start >= vma_start && end <= vma_end) {
+      if (perms[0] == 'r' && perms[1] == '-' && perms[2] == '-' && ino != 0) {
+        const char* p = line + path_pos;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p == '/' && std::strncmp(p, "/memfd:", 7) != 0 && std::strncmp(p, "/dev/", 5) != 0) {
+          match = true;
+        }
       }
+      break;
     }
   }
   std::fclose(fp);
-  g_vmas_loaded = true;
-}
-
-bool is_clean_readonly_file_range(uintptr_t start, uintptr_t end) {
-  std::lock_guard<std::mutex> lk(g_vma_mu);
-  auto check = [&]() -> bool {
-    for (const auto& v : g_clean_vmas) {
-      if (start >= v.start && end <= v.end) {
-        return true;
-      }
-    }
-    return false;
-  };
-  if (!g_vmas_loaded) {
-    refresh_clean_vmas_locked();
-  }
-  if (check()) return true;
-  refresh_clean_vmas_locked();
-  return check();
+  return match;
 }
 
 void maybe_evict_clean_file_pages(const void* data, size_t byte_len) {
@@ -990,6 +970,24 @@ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_init(void) {
 
 GGML_BACKEND_API int fs_sme2_plugin_probe_available(void) {
   return get_abi().sme2_available ? 1 : 0;
+}
+
+GGML_BACKEND_API int fs_sme2_plugin_supports_weight_tensor(int ggml_type,
+                                                          int64_t k_dim,
+                                                          int64_t n_dim) {
+  const Sme2Abi& abi = get_abi();
+  if (!abi.sme2_available || k_dim <= 0 || n_dim <= 0) return 0;
+  if (k_dim > UINT32_MAX || n_dim > UINT32_MAX) return 0;
+  int32_t w_dtype = 0;
+  if (!ggml_type_to_fs_weight_dtype(static_cast<enum ggml_type>(ggml_type), &w_dtype)) {
+    return 0;
+  }
+  return abi.supports(kFsPrivSme2AbiV1, w_dtype, 2u,
+                      static_cast<uint32_t>(n_dim),
+                      static_cast<uint32_t>(k_dim),
+                      kFsPrivSme2FlagFastF16) == 1
+             ? 1
+             : 0;
 }
 
 GGML_BACKEND_API void fs_sme2_plugin_set_decode_threads(int n_threads) {

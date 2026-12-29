@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "ggml-backend.h"
+#include "gguf.h"
 #include "ggml_freesched_sme2.h"
 #include "llama.h"
 #include "vk_icd_bridge.h"
@@ -78,7 +79,50 @@ struct LoadedModelHandle {
   int32_t n_gpu_layers_offloaded = 0;
   bool mmap_used = false;
   bool use_vulkan = false;
+  bool use_sme2 = false;
 };
+
+/* Inspect GGUF tensor metadata (no data allocation) to verify the model's matrix weights
+ * are actually eligible for FreeSched_SME2 before altering CPU threading or extra bufts. */
+bool model_is_sme2_eligible(FILE* fp) {
+  if (!fp) return false;
+  std::fseek(fp, 0, SEEK_SET);
+  ggml_context* meta_ctx = nullptr;
+  gguf_init_params gp{};
+  gp.no_alloc = true;
+  gp.ctx = &meta_ctx;
+  gguf_context* gctx = gguf_init_from_file_ptr(fp, gp);
+  std::fseek(fp, 0, SEEK_SET);
+  if (!gctx || !meta_ctx) {
+    if (meta_ctx) ggml_free(meta_ctx);
+    if (gctx) gguf_free(gctx);
+    return false;
+  }
+  int64_t total_matrix = 0;
+  int64_t eligible_matrix = 0;
+  for (ggml_tensor* t = ggml_get_first_tensor(meta_ctx); t != nullptr;
+       t = ggml_get_next_tensor(meta_ctx, t)) {
+    const char* name = ggml_get_name(t);
+    if (name && std::strcmp(name, "token_embd.weight") == 0) {
+      continue;
+    }
+    const int n_dims = ggml_n_dims(t);
+    if (n_dims >= 2 && n_dims <= 3 && t->ne[0] > 1 && t->ne[1] > 1) {
+      ++total_matrix;
+      if (fs_sme2_plugin_supports_weight_tensor(static_cast<int>(t->type), t->ne[0], t->ne[1]) ==
+          1) {
+        ++eligible_matrix;
+      }
+    }
+  }
+  ggml_free(meta_ctx);
+  gguf_free(gctx);
+  const bool eligible = (eligible_matrix > 0) && (eligible_matrix * 2 >= total_matrix);
+  LOGI("SME2 model eligibility: eligible=%d (matrix_tensors=%lld/%lld)",
+       eligible ? 1 : 0, static_cast<long long>(eligible_matrix),
+       static_cast<long long>(total_matrix));
+  return eligible;
+}
 
 /* Return length of prefix consisting of complete UTF-8 sequences (plus any invalid bytes
  * that cannot be completed by future tokens), leaving only a valid incomplete trailing sequence. */
@@ -511,11 +555,11 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeLoadModelFromFd(
   std::vector<ggml_backend_dev_t> devs;
   if (want_gpu && gpu_dev) {
     devs.push_back(gpu_dev);
-    if (cpu_dev) {
-      devs.push_back(cpu_dev);
-    }
-    devs.push_back(nullptr);
   }
+  if (cpu_dev) {
+    devs.push_back(cpu_dev);
+  }
+  devs.push_back(nullptr);
 
   const int dup_fd = dup(static_cast<int>(fd));
   if (dup_fd < 0) {
@@ -529,6 +573,8 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeLoadModelFromFd(
     return 0;
   }
 
+  const bool model_uses_sme2 = (!want_gpu && g_sme2_loaded && model_is_sme2_eligible(fp));
+
   const auto t0 = std::chrono::steady_clock::now();
   llama_model* model = nullptr;
   bool mmap_used = static_cast<bool>(use_mmap);
@@ -538,11 +584,12 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeLoadModelFromFd(
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = want_gpu ? n_gpu_layers : 0;
     mp.load_mode = mode;
-    /* Keep mp.devices null on CPU/SME2 legs so llama_context orders ACCEL (FreeSched_SME2) before CPU. */
-    mp.devices = want_gpu ? devs.data() : nullptr;
+    /* Keep mp.devices null only when this model actually uses FreeSched_SME2 so llama_context
+     * orders ACCEL (FreeSched_SME2) before CPU; unsupported models retain standard CPU devs. */
+    mp.devices = model_uses_sme2 ? nullptr : devs.data();
     mp.main_gpu = 0;
     mp.split_mode = LLAMA_SPLIT_MODE_NONE;
-    if (!want_gpu && g_sme2_loaded) {
+    if (model_uses_sme2) {
       /* Avoid CPU_REPACK duplicating weights when FreeSched_SME2 owns packed dispatch. */
       mp.use_extra_bufts = false;
     }
@@ -583,6 +630,7 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeLoadModelFromFd(
   h->n_gpu_layers_offloaded = offloaded;
   h->mmap_used = mmap_used;
   h->use_vulkan = want_gpu;
+  h->use_sme2 = model_uses_sme2;
 
   if (out_meta && env->GetArrayLength(out_meta) >= 4) {
     jdouble meta[4] = {load_ms, static_cast<jdouble>(offloaded), mmap_used ? 1.0 : 0.0,
@@ -639,7 +687,7 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
   cp.n_ctx = static_cast<uint32_t>(h->n_ctx);
   cp.n_batch = static_cast<uint32_t>(h->n_ctx < 256 ? h->n_ctx : 256);
   cp.n_ubatch = cp.n_batch;
-  if (!h->use_vulkan && g_sme2_loaded) {
+  if (!h->use_vulkan && h->use_sme2) {
     /* Keep ggml-cpu single-threaded (-t 1 -tb 1) so its spinning threadpool does not contend
      * with FreeSched_SME2's 1T F16-FMOPA prefill or multi-thread stateless SMLAL decode pool. */
     cp.n_threads = 1;
@@ -649,6 +697,9 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
   } else {
     cp.n_threads = h->n_threads;
     cp.n_threads_batch = h->n_threads;
+    if (!h->use_vulkan && g_sme2_loaded) {
+      fs_sme2_plugin_reset_counters();
+    }
   }
   cp.flash_attn_type =
       flash_attn_enabled ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
