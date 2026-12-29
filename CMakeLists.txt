@@ -55,7 +55,7 @@ add_library(freesched STATIC
 add_library(freesched::freesched ALIAS freesched)
 
 if (ANDROID)
-  add_library(freesched_jni SHARED android/src/main/cpp/fs_jni.cpp)
+  add_library(freesched_jni SHARED android/freesched-sdk/src/main/cpp/fs_jni.cpp)
   target_link_libraries(freesched_jni PRIVATE freesched log)
   target_compile_features(freesched_jni PRIVATE cxx_std_17)
   target_compile_options(freesched_jni PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
@@ -63,7 +63,7 @@ if (ANDROID)
     -Wl,-z,max-page-size=16384
     -Wl,-z,common-page-size=16384
     -Wl,--undefined=ggml_fs_mul_mat_sme2
-    -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/android/src/main/cpp/freesched.map)
+    -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/android/freesched-sdk/src/main/cpp/freesched.map)
   set_target_properties(freesched_jni PROPERTIES OUTPUT_NAME freesched)
 endif()
 

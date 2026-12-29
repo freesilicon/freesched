@@ -60,7 +60,7 @@ for artifact in "$@"; do
     *.so)
       check_so "$artifact" || FAIL=1
       ;;
-    *.aar)
+    *.aar|*.apk)
       TMP="$(mktemp -d)"
       # shellcheck disable=SC2064
       trap "rm -rf \"$TMP\"" EXIT

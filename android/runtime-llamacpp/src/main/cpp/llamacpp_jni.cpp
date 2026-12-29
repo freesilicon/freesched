@@ -1,0 +1,545 @@
+/*
+ * Thin JNI adapter over pinned llama.cpp + libfreesched_vk_bridge.
+ *
+ * Copyright 2026 FreeSilicon Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include <jni.h>
+
+#include <android/log.h>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+
+#include "ggml-backend.h"
+#include "llama.h"
+#include "vk_icd_bridge.h"
+
+#define LOG_TAG "FreeSchedLlamaJni"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+namespace {
+
+std::string g_last_error;
+bool g_backend_initialized = false;
+bool g_vulkan_enabled = false;
+
+void set_error(const std::string& msg) {
+  g_last_error = msg;
+  LOGE("%s", msg.c_str());
+}
+
+struct LoadedModelHandle {
+  llama_model* model = nullptr;
+  FILE* fp = nullptr;
+  int32_t n_ctx = 512;
+  int32_t n_threads = 4;
+  int32_t n_gpu_layers_requested = 0;
+  int32_t n_gpu_layers_offloaded = 0;
+  bool mmap_used = false;
+  bool use_vulkan = false;
+};
+
+jstring to_jstring(JNIEnv* env, const std::string& s) {
+  return env->NewStringUTF(s.c_str());
+}
+
+std::string from_jstring(JNIEnv* env, jstring js) {
+  if (!js) return "";
+  const char* chars = env->GetStringUTFChars(js, nullptr);
+  if (!chars) return "";
+  std::string out(chars);
+  env->ReleaseStringUTFChars(js, chars);
+  return out;
+}
+
+bool contains_ci(const char* hay, const char* needle) {
+  if (!hay || !needle || !needle[0]) return false;
+  const size_t nlen = std::strlen(needle);
+  for (const char* p = hay; *p; ++p) {
+    size_t i = 0;
+    while (i < nlen && p[i]) {
+      unsigned char a = static_cast<unsigned char>(p[i]);
+      unsigned char b = static_cast<unsigned char>(needle[i]);
+      if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a + ('a' - 'A'));
+      if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b + ('a' - 'A'));
+      if (a != b) break;
+      ++i;
+    }
+    if (i == nlen) return true;
+  }
+  return false;
+}
+
+ggml_backend_dev_t find_device_by_type(bool want_gpu) {
+  const size_t count = ggml_backend_dev_count();
+  for (size_t i = 0; i < count; ++i) {
+    ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+    if (!dev) continue;
+    const auto t = ggml_backend_dev_type(dev);
+    if (want_gpu && (t == GGML_BACKEND_DEVICE_TYPE_GPU || t == GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+      return dev;
+    }
+    if (!want_gpu && t == GGML_BACKEND_DEVICE_TYPE_CPU) {
+      return dev;
+    }
+  }
+  return nullptr;
+}
+
+void log_callback(enum ggml_log_level level, const char* text, void* /*user_data*/) {
+  if (!text) return;
+  if (level == GGML_LOG_LEVEL_ERROR) {
+    __android_log_print(ANDROID_LOG_ERROR, "llama.cpp", "%s", text);
+  } else if (level == GGML_LOG_LEVEL_WARN) {
+    __android_log_print(ANDROID_LOG_WARN, "llama.cpp", "%s", text);
+  } else if (level == GGML_LOG_LEVEL_INFO) {
+    __android_log_print(ANDROID_LOG_INFO, "llama.cpp", "%s", text);
+  }
+}
+
+std::string u64_str(uint64_t v) { return std::to_string(v); }
+std::string u32_str(uint32_t v) { return std::to_string(v); }
+std::string i32_str(int32_t v) { return std::to_string(v); }
+
+}  // namespace
+
+extern "C" {
+
+JNIEXPORT jint JNICALL
+Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeConfigureBridge(
+    JNIEnv* env, jclass /*clazz*/, jint mode, jstring explicit_path, jint expected_identity) {
+  const std::string path = from_jstring(env, explicit_path);
+  const int rc = fs_vk_bridge_configure(
+      static_cast<int>(mode), path.empty() ? nullptr : path.c_str(),
+      static_cast<int>(expected_identity));
+  if (rc != 0) {
+    fs_vk_bridge_telemetry_t tel;
+    fs_vk_bridge_get_telemetry(&tel);
+    set_error(std::string("bridge configure failed: ") + tel.error_detail);
+  }
+  return static_cast<jint>(rc);
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGetBridgeTelemetry(
+    JNIEnv* env, jclass /*clazz*/) {
+  fs_vk_bridge_telemetry_t tel;
+  fs_vk_bridge_get_telemetry(&tel);
+  const std::string fields[20] = {
+      i32_str(tel.configured),
+      i32_str(tel.loaded),
+      i32_str(tel.identity_verified),
+      i32_str(tel.identity_mismatch),
+      i32_str(tel.is_freepvr),
+      i32_str(tel.has_ext_memory_dmabuf),
+      i32_str(tel.has_ext_semaphore_fd),
+      u32_str(tel.vendor_id),
+      u32_str(tel.device_id),
+      u32_str(tel.api_version),
+      u32_str(tel.driver_version),
+      u32_str(tel.driver_id),
+      i32_str(tel.error_code),
+      u64_str(tel.cmd_dispatch_count),
+      u64_str(tel.queue_submit_count),
+      u64_str(tel.mock_fallbacks),
+      std::string(tel.driver_name),
+      std::string(tel.driver_info),
+      std::string(tel.device_name),
+      std::string(tel.error_detail),
+  };
+  jclass str_cls = env->FindClass("java/lang/String");
+  if (!str_cls) return nullptr;
+  jobjectArray arr = env->NewObjectArray(20, str_cls, nullptr);
+  if (!arr) return nullptr;
+  for (jsize i = 0; i < 20; ++i) {
+    jstring js = to_jstring(env, fields[i]);
+    env->SetObjectArrayElement(arr, i, js);
+    env->DeleteLocalRef(js);
+  }
+  return arr;
+}
+
+JNIEXPORT void JNICALL
+Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeResetBridgeCounters(
+    JNIEnv* /*env*/, jclass /*clazz*/) {
+  fs_vk_bridge_reset_counters();
+}
+
+JNIEXPORT jint JNICALL
+Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeInitBackends(
+    JNIEnv* env, jclass /*clazz*/, jstring native_lib_dir, jboolean enable_vulkan) {
+  if (g_backend_initialized) {
+    if (g_vulkan_enabled != static_cast<bool>(enable_vulkan)) {
+      set_error("backend already initialized with different Vulkan mode; restart worker");
+      return -1;
+    }
+    return 0;
+  }
+
+  llama_log_set(log_callback, nullptr);
+  const std::string dir = from_jstring(env, native_lib_dir);
+  if (dir.empty()) {
+    set_error("nativeLibDir is empty");
+    return -1;
+  }
+
+  const std::string cpu_file = dir + "/libggml-cpu.so";
+  const char* cpu_load = (access(cpu_file.c_str(), R_OK) == 0) ? cpu_file.c_str() : "libggml-cpu.so";
+  ggml_backend_reg_t cpu_reg = ggml_backend_load(cpu_load);
+  if (!cpu_reg) {
+    set_error(std::string("failed to load CPU backend: ") + cpu_load);
+    return -2;
+  }
+  LOGI("loaded CPU backend from %s", cpu_load);
+
+  if (enable_vulkan) {
+    const std::string vk_file = dir + "/libggml-vulkan.so";
+    const char* vk_load = (access(vk_file.c_str(), R_OK) == 0) ? vk_file.c_str() : "libggml-vulkan.so";
+    ggml_backend_reg_t vk_reg = ggml_backend_load(vk_load);
+    if (!vk_reg) {
+      fs_vk_bridge_telemetry_t tel;
+      fs_vk_bridge_get_telemetry(&tel);
+      set_error(std::string("failed to load Vulkan backend: ") + vk_load +
+                (tel.error_detail[0] ? std::string(" | ") + tel.error_detail : ""));
+      return -3;
+    }
+    LOGI("loaded Vulkan backend from %s", vk_load);
+  }
+
+  llama_backend_init();
+
+  const size_t dev_count = ggml_backend_dev_count();
+  LOGI("registered %zu ggml devices", dev_count);
+  for (size_t i = 0; i < dev_count; ++i) {
+    ggml_backend_dev_t d = ggml_backend_dev_get(i);
+    LOGI("  dev[%zu]: name=%s desc=%s type=%d", i,
+         ggml_backend_dev_name(d),
+         ggml_backend_dev_description(d),
+         static_cast<int>(ggml_backend_dev_type(d)));
+  }
+
+  if (enable_vulkan) {
+    ggml_backend_dev_t gpu = find_device_by_type(true);
+    fs_vk_bridge_telemetry_t tel;
+    fs_vk_bridge_get_telemetry(&tel);
+    if (!gpu || !tel.identity_verified || tel.identity_mismatch) {
+      set_error(tel.error_detail[0] ? std::string(tel.error_detail)
+                                    : "no verified Vulkan GPU device registered by ggml-vulkan");
+      return -4;
+    }
+  }
+
+  g_backend_initialized = true;
+  g_vulkan_enabled = static_cast<bool>(enable_vulkan);
+  g_last_error.clear();
+  return 0;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGetDeviceSummary(
+    JNIEnv* env, jclass /*clazz*/) {
+  std::string out;
+  const size_t dev_count = ggml_backend_dev_count();
+  for (size_t i = 0; i < dev_count; ++i) {
+    ggml_backend_dev_t d = ggml_backend_dev_get(i);
+    if (!out.empty()) out += "; ";
+    out += ggml_backend_dev_name(d);
+    out += " (";
+    out += ggml_backend_dev_description(d);
+    out += ")";
+  }
+  return to_jstring(env, out);
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeLoadModelFromFd(
+    JNIEnv* env, jclass /*clazz*/, jint fd, jint n_gpu_layers, jint n_ctx, jint n_threads,
+    jboolean use_mmap, jdoubleArray out_meta) {
+  if (fd < 0 || n_ctx <= 0 || n_threads <= 0) {
+    set_error("invalid model load arguments");
+    return 0;
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+    set_error("model descriptor is not a non-empty seekable regular file");
+    return 0;
+  }
+  if (lseek(fd, 0, SEEK_SET) != 0) {
+    set_error("model descriptor is not seekable");
+    return 0;
+  }
+
+  const bool want_gpu = (n_gpu_layers > 0 && g_vulkan_enabled);
+  ggml_backend_dev_t gpu_dev = want_gpu ? find_device_by_type(true) : nullptr;
+  ggml_backend_dev_t cpu_dev = find_device_by_type(false);
+  if (want_gpu && !gpu_dev) {
+    set_error("GPU offload requested but no Vulkan ggml device is available");
+    return 0;
+  }
+
+  std::vector<ggml_backend_dev_t> devs;
+  if (want_gpu && gpu_dev) {
+    devs.push_back(gpu_dev);
+  }
+  if (cpu_dev) {
+    devs.push_back(cpu_dev);
+  }
+  devs.push_back(nullptr);
+
+  const int dup_fd = dup(static_cast<int>(fd));
+  if (dup_fd < 0) {
+    set_error("dup(model_fd) failed");
+    return 0;
+  }
+  FILE* fp = fdopen(dup_fd, "rb");
+  if (!fp) {
+    close(dup_fd);
+    set_error("fdopen(model_fd) failed");
+    return 0;
+  }
+
+  const auto t0 = std::chrono::steady_clock::now();
+  llama_model* model = nullptr;
+  bool mmap_used = static_cast<bool>(use_mmap);
+
+  auto try_load = [&](enum llama_load_mode mode) -> llama_model* {
+    std::fseek(fp, 0, SEEK_SET);
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = want_gpu ? n_gpu_layers : 0;
+    mp.load_mode = mode;
+    mp.devices = devs.data();
+    mp.main_gpu = 0;
+    mp.split_mode = LLAMA_SPLIT_MODE_NONE;
+    return llama_model_load_from_file_ptr(fp, mp);
+  };
+
+  if (use_mmap) {
+    model = try_load(LLAMA_LOAD_MODE_MMAP);
+    if (!model) {
+      LOGI("mmap load failed, retrying with LLAMA_LOAD_MODE_NONE");
+      mmap_used = false;
+      model = try_load(LLAMA_LOAD_MODE_NONE);
+    }
+  } else {
+    model = try_load(LLAMA_LOAD_MODE_NONE);
+  }
+
+  const auto t1 = std::chrono::steady_clock::now();
+  if (!model) {
+    std::fclose(fp);
+    set_error("llama_model_load_from_file_ptr failed on model fd");
+    return 0;
+  }
+
+  const double load_ms =
+      std::chrono::duration<double, std::milli>(t1 - t0).count();
+  const int32_t total_layers = llama_model_n_layer(model);
+  const int32_t offloaded = want_gpu
+                                ? (n_gpu_layers > total_layers ? total_layers : n_gpu_layers)
+                                : 0;
+
+  auto* h = new LoadedModelHandle();
+  h->model = model;
+  h->fp = fp;
+  h->n_ctx = n_ctx;
+  h->n_threads = n_threads;
+  h->n_gpu_layers_requested = want_gpu ? n_gpu_layers : 0;
+  h->n_gpu_layers_offloaded = offloaded;
+  h->mmap_used = mmap_used;
+  h->use_vulkan = want_gpu;
+
+  if (out_meta && env->GetArrayLength(out_meta) >= 4) {
+    jdouble meta[4] = {load_ms, static_cast<jdouble>(offloaded), mmap_used ? 1.0 : 0.0,
+                       static_cast<jdouble>(total_layers)};
+    env->SetDoubleArrayRegion(out_meta, 0, 4, meta);
+  }
+  LOGI("model loaded ms=%.1f layers=%d offloaded=%d mmap=%d gpu=%d",
+       load_ms, total_layers, offloaded, mmap_used ? 1 : 0, want_gpu ? 1 : 0);
+  g_last_error.clear();
+  return static_cast<jlong>(reinterpret_cast<uintptr_t>(h));
+}
+
+JNIEXPORT void JNICALL
+Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeUnloadModel(
+    JNIEnv* /*env*/, jclass /*clazz*/, jlong handle) {
+  auto* h = reinterpret_cast<LoadedModelHandle*>(static_cast<uintptr_t>(handle));
+  if (!h) return;
+  if (h->model) {
+    llama_model_free(h->model);
+    h->model = nullptr;
+  }
+  if (h->fp) {
+    std::fclose(h->fp);
+    h->fp = nullptr;
+  }
+  delete h;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
+    JNIEnv* env, jclass /*clazz*/, jlong handle, jstring jprompt, jint max_tokens, jint /*seed*/,
+    jdoubleArray out_stats, jintArray out_token_ids, jobject callback) {
+  auto* h = reinterpret_cast<LoadedModelHandle*>(static_cast<uintptr_t>(handle));
+  if (!h || !h->model || max_tokens <= 0) {
+    set_error("invalid generation arguments");
+    return nullptr;
+  }
+  const std::string prompt = from_jstring(env, jprompt);
+  const llama_vocab* vocab = llama_model_get_vocab(h->model);
+  if (!vocab) {
+    set_error("model vocab is null");
+    return nullptr;
+  }
+
+  llama_context_params cp = llama_context_default_params();
+  cp.n_ctx = static_cast<uint32_t>(h->n_ctx);
+  cp.n_batch = static_cast<uint32_t>(h->n_ctx < 256 ? h->n_ctx : 256);
+  cp.n_ubatch = cp.n_batch;
+  cp.n_threads = h->n_threads;
+  cp.n_threads_batch = h->n_threads;
+  cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+
+  llama_context* ctx = llama_init_from_model(h->model, cp);
+  if (!ctx) {
+    set_error("llama_init_from_model failed");
+    return nullptr;
+  }
+
+  std::vector<llama_token> prompt_tokens(prompt.size() + 32);
+  int32_t n_prompt = llama_tokenize(
+      vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()),
+      prompt_tokens.data(), static_cast<int32_t>(prompt_tokens.size()), true, true);
+  if (n_prompt < 0) {
+    prompt_tokens.resize(static_cast<size_t>(-n_prompt) + 4);
+    n_prompt = llama_tokenize(
+        vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()),
+        prompt_tokens.data(), static_cast<int32_t>(prompt_tokens.size()), true, true);
+  }
+  if (n_prompt <= 0) {
+    llama_free(ctx);
+    set_error("prompt tokenization failed");
+    return nullptr;
+  }
+  prompt_tokens.resize(static_cast<size_t>(n_prompt));
+
+  llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
+  llama_sampler* smpl = llama_sampler_chain_init(sparams);
+  llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+
+  jmethodID on_token_mid = nullptr;
+  if (callback) {
+    jclass cb_cls = env->GetObjectClass(callback);
+    on_token_mid = env->GetMethodID(cb_cls, "onToken", "(Ljava/lang/String;)V");
+    env->DeleteLocalRef(cb_cls);
+  }
+
+  const auto wall_start = std::chrono::steady_clock::now();
+  const auto prefill_start = wall_start;
+  llama_batch batch = llama_batch_get_one(prompt_tokens.data(), n_prompt);
+  if (llama_decode(ctx, batch) != 0) {
+    llama_sampler_free(smpl);
+    llama_free(ctx);
+    set_error("prompt prefill llama_decode failed");
+    return nullptr;
+  }
+  const auto prefill_end = std::chrono::steady_clock::now();
+
+  std::string output;
+  std::vector<int32_t> generated_ids;
+  generated_ids.reserve(static_cast<size_t>(max_tokens));
+
+  double ttft_ms = std::chrono::duration<double, std::milli>(prefill_end - prefill_start).count();
+  bool got_first_token = false;
+  auto decode_start = prefill_end;
+
+  for (int i = 0; i < max_tokens; ++i) {
+    const llama_token tok = llama_sampler_sample(smpl, ctx, -1);
+    if (!got_first_token) {
+      const auto first_tok_t = std::chrono::steady_clock::now();
+      ttft_ms = std::chrono::duration<double, std::milli>(first_tok_t - prefill_start).count();
+      decode_start = first_tok_t;
+      got_first_token = true;
+    }
+    if (llama_vocab_is_eog(vocab, tok)) {
+      break;
+    }
+    generated_ids.push_back(static_cast<int32_t>(tok));
+
+    char buf[256];
+    const int32_t n = llama_token_to_piece(vocab, tok, buf, sizeof(buf), 0, false);
+    if (n > 0) {
+      std::string piece(buf, static_cast<size_t>(n));
+      output += piece;
+      if (callback && on_token_mid) {
+        jstring jp = to_jstring(env, piece);
+        env->CallVoidMethod(callback, on_token_mid, jp);
+        env->DeleteLocalRef(jp);
+      }
+    }
+
+    if (i + 1 >= max_tokens) {
+      break;
+    }
+    llama_token next_tok = tok;
+    llama_batch next_batch = llama_batch_get_one(&next_tok, 1);
+    if (llama_decode(ctx, next_batch) != 0) {
+      set_error("decode step llama_decode failed");
+      llama_sampler_free(smpl);
+      llama_free(ctx);
+      return nullptr;
+    }
+  }
+
+  const auto wall_end = std::chrono::steady_clock::now();
+  const double prefill_ms =
+      std::chrono::duration<double, std::milli>(prefill_end - prefill_start).count();
+  const double decode_ms =
+      std::chrono::duration<double, std::milli>(wall_end - decode_start).count();
+  const double total_wall_ms =
+      std::chrono::duration<double, std::milli>(wall_end - wall_start).count();
+  const double prefill_tps = prefill_ms > 0.0 ? (n_prompt * 1000.0 / prefill_ms) : 0.0;
+  const int32_t n_gen = static_cast<int32_t>(generated_ids.size());
+  const double decode_tps =
+      (decode_ms > 0.0 && n_gen > 1) ? ((n_gen - 1) * 1000.0 / decode_ms) : 0.0;
+
+  if (out_stats && env->GetArrayLength(out_stats) >= 8) {
+    jdouble stats[8] = {
+        static_cast<jdouble>(n_prompt),
+        static_cast<jdouble>(n_gen),
+        ttft_ms,
+        prefill_tps,
+        decode_tps,
+        total_wall_ms,
+        prefill_ms,
+        decode_ms,
+    };
+    env->SetDoubleArrayRegion(out_stats, 0, 8, stats);
+  }
+  if (out_token_ids && !generated_ids.empty()) {
+    const jsize cap = env->GetArrayLength(out_token_ids);
+    const jsize copy_n = static_cast<jsize>(generated_ids.size()) < cap
+                             ? static_cast<jsize>(generated_ids.size())
+                             : cap;
+    env->SetIntArrayRegion(out_token_ids, 0, copy_n, generated_ids.data());
+  }
+
+  llama_sampler_free(smpl);
+  llama_free(ctx);
+  (void)contains_ci;
+  g_last_error.clear();
+  return to_jstring(env, output);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGetLastError(
+    JNIEnv* env, jclass /*clazz*/) {
+  return to_jstring(env, g_last_error);
+}
+
+}  // extern "C"

@@ -1,0 +1,70 @@
+// Copyright 2026 FreeSilicon Contributors
+// SPDX-License-Identifier: Apache-2.0
+package com.freesilicon.freesched
+
+import com.freesilicon.freesched.policy.ReferenceModelManifest
+import com.freesilicon.freesched.policy.SchedulingPolicy
+import com.freesilicon.freesched.runtime.BackendId
+import com.freesilicon.freesched.runtime.FailureCode
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SchedulingPolicyTest {
+    @Test
+    fun autoDefaultsToCpuOnPixelAndUnknownDevices() {
+        val pixel = SchedulingPolicy.selectAutoBackend("Pixel 11 Pro XL", ReferenceModelManifest.QWEN3_4B_ID)
+        assertEquals(BackendId.CPU, pixel.selectedBackend)
+        assertEquals(SchedulingPolicy.CPU_DEFAULT_REASON, pixel.reason)
+
+        val unknown = SchedulingPolicy.selectAutoBackend("GenericPhone", ReferenceModelManifest.QWEN3_4B_ID)
+        assertEquals(BackendId.CPU, unknown.selectedBackend)
+        assertEquals(SchedulingPolicy.CPU_UNKNOWN_DEVICE_REASON, unknown.reason)
+    }
+
+    @Test
+    fun pocketCoder13bIsGatedTo16GbDevices() {
+        val on12gb = SchedulingPolicy.checkModelEligibility(
+            modelId = ReferenceModelManifest.POCKETCODER_13B_V53_ID,
+            modelSizeBytes = 7_500L * 1024L * 1024L,
+            contextLength = 512,
+            ramTotalMib = 11_800L,
+            ramAvailableMib = 9_500L,
+        )
+        assertFalse(on12gb.allowed)
+        assertEquals(FailureCode.OOM_GUARD_REFUSED, on12gb.failureCode)
+
+        val on16gb = SchedulingPolicy.checkModelEligibility(
+            modelId = ReferenceModelManifest.POCKETCODER_13B_V53_ID,
+            modelSizeBytes = 7_500L * 1024L * 1024L,
+            contextLength = 512,
+            ramTotalMib = 15_600L,
+            ramAvailableMib = 12_000L,
+        )
+        assertTrue(on16gb.allowed)
+    }
+
+    @Test
+    fun oomGuardRejectsInsufficientAvailableRamAndLong8GbContext() {
+        val lowRam = SchedulingPolicy.checkModelEligibility(
+            modelId = ReferenceModelManifest.QWEN3_4B_ID,
+            modelSizeBytes = ReferenceModelManifest.QWEN3_4B_SIZE_BYTES,
+            contextLength = 512,
+            ramTotalMib = 15_600L,
+            ramAvailableMib = 2_000L,
+        )
+        assertFalse(lowRam.allowed)
+        assertEquals(FailureCode.OOM_GUARD_REFUSED, lowRam.failureCode)
+
+        val long8gb = SchedulingPolicy.checkModelEligibility(
+            modelId = ReferenceModelManifest.QWEN3_4B_ID,
+            modelSizeBytes = ReferenceModelManifest.QWEN3_4B_SIZE_BYTES,
+            contextLength = 2048,
+            ramTotalMib = 7_600L,
+            ramAvailableMib = 6_000L,
+        )
+        assertFalse(long8gb.allowed)
+        assertEquals(FailureCode.OOM_GUARD_REFUSED, long8gb.failureCode)
+    }
+}

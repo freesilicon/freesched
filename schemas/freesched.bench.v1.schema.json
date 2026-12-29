@@ -1,0 +1,440 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://freesilicon.org/schemas/freesched/freesched.bench.v1.schema.json",
+  "title": "FreeSched Workbench Redacted Benchmark Receipt (v1)",
+  "description": "Versioned, redacted, reproducible diagnostic record emitted by FreeSched Workbench. Excludes device serials, Android IDs, IMEIs, user paths, and conversation/prompt text.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "schema_version",
+    "receipt_id",
+    "generated_at_utc",
+    "validity",
+    "app",
+    "device",
+    "model",
+    "workload",
+    "policy",
+    "tpu",
+    "legs",
+    "redaction"
+  ],
+  "properties": {
+    "schema": {
+      "const": "freesched.bench.v1"
+    },
+    "schema_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "receipt_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "generated_at_utc": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "validity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "reasons", "is_diagnostic_only"],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["valid", "invalid", "partial"]
+        },
+        "reasons": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "is_diagnostic_only": {
+          "type": "boolean"
+        }
+      }
+    },
+    "app": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "version",
+        "build_type",
+        "sdk_version",
+        "runtime_name",
+        "runtime_commit",
+        "freepvr_release_tag",
+        "freepvr_so_sha256"
+      ],
+      "properties": {
+        "name": { "const": "FreeSched Workbench" },
+        "version": { "type": "string", "minLength": 1 },
+        "build_type": {
+          "type": "string",
+          "enum": ["release", "debug", "release_candidate"]
+        },
+        "sdk_version": { "type": "string", "minLength": 1 },
+        "runtime_name": { "const": "llama.cpp" },
+        "runtime_commit": { "type": "string", "pattern": "^[0-9a-f]{7,40}$" },
+        "freepvr_release_tag": { "type": ["string", "null"], "minLength": 1 },
+        "freepvr_so_sha256": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "device": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "model",
+        "soc",
+        "abi",
+        "android_release",
+        "sdk_int",
+        "build_type",
+        "build_fingerprint_class",
+        "ram_gb_class",
+        "ram_total_mib",
+        "device_page_size_bytes",
+        "artifact_16k_aligned",
+        "privilege_state",
+        "cpu_features"
+      ],
+      "properties": {
+        "model": { "type": "string", "minLength": 1 },
+        "soc": { "type": "string", "minLength": 1 },
+        "abi": { "const": "arm64-v8a" },
+        "android_release": { "type": "string", "minLength": 1 },
+        "sdk_int": { "type": "integer", "minimum": 29 },
+        "build_type": { "type": "string", "minLength": 1 },
+        "build_fingerprint_class": { "type": "string", "minLength": 1 },
+        "ram_gb_class": { "type": "integer", "minimum": 1 },
+        "ram_total_mib": { "type": "integer", "minimum": 1 },
+        "device_page_size_bytes": { "type": "integer", "minimum": 4096 },
+        "artifact_16k_aligned": { "type": "boolean" },
+        "privilege_state": {
+          "type": "string",
+          "enum": ["unrooted_app", "other"]
+        },
+        "cpu_features": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "display_name",
+        "quantization",
+        "size_bytes",
+        "sha256",
+        "is_reference_model",
+        "hash_verified",
+        "source_kind"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "display_name": { "type": "string", "minLength": 1 },
+        "quantization": { "type": "string", "minLength": 1 },
+        "size_bytes": { "type": "integer", "minimum": 1 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "is_reference_model": { "type": "boolean" },
+        "hash_verified": { "type": "boolean" },
+        "source_kind": {
+          "type": "string",
+          "enum": ["saf_picker", "app_private_test"]
+        }
+      }
+    },
+    "workload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile",
+        "prompt_id",
+        "prompt_tokens",
+        "max_tokens",
+        "context_length",
+        "threads",
+        "seed",
+        "temperature",
+        "top_k",
+        "top_p",
+        "reps",
+        "warmup_reps"
+      ],
+      "properties": {
+        "profile": {
+          "type": "string",
+          "enum": ["quick", "proof", "phase1_gate"]
+        },
+        "prompt_id": { "type": "string", "minLength": 1 },
+        "prompt_tokens": { "type": "integer", "minimum": 0 },
+        "max_tokens": { "type": "integer", "minimum": 1 },
+        "context_length": { "type": "integer", "minimum": 1 },
+        "threads": { "type": "integer", "minimum": 1 },
+        "seed": { "type": "integer" },
+        "temperature": { "type": "number", "minimum": 0 },
+        "top_k": { "type": "integer", "minimum": 0 },
+        "top_p": { "type": "number", "minimum": 0, "maximum": 1 },
+        "reps": { "type": "integer", "minimum": 1 },
+        "warmup_reps": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requested_mode",
+        "auto_selected_backend",
+        "auto_reason",
+        "promotion_table_version"
+      ],
+      "properties": {
+        "requested_mode": {
+          "type": "string",
+          "enum": ["auto", "cpu", "stock_vulkan", "freepvr", "compare_all"]
+        },
+        "auto_selected_backend": {
+          "type": ["string", "null"],
+          "enum": ["cpu", "stock_vulkan", "freepvr", null]
+        },
+        "auto_reason": { "type": ["string", "null"] },
+        "promotion_table_version": { "type": "string", "minLength": 1 }
+      }
+    },
+    "tpu": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["direct_transport_status", "southbound_status"],
+      "properties": {
+        "direct_transport_status": {
+          "type": "string",
+          "enum": ["eacces_unrooted", "absent", "available"]
+        },
+        "southbound_status": {
+          "type": "string",
+          "enum": [
+            "disabled_default",
+            "library_present_inactive",
+            "initialized",
+            "executing"
+          ]
+        }
+      }
+    },
+    "legs": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "leg_id",
+          "actual_backend",
+          "status",
+          "failure_reason",
+          "isolated_process",
+          "gpu_layers_requested",
+          "gpu_layers_offloaded",
+          "driver",
+          "timing",
+          "parity",
+          "telemetry",
+          "fallback_events"
+        ],
+        "properties": {
+          "leg_id": {
+            "type": "string",
+            "enum": ["cpu", "stock_vulkan", "freepvr", "auto"]
+          },
+          "actual_backend": {
+            "type": "string",
+            "enum": ["cpu", "stock_vulkan", "freepvr"]
+          },
+          "status": {
+            "type": "string",
+            "enum": ["ok", "failed", "unsupported", "skipped"]
+          },
+          "failure_reason": { "type": ["string", "null"] },
+          "isolated_process": { "type": "string", "minLength": 1 },
+          "gpu_layers_requested": { "type": "integer", "minimum": 0 },
+          "gpu_layers_offloaded": { "type": "integer", "minimum": 0 },
+          "driver": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "loader_mode",
+              "driver_name",
+              "driver_info",
+              "device_name",
+              "vendor_id",
+              "device_id",
+              "vulkan_api_version",
+              "driver_version",
+              "vk_is_freepvr",
+              "vk_has_ext_memory_dmabuf",
+              "vk_has_ext_semaphore_fd",
+              "vk_gpu_dispatches",
+              "vk_queue_submits",
+              "vk_mock_fallbacks",
+              "identity_verified"
+            ],
+            "properties": {
+              "loader_mode": {
+                "type": "string",
+                "enum": ["none", "system_vulkan", "explicit_icd_bridge"]
+              },
+              "driver_name": { "type": "string" },
+              "driver_info": { "type": "string" },
+              "device_name": { "type": "string" },
+              "vendor_id": { "type": ["string", "null"] },
+              "device_id": { "type": ["string", "null"] },
+              "vulkan_api_version": { "type": ["string", "null"] },
+              "driver_version": { "type": ["string", "null"] },
+              "vk_is_freepvr": { "type": "boolean" },
+              "vk_has_ext_memory_dmabuf": { "type": "boolean" },
+              "vk_has_ext_semaphore_fd": { "type": "boolean" },
+              "vk_gpu_dispatches": { "type": "integer", "minimum": 0 },
+              "vk_queue_submits": { "type": "integer", "minimum": 0 },
+              "vk_mock_fallbacks": { "type": "integer", "minimum": 0 },
+              "identity_verified": { "type": "boolean" }
+            }
+          },
+          "timing": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "model_load_ms",
+              "ttft_ms_samples",
+              "ttft_ms_median",
+              "ttft_ms_p95",
+              "prefill_tps_median",
+              "decode_tps_median",
+              "tokens_generated",
+              "total_wall_ms"
+            ],
+            "properties": {
+              "model_load_ms": { "type": ["number", "null"], "minimum": 0 },
+              "ttft_ms_samples": {
+                "type": "array",
+                "items": { "type": "number", "minimum": 0 }
+              },
+              "ttft_ms_median": { "type": ["number", "null"], "minimum": 0 },
+              "ttft_ms_p95": { "type": ["number", "null"], "minimum": 0 },
+              "prefill_tps_median": { "type": ["number", "null"], "minimum": 0 },
+              "decode_tps_median": { "type": ["number", "null"], "minimum": 0 },
+              "tokens_generated": { "type": "integer", "minimum": 0 },
+              "total_wall_ms": { "type": ["number", "null"], "minimum": 0 }
+            }
+          },
+          "parity": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "reference_leg",
+              "status",
+              "output_sha256",
+              "matching_prefix_tokens",
+              "total_compared_tokens"
+            ],
+            "properties": {
+              "reference_leg": { "type": ["string", "null"] },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "reference",
+                  "char_exact",
+                  "token_exact",
+                  "within_tolerance",
+                  "mismatch",
+                  "not_evaluated"
+                ]
+              },
+              "output_sha256": {
+                "type": ["string", "null"],
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "matching_prefix_tokens": { "type": ["integer", "null"], "minimum": 0 },
+              "total_compared_tokens": { "type": ["integer", "null"], "minimum": 0 }
+            }
+          },
+          "telemetry": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "thermal_headroom_before",
+              "thermal_headroom_after",
+              "thermal_status_before",
+              "thermal_status_after",
+              "battery_temp_c_before",
+              "battery_temp_c_after",
+              "battery_level_pct_before",
+              "battery_level_pct_after",
+              "energy_j_per_tok",
+              "energy_measurement_source",
+              "energy_unvalidated_reason"
+            ],
+            "properties": {
+              "thermal_headroom_before": { "type": ["number", "null"], "minimum": 0 },
+              "thermal_headroom_after": { "type": ["number", "null"], "minimum": 0 },
+              "thermal_status_before": { "type": ["string", "null"] },
+              "thermal_status_after": { "type": ["string", "null"] },
+              "battery_temp_c_before": { "type": ["number", "null"] },
+              "battery_temp_c_after": { "type": ["number", "null"] },
+              "battery_level_pct_before": {
+                "type": ["integer", "null"],
+                "minimum": 0,
+                "maximum": 100
+              },
+              "battery_level_pct_after": {
+                "type": ["integer", "null"],
+                "minimum": 0,
+                "maximum": 100
+              },
+              "energy_j_per_tok": { "type": ["number", "null"], "minimum": 0 },
+              "energy_measurement_source": {
+                "type": "string",
+                "enum": [
+                  "unvalidated_battery_manager_only",
+                  "validated_power_rail",
+                  "unavailable"
+                ]
+              },
+              "energy_unvalidated_reason": { "type": ["string", "null"] }
+            }
+          },
+          "fallback_events": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["code", "detail"],
+              "properties": {
+                "code": { "type": "string", "minLength": 1 },
+                "detail": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "redaction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pii_excluded", "excluded_fields"],
+      "properties": {
+        "pii_excluded": { "const": true },
+        "excluded_fields": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Copyright 2026 FreeSilicon Contributors - SPDX-License-Identifier: Apache-2.0 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application
+        android:allowBackup="false"
+        android:label="FreeSched Workbench"
+        android:extractNativeLibs="false"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".worker.CpuWorkerService"
+            android:exported="false"
+            android:process=":worker_cpu" />
+
+        <service
+            android:name=".worker.StockVkWorkerService"
+            android:exported="false"
+            android:process=":worker_stock" />
+
+        <service
+            android:name=".worker.FreePvrWorkerService"
+            android:exported="false"
+            android:process=":worker_freepvr" />
+    </application>
+</manifest>

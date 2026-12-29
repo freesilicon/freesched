@@ -167,7 +167,7 @@ jobs:
               "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install $MISSING
             fi
           fi
-          cmake -S android/src/main/cpp -B build-android-aar \
+          cmake -S android/freesched-sdk/src/main/cpp -B build-android-aar \
             -DCMAKE_TOOLCHAIN_FILE="$NDK_ROOT/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-29 \
@@ -179,9 +179,10 @@ jobs:
           READELF="$(find "$NDK_ROOT/toolchains/llvm/prebuilt" -maxdepth 3 -path '*/bin/llvm-readelf' \( -type f -o -type l \) 2>/dev/null | head -n 1 || true)"
           ZIPALIGN="$(find "$SDK_ROOT/build-tools" -maxdepth 2 -name 'zipalign' -type f 2>/dev/null | sort -V | tail -n 1 || true)"
           READELF="$READELF" ZIPALIGN="$ZIPALIGN" ./scripts/verify-android-16k-aar.sh "$SO"
+          python3 -m unittest tests/test_freesched_bench_schema.py
           ANDROID_HOME="$SDK_ROOT" ANDROID_SDK_ROOT="$SDK_ROOT" ANDROID_NDK_HOME="$NDK_ROOT" \
-            gradle -p android assembleRelease --no-daemon
-          AAR="$(find android/build/outputs/aar -name '*-release.aar' | head -n 1)"
+            gradle -p android :freesched-sdk:testDebugUnitTest :freesched-sdk:assembleRelease --no-daemon
+          AAR="$(find android/freesched-sdk/build/outputs/aar -name '*-release.aar' | head -n 1)"
           test -n "$AAR"
           READELF="$READELF" ZIPALIGN="$ZIPALIGN" ./scripts/verify-android-16k-aar.sh "$AAR"
 
