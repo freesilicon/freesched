@@ -748,8 +748,8 @@ void test_ggml_mul_mat_bridge() {
     return fs_priv_sme2_mul_mat_v1(&a);
   };
 
-  /* Selective dispatch policy (D6): Q4_0 wins by default; dense Q4_K prefill is enabled by
-   * default when hardware supports 2-way F16->F32 FMOPA and requires opt-in otherwise. */
+  /* Selective dispatch policy (D6): Q4_0 wins by default; dense Q4_K prefill (m_dim > 1) and Q6_K
+   * require explicit opt-in flags (FAST_F16 or ENABLE_Q4_K_FP32 for Q4_K). */
   const fs_sme2_caps& caps   = fs_sme2_probe();
   const int           usable = caps.usable ? 1 : 0;
   const int           f16ok  = (caps.usable && caps.f16f32) ? 1 : 0;
@@ -758,7 +758,7 @@ void test_ggml_mul_mat_bridge() {
   CHECK(fs_priv_sme2_supports_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q4_K, 1u, 256u, 256u,
                                  FS_PRIV_SME2_FLAG_NONE) == usable);
   CHECK(fs_priv_sme2_supports_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q4_K, 256u, 256u, 256u,
-                                 FS_PRIV_SME2_FLAG_NONE) == f16ok);
+                                 FS_PRIV_SME2_FLAG_NONE) == 0);
   CHECK(fs_priv_sme2_supports_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q4_K, 256u, 256u, 256u,
                                  FS_PRIV_SME2_FLAG_ENABLE_Q4_K_FP32) == usable);
   CHECK(fs_priv_sme2_supports_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q4_K, 256u, 256u, 256u,
@@ -1871,8 +1871,16 @@ void test_priv_sme2_packed_bridge() {
 
 void test_q6_k_and_gemv_slice() {
   const fs_sme2_caps& caps = fs_sme2_probe();
-  CHECK(fs_priv_sme2_supports_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q6_K, 16u, 64u, 255u, 0u) == 0);
-  CHECK(fs_priv_sme2_supports_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q6_K, 16u, 64u, 256u, 0u) ==
+  CHECK(fs_priv_sme2_supports_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q6_K, 16u, 64u, 255u,
+                                 FS_PRIV_SME2_FLAG_FAST_F16) == 0);
+  /* Default flags=0 rejects Q6_K and dense Q4_K; FAST_F16 explicitly admits both. */
+  CHECK(fs_priv_sme2_supports_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q6_K, 16u, 64u, 256u, 0u) == 0);
+  CHECK(fs_priv_sme2_supports_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q4_K, 16u, 64u, 256u, 0u) == 0);
+  CHECK(fs_priv_sme2_supports_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q6_K, 16u, 64u, 256u,
+                                 FS_PRIV_SME2_FLAG_FAST_F16) ==
+        ((caps.usable && caps.f16f32) ? 1 : 0));
+  CHECK(fs_priv_sme2_supports_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q4_K, 16u, 64u, 256u,
+                                 FS_PRIV_SME2_FLAG_FAST_F16) ==
         ((caps.usable && caps.f16f32) ? 1 : 0));
 
   if (!caps.usable || !caps.f16f32) {
@@ -2133,6 +2141,87 @@ void test_q6_k_and_gemv_slice() {
       bad_sa.slice_count = 4u;
       CHECK(fs_priv_sme2_gemv_packed_slice_v1(&bad_sa) == FS_ERR_INVALID_ARG);
     }
+  }
+
+  /* 4. Exact zero-weight cancellation in Q4_K SMLAL slice (both 64-col and general branches):
+   * d=1, dmin=0, scales[0]=1, qs=0 -> all weights 0; x[0]=1, x[1..31]=0.003 must produce 0. */
+  for (uint32_t zn : {1u, 64u}) {
+    std::vector<fs_block_q4_k_t> zblk(zn);
+    std::memset(zblk.data(), 0, zblk.size() * sizeof(fs_block_q4_k_t));
+    for (uint32_t i = 0; i < zn; ++i) {
+      zblk[i].d         = fs_f32_to_f16(1.0f);
+      zblk[i].scales[0] = 1u;
+    }
+    const size_t         zsz = fs_priv_sme2_packed_size_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q4_K, zn, 256u, 0u);
+    std::vector<uint8_t> zpacked(zsz);
+    fs_priv_sme2_pack_weights_v1_args_t zpa{};
+    zpa.struct_size = static_cast<uint32_t>(sizeof(zpa));
+    zpa.abi_version = FS_PRIV_SME2_ABI_V1;
+    zpa.src0        = zblk.data();
+    zpa.src0_dtype  = FS_DTYPE_Q4_K;
+    zpa.dst         = zpacked.data();
+    zpa.dst_bytes   = zpacked.size();
+    zpa.n_dim       = zn;
+    zpa.k_dim       = 256u;
+    CHECK(fs_priv_sme2_pack_weights_v1(&zpa) == FS_OK);
+
+    std::vector<float> zx(256u, 0.0f), zy(zn, 1.0f);
+    zx[0] = 1.0f;
+    for (uint32_t j = 1u; j < 32u; ++j) zx[j] = 0.003f;
+    fs_priv_sme2_gemv_packed_slice_v1_args_t zsa{};
+    zsa.struct_size       = static_cast<uint32_t>(sizeof(zsa));
+    zsa.abi_version       = FS_PRIV_SME2_ABI_V1;
+    zsa.packed_src0       = zpacked.data();
+    zsa.packed_src0_bytes = zpacked.size();
+    zsa.src1              = zx.data();
+    zsa.src1_dtype        = FS_DTYPE_F32;
+    zsa.dst               = zy.data();
+    zsa.dst_dtype         = FS_DTYPE_F32;
+    zsa.n_dim             = zn;
+    zsa.k_dim             = 256u;
+    zsa.slice_idx         = 0u;
+    zsa.slice_count       = 1u;
+    CHECK(fs_priv_sme2_gemv_packed_slice_v1(&zsa) == FS_OK);
+    for (uint32_t i = 0; i < zn; ++i) {
+      CHECK(std::fabs(zy[i]) <= 1e-6f);
+    }
+  }
+
+  /* 5. Out-of-range F32 activations (> 65504) on packed Q4_0 fallback must not produce NaN. */
+  {
+    fs_block_q4_0_t blk{};
+    blk.d = fs_f32_to_f16(1.0f);
+    for (uint8_t& q : blk.qs) q = 0x88u; /* all nibbles == 8 -> weight == 0 */
+    const size_t         osz = fs_priv_sme2_packed_size_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q4_0, 1u, 32u, 0u);
+    std::vector<uint8_t> opacked(osz);
+    fs_priv_sme2_pack_weights_v1_args_t opa{};
+    opa.struct_size = static_cast<uint32_t>(sizeof(opa));
+    opa.abi_version = FS_PRIV_SME2_ABI_V1;
+    opa.src0        = &blk;
+    opa.src0_dtype  = FS_DTYPE_Q4_0;
+    opa.dst         = opacked.data();
+    opa.dst_bytes   = opacked.size();
+    opa.n_dim       = 1u;
+    opa.k_dim       = 32u;
+    CHECK(fs_priv_sme2_pack_weights_v1(&opa) == FS_OK);
+
+    std::vector<float> ox(32u, 0.0f);
+    ox[0]     = 70000.0f;
+    float out = 1.0f;
+    fs_priv_sme2_mul_mat_packed_v1_args_t oma{};
+    oma.struct_size       = static_cast<uint32_t>(sizeof(oma));
+    oma.abi_version       = FS_PRIV_SME2_ABI_V1;
+    oma.packed_src0       = opacked.data();
+    oma.packed_src0_bytes = opacked.size();
+    oma.src1              = ox.data();
+    oma.src1_dtype        = FS_DTYPE_F32;
+    oma.dst               = &out;
+    oma.dst_dtype         = FS_DTYPE_F32;
+    oma.m_dim             = 1u;
+    oma.n_dim             = 1u;
+    oma.k_dim             = 32u;
+    CHECK(fs_priv_sme2_mul_mat_packed_v1(&oma) == FS_OK);
+    CHECK(std::isfinite(out) && out == 0.0f);
   }
 }
 
