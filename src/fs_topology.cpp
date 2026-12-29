@@ -18,6 +18,9 @@
 #ifdef __linux__
 #include <unistd.h>
 #endif
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 uint64_t fs_now_us(void) {
   struct timespec ts;
@@ -394,6 +397,32 @@ static fs_hw_profile_t fs_detect_profile_from_env_or_os(int* out_is_mock) {
       }
     }
   }
+#ifdef __ANDROID__
+  {
+    /* Android app sandbox (SELinux) denies /proc/device-tree/compatible; use standard ro.* props. */
+    const char* prop_keys[] = {"ro.soc.model", "ro.hardware", "ro.product.model"};
+    for (const char* key : prop_keys) {
+      char val[PROP_VALUE_MAX] = {};
+      if (__system_property_get(key, val) > 0) {
+        if (std::strstr(val, "Tensor G6") != nullptr || std::strstr(val, "malibu") != nullptr ||
+            std::strstr(val, "Pixel 11") != nullptr) {
+          *out_is_mock = 0;
+          return FS_PROFILE_PIXEL11_MALIBU;
+        }
+        if (std::strstr(val, "Tensor G5") != nullptr || std::strstr(val, "laguna") != nullptr ||
+            std::strstr(val, "Pixel 10") != nullptr) {
+          *out_is_mock = 0;
+          return FS_PROFILE_PIXEL10_LAGUNA;
+        }
+        if (std::strstr(val, "IQ9075") != nullptr || std::strstr(val, "iq9075") != nullptr ||
+            std::strstr(val, "QCS9075") != nullptr) {
+          *out_is_mock = 0;
+          return FS_PROFILE_QCOM_IQ9075;
+        }
+      }
+    }
+  }
+#endif
 #endif
 
   *out_is_mock = 1;

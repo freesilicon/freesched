@@ -8,7 +8,7 @@ plugins {
 }
 
 val stagedSo = rootProject.file("../runs/android-deps/freepvr/libvulkan_powervr_mesa.so")
-val expectedSoSha256 = "dd8bbbd48c27e1cd8fbf32eef6f47782f6f71cfed2feb806dfefa1419fe35ad6"
+val expectedSoSha256 = "47e299bbb182d2d36466957e0c2cd10b0677b73f54de37c1a2e610aeed504fe0"
 val generatedJniDir = layout.buildDirectory.dir("generated/jniLibs")
 
 val stageFreePvrIcd by tasks.registering {
@@ -59,7 +59,6 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = false
-            keepDebugSymbols += "**/*.so"
         }
     }
 

@@ -13,6 +13,7 @@ import com.freesilicon.freesched.llamacpp.LlamaCppRuntime
 import com.freesilicon.freesched.runtime.BackendId
 import com.freesilicon.freesched.runtime.InferenceParams
 import com.freesilicon.freesched.workbench.IInferenceWorker
+import com.freesilicon.freesched.workbench.ITokenListener
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -25,6 +26,22 @@ abstract class BaseInferenceWorkerService(
         override fun runInferenceLeg(
             modelPfd: ParcelFileDescriptor,
             requestJson: String,
+        ): String = executeLeg(modelPfd, requestJson, null)
+
+        override fun runStreamingInferenceLeg(
+            modelPfd: ParcelFileDescriptor,
+            requestJson: String,
+            listener: ITokenListener?,
+        ): String = executeLeg(modelPfd, requestJson, listener)
+
+        override fun cancelActiveRun() {
+            LlamaCppNative.nativeRequestCancel()
+        }
+
+        private fun executeLeg(
+            modelPfd: ParcelFileDescriptor,
+            requestJson: String,
+            listener: ITokenListener?,
         ): String {
             return modelPfd.use { pfd ->
                 val req = JSONObject(requestJson)
@@ -38,6 +55,7 @@ abstract class BaseInferenceWorkerService(
                     BackendId.FREEPVR -> FreePvrIcdProvider.resolveLoadIdentifier(this@BaseInferenceWorkerService)
                     else -> null
                 }
+                val defaultFlashAttn = backend != BackendId.STOCK_VULKAN
                 val params = InferenceParams(
                     prompt = req.getString("prompt"),
                     promptId = req.getString("prompt_id"),
@@ -50,6 +68,8 @@ abstract class BaseInferenceWorkerService(
                     topP = req.optDouble("top_p", 1.0),
                     gpuLayers = req.optInt("gpu_layers", if (backend == BackendId.CPU) 0 else 999),
                     useMmap = req.optBoolean("use_mmap", true),
+                    flashAttnEnabled = req.optBoolean("flash_attn_enabled", defaultFlashAttn),
+                    disableVulkanF16 = req.optBoolean("disable_vulkan_f16", false),
                 )
 
                 val runtime = LlamaCppRuntime(applicationInfo.nativeLibraryDir)
@@ -58,7 +78,15 @@ abstract class BaseInferenceWorkerService(
                     backend = backend,
                     explicitDriverPath = explicitPath,
                     params = params,
-                    onToken = null,
+                    onToken = listener?.let { cb ->
+                        { piece ->
+                            try {
+                                cb.onToken(piece)
+                            } catch (_: Exception) {
+                                // Caller disconnected; keep worker resilient.
+                            }
+                        }
+                    },
                 )
 
                 JSONObject().apply {
@@ -76,6 +104,9 @@ abstract class BaseInferenceWorkerService(
                     put("gpu_layers_requested", res.gpuLayersRequested)
                     put("gpu_layers_offloaded", res.gpuLayersOffloaded)
                     put("mmap_used", res.mmapUsed)
+                    put("flash_attn_enabled", params.flashAttnEnabled)
+                    put("disable_vulkan_f16", params.disableVulkanF16)
+                    put("cpu_variant", LlamaCppNative.nativeGetCpuVariant())
                     put("model_load_ms", res.modelLoadMs ?: JSONObject.NULL)
                     put("ttft_ms", res.ttftMs ?: JSONObject.NULL)
                     put("prefill_tps", res.prefillTps ?: JSONObject.NULL)
@@ -122,7 +153,7 @@ abstract class BaseInferenceWorkerService(
                         expectedIdentity = LlamaCppNative.EXPECT_FREEPVR,
                     )
                     if (cfg.loaded) {
-                        LlamaCppNative.nativeInitBackends(applicationInfo.nativeLibraryDir, true)
+                        LlamaCppNative.nativeInitBackends(applicationInfo.nativeLibraryDir, true, false)
                     }
                     runtime.readBridgeTelemetry()
                 }

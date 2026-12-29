@@ -7,8 +7,11 @@
 #include <jni.h>
 
 #include <android/log.h>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <sys/stat.h>
@@ -26,8 +29,22 @@
 namespace {
 
 std::string g_last_error;
+std::string g_cpu_variant = "unknown";
 bool g_backend_initialized = false;
 bool g_vulkan_enabled = false;
+bool g_vulkan_f16_disabled = false;
+std::atomic<bool> g_cancel_requested{false};
+
+static const char* const kAndroidCpuVariants[] = {
+    "libggml-cpu-android_armv9.2_2.so",
+    "libggml-cpu-android_armv9.2_1.so",
+    "libggml-cpu-android_armv9.0_1.so",
+    "libggml-cpu-android_armv8.6_1.so",
+    "libggml-cpu-android_armv8.2_2.so",
+    "libggml-cpu-android_armv8.2_1.so",
+    "libggml-cpu-android_armv8.0_1.so",
+    "libggml-cpu.so",
+};
 
 void set_error(const std::string& msg) {
   g_last_error = msg;
@@ -45,8 +62,111 @@ struct LoadedModelHandle {
   bool use_vulkan = false;
 };
 
+/* Return length of prefix consisting of complete UTF-8 sequences (plus any invalid bytes
+ * that cannot be completed by future tokens), leaving only a valid incomplete trailing sequence. */
+size_t utf8_complete_prefix_len(const std::string& s) {
+  size_t i = 0;
+  const size_t n = s.size();
+  while (i < n) {
+    const uint8_t c = static_cast<uint8_t>(s[i]);
+    if (c < 0x80u) {
+      ++i;
+    } else if ((c & 0xE0u) == 0xC0u) {
+      if (i + 2u > n) break;
+      const uint8_t c1 = static_cast<uint8_t>(s[i + 1u]);
+      i += ((c1 & 0xC0u) == 0x80u) ? 2u : 1u;
+    } else if ((c & 0xF0u) == 0xE0u) {
+      if (i + 3u > n) break;
+      const uint8_t c1 = static_cast<uint8_t>(s[i + 1u]);
+      const uint8_t c2 = static_cast<uint8_t>(s[i + 2u]);
+      if ((c1 & 0xC0u) != 0x80u) {
+        ++i;
+      } else if ((c2 & 0xC0u) != 0x80u) {
+        i += 2u;
+      } else {
+        i += 3u;
+      }
+    } else if ((c & 0xF8u) == 0xF0u) {
+      if (i + 4u > n) break;
+      const uint8_t c1 = static_cast<uint8_t>(s[i + 1u]);
+      const uint8_t c2 = static_cast<uint8_t>(s[i + 2u]);
+      const uint8_t c3 = static_cast<uint8_t>(s[i + 3u]);
+      if ((c1 & 0xC0u) != 0x80u) {
+        ++i;
+      } else if ((c2 & 0xC0u) != 0x80u) {
+        i += 2u;
+      } else if ((c3 & 0xC0u) != 0x80u) {
+        i += 3u;
+      } else {
+        i += 4u;
+      }
+    } else {
+      ++i;
+    }
+  }
+  return i;
+}
+
+/* Safely decode UTF-8 bytes into UTF-16 jchars for JNI NewString (CheckJNI-safe for
+ * 4-byte supplementary codepoints, NUL bytes, and malformed/truncated sequences). */
 jstring to_jstring(JNIEnv* env, const std::string& s) {
-  return env->NewStringUTF(s.c_str());
+  std::vector<jchar> utf16;
+  utf16.reserve(s.size());
+  size_t i = 0;
+  const size_t n = s.size();
+  while (i < n) {
+    const uint8_t c = static_cast<uint8_t>(s[i]);
+    if (c < 0x80u) {
+      utf16.push_back(static_cast<jchar>(c));
+      ++i;
+    } else if ((c & 0xE0u) == 0xC0u && i + 1u < n) {
+      const uint8_t c1 = static_cast<uint8_t>(s[i + 1u]);
+      if ((c1 & 0xC0u) == 0x80u) {
+        const uint32_t cp = ((c & 0x1Fu) << 6) | (c1 & 0x3Fu);
+        if (cp >= 0x80u) {
+          utf16.push_back(static_cast<jchar>(cp));
+          i += 2u;
+          continue;
+        }
+      }
+      utf16.push_back(static_cast<jchar>(0xFFFDu));
+      ++i;
+    } else if ((c & 0xF0u) == 0xE0u && i + 2u < n) {
+      const uint8_t c1 = static_cast<uint8_t>(s[i + 1u]);
+      const uint8_t c2 = static_cast<uint8_t>(s[i + 2u]);
+      if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u) {
+        const uint32_t cp = ((c & 0x0Fu) << 12) | ((c1 & 0x3Fu) << 6) | (c2 & 0x3Fu);
+        if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) {
+          utf16.push_back(static_cast<jchar>(cp));
+          i += 3u;
+          continue;
+        }
+      }
+      utf16.push_back(static_cast<jchar>(0xFFFDu));
+      ++i;
+    } else if ((c & 0xF8u) == 0xF0u && i + 3u < n) {
+      const uint8_t c1 = static_cast<uint8_t>(s[i + 1u]);
+      const uint8_t c2 = static_cast<uint8_t>(s[i + 2u]);
+      const uint8_t c3 = static_cast<uint8_t>(s[i + 3u]);
+      if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u && (c3 & 0xC0u) == 0x80u) {
+        const uint32_t cp =
+            ((c & 0x07u) << 18) | ((c1 & 0x3Fu) << 12) | ((c2 & 0x3Fu) << 6) | (c3 & 0x3Fu);
+        if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+          const uint32_t adj = cp - 0x10000u;
+          utf16.push_back(static_cast<jchar>(0xD800u + (adj >> 10)));
+          utf16.push_back(static_cast<jchar>(0xDC00u + (adj & 0x3FFu)));
+          i += 4u;
+          continue;
+        }
+      }
+      utf16.push_back(static_cast<jchar>(0xFFFDu));
+      ++i;
+    } else {
+      utf16.push_back(static_cast<jchar>(0xFFFDu));
+      ++i;
+    }
+  }
+  return env->NewString(utf16.data(), static_cast<jsize>(utf16.size()));
 }
 
 std::string from_jstring(JNIEnv* env, jstring js) {
@@ -173,10 +293,13 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeResetBridgeCounters
 
 JNIEXPORT jint JNICALL
 Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeInitBackends(
-    JNIEnv* env, jclass /*clazz*/, jstring native_lib_dir, jboolean enable_vulkan) {
+    JNIEnv* env, jclass /*clazz*/, jstring native_lib_dir, jboolean enable_vulkan,
+    jboolean disable_vulkan_f16) {
+  const bool want_vk = static_cast<bool>(enable_vulkan);
+  const bool want_no_f16 = static_cast<bool>(disable_vulkan_f16);
   if (g_backend_initialized) {
-    if (g_vulkan_enabled != static_cast<bool>(enable_vulkan)) {
-      set_error("backend already initialized with different Vulkan mode; restart worker");
+    if (g_vulkan_enabled != want_vk || (want_vk && g_vulkan_f16_disabled != want_no_f16)) {
+      set_error("backend already initialized with different Vulkan/FP16 mode; restart worker");
       return -1;
     }
     return 0;
@@ -189,16 +312,29 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeInitBackends(
     return -1;
   }
 
-  const std::string cpu_file = dir + "/libggml-cpu.so";
-  const char* cpu_load = (access(cpu_file.c_str(), R_OK) == 0) ? cpu_file.c_str() : "libggml-cpu.so";
-  ggml_backend_reg_t cpu_reg = ggml_backend_load(cpu_load);
+  ggml_backend_reg_t cpu_reg = nullptr;
+  for (const char* soname : kAndroidCpuVariants) {
+    const std::string candidate = dir + "/" + soname;
+    const char* cpu_load = (access(candidate.c_str(), R_OK) == 0) ? candidate.c_str() : soname;
+    cpu_reg = ggml_backend_load(cpu_load);
+    if (cpu_reg) {
+      g_cpu_variant = soname;
+      LOGI("loaded CPU backend variant: %s", cpu_load);
+      break;
+    }
+  }
   if (!cpu_reg) {
-    set_error(std::string("failed to load CPU backend: ") + cpu_load);
+    set_error("failed to load any ARM64 CPU backend variant");
     return -2;
   }
-  LOGI("loaded CPU backend from %s", cpu_load);
 
-  if (enable_vulkan) {
+  if (want_vk) {
+    if (want_no_f16) {
+      setenv("GGML_VK_DISABLE_F16", "1", 1);
+      LOGI("GGML_VK_DISABLE_F16=1 enabled (FP32 verification mode)");
+    } else {
+      unsetenv("GGML_VK_DISABLE_F16");
+    }
     const std::string vk_file = dir + "/libggml-vulkan.so";
     const char* vk_load = (access(vk_file.c_str(), R_OK) == 0) ? vk_file.c_str() : "libggml-vulkan.so";
     ggml_backend_reg_t vk_reg = ggml_backend_load(vk_load);
@@ -215,7 +351,7 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeInitBackends(
   llama_backend_init();
 
   const size_t dev_count = ggml_backend_dev_count();
-  LOGI("registered %zu ggml devices", dev_count);
+  LOGI("registered %zu ggml devices (cpu_variant=%s)", dev_count, g_cpu_variant.c_str());
   for (size_t i = 0; i < dev_count; ++i) {
     ggml_backend_dev_t d = ggml_backend_dev_get(i);
     LOGI("  dev[%zu]: name=%s desc=%s type=%d", i,
@@ -224,7 +360,7 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeInitBackends(
          static_cast<int>(ggml_backend_dev_type(d)));
   }
 
-  if (enable_vulkan) {
+  if (want_vk) {
     ggml_backend_dev_t gpu = find_device_by_type(true);
     fs_vk_bridge_telemetry_t tel;
     fs_vk_bridge_get_telemetry(&tel);
@@ -236,9 +372,34 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeInitBackends(
   }
 
   g_backend_initialized = true;
-  g_vulkan_enabled = static_cast<bool>(enable_vulkan);
+  g_vulkan_enabled = want_vk;
+  g_vulkan_f16_disabled = want_no_f16;
   g_last_error.clear();
   return 0;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGetCpuVariant(
+    JNIEnv* env, jclass /*clazz*/) {
+  return to_jstring(env, g_cpu_variant);
+}
+
+JNIEXPORT void JNICALL
+Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeRequestCancel(
+    JNIEnv* /*env*/, jclass /*clazz*/) {
+  g_cancel_requested.store(true, std::memory_order_relaxed);
+}
+
+JNIEXPORT void JNICALL
+Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeClearCancel(
+    JNIEnv* /*env*/, jclass /*clazz*/) {
+  g_cancel_requested.store(false, std::memory_order_relaxed);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeIsCancelRequested(
+    JNIEnv* /*env*/, jclass /*clazz*/) {
+  return g_cancel_requested.load(std::memory_order_relaxed) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jstring JNICALL
@@ -384,11 +545,18 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeUnloadModel(
 JNIEXPORT jstring JNICALL
 Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
     JNIEnv* env, jclass /*clazz*/, jlong handle, jstring jprompt, jint max_tokens, jint /*seed*/,
-    jdoubleArray out_stats, jintArray out_token_ids, jobject callback) {
+    jboolean flash_attn_enabled, jdoubleArray out_stats, jintArray out_token_ids, jobject callback) {
   auto* h = reinterpret_cast<LoadedModelHandle*>(static_cast<uintptr_t>(handle));
   if (!h || !h->model || max_tokens <= 0) {
     set_error("invalid generation arguments");
     return nullptr;
+  }
+  if (g_cancel_requested.load(std::memory_order_relaxed)) {
+    if (out_stats && env->GetArrayLength(out_stats) >= 6) {
+      jdouble zeros[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+      env->SetDoubleArrayRegion(out_stats, 0, 6, zeros);
+    }
+    return to_jstring(env, "");
   }
   const std::string prompt = from_jstring(env, jprompt);
   const llama_vocab* vocab = llama_model_get_vocab(h->model);
@@ -403,7 +571,8 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
   cp.n_ubatch = cp.n_batch;
   cp.n_threads = h->n_threads;
   cp.n_threads_batch = h->n_threads;
-  cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+  cp.flash_attn_type =
+      flash_attn_enabled ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
 
   llama_context* ctx = llama_init_from_model(h->model, cp);
   if (!ctx) {
@@ -428,6 +597,15 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
   }
   prompt_tokens.resize(static_cast<size_t>(n_prompt));
 
+  /* Reserve KV headroom for generation and trim oldest tokens when prompt exceeds context budget. */
+  const int32_t gen_reserve = (max_tokens < h->n_ctx / 2) ? max_tokens : (h->n_ctx / 2);
+  const int32_t max_prompt = (h->n_ctx - gen_reserve > 1) ? (h->n_ctx - gen_reserve) : 1;
+  if (n_prompt > max_prompt) {
+    const size_t drop = static_cast<size_t>(n_prompt - max_prompt);
+    prompt_tokens.erase(prompt_tokens.begin(), prompt_tokens.begin() + static_cast<ptrdiff_t>(drop));
+    n_prompt = static_cast<int32_t>(prompt_tokens.size());
+  }
+
   llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
   llama_sampler* smpl = llama_sampler_chain_init(sparams);
   llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
@@ -441,16 +619,26 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
 
   const auto wall_start = std::chrono::steady_clock::now();
   const auto prefill_start = wall_start;
-  llama_batch batch = llama_batch_get_one(prompt_tokens.data(), n_prompt);
-  if (llama_decode(ctx, batch) != 0) {
-    llama_sampler_free(smpl);
-    llama_free(ctx);
-    set_error("prompt prefill llama_decode failed");
-    return nullptr;
+  const int32_t batch_cap = static_cast<int32_t>(cp.n_batch > 0u ? cp.n_batch : 1u);
+  bool cancelled_in_prefill = false;
+  for (int32_t off = 0; off < n_prompt; off += batch_cap) {
+    if (g_cancel_requested.load(std::memory_order_relaxed)) {
+      cancelled_in_prefill = true;
+      break;
+    }
+    const int32_t chunk = (n_prompt - off < batch_cap) ? (n_prompt - off) : batch_cap;
+    llama_batch batch = llama_batch_get_one(prompt_tokens.data() + off, chunk);
+    if (llama_decode(ctx, batch) != 0) {
+      llama_sampler_free(smpl);
+      llama_free(ctx);
+      set_error("prompt prefill llama_decode failed");
+      return nullptr;
+    }
   }
   const auto prefill_end = std::chrono::steady_clock::now();
 
   std::string output;
+  std::string utf8_pending;
   std::vector<int32_t> generated_ids;
   generated_ids.reserve(static_cast<size_t>(max_tokens));
 
@@ -458,7 +646,12 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
   bool got_first_token = false;
   auto decode_start = prefill_end;
 
-  for (int i = 0; i < max_tokens; ++i) {
+  const int32_t max_gen_room = (h->n_ctx - n_prompt > 0) ? (h->n_ctx - n_prompt) : 0;
+  const int32_t effective_max_tokens = (max_tokens < max_gen_room) ? max_tokens : max_gen_room;
+  for (int i = 0; !cancelled_in_prefill && i < effective_max_tokens; ++i) {
+    if (g_cancel_requested.load(std::memory_order_relaxed)) {
+      break;
+    }
     const llama_token tok = llama_sampler_sample(smpl, ctx, -1);
     if (!got_first_token) {
       const auto first_tok_t = std::chrono::steady_clock::now();
@@ -474,12 +667,17 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
     char buf[256];
     const int32_t n = llama_token_to_piece(vocab, tok, buf, sizeof(buf), 0, false);
     if (n > 0) {
-      std::string piece(buf, static_cast<size_t>(n));
-      output += piece;
+      output.append(buf, static_cast<size_t>(n));
       if (callback && on_token_mid) {
-        jstring jp = to_jstring(env, piece);
-        env->CallVoidMethod(callback, on_token_mid, jp);
-        env->DeleteLocalRef(jp);
+        utf8_pending.append(buf, static_cast<size_t>(n));
+        const size_t ready = utf8_complete_prefix_len(utf8_pending);
+        if (ready > 0u) {
+          std::string chunk = utf8_pending.substr(0, ready);
+          utf8_pending.erase(0, ready);
+          jstring jp = to_jstring(env, chunk);
+          env->CallVoidMethod(callback, on_token_mid, jp);
+          env->DeleteLocalRef(jp);
+        }
       }
     }
 
@@ -494,6 +692,13 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
       llama_free(ctx);
       return nullptr;
     }
+  }
+
+  if (callback && on_token_mid && !utf8_pending.empty()) {
+    jstring jp = to_jstring(env, utf8_pending);
+    env->CallVoidMethod(callback, on_token_mid, jp);
+    env->DeleteLocalRef(jp);
+    utf8_pending.clear();
   }
 
   const auto wall_end = std::chrono::steady_clock::now();

@@ -255,7 +255,7 @@ class Phase1GateRunner(
                     isDiagnosticOnly = true,
                 ),
                 app = AppInfo(
-                    version = "0.1.0-phase1",
+                    version = "0.1.0",
                     buildType = "release",
                     sdkVersion = "0.1.0",
                     runtimeCommit = LlamaCppRuntime.PINNED_LLAMACPP_COMMIT,
@@ -366,10 +366,14 @@ class Phase1GateRunner(
                 "decode_tps=${cpuRaw.optDouble("decode_tps", 0.0)} ttft_ms=${cpuRaw.optDouble("ttft_ms", 0.0)}",
         )
 
-        // 5. Leg 2: Explicit FreePVR (:worker_freepvr)
-        onProgress("Running Leg 2: FreePVR (:worker_freepvr)...")
+        // 5. Leg 2: Explicit FreePVR FP16 (:worker_freepvr, FA_COOPMAT1 sgs64 enabled)
+        onProgress("Running Leg 2: FreePVR FP16 (:worker_freepvr, FA enabled)...")
+        val fpvrReq = JSONObject(requestJson.toString()).apply {
+            put("flash_attn_enabled", true)
+            put("disable_vulkan_f16", false)
+        }
         val fpvrBefore = snapshotThermalBattery()
-        val fpvrRaw = runLegWithFreshFd(modelPfd, FreePvrWorkerService::class.java, "freepvr", 999, requestJson)
+        val fpvrRaw = runLegWithFreshFd(modelPfd, FreePvrWorkerService::class.java, "freepvr", 999, fpvrReq)
         val fpvrAfter = snapshotThermalBattery()
         legsOut.put(fpvrRaw)
         val fpvrDrv = fpvrRaw.optJSONObject("driver") ?: JSONObject()
@@ -391,10 +395,23 @@ class Phase1GateRunner(
                 "err=${fpvrRaw.optString("failure_reason", "")}",
         )
 
-        // 6. Leg 3: Stock System Vulkan (:worker_stock)
-        onProgress("Running Leg 3: Stock Vulkan (:worker_stock)...")
+        // 5b. Leg 2b: Explicit FreePVR FP32 verification (:worker_freepvr, GGML_VK_DISABLE_F16=1)
+        onProgress("Running Leg 2b: FreePVR FP32 verification (GGML_VK_DISABLE_F16=1)...")
+        val fpvrFp32Req = JSONObject(requestJson.toString()).apply {
+            put("flash_attn_enabled", true)
+            put("disable_vulkan_f16", true)
+        }
+        val fpvrFp32Raw = runLegWithFreshFd(modelPfd, FreePvrWorkerService::class.java, "freepvr", 999, fpvrFp32Req)
+        report.put("leg_freepvr_fp32", fpvrFp32Raw)
+
+        // 6. Leg 3: Stock System Vulkan (:worker_stock, FA disabled to avoid ImgTec 26.1 SIGABRT)
+        onProgress("Running Leg 3: Stock Vulkan (:worker_stock, FA disabled)...")
+        val stockReq = JSONObject(requestJson.toString()).apply {
+            put("flash_attn_enabled", false)
+            put("disable_vulkan_f16", false)
+        }
         val stockBefore = snapshotThermalBattery()
-        val stockRaw = runLegWithFreshFd(modelPfd, StockVkWorkerService::class.java, "stock_vulkan", 999, requestJson)
+        val stockRaw = runLegWithFreshFd(modelPfd, StockVkWorkerService::class.java, "stock_vulkan", 999, stockReq)
         val stockAfter = snapshotThermalBattery()
         legsOut.put(stockRaw)
         val stockDrv = stockRaw.optJSONObject("driver") ?: JSONObject()
@@ -426,18 +443,39 @@ class Phase1GateRunner(
             "unique_pids=${pidSet.size} (main,cpu,freepvr,stock)",
         )
 
-        // 8. Parity checks (CPU reference).
+        // 8. Parity checks (CPU reference, D8 contract: coherent prefix >= 12/32 vs ARMv9.2 CPU;
+        //    plus FP16 vs FP32 self-consistency check on FreePVR).
         val cpuText = cpuRaw.optString("output_text", "")
         val cpuTokens = jsonIntList(cpuRaw.optJSONArray("token_ids"))
-        val fpvrParity = computeParity("cpu", cpuText, cpuTokens, fpvrRaw)
-        val stockParity = computeParity("cpu", cpuText, cpuTokens, stockRaw)
-        val fpvrVsStock = computeParity("stock_vulkan", stockRaw.optString("output_text", ""), jsonIntList(stockRaw.optJSONArray("token_ids")), fpvrRaw)
+        val fpvrFp32Text = fpvrFp32Raw.optString("output_text", "")
+        val fpvrFp32Tokens = jsonIntList(fpvrFp32Raw.optJSONArray("token_ids"))
+        val fpvrParity = computeParity("cpu", cpuText, cpuTokens, fpvrRaw, allowFp16Tolerance = true)
+        val fpvrFp32Parity = computeParity("cpu", cpuText, cpuTokens, fpvrFp32Raw, allowFp16Tolerance = true)
+        val fpvrFp16VsFp32 = computeParity("freepvr_fp32", fpvrFp32Text, fpvrFp32Tokens, fpvrRaw, allowFp16Tolerance = false)
+        val stockParity = computeParity("cpu", cpuText, cpuTokens, stockRaw, allowFp16Tolerance = true)
+        val fpvrVsStock = computeParity("stock_vulkan", stockRaw.optString("output_text", ""), jsonIntList(stockRaw.optJSONArray("token_ids")), fpvrRaw, allowFp16Tolerance = true)
         report.put("parity_freepvr_vs_cpu", fpvrParity.toJson())
+        report.put("parity_freepvr_fp32_vs_cpu", fpvrFp32Parity.toJson())
+        report.put("parity_freepvr_fp16_vs_fp32", fpvrFp16VsFp32.toJson())
+        report.put("parity_stock_vs_cpu", stockParity.toJson())
         report.put("parity_freepvr_vs_stock", fpvrVsStock.toJson())
+        val fpvrParityOk = fpvrParity.status in setOf("char_exact", "token_exact", "within_tolerance")
+        val fpvrFp32Ok = fpvrFp32Parity.status in setOf("char_exact", "token_exact", "within_tolerance")
+        val fpvrFp16VsFp32Exact = fpvrFp16VsFp32.status in setOf("char_exact", "token_exact")
         recordAssertion(
             "parity_freepvr_vs_cpu",
-            fpvrParity.status in setOf("char_exact", "token_exact"),
+            fpvrParityOk,
             "status=${fpvrParity.status} prefix=${fpvrParity.matchingPrefixTokens}/${fpvrParity.totalComparedTokens}",
+        )
+        recordAssertion(
+            "parity_freepvr_fp32_vs_cpu",
+            fpvrFp32Ok,
+            "status=${fpvrFp32Parity.status} prefix=${fpvrFp32Parity.matchingPrefixTokens}/${fpvrFp32Parity.totalComparedTokens} decode_tps=${fpvrFp32Raw.optDouble("decode_tps", 0.0)}",
+        )
+        recordAssertion(
+            "parity_freepvr_fp16_vs_fp32",
+            fpvrFp16VsFp32Exact,
+            "status=${fpvrFp16VsFp32.status} prefix=${fpvrFp16VsFp32.matchingPrefixTokens}/${fpvrFp16VsFp32.totalComparedTokens}",
         )
 
         receiptLegs += buildLegInfo("cpu", ":worker_cpu", cpuRaw, cpuBefore, cpuAfter, ParityInfo(null, "reference", cpuRaw.optStringOrNull("output_sha256"), cpuTokens.size, cpuTokens.size))
@@ -484,7 +522,7 @@ class Phase1GateRunner(
         if (!hashMatch) validReasons += "model_hash_mismatch"
         if (!cpuOk) validReasons += "cpu_leg_failed"
         if (!fpvrOk) validReasons += "freepvr_leg_failed"
-        if (fpvrParity.status !in setOf("char_exact", "token_exact")) {
+        if (!fpvrParityOk) {
             validReasons += "freepvr_parity_mismatch"
         }
         if (!stockOk) validReasons += "stock_vulkan_leg_failed"
@@ -499,7 +537,7 @@ class Phase1GateRunner(
                 isDiagnosticOnly = validReasons.isNotEmpty(),
             ),
             app = AppInfo(
-                version = "0.1.0-phase1",
+                version = "0.1.0",
                 buildType = "release",
                 sdkVersion = "0.1.0",
                 runtimeCommit = LlamaCppRuntime.PINNED_LLAMACPP_COMMIT,
@@ -568,8 +606,8 @@ class Phase1GateRunner(
         val receiptFile = File(proofDir, "freesched_bench_v1_receipt.json")
         receiptFile.writeText(receipt.toJson(2))
 
-        val fpvrParityOk = fpvrParity.status in setOf("char_exact", "token_exact")
         val overallPass = hashMatch && eligibility.allowed && cpuOk && fpvrOk && fpvrParityOk &&
+            fpvrFp32Ok && fpvrFp16VsFp32Exact &&
             pidSet.size == 4 && negMissingPass && negWrongPass && schemaErrors.isEmpty()
         val fullThreeLegPass = overallPass && stockOk
         report.put("overall_pass", fullThreeLegPass)
@@ -784,6 +822,7 @@ class Phase1GateRunner(
         refText: String,
         refTokens: List<Int>,
         cand: JSONObject,
+        allowFp16Tolerance: Boolean = false,
     ): ParityInfo {
         if (!cand.optBoolean("ok", false)) {
             return ParityInfo(refLeg, "not_evaluated", null, null, null)
@@ -795,9 +834,17 @@ class Phase1GateRunner(
         while (prefix < compared && refTokens[prefix] == candTokens[prefix]) {
             prefix++
         }
+        val uniqueRatio = if (candTokens.isEmpty()) 0.0 else candTokens.toSet().size.toDouble() / candTokens.size.toDouble()
+        val zeroTokCount = candTokens.count { it == 0 }
+        val coherentFp16 = allowFp16Tolerance &&
+            compared >= 16 &&
+            prefix >= 12 &&
+            uniqueRatio >= 0.25 &&
+            zeroTokCount <= 2
         val status = when {
-            candText == refText && candTokens == refTokens -> "char_exact"
-            candTokens == refTokens -> "token_exact"
+            candText == refText && candTokens == refTokens && compared > 0 -> "char_exact"
+            candTokens == refTokens && compared > 0 -> "token_exact"
+            coherentFp16 -> "within_tolerance"
             else -> "mismatch"
         }
         return ParityInfo(refLeg, status, cand.optStringOrNull("output_sha256"), prefix, compared)

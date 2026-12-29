@@ -43,7 +43,6 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = false
-            keepDebugSymbols += "**/*.so"
         }
     }
 

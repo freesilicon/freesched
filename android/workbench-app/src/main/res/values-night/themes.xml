@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Copyright 2026 FreeSilicon Contributors · SPDX-License-Identifier: Apache-2.0 -->
+<resources>
+    <style name="Theme.FreeSchedWorkbench" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/workbench_canvas</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+    <color name="workbench_canvas">#0E0F12</color>
+</resources>

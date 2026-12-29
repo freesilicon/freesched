@@ -9,11 +9,14 @@ import android.content.ServiceConnection
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import com.freesilicon.freesched.workbench.IInferenceWorker
+import com.freesilicon.freesched.workbench.ITokenListener
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 class IsolatedWorkerClient(private val context: Context) {
+    private val activeBinder = AtomicReference<IInferenceWorker?>()
+
     private fun <T> withService(
         serviceClass: Class<*>,
         bindTimeoutSec: Long = 15L,
@@ -23,12 +26,15 @@ class IsolatedWorkerClient(private val context: Context) {
         val binderRef = AtomicReference<IInferenceWorker?>()
         val conn = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-                binderRef.set(IInferenceWorker.Stub.asInterface(service))
+                val iface = IInferenceWorker.Stub.asInterface(service)
+                binderRef.set(iface)
+                activeBinder.set(iface)
                 latch.countDown()
             }
 
             override fun onServiceDisconnected(name: ComponentName?) {
                 binderRef.set(null)
+                activeBinder.set(null)
             }
         }
         val intent = Intent(context, serviceClass)
@@ -42,6 +48,7 @@ class IsolatedWorkerClient(private val context: Context) {
             val worker = binderRef.get() ?: error("Null binder from ${serviceClass.simpleName}")
             return block(worker)
         } finally {
+            activeBinder.set(null)
             try {
                 binderRef.get()?.terminateSelf()
             } catch (_: Exception) {
@@ -52,8 +59,15 @@ class IsolatedWorkerClient(private val context: Context) {
             } catch (_: Exception) {
                 // Ignore unbind errors after worker termination.
             }
-            // Give Android process manager a brief beat to tear down the isolated process.
             Thread.sleep(300L)
+        }
+    }
+
+    fun cancelActiveRun() {
+        try {
+            activeBinder.get()?.cancelActiveRun()
+        } catch (_: Exception) {
+            // Worker already stopped.
         }
     }
 
@@ -61,8 +75,20 @@ class IsolatedWorkerClient(private val context: Context) {
         serviceClass: Class<*>,
         modelPfd: ParcelFileDescriptor,
         requestJson: String,
+        onToken: ((String) -> Unit)? = null,
     ): String = withService(serviceClass) { worker ->
-        worker.runInferenceLeg(modelPfd, requestJson)
+        if (onToken == null) {
+            worker.runInferenceLeg(modelPfd, requestJson)
+        } else {
+            val listener = object : ITokenListener.Stub() {
+                override fun onToken(piece: String?) {
+                    if (!piece.isNullOrEmpty()) {
+                        onToken(piece)
+                    }
+                }
+            }
+            worker.runStreamingInferenceLeg(modelPfd, requestJson, listener)
+        }
     }
 
     fun runNegativeBridgeTest(
