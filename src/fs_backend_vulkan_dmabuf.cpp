@@ -39,6 +39,12 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <unistd.h>
+#ifdef __ANDROID__
+#include <android/log.h>
+#define FS_VK_DIAG_WARN(...) __android_log_print(ANDROID_LOG_WARN, "FreeSchedVkDmabuf", __VA_ARGS__)
+#else
+#define FS_VK_DIAG_WARN(...) ((void)0)
+#endif
 
 /* Minimal standard Khronos Vulkan 1.1+ C ABI declarations (zero SDK header dep) */
 typedef int32_t  fs_vk_result_t;
@@ -95,6 +101,7 @@ static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KH
 static constexpr uint32_t       FS_VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO    = 1000244001u;
 
 static constexpr uint32_t FS_VK_API_VERSION_1_1                            = (1u << 22) | (1u << 12);
+static constexpr uint32_t FS_VK_API_VERSION_1_2                            = (1u << 22) | (2u << 12);
 static constexpr uint32_t FS_VK_MAX_PHYSICAL_DEVICE_NAME_SIZE              = 256u;
 static constexpr uint32_t FS_VK_MAX_EXTENSION_NAME_SIZE                    = 256u;
 static constexpr uint32_t FS_VK_UUID_SIZE                                  = 16u;
@@ -128,6 +135,16 @@ static constexpr uint32_t FS_VK_VENDOR_ID_IMAGINATION                      = 0x1
 static constexpr uint32_t FS_VK_VENDOR_ID_QUALCOMM                         = 0x5143u;
 static constexpr uint32_t FS_VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES2 = 1000059001u;
 static constexpr uint32_t FS_VK_STRUCTURE_TYPE_PHYS_DEVICE_SUBGROUP_PROPS  = 1000094000u;
+static constexpr uint32_t FS_VK_STRUCTURE_TYPE_PHYS_DEVICE_DRIVER_PROPS    = 1000196000u;
+
+struct fs_vk_phys_dev_driver_props {
+  uint32_t sType;
+  void*    pNext;
+  uint32_t driverID;
+  char     driverName[256];
+  char     driverInfo[256];
+  uint8_t  conformanceVersion[4];
+};
 
 struct fs_vk_application_info {
   uint32_t    sType;
@@ -1001,19 +1018,15 @@ static int fs_vk_init_compute_resources(fs_vulkan_dmabuf_state* st) {
 
   if (!fs_vk_create_compute_pipeline_from_spv(st, fs_vk_gemm_f32_spv,
                                               fs_vk_gemm_f32_spv_words, &st->vk_pipe_f32)) {
+    FS_VK_DIAG_WARN("init_compute: f32 compute pipeline creation failed");
     fs_vk_destroy_compute_resources(st);
     return 0;
   }
-  if (!fs_vk_create_compute_pipeline_from_spv(st, fs_vk_gemm_i8_spv,
-                                              fs_vk_gemm_i8_spv_words, &st->vk_pipe_i8)) {
-    fs_vk_destroy_compute_resources(st);
-    return 0;
-  }
-  if (!fs_vk_create_compute_pipeline_from_spv(st, fs_vk_gemm_q8_0_spv,
-                                              fs_vk_gemm_q8_0_spv_words, &st->vk_pipe_q8_0)) {
-    fs_vk_destroy_compute_resources(st);
-    return 0;
-  }
+  /* Optional integer/quantized compute shaders: keep device usable if driver rejects them. */
+  (void)fs_vk_create_compute_pipeline_from_spv(st, fs_vk_gemm_i8_spv,
+                                               fs_vk_gemm_i8_spv_words, &st->vk_pipe_i8);
+  (void)fs_vk_create_compute_pipeline_from_spv(st, fs_vk_gemm_q8_0_spv,
+                                               fs_vk_gemm_q8_0_spv_words, &st->vk_pipe_q8_0);
 
   fs_vk_descriptor_pool_size dps;
   dps.type            = FS_VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -1123,6 +1136,11 @@ static fs_status_t fs_vulkan_dmabuf_init(void* user_data, const fs_topology_t* t
       st->dl_handle = dlopen("libvulkan.so", RTLD_LAZY | RTLD_LOCAL);
     }
 
+    if (!st->dl_handle) {
+      FS_VK_DIAG_WARN("dlopen failed loader='%s' err='%s'", loader ? loader : "(null)",
+                      dlerror() ? dlerror() : "unknown");
+    }
+
     if (st->dl_handle) {
       auto negotiate = reinterpret_cast<fs_vk_negotiate_icd_fn>(
           dlsym(st->dl_handle, "vk_icdNegotiateLoaderICDInterfaceVersion"));
@@ -1149,7 +1167,7 @@ static fs_status_t fs_vulkan_dmabuf_init(void* user_data, const fs_topology_t* t
           app_info.sType            = FS_VK_STRUCTURE_TYPE_APPLICATION_INFO;
           app_info.pApplicationName = "freesched";
           app_info.pEngineName      = "freesched";
-          app_info.apiVersion       = FS_VK_API_VERSION_1_1;
+          app_info.apiVersion       = FS_VK_API_VERSION_1_2;
 
           fs_vk_instance_create_info ci;
           std::memset(&ci, 0, sizeof(ci));
@@ -1157,7 +1175,16 @@ static fs_status_t fs_vulkan_dmabuf_init(void* user_data, const fs_topology_t* t
           ci.pApplicationInfo = &app_info;
 
           fs_vk_instance_t inst = nullptr;
-          if (create_inst(&ci, nullptr, &inst) == FS_VK_SUCCESS && inst) {
+          fs_vk_result_t inst_rc = create_inst(&ci, nullptr, &inst);
+          if (inst_rc != FS_VK_SUCCESS || !inst) {
+            app_info.apiVersion = FS_VK_API_VERSION_1_1;
+            inst                = nullptr;
+            inst_rc             = create_inst(&ci, nullptr, &inst);
+          }
+          if (inst_rc != FS_VK_SUCCESS || !inst) {
+            FS_VK_DIAG_WARN("vkCreateInstance failed rc=%d", inst_rc);
+          }
+          if (inst_rc == FS_VK_SUCCESS && inst) {
             st->vk_instance   = inst;
             auto enum_devs    = reinterpret_cast<fs_vk_enum_phys_devs_fn>(
                 get_proc(inst, "vkEnumeratePhysicalDevices"));
@@ -1244,8 +1271,21 @@ static fs_status_t fs_vulkan_dmabuf_init(void* user_data, const fs_topology_t* t
                                           std::strstr(props.deviceName, "FreePVR") != nullptr)
                                              ? 1
                                              : 0;
+                  fs_vk_phys_dev_driver_props drv_props;
+                  std::memset(&drv_props, 0, sizeof(drv_props));
+                  auto get_props2_probe = reinterpret_cast<fs_vk_get_phys_dev_props2_fn>(
+                      get_proc(inst, "vkGetPhysicalDeviceProperties2"));
+                  if (get_props2_probe) {
+                    drv_props.sType = FS_VK_STRUCTURE_TYPE_PHYS_DEVICE_DRIVER_PROPS;
+                    fs_vk_phys_dev_props2 p2_drv;
+                    std::memset(&p2_drv, 0, sizeof(p2_drv));
+                    p2_drv.sType = FS_VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES2;
+                    p2_drv.pNext = &drv_props;
+                    get_props2_probe(devs[i], &p2_drv);
+                  }
                   const int is_freepvr = (std::strstr(props.deviceName, "FreePVR") != nullptr ||
-                                          std::strstr(props.deviceName, "Mesa") != nullptr)
+                                          std::strstr(drv_props.driverName, "FreePVR") != nullptr ||
+                                          std::strstr(drv_props.driverInfo, "FreePVR") != nullptr)
                                              ? 1
                                              : 0;
                   if (is_iq9075) {
@@ -1282,7 +1322,12 @@ static fs_status_t fs_vulkan_dmabuf_init(void* user_data, const fs_topology_t* t
                     st->has_int8_dot              = has_int8_dot;
                     st->has_storage_8_16          = (has_8bit && has_16bit) ? 1 : 0;
                     st->hw_probe_ok               = 1;
-                    std::snprintf(st->driver_name, sizeof(st->driver_name), "%.255s", props.deviceName);
+                    if (drv_props.driverName[0] != '\0') {
+                      std::snprintf(st->driver_name, sizeof(st->driver_name), "%.120s (%.120s)",
+                                    drv_props.driverName, props.deviceName);
+                    } else {
+                      std::snprintf(st->driver_name, sizeof(st->driver_name), "%.255s", props.deviceName);
+                    }
                     (void)has_ext_mem;
                     (void)has_ext_sem;
                     /* Probe subgroup via VkPhysicalDeviceProperties2 + SubgroupProperties */
@@ -1372,7 +1417,32 @@ static fs_status_t fs_vulkan_dmabuf_init(void* user_data, const fs_topology_t* t
                     dci.ppEnabledExtensionNames = enable_exts.empty() ? nullptr : enable_exts.data();
 
                     fs_vk_device_t dev = nullptr;
-                    const fs_vk_result_t dev_rc = create_dev(st->vk_phys_dev, &dci, nullptr, &dev);
+                    fs_vk_result_t dev_rc = create_dev(st->vk_phys_dev, &dci, nullptr, &dev);
+                    if (dev_rc != FS_VK_SUCCESS || !dev) {
+                      /* Retry with core/external-memory extensions only when optional compute extensions reject creation. */
+                      std::vector<const char*> minimal_exts;
+                      if (st->has_ext_memory_fd) {
+                        minimal_exts.push_back("VK_KHR_external_memory");
+                        minimal_exts.push_back("VK_KHR_external_memory_fd");
+                      }
+                      if (st->has_ext_memory_dmabuf) {
+                        minimal_exts.push_back("VK_EXT_external_memory_dma_buf");
+                      }
+                      if (st->has_ext_semaphore_fd) {
+                        minimal_exts.push_back("VK_KHR_external_semaphore");
+                        minimal_exts.push_back("VK_KHR_external_semaphore_fd");
+                      }
+                      dci.enabledExtensionCount   = static_cast<uint32_t>(minimal_exts.size());
+                      dci.ppEnabledExtensionNames = minimal_exts.empty() ? nullptr : minimal_exts.data();
+                      dev                         = nullptr;
+                      dev_rc                      = create_dev(st->vk_phys_dev, &dci, nullptr, &dev);
+                      if (dev_rc != FS_VK_SUCCESS || !dev) {
+                        dci.enabledExtensionCount   = 0u;
+                        dci.ppEnabledExtensionNames = nullptr;
+                        dev                         = nullptr;
+                        dev_rc                      = create_dev(st->vk_phys_dev, &dci, nullptr, &dev);
+                      }
+                    }
                     if (dev_rc == FS_VK_SUCCESS && dev) {
                       st->vk_device = dev;
                       auto load_dev = [&](auto& dst, const char* name) {
@@ -1438,6 +1508,7 @@ static fs_status_t fs_vulkan_dmabuf_init(void* user_data, const fs_topology_t* t
                       if (fs_vk_init_compute_resources(st)) {
                         st->device_active = 1;
                       } else {
+                        FS_VK_DIAG_WARN("fs_vk_init_compute_resources failed");
                         if (st->fn_destroy_device) {
                           st->fn_destroy_device(dev, nullptr);
                         }
@@ -1447,11 +1518,15 @@ static fs_status_t fs_vulkan_dmabuf_init(void* user_data, const fs_topology_t* t
                         st->hw_probe_ok      = 0;
                       }
                     } else {
+                      FS_VK_DIAG_WARN("vkCreateDevice failed rc=%d", dev_rc);
                       st->hw_probe_ok = 0;
                     }
                   } else {
+                    FS_VK_DIAG_WARN("no compute queue family found");
                     st->hw_probe_ok = 0;
                   }
+                } else {
+                  FS_VK_DIAG_WARN("no physical device matched (best_score=%d)", best_score);
                 }
               }
             }

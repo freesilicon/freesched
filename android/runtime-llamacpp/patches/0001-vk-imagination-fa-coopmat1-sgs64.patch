@@ -1,0 +1,17 @@
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1471,7 +1471,13 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
+     result.block_rows = double_block_rows ? 2 * coopmat_block_rows : coopmat_block_rows;
+     result.block_cols = coopmat_block_cols * col_subgroups;
+     result.row_split = num_subgroups;
+-    result.subgroup_size = device->subgroup_size;
++    if (device->vendor_id == VK_VENDOR_ID_IMAGINATION &&
++        device->subgroup_size_control && device->subgroup_min_size <= 64) {
++        // Force 64 SGS for Imagination devices so cols_per_thread = Bc / (WorkGroupSize / row_split) >= 1
++        result.subgroup_size = 64;
++    } else {
++        result.subgroup_size = device->subgroup_size;
++    }
+     result.workgroup_size = num_subgroups * result.subgroup_size;
+ 
+     const uint32_t D_lsb = D ^ (D & (D-1));  // extract lowest set bit

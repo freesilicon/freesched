@@ -48,6 +48,15 @@ if [ "${ACTUAL_LLAMA}" != "${LLAMA_COMMIT}" ] && [ "${FREESCHED_ALLOW_UNPINNED_L
   exit 1
 fi
 echo "OK llama.cpp @ ${ACTUAL_LLAMA}"
+PATCH_FILE="${REPO_ROOT}/android/runtime-llamacpp/patches/0001-vk-imagination-fa-coopmat1-sgs64.patch"
+if [ -f "${PATCH_FILE}" ]; then
+  if git -C "${LLAMA_DST}" apply --reverse --check "${PATCH_FILE}" >/dev/null 2>&1; then
+    echo "OK llama.cpp FA_COOPMAT1 sgs64 patch already applied"
+  else
+    git -C "${LLAMA_DST}" apply "${PATCH_FILE}"
+    echo "Applied llama.cpp FA_COOPMAT1 sgs64 patch"
+  fi
+fi
 
 echo "=== [2/4] Vulkan-Headers + bundled Vulkan-Hpp (${VULKAN_HEADERS_TAG}) ==="
 VK_INC="${DEPS_ROOT}/vulkan-include"

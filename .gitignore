@@ -17,6 +17,7 @@ __pycache__/
 *.keystore
 android/local.properties
 android/.gradle/
+android/.kotlin/
 android/**/.cxx/
 android/**/build/
 .DS_Store

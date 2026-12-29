@@ -7,8 +7,10 @@
 #include <jni.h>
 
 #include <android/log.h>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <sys/stat.h>
@@ -26,8 +28,22 @@
 namespace {
 
 std::string g_last_error;
+std::string g_cpu_variant = "unknown";
 bool g_backend_initialized = false;
 bool g_vulkan_enabled = false;
+bool g_vulkan_f16_disabled = false;
+std::atomic<bool> g_cancel_requested{false};
+
+static const char* const kAndroidCpuVariants[] = {
+    "libggml-cpu-android_armv9.2_2.so",
+    "libggml-cpu-android_armv9.2_1.so",
+    "libggml-cpu-android_armv9.0_1.so",
+    "libggml-cpu-android_armv8.6_1.so",
+    "libggml-cpu-android_armv8.2_2.so",
+    "libggml-cpu-android_armv8.2_1.so",
+    "libggml-cpu-android_armv8.0_1.so",
+    "libggml-cpu.so",
+};
 
 void set_error(const std::string& msg) {
   g_last_error = msg;
@@ -173,10 +189,13 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeResetBridgeCounters
 
 JNIEXPORT jint JNICALL
 Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeInitBackends(
-    JNIEnv* env, jclass /*clazz*/, jstring native_lib_dir, jboolean enable_vulkan) {
+    JNIEnv* env, jclass /*clazz*/, jstring native_lib_dir, jboolean enable_vulkan,
+    jboolean disable_vulkan_f16) {
+  const bool want_vk = static_cast<bool>(enable_vulkan);
+  const bool want_no_f16 = static_cast<bool>(disable_vulkan_f16);
   if (g_backend_initialized) {
-    if (g_vulkan_enabled != static_cast<bool>(enable_vulkan)) {
-      set_error("backend already initialized with different Vulkan mode; restart worker");
+    if (g_vulkan_enabled != want_vk || (want_vk && g_vulkan_f16_disabled != want_no_f16)) {
+      set_error("backend already initialized with different Vulkan/FP16 mode; restart worker");
       return -1;
     }
     return 0;
@@ -189,16 +208,29 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeInitBackends(
     return -1;
   }
 
-  const std::string cpu_file = dir + "/libggml-cpu.so";
-  const char* cpu_load = (access(cpu_file.c_str(), R_OK) == 0) ? cpu_file.c_str() : "libggml-cpu.so";
-  ggml_backend_reg_t cpu_reg = ggml_backend_load(cpu_load);
+  ggml_backend_reg_t cpu_reg = nullptr;
+  for (const char* soname : kAndroidCpuVariants) {
+    const std::string candidate = dir + "/" + soname;
+    const char* cpu_load = (access(candidate.c_str(), R_OK) == 0) ? candidate.c_str() : soname;
+    cpu_reg = ggml_backend_load(cpu_load);
+    if (cpu_reg) {
+      g_cpu_variant = soname;
+      LOGI("loaded CPU backend variant: %s", cpu_load);
+      break;
+    }
+  }
   if (!cpu_reg) {
-    set_error(std::string("failed to load CPU backend: ") + cpu_load);
+    set_error("failed to load any ARM64 CPU backend variant");
     return -2;
   }
-  LOGI("loaded CPU backend from %s", cpu_load);
 
-  if (enable_vulkan) {
+  if (want_vk) {
+    if (want_no_f16) {
+      setenv("GGML_VK_DISABLE_F16", "1", 1);
+      LOGI("GGML_VK_DISABLE_F16=1 enabled (FP32 verification mode)");
+    } else {
+      unsetenv("GGML_VK_DISABLE_F16");
+    }
     const std::string vk_file = dir + "/libggml-vulkan.so";
     const char* vk_load = (access(vk_file.c_str(), R_OK) == 0) ? vk_file.c_str() : "libggml-vulkan.so";
     ggml_backend_reg_t vk_reg = ggml_backend_load(vk_load);
@@ -215,7 +247,7 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeInitBackends(
   llama_backend_init();
 
   const size_t dev_count = ggml_backend_dev_count();
-  LOGI("registered %zu ggml devices", dev_count);
+  LOGI("registered %zu ggml devices (cpu_variant=%s)", dev_count, g_cpu_variant.c_str());
   for (size_t i = 0; i < dev_count; ++i) {
     ggml_backend_dev_t d = ggml_backend_dev_get(i);
     LOGI("  dev[%zu]: name=%s desc=%s type=%d", i,
@@ -224,7 +256,7 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeInitBackends(
          static_cast<int>(ggml_backend_dev_type(d)));
   }
 
-  if (enable_vulkan) {
+  if (want_vk) {
     ggml_backend_dev_t gpu = find_device_by_type(true);
     fs_vk_bridge_telemetry_t tel;
     fs_vk_bridge_get_telemetry(&tel);
@@ -236,9 +268,22 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeInitBackends(
   }
 
   g_backend_initialized = true;
-  g_vulkan_enabled = static_cast<bool>(enable_vulkan);
+  g_vulkan_enabled = want_vk;
+  g_vulkan_f16_disabled = want_no_f16;
   g_last_error.clear();
   return 0;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGetCpuVariant(
+    JNIEnv* env, jclass /*clazz*/) {
+  return to_jstring(env, g_cpu_variant);
+}
+
+JNIEXPORT void JNICALL
+Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeRequestCancel(
+    JNIEnv* /*env*/, jclass /*clazz*/) {
+  g_cancel_requested.store(true, std::memory_order_relaxed);
 }
 
 JNIEXPORT jstring JNICALL
@@ -384,7 +429,8 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeUnloadModel(
 JNIEXPORT jstring JNICALL
 Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
     JNIEnv* env, jclass /*clazz*/, jlong handle, jstring jprompt, jint max_tokens, jint /*seed*/,
-    jdoubleArray out_stats, jintArray out_token_ids, jobject callback) {
+    jboolean flash_attn_enabled, jdoubleArray out_stats, jintArray out_token_ids, jobject callback) {
+  g_cancel_requested.store(false, std::memory_order_relaxed);
   auto* h = reinterpret_cast<LoadedModelHandle*>(static_cast<uintptr_t>(handle));
   if (!h || !h->model || max_tokens <= 0) {
     set_error("invalid generation arguments");
@@ -403,7 +449,8 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
   cp.n_ubatch = cp.n_batch;
   cp.n_threads = h->n_threads;
   cp.n_threads_batch = h->n_threads;
-  cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+  cp.flash_attn_type =
+      flash_attn_enabled ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
 
   llama_context* ctx = llama_init_from_model(h->model, cp);
   if (!ctx) {
@@ -459,6 +506,9 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
   auto decode_start = prefill_end;
 
   for (int i = 0; i < max_tokens; ++i) {
+    if (g_cancel_requested.load(std::memory_order_relaxed)) {
+      break;
+    }
     const llama_token tok = llama_sampler_sample(smpl, ctx, -1);
     if (!got_first_token) {
       const auto first_tok_t = std::chrono::steady_clock::now();

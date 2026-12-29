@@ -62,7 +62,11 @@ object LlamaCppNative {
     external fun nativeInitBackends(
         nativeLibDir: String,
         enableVulkan: Boolean,
+        disableVulkanF16: Boolean = false,
     ): Int
+
+    external fun nativeGetCpuVariant(): String
+    external fun nativeRequestCancel()
 
     external fun nativeGetDeviceSummary(): String
 
@@ -82,6 +86,7 @@ object LlamaCppNative {
         prompt: String,
         maxTokens: Int,
         seed: Int,
+        flashAttnEnabled: Boolean,
         outStats: DoubleArray,
         outTokenIds: IntArray,
         callback: TokenCallback?,
@@ -210,7 +215,11 @@ class LlamaCppRuntime(
             }
         }
 
-        val initRc = LlamaCppNative.nativeInitBackends(nativeLibDir, enableVulkan)
+        val initRc = LlamaCppNative.nativeInitBackends(
+            nativeLibDir = nativeLibDir,
+            enableVulkan = enableVulkan,
+            disableVulkanF16 = enableVulkan && params.disableVulkanF16,
+        )
         if (initRc != 0) {
             val snap = readBridgeTelemetry()
             val code = if (snap.errorCode != FailureCode.NONE) snap.errorCode else FailureCode.RUNTIME_ERROR
@@ -275,6 +284,7 @@ class LlamaCppRuntime(
                 prompt = params.prompt,
                 maxTokens = params.maxTokens,
                 seed = params.seed,
+                flashAttnEnabled = params.flashAttnEnabled,
                 outStats = stats,
                 outTokenIds = tokenBuf,
                 callback = cb,
@@ -328,8 +338,8 @@ class LlamaCppRuntime(
                 driver = DriverIdentity(
                     loaderMode = loaderMode,
                     driverName = if (enableVulkan) snap.driverName else "CPU",
-                    driverInfo = if (enableVulkan) snap.driverInfo else "ggml-cpu arm64",
-                    deviceName = if (enableVulkan) snap.deviceName else "ARMv9.2 CPU",
+                    driverInfo = if (enableVulkan) snap.driverInfo else "ggml-cpu (${LlamaCppNative.nativeGetCpuVariant()})",
+                    deviceName = if (enableVulkan) snap.deviceName else "ARM64 CPU",
                     vendorId = if (enableVulkan) snap.vendorId else null,
                     deviceId = if (enableVulkan) snap.deviceId else null,
                     vulkanApiVersion = if (enableVulkan) snap.vulkanApiVersion else null,
@@ -343,8 +353,8 @@ class LlamaCppRuntime(
                     vkGpuDispatches = if (enableVulkan) snap.cmdDispatchCount else 0L,
                     vkQueueSubmits = if (enableVulkan) snap.queueSubmitCount else 0L,
                     vkMockFallbacks = snap.mockFallbacks,
-                    errorCode = snap.errorCode,
-                    errorDetail = snap.errorDetail,
+                    errorCode = if (enableVulkan) snap.errorCode else FailureCode.NONE,
+                    errorDetail = if (enableVulkan) snap.errorDetail else "",
                 ),
             )
         } finally {

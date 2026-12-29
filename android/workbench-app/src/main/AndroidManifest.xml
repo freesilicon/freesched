@@ -7,7 +7,7 @@
         android:label="FreeSched Workbench"
         android:extractNativeLibs="false"
         android:supportsRtl="true"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        android:theme="@style/Theme.FreeSchedWorkbench">
 
         <activity
             android:name=".MainActivity"
