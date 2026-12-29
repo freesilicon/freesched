@@ -363,7 +363,14 @@ class Phase1GateRunner(
             "leg_cpu_inference",
             cpuOk,
             "pid=${cpuRaw.optInt("pid")} tok=${cpuRaw.optInt("generated_tokens")} " +
-                "decode_tps=${cpuRaw.optDouble("decode_tps", 0.0)} ttft_ms=${cpuRaw.optDouble("ttft_ms", 0.0)}",
+                "prefill_tps=${cpuRaw.optDouble("prefill_tps", 0.0)} " +
+                "decode_tps=${cpuRaw.optDouble("decode_tps", 0.0)} ttft_ms=${cpuRaw.optDouble("ttft_ms", 0.0)} " +
+                "sme2=${cpuRaw.optBoolean("sme2_active", false)} " +
+                "sme2_pre=${cpuRaw.optLong("sme2_prefill_dispatches", 0L)} " +
+                "sme2_dec=${cpuRaw.optLong("sme2_decode_dispatches", 0L)} " +
+                "packed_mib=${cpuRaw.optLong("sme2_packed_mib", 0L)} " +
+                "evicted_mib=${cpuRaw.optLong("sme2_evicted_mib", 0L)} " +
+                "peak_rss_mib=${"%.1f".format(Locale.US, cpuRaw.optDouble("peak_rss_mib", 0.0))}",
         )
 
         // 5. Leg 2: Explicit FreePVR FP16 (:worker_freepvr, FA_COOPMAT1 sgs64 enabled)

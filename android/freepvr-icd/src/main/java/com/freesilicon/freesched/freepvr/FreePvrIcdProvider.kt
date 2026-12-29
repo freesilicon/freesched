@@ -8,9 +8,9 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 
 object FreePvrIcdProvider {
-    const val RELEASE_TAG = "freepvr-android-00b08ed3"
+    const val RELEASE_TAG = "freepvr-android-a04d6eb9"
     const val SO_NAME = "libvulkan_powervr_mesa.so"
-    const val SO_SHA256 = "47e299bbb182d2d36466957e0c2cd10b0677b73f54de37c1a2e610aeed504fe0"
+    const val SO_SHA256 = "8ebc52acade7f233de25f6a216c53eb266874ad1664ce9dc432435deb7ba52e4"
 
     /**
      * Returns an extracted filesystem path when present, or the bare SONAME so Android's

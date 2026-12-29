@@ -38,7 +38,7 @@ class IsolatedWorkerClient(private val context: Context) {
             }
         }
         val intent = Intent(context, serviceClass)
-        check(context.bindService(intent, conn, Context.BIND_AUTO_CREATE)) {
+        check(context.bindService(intent, conn, Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT)) {
             "Failed to bind ${serviceClass.simpleName}"
         }
         try {

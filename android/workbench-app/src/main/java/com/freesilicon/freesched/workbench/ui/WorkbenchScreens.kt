@@ -268,7 +268,7 @@ fun WorkbenchScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     BackendChip(
-                        label = "Auto (CPU)",
+                        label = if (state.hardware.cpuSme2Available) "Auto (SME2)" else "Auto (CPU)",
                         dotColor = spectrum.focus,
                         selected = state.selectedBackend == BackendId.AUTO,
                         onClick = { onSelectBackend(BackendId.AUTO) },
@@ -294,7 +294,7 @@ fun WorkbenchScreen(
                         modifier = Modifier.weight(1f),
                     )
                     BackendChip(
-                        label = "CPU (ARM64)",
+                        label = if (state.hardware.cpuSme2Available) "FreeSched SME2" else "CPU (ARM64)",
                         dotColor = spectrum.ready,
                         selected = state.selectedBackend == BackendId.CPU,
                         onClick = { onSelectBackend(BackendId.CPU) },
@@ -862,6 +862,26 @@ fun CompareScreen(
                                         .background(barColor),
                                 )
                             }
+                            val perfMeta = buildString {
+                                leg.prefillTps?.let { append("prefill ${"%.1f".format(Locale.US, it)} t/s") }
+                                leg.peakRssMib?.let { rss ->
+                                    if (isNotEmpty()) append(" · ")
+                                    append("peak RAM ${"%.0f".format(Locale.US, rss)} MiB")
+                                }
+                                if (leg.sme2Active && leg.sme2PackedMib > 0L) {
+                                    if (isNotEmpty()) append(" · ")
+                                    append("packed ${leg.sme2PackedMib} / evicted ${leg.sme2EvictedMib} MiB")
+                                }
+                            }
+                            if (perfMeta.isNotBlank()) {
+                                Text(
+                                    text = perfMeta,
+                                    style = InstrumentTypography.meta,
+                                    color = cs.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                             val sub = buildString {
                                 append("parity: ${leg.parityStatus}")
                                 if (leg.parityPrefix != null && leg.parityTotal != null) {
@@ -1125,6 +1145,11 @@ fun HardwareHudContent(
             SpecRow("device_page_size", "${hw.devicePageSizeBytes} B")
             SpecRow("artifact_16k_aligned", hw.artifact16kAligned.toString(), valueColor = spectrum.ready)
             SpecRow("ram_total_mib", "${hw.ramTotalMib} MiB (${hw.ramGbClass} GB)")
+            SpecRow(
+                "cpu_sme2",
+                if (hw.cpuSme2Available) "active (512-bit)" else "off (NEON)",
+                valueColor = if (hw.cpuSme2Available) spectrum.ready else cs.onSurfaceVariant,
+            )
             SpecRow("tpu_direct", hw.tpuDirectStatus, valueColor = spectrum.thermal)
             SpecRow("tpu_southbound", hw.tpuSouthboundStatus)
             SpecRow(

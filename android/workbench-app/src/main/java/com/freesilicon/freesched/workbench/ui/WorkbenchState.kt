@@ -17,6 +17,7 @@ import android.system.OsConstants
 import androidx.compose.runtime.Immutable
 import com.freesilicon.freesched.FreeSchedRuntimeAdapter
 import com.freesilicon.freesched.freepvr.FreePvrIcdProvider
+import com.freesilicon.freesched.llamacpp.LlamaCppNative
 import com.freesilicon.freesched.llamacpp.LlamaCppRuntime
 import com.freesilicon.freesched.policy.ReferenceModelManifest
 import com.freesilicon.freesched.policy.SchedulingPolicy
@@ -103,6 +104,10 @@ data class CompareLegView(
     val decodeTps: Double?,
     val prefillTps: Double?,
     val ttftMs: Double?,
+    val peakRssMib: Double? = null,
+    val sme2Active: Boolean = false,
+    val sme2PackedMib: Long = 0L,
+    val sme2EvictedMib: Long = 0L,
     val dispatches: Long,
     val submits: Long,
     val mockFallbacks: Long,
@@ -149,6 +154,7 @@ data class HardwareSnapshot(
     val thermalStatus: String = "NONE",
     val batteryTempC: Double? = null,
     val batteryPct: Int? = null,
+    val cpuSme2Available: Boolean = false,
     val cpuFeatures: List<String> = emptyList(),
 )
 
@@ -274,6 +280,11 @@ class WorkbenchController(private val context: Context) {
         val pct = if (level != null && scale != null) (level * 100) / scale else null
 
         val cpuFeatures = readCpuFeatures()
+        val cpuSme2 = try {
+            LlamaCppNative.nativeProbeSme2()
+        } catch (_: Throwable) {
+            cpuFeatures.contains("sme2")
+        }
 
         return HardwareSnapshot(
             ramGbClass = ramGb,
@@ -297,6 +308,7 @@ class WorkbenchController(private val context: Context) {
             thermalStatus = thermalStatus,
             batteryTempC = tempC,
             batteryPct = pct,
+            cpuSme2Available = cpuSme2,
             cpuFeatures = cpuFeatures,
         )
     }
@@ -614,8 +626,13 @@ class WorkbenchController(private val context: Context) {
             val fpvrParity = computeParity("cpu", cpuRaw, fpvrAgg.representative, allowFp16Tolerance = true)
             val stockParity = computeParity("cpu", cpuRaw, stockAgg.representative, allowFp16Tolerance = true)
 
+            val cpuTitle = if (cpuRaw.optBoolean("sme2_active", false)) {
+                "CPU · FreeSched SME2"
+            } else {
+                "CPU · ARM64 NEON"
+            }
             val legsView = listOf(
-                toLegView("cpu", "CPU · ARM64", cpuAgg, cpuParity),
+                toLegView("cpu", cpuTitle, cpuAgg, cpuParity),
                 toLegView("freepvr", "FreePVR · ${FreePvrIcdProvider.RELEASE_TAG.removePrefix("freepvr-android-")}", fpvrAgg, fpvrParity),
                 toLegView("stock_vulkan", "Stock Vulkan · System", stockAgg, stockParity),
             )
@@ -772,6 +789,10 @@ class WorkbenchController(private val context: Context) {
             decodeTps = agg.decodeMedian,
             prefillTps = agg.prefillMedian,
             ttftMs = agg.ttftMedian,
+            peakRssMib = raw.optDoubleOrNull("peak_rss_mib")?.takeIf { it > 0.0 },
+            sme2Active = raw.optBoolean("sme2_active", false),
+            sme2PackedMib = raw.optLong("sme2_packed_mib", 0L),
+            sme2EvictedMib = raw.optLong("sme2_evicted_mib", 0L),
             dispatches = drv.optLong("vk_gpu_dispatches", 0L),
             submits = drv.optLong("vk_queue_submits", 0L),
             mockFallbacks = drv.optLong("vk_mock_fallbacks", 0L),

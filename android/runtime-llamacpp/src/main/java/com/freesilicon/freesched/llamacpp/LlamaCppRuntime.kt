@@ -11,6 +11,19 @@ import com.freesilicon.freesched.runtime.InferenceParams
 import com.freesilicon.freesched.runtime.InferenceResult
 import com.freesilicon.freesched.runtime.LoaderMode
 import java.security.MessageDigest
+import java.util.Locale
+
+data class Sme2TelemetrySnapshot(
+    val symbolsResolved: Boolean = false,
+    val sme2Available: Boolean = false,
+    val sme2Active: Boolean = false,
+    val prefillDispatches: Long = 0L,
+    val decodeDispatches: Long = 0L,
+    val directFallbacks: Long = 0L,
+    val packedTensors: Long = 0L,
+    val packedBytes: Long = 0L,
+    val evictedBytes: Long = 0L,
+)
 
 data class BridgeTelemetrySnapshot(
     val configured: Boolean,
@@ -46,7 +59,13 @@ object LlamaCppNative {
     const val EXPECT_FREEPVR = 2
 
     init {
+        try {
+            System.loadLibrary("freesched")
+        } catch (_: UnsatisfiedLinkError) {
+            // Optional when runtime-llamacpp is used standalone without libfreesched.so.
+        }
         System.loadLibrary("freesched_vk_bridge")
+        System.loadLibrary("ggml-freesched")
         System.loadLibrary("freesched_llamacpp")
     }
 
@@ -66,6 +85,9 @@ object LlamaCppNative {
     ): Int
 
     external fun nativeGetCpuVariant(): String
+    external fun nativeProbeSme2(): Boolean
+    external fun nativeGetSme2Telemetry(): LongArray?
+    external fun nativeGetPeakRssMib(): Double
     external fun nativeRequestCancel()
     external fun nativeClearCancel()
     external fun nativeIsCancelRequested(): Boolean
@@ -104,8 +126,32 @@ fun interface TokenCallback {
 class LlamaCppRuntime(
     private val nativeLibDir: String,
 ) : InferenceEngine {
+    @Volatile
+    var lastSme2Telemetry: Sme2TelemetrySnapshot = Sme2TelemetrySnapshot()
+        private set
+
+    @Volatile
+    var lastPeakRssMib: Double = 0.0
+        private set
+
     override fun runtimeName(): String = "llama.cpp"
     override fun runtimeCommit(): String = PINNED_LLAMACPP_COMMIT
+
+    fun readSme2Telemetry(): Sme2TelemetrySnapshot {
+        val raw = LlamaCppNative.nativeGetSme2Telemetry() ?: return Sme2TelemetrySnapshot()
+        if (raw.size < 9) return Sme2TelemetrySnapshot()
+        return Sme2TelemetrySnapshot(
+            symbolsResolved = raw[0] != 0L,
+            sme2Available = raw[1] != 0L,
+            sme2Active = raw[2] != 0L,
+            prefillDispatches = raw[3],
+            decodeDispatches = raw[4],
+            directFallbacks = raw[5],
+            packedTensors = raw[6],
+            packedBytes = raw[7],
+            evictedBytes = raw[8],
+        )
+    }
 
     fun configureBridge(
         mode: Int,
@@ -294,6 +340,10 @@ class LlamaCppRuntime(
                 callback = cb,
             )
             val snap = readBridgeTelemetry()
+            val sme2Snap = if (!enableVulkan) readSme2Telemetry() else Sme2TelemetrySnapshot()
+            val peakRss = LlamaCppNative.nativeGetPeakRssMib()
+            lastSme2Telemetry = sme2Snap
+            lastPeakRssMib = peakRss
             if (text == null) {
                 return failResult(
                     backend = backend,
@@ -321,6 +371,19 @@ class LlamaCppRuntime(
                 !okDispatches -> FailureCode.ZERO_GPU_DISPATCHES
                 else -> FailureCode.NONE
             }
+            val cpuSme2Used = !enableVulkan && sme2Snap.sme2Active &&
+                (sme2Snap.prefillDispatches > 0L || sme2Snap.decodeDispatches > 0L)
+            val packedMib = sme2Snap.packedBytes / (1024L * 1024L)
+            val evictedMib = sme2Snap.evictedBytes / (1024L * 1024L)
+            val cpuDriverName = if (cpuSme2Used) "FreeSched CPU_SME2" else "CPU"
+            val cpuDriverInfo = if (cpuSme2Used) {
+                "ARMv9.2 SME2 512-bit (1T prefill + ${params.threads}T decode; " +
+                    "packed=${sme2Snap.packedTensors}/${packedMib}MiB; evicted=${evictedMib}MiB; " +
+                    "peak_rss=${"%.1f".format(Locale.US, peakRss)}MiB)"
+            } else {
+                "ggml-cpu (${LlamaCppNative.nativeGetCpuVariant()}; peak_rss=${"%.1f".format(Locale.US, peakRss)}MiB)"
+            }
+            val cpuDeviceName = if (cpuSme2Used) "ARMv9.2 CPU + FreeSched SME2" else "ARM64 CPU"
             return InferenceResult(
                 ok = finalCode == FailureCode.NONE,
                 actualBackend = backend,
@@ -341,9 +404,9 @@ class LlamaCppRuntime(
                 totalWallMs = stats[5],
                 driver = DriverIdentity(
                     loaderMode = loaderMode,
-                    driverName = if (enableVulkan) snap.driverName else "CPU",
-                    driverInfo = if (enableVulkan) snap.driverInfo else "ggml-cpu (${LlamaCppNative.nativeGetCpuVariant()})",
-                    deviceName = if (enableVulkan) snap.deviceName else "ARM64 CPU",
+                    driverName = if (enableVulkan) snap.driverName else cpuDriverName,
+                    driverInfo = if (enableVulkan) snap.driverInfo else cpuDriverInfo,
+                    deviceName = if (enableVulkan) snap.deviceName else cpuDeviceName,
                     vendorId = if (enableVulkan) snap.vendorId else null,
                     deviceId = if (enableVulkan) snap.deviceId else null,
                     vulkanApiVersion = if (enableVulkan) snap.vulkanApiVersion else null,

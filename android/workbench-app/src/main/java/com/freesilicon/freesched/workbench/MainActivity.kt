@@ -127,11 +127,12 @@ class MainActivity : ComponentActivity() {
                     },
                     onSelectBackend = { backend ->
                         WorkbenchSessionHolder.updateState {
+                            val sme2 = it.hardware.cpuSme2Available
                             it.copy(
                                 selectedBackend = backend,
                                 lastBackendUsed = when (backend) {
-                                    BackendId.AUTO -> "Auto (CPU)"
-                                    BackendId.CPU -> "CPU (ARM64)"
+                                    BackendId.AUTO -> if (sme2) "Auto (FreeSched SME2)" else "Auto (CPU)"
+                                    BackendId.CPU -> if (sme2) "FreeSched CPU_SME2" else "CPU (ARM64)"
                                     BackendId.FREEPVR -> "FreePVR (experimental)"
                                     BackendId.STOCK_VULKAN -> "Stock Vulkan (experimental)"
                                 },
@@ -180,7 +181,27 @@ class MainActivity : ComponentActivity() {
         val controller = WorkbenchSessionHolder.controller(applicationContext)
         WorkbenchSessionHolder.ioExecutor.execute {
             val snap = controller.probeHardware()
-            WorkbenchSessionHolder.updateState { it.copy(hardware = snap) }
+            WorkbenchSessionHolder.updateState { cur ->
+                val defaultLabel = if (cur.lastDecodeTps == null && cur.selectedBackend == BackendId.AUTO) {
+                    if (snap.cpuSme2Available) "Auto (FreeSched SME2)" else "Auto (CPU)"
+                } else {
+                    cur.lastBackendUsed
+                }
+                val defaultDriver = if (cur.lastDecodeTps == null && cur.selectedBackend == BackendId.AUTO) {
+                    if (snap.cpuSme2Available) {
+                        "Verified: FreeSched CPU_SME2 (512-bit default)"
+                    } else {
+                        "Verified: CPU (ARM64 NEON default)"
+                    }
+                } else {
+                    cur.lastDriverVerified
+                }
+                cur.copy(
+                    hardware = snap,
+                    lastBackendUsed = defaultLabel,
+                    lastDriverVerified = defaultDriver,
+                )
+            }
         }
     }
 
