@@ -1051,6 +1051,31 @@ void test_multivendor_discovery_priority_and_lowering() {
   std::printf("[PASS] test_multivendor_discovery_priority_and_lowering\n");
 }
 
+static int g_err_poll_mode = 0; /* 0=timeout, 1=uninspectable, 2=terminal_err, 3=ok */
+
+fs_status_t err_mock_sync_fd_poll(void* /*ud*/, int /*sync_fd*/, uint32_t timeout_ms,
+                                  int* out_signaled) {
+  if (!out_signaled) return FS_ERR_INVALID_ARG;
+  if (timeout_ms == 0u) {
+    *out_signaled = 0;
+    return FS_OK;
+  }
+  if (g_err_poll_mode == 0) {
+    *out_signaled = 0;
+    return FS_ERR_TIMEOUT;
+  }
+  if (g_err_poll_mode == 1) {
+    *out_signaled = 0;
+    return FS_ERR_DEVICE;
+  }
+  if (g_err_poll_mode == 2) {
+    *out_signaled = 1;
+    return FS_ERR_DEVICE;
+  }
+  *out_signaled = 1;
+  return FS_OK;
+}
+
 void test_pack_memfd_abandoned_acquire_and_poll_fail_closed() {
   /* 1. Invalid pack args must still initialize out_packed->weight_memfd = -1. */
   fs_nnapi_conv1x1_packed_t invalid_packed;
@@ -1094,25 +1119,25 @@ void test_pack_memfd_abandoned_acquire_and_poll_fail_closed() {
   CHECK(fs_ahb_nnapi_acquire_slot(pipe, &s2) == FS_OK);
 
 #if (defined(__linux__) || defined(__APPLE__) || defined(__unix__)) && !defined(__ANDROID__)
-  /* 3. Host mock sync_fd_poll fails closed (FS_ERR_DEVICE) on POLLHUP instead of signaling,
-   * and completes cleanly once replaced by a readable mock pipe descriptor. */
-  int bad_pipe[2]  = {-1, -1};
-  int good_pipe[2] = {-1, -1};
+  /* 3. Host mock sync_fd_poll retires terminal POLLHUP with FS_ERR_DEVICE without counting a
+   * completed frame, and allows clean teardown without replacing the fd. */
+  int bad_pipe[2] = {-1, -1};
   CHECK(::pipe(bad_pipe) == 0);
-  CHECK(::pipe(good_pipe) == 0);
-  ::close(bad_pipe[1]); /* forces POLLHUP on bad_pipe[0] */
-  const char sig = 1;
-  CHECK(::write(good_pipe[1], &sig, 1) == 1);
+  ::close(bad_pipe[1]); /* forces terminal POLLHUP on bad_pipe[0] */
+
+  fs_ahb_nnapi_stats_t st_before;
+  CHECK(fs_ahb_nnapi_pipeline_get_stats(pipe, &st_before) == FS_OK);
 
   fs_ahb_nnapi_token_t t_poll;
   CHECK(fs_ahb_nnapi_submit_gpu_stage(pipe, s2, bad_pipe[0], &t_poll) == FS_OK);
   CHECK(fs_ahb_nnapi_complete_slot(pipe, &t_poll, 10u, FS_OK) == FS_ERR_DEVICE);
+  CHECK(fs_ahb_nnapi_slot_state(pipe, s2) == FS_AHB_SLOT_IDLE);
 
-  /* Replace bad_pipe[0] with readable good_pipe[0] so slot drains cleanly for teardown. */
-  CHECK(::dup2(good_pipe[0], bad_pipe[0]) == bad_pipe[0]);
-  ::close(good_pipe[0]);
-  CHECK(fs_ahb_nnapi_complete_slot(pipe, &t_poll, 10u, FS_OK) == FS_OK);
-  ::close(good_pipe[1]);
+  fs_ahb_nnapi_stats_t st_after;
+  CHECK(fs_ahb_nnapi_pipeline_get_stats(pipe, &st_after) == FS_OK);
+  CHECK(st_after.completed_frames == st_before.completed_frames);
+  CHECK(st_after.completed_drains == st_before.completed_drains + 1u);
+  CHECK(st_after.sync_fds_closed == st_after.sync_fds_imported);
 #else
   fs_ahb_nnapi_token_t t_poll;
   CHECK(fs_ahb_nnapi_submit_gpu_stage(pipe, s2, -1, &t_poll) == FS_OK);
@@ -1120,6 +1145,55 @@ void test_pack_memfd_abandoned_acquire_and_poll_fail_closed() {
 #endif
 
   CHECK(fs_ahb_nnapi_pipeline_destroy(pipe) == FS_OK);
+
+  /* 4. Injected terminal kernel-fence error vs pending/uninspectable quarantine:
+   * - Confirmed terminal failure (FS_ERR_DEVICE, signaled=1) retires slots across >slot_count
+   *   frames without exhausting the 2-slot ring, does not increment completed_frames, and
+   *   permits pipeline_destroy() without replacing the fd.
+   * - Uninspectable error (FS_ERR_DEVICE, signaled=0) and unsignaled timeout (FS_ERR_TIMEOUT,
+   *   signaled=0) preserve slot quarantine and keep pipeline_destroy() returning FS_ERR_BUSY. */
+  MockNdkState       err_mock;
+  fs_ahb_nnapi_ops_t err_ops = make_mock_ops(&err_mock);
+  err_ops.sync_fd_poll       = err_mock_sync_fd_poll;
+
+  fs_ahb_nnapi_pipeline_t* err_pipe = nullptr;
+  CHECK(fs_ahb_nnapi_pipeline_create(&cfg, &packed, &err_ops, &err_pipe) == FS_OK);
+
+  /* 3 consecutive terminal fence errors on a 2-slot ring must all retire cleanly. */
+  g_err_poll_mode = 2;
+  for (int f = 0; f < 3; ++f) {
+    uint32_t             slot_idx = 99u;
+    fs_ahb_nnapi_token_t tok;
+    CHECK(fs_ahb_nnapi_acquire_slot(err_pipe, &slot_idx) == FS_OK);
+    const int g2n = err_mock.create_mock_sync_fd(0);
+    CHECK(fs_ahb_nnapi_submit_gpu_stage(err_pipe, slot_idx, g2n, &tok) == FS_OK);
+    CHECK(fs_ahb_nnapi_complete_slot(err_pipe, &tok, 10u, FS_OK) == FS_ERR_DEVICE);
+    CHECK(fs_ahb_nnapi_slot_state(err_pipe, slot_idx) == FS_AHB_SLOT_IDLE);
+  }
+  fs_ahb_nnapi_stats_t err_stats;
+  CHECK(fs_ahb_nnapi_pipeline_get_stats(err_pipe, &err_stats) == FS_OK);
+  CHECK(err_stats.completed_frames == 0u);
+  CHECK(err_stats.completed_drains == 3u);
+  CHECK(err_stats.sync_fds_closed == err_stats.sync_fds_imported);
+
+  /* Pending timeout and uninspectable error must BOTH preserve quarantine until drained. */
+  uint32_t             q_slot = 99u;
+  fs_ahb_nnapi_token_t q_tok;
+  CHECK(fs_ahb_nnapi_acquire_slot(err_pipe, &q_slot) == FS_OK);
+  const int q_fd = err_mock.create_mock_sync_fd(0);
+  CHECK(fs_ahb_nnapi_submit_gpu_stage(err_pipe, q_slot, q_fd, &q_tok) == FS_OK);
+  g_err_poll_mode = 0; /* timeout */
+  CHECK(fs_ahb_nnapi_complete_slot(err_pipe, &q_tok, 10u, FS_OK) == FS_ERR_TIMEOUT);
+  CHECK(fs_ahb_nnapi_slot_state(err_pipe, q_slot) == FS_AHB_SLOT_GPU_INFLIGHT);
+  CHECK(fs_ahb_nnapi_pipeline_destroy(err_pipe) == FS_ERR_BUSY);
+  g_err_poll_mode = 1; /* uninspectable error (signaled=0) */
+  CHECK(fs_ahb_nnapi_complete_slot(err_pipe, &q_tok, 10u, FS_OK) == FS_ERR_DEVICE);
+  CHECK(fs_ahb_nnapi_slot_state(err_pipe, q_slot) == FS_AHB_SLOT_GPU_INFLIGHT);
+  CHECK(fs_ahb_nnapi_pipeline_destroy(err_pipe) == FS_ERR_BUSY);
+  g_err_poll_mode = 2; /* terminal failure finally observed -> retires cleanly */
+  CHECK(fs_ahb_nnapi_complete_slot(err_pipe, &q_tok, 10u, FS_OK) == FS_ERR_DEVICE);
+  CHECK(fs_ahb_nnapi_slot_state(err_pipe, q_slot) == FS_AHB_SLOT_IDLE);
+  CHECK(fs_ahb_nnapi_pipeline_destroy(err_pipe) == FS_OK);
   fs_nnapi_conv1x1_packed_destroy(&packed);
   std::printf("[PASS] test_pack_memfd_abandoned_acquire_and_poll_fail_closed\n");
 }

@@ -719,6 +719,7 @@ struct fs_vulkan_dmabuf_state {
 #ifdef __linux__
   int                                     gpu_work_pending;
   fs_vk_semaphore_t                       pending_wait_sem;
+  uint64_t                                pending_buf_ids[3];
   fs_vk_physical_device_memory_properties mem_props;
   fs_vk_get_instance_proc_addr_fn         fn_get_instance_proc_addr;
   fs_vk_destroy_device_fn                 fn_destroy_device;
@@ -870,7 +871,10 @@ static bool fs_vk_drain_queue_locked(fs_vulkan_dmabuf_state* st) {
     drained = false;
   }
   if (drained) {
-    st->gpu_work_pending = 0;
+    st->gpu_work_pending   = 0;
+    st->pending_buf_ids[0] = 0u;
+    st->pending_buf_ids[1] = 0u;
+    st->pending_buf_ids[2] = 0u;
     if (st->pending_wait_sem != 0u && st->vk_device && st->fn_destroy_sem) {
       st->fn_destroy_sem(st->vk_device, st->pending_wait_sem, nullptr);
       st->pending_wait_sem = 0u;
@@ -1950,8 +1954,14 @@ static void fs_vulkan_dmabuf_release(void* user_data, fs_dmabuf_t* buf) {
 #ifdef __linux__
       if (it->second.is_real_vk && st->gpu_work_pending != 0) {
         if (!fs_vk_drain_queue_locked(st)) {
-          /* Fail closed: keep imported VkBuffer/VkDeviceMemory alive while GPU work is pending. */
-          return;
+          const bool referenced_by_pending =
+              (buf->buf_id == st->pending_buf_ids[0] || buf->buf_id == st->pending_buf_ids[1] ||
+               buf->buf_id == st->pending_buf_ids[2]);
+          if (referenced_by_pending) {
+            /* Fail closed: keep imported VkBuffer/VkDeviceMemory alive and forbid pooling/reuse. */
+            buf->flags |= FS_BUF_NO_POOL;
+            return;
+          }
         }
       }
       fs_vk_release_entry_locked(st, it->second);
@@ -2227,9 +2237,16 @@ static fs_status_t fs_vulkan_dmabuf_execute(void*               user_data,
       return FS_ERR_DEVICE;
     }
     if (wait_rc != FS_VK_SUCCESS) {
-      /* Defer wait_sem destruction until queue drain confirms submitted work finished. */
-      st->pending_wait_sem = wait_sem;
-      wait_sem             = 0u;
+      /* Defer wait_sem destruction until queue drain confirms submitted work finished,
+       * track the referenced buffers, and forbid allocator pooling/reuse of their backing storage. */
+      st->pending_wait_sem   = wait_sem;
+      st->pending_buf_ids[0] = op->input_a->buf_id;
+      st->pending_buf_ids[1] = op->input_b->buf_id;
+      st->pending_buf_ids[2] = op->output->buf_id;
+      wait_sem               = 0u;
+      op->input_a->flags |= FS_BUF_NO_POOL;
+      op->input_b->flags |= FS_BUF_NO_POOL;
+      op->output->flags  |= FS_BUF_NO_POOL;
       return (wait_rc == FS_VK_TIMEOUT) ? FS_ERR_TIMEOUT : FS_ERR_DEVICE;
     }
     destroy_wait_sem();

@@ -168,26 +168,33 @@ fs_status_t poll_sync_fd_checked(int      sync_fd,
   if (rc == 0) {
     return (timeout_ms == 0u) ? FS_OK : FS_ERR_TIMEOUT;
   }
-  if ((revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+  if ((revents & POLLNVAL) != 0) {
+    /* Invalid/closed fd cannot confirm hardware completion: keep quarantine. */
     return FS_ERR_DEVICE;
   }
-  if ((revents & POLLIN) == 0) {
+  if ((revents & (POLLIN | POLLERR | POLLHUP)) == 0) {
     return (timeout_ms == 0u) ? FS_OK : FS_ERR_TIMEOUT;
   }
 #if defined(__linux__) || defined(__ANDROID__)
   int32_t   fence_status = 0;
   const int info_err     = query_kernel_sync_file_status(sync_fd, &fence_status);
   if (info_err == 0) {
+    if (fence_status < 0) {
+      /* Confirmed terminal kernel fence error: hardware finished with failure. */
+      *out_signaled = 1;
+      return FS_ERR_DEVICE;
+    }
     if (fence_status == 1) {
+      if ((revents & (POLLERR | POLLHUP)) != 0) {
+        return FS_ERR_DEVICE;
+      }
       *out_signaled = 1;
       return FS_OK;
-    }
-    if (fence_status < 0) {
-      return FS_ERR_DEVICE;
     }
     return (timeout_ms == 0u) ? FS_OK : FS_ERR_TIMEOUT;
   }
   if (require_kernel_sync_file != 0) {
+    /* Uninspectable kernel fd cannot confirm hardware completion: keep quarantine. */
     return FS_ERR_DEVICE;
   }
   /* Explicit non-Android host mock path (e.g. pipe/eventfd in host tests). */
@@ -197,6 +204,14 @@ fs_status_t poll_sync_fd_checked(int      sync_fd,
 #else
   (void)require_kernel_sync_file;
 #endif
+  if ((revents & (POLLERR | POLLHUP)) != 0) {
+    /* Terminal producer hangup/error on host mock descriptor. */
+    *out_signaled = 1;
+    return FS_ERR_DEVICE;
+  }
+  if ((revents & POLLIN) == 0) {
+    return (timeout_ms == 0u) ? FS_OK : FS_ERR_TIMEOUT;
+  }
   *out_signaled = 1;
   return FS_OK;
 #else
@@ -2424,15 +2439,28 @@ fs_status_t fs_ahb_nnapi_complete_slot(fs_ahb_nnapi_pipeline_t* pipe,
     wait_fd      = (slot.n2g_sync_fd >= 0) ? slot.n2g_sync_fd : slot.g2n_sync_fd;
   }
 
+  fs_status_t drain_err = FS_OK;
   if (wait_fd >= 0 && pipe->ops.sync_fd_poll) {
     int         signaled = 0;
     fs_status_t pst      = pipe->ops.sync_fd_poll(pipe->ops.user_data, wait_fd, timeout_ms, &signaled);
-    if (pst != FS_OK) return pst;
-    if (signaled == 0) return FS_ERR_TIMEOUT;
+    if (pst != FS_OK) {
+      /* Only retire when hardware completion was confirmed (signaled != 0) with a terminal
+       * execution error (e.g. SYNC_IOC_FILE_INFO.status < 0). Pending or uninspectable
+       * errors (signaled == 0, including FS_ERR_TIMEOUT) preserve slot quarantine. */
+      if (signaled == 0) return pst;
+      drain_err = pst;
+    } else if (signaled == 0) {
+      return FS_ERR_TIMEOUT;
+    }
   }
   if (event_handle && pipe->ops.nnapi_wait_event) {
     fs_status_t wst = pipe->ops.nnapi_wait_event(pipe->ops.user_data, event_handle, timeout_ms);
-    if (wst != FS_OK) return wst;
+    if (wst != FS_OK) {
+      if (drain_err == FS_OK || wst == FS_ERR_TIMEOUT || wst == FS_ERR_UNSUPPORTED) {
+        return wst;
+      }
+      /* Fence already confirmed terminal failure and event wait returned execution I/O error. */
+    }
   }
 
   std::lock_guard<std::mutex> lock(pipe->mu);
@@ -2445,7 +2473,8 @@ fs_status_t fs_ahb_nnapi_complete_slot(fs_ahb_nnapi_pipeline_t* pipe,
     return FS_ERR_OWNERSHIP;
   }
 
-  const int was_canceled = slot.canceled;
+  const int         was_canceled = slot.canceled;
+  const fs_status_t final_status = (drain_err != FS_OK) ? drain_err : completion_status;
   close_owned_fd_locked(pipe, &slot.g2n_sync_fd);
   close_owned_fd_locked(pipe, &slot.n2g_sync_fd);
   if (slot.event_handle && pipe->ops.nnapi_free_event) {
@@ -2457,14 +2486,14 @@ fs_status_t fs_ahb_nnapi_complete_slot(fs_ahb_nnapi_pipeline_t* pipe,
   slot.canceled        = 0;
   slot.state           = FS_AHB_SLOT_IDLE;
   pipe->completed_drains++;
-  if (!was_canceled && completion_status == FS_OK) {
+  if (!was_canceled && final_status == FS_OK) {
     pipe->completed_frames++;
   }
 
   tok->token_id    = 0u;
   tok->g2n_sync_fd = -1;
   tok->n2g_sync_fd = -1;
-  return (completion_status == FS_OK) ? FS_OK : completion_status;
+  return final_status;
 }
 
 fs_status_t fs_ahb_nnapi_guarded_ahb_lock(fs_ahb_nnapi_pipeline_t* pipe,
