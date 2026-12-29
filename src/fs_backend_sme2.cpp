@@ -1709,7 +1709,7 @@ static void quantize_x_subblocks(const float* x, size_t k_dim, size_t sub_len,
 
 static void gemv_q4k_panel_smlal(const uint8_t* panel, size_t blocks, size_t svl,
                                  size_t cols_aligned, const int8_t* qx_all, const float* dx_all,
-                                 const float* x_sum, const float* q_sum, float* acc) {
+                                 const float* q_sum, float* acc) {
   const uint8x16_t mask0f = vdupq_n_u8(0x0fu);
   const int8x16_t  v8     = vdupq_n_s8(8);
   for (size_t bi = 0; bi < blocks; ++bi) {
@@ -1720,12 +1720,15 @@ static void gemv_q4k_panel_smlal(const uint8_t* panel, size_t blocks, size_t svl
       const size_t  g   = bi * 8u + s;
       const float   dx  = dx_all[g];
       if (dx == 0.0f) continue;
-      const float     xs    = x_sum[g];
+      /* Use the quantized activation sum q_sum[g] consistently for both the nibble
+       * centering bias (+8 * q_sum) and the affine minimum (-m_s * q_sum) so that
+       * any encoding with d_s * q == m_s cancels identically to zero. */
+      const float     qs    = q_sum[g];
       const int8_t*   qx    = qx_all + g * 32u;
       const uint8_t*  sn    = nibbles + s * 16u * svl;
       const uint16_t* ds_p  = reinterpret_cast<const uint16_t*>(scales + (s * 4u) * svl);
       const uint16_t* ms_p  = reinterpret_cast<const uint16_t*>(scales + (s * 4u + 2u) * svl);
-      const float     bias8 = 8.0f * q_sum[g];
+      const float     bias8 = 8.0f * qs;
 
       if (cols_aligned == 64u) {
         int16x8_t a0 = vdupq_n_s16(0), a1 = vdupq_n_s16(0), a2 = vdupq_n_s16(0), a3 = vdupq_n_s16(0);
@@ -1752,8 +1755,8 @@ static void gemv_q4k_panel_smlal(const uint8_t* panel, size_t blocks, size_t svl
           const float32x4_t m1 = vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(mh)));
           const float32x4_t s0 = vfmaq_n_f32(vbias8, vcvtq_f32_s32(vmovl_s16(vget_low_s16(sums[gi]))), dx);
           const float32x4_t s1 = vfmaq_n_f32(vbias8, vcvtq_f32_s32(vmovl_s16(vget_high_s16(sums[gi]))), dx);
-          vst1q_f32(acc + gi * 8u + 0u, vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + gi * 8u + 0u), s0, d0), m0, xs));
-          vst1q_f32(acc + gi * 8u + 4u, vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + gi * 8u + 4u), s1, d1), m1, xs));
+          vst1q_f32(acc + gi * 8u + 0u, vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + gi * 8u + 0u), s0, d0), m0, qs));
+          vst1q_f32(acc + gi * 8u + 4u, vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + gi * 8u + 4u), s1, d1), m1, qs));
         }
       } else {
         const float32x4_t vbias8 = vdupq_n_f32(bias8);
@@ -1773,10 +1776,10 @@ static void gemv_q4k_panel_smlal(const uint8_t* panel, size_t blocks, size_t svl
           const float32x4_t s1 = vfmaq_n_f32(vbias8, vcvtq_f32_s32(vmovl_s16(vget_high_s16(u0))), dx);
           const float32x4_t s2 = vfmaq_n_f32(vbias8, vcvtq_f32_s32(vmovl_s16(vget_low_s16(u1))),  dx);
           const float32x4_t s3 = vfmaq_n_f32(vbias8, vcvtq_f32_s32(vmovl_s16(vget_high_s16(u1))), dx);
-          vst1q_f32(acc + c0 + 0u,  vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + c0 + 0u),  s0, d0), m0, xs));
-          vst1q_f32(acc + c0 + 4u,  vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + c0 + 4u),  s1, d1), m1, xs));
-          vst1q_f32(acc + c0 + 8u,  vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + c0 + 8u),  s2, d2), m2, xs));
-          vst1q_f32(acc + c0 + 12u, vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + c0 + 12u), s3, d3), m3, xs));
+          vst1q_f32(acc + c0 + 0u,  vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + c0 + 0u),  s0, d0), m0, qs));
+          vst1q_f32(acc + c0 + 4u,  vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + c0 + 4u),  s1, d1), m1, qs));
+          vst1q_f32(acc + c0 + 8u,  vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + c0 + 8u),  s2, d2), m2, qs));
+          vst1q_f32(acc + c0 + 12u, vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + c0 + 12u), s3, d3), m3, qs));
         }
       }
     }
@@ -2015,7 +2018,7 @@ bool gemv_packed_slice_cpu(const fs_sme2_packed_hdr_t& hdr, const uint8_t* panel
 #if defined(__aarch64__)
       if (x_all_normal) {
         gemv_q4k_panel_smlal(panel, blocks, svl, cols_aligned, qx_buf.data, dx_buf.data,
-                             x_sum.data, qsum_buf.data, acc);
+                             qsum_buf.data, acc);
         store_act_ptr(dst_bytes + n0 * c_elem, dst_dtype, FS_ACT_NONE, acc, nc);
         continue;
       }

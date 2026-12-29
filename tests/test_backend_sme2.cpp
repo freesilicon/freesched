@@ -2144,46 +2144,56 @@ void test_q6_k_and_gemv_slice() {
   }
 
   /* 4. Exact zero-weight cancellation in Q4_K SMLAL slice (both 64-col and general branches):
-   * d=1, dmin=0, scales[0]=1, qs=0 -> all weights 0; x[0]=1, x[1..31]=0.003 must produce 0. */
-  for (uint32_t zn : {1u, 64u}) {
-    std::vector<fs_block_q4_k_t> zblk(zn);
-    std::memset(zblk.data(), 0, zblk.size() * sizeof(fs_block_q4_k_t));
-    for (uint32_t i = 0; i < zn; ++i) {
-      zblk[i].d         = fs_f32_to_f16(1.0f);
-      zblk[i].scales[0] = 1u;
-    }
-    const size_t         zsz = fs_priv_sme2_packed_size_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q4_K, zn, 256u, 0u);
-    std::vector<uint8_t> zpacked(zsz);
-    fs_priv_sme2_pack_weights_v1_args_t zpa{};
-    zpa.struct_size = static_cast<uint32_t>(sizeof(zpa));
-    zpa.abi_version = FS_PRIV_SME2_ABI_V1;
-    zpa.src0        = zblk.data();
-    zpa.src0_dtype  = FS_DTYPE_Q4_K;
-    zpa.dst         = zpacked.data();
-    zpa.dst_bytes   = zpacked.size();
-    zpa.n_dim       = zn;
-    zpa.k_dim       = 256u;
-    CHECK(fs_priv_sme2_pack_weights_v1(&zpa) == FS_OK);
+   *    (a) d=1, dmin=0, scales[0]=1, qs=0 -> all weights 0;
+   *    (b) d=dmin=1, scales[0]=scales[4]=1, qs[0..31]=0x01 -> d_s*q - m_s = 1*1 - 1*1 = 0.
+   * With x[0]=1, x[1..31]=0.003 (which quantize to 0 under Q8 sub-block scaling), both cases
+   * must cancel identically to 0. */
+  for (int zero_mode = 0; zero_mode < 2; ++zero_mode) {
+    for (uint32_t zn : {1u, 64u}) {
+      std::vector<fs_block_q4_k_t> zblk(zn);
+      std::memset(zblk.data(), 0, zblk.size() * sizeof(fs_block_q4_k_t));
+      for (uint32_t i = 0; i < zn; ++i) {
+        zblk[i].d         = fs_f32_to_f16(1.0f);
+        zblk[i].scales[0] = 1u;
+        if (zero_mode == 1) {
+          zblk[i].dmin      = fs_f32_to_f16(1.0f);
+          zblk[i].scales[4] = 1u;
+          for (uint32_t j = 0u; j < 32u; ++j) zblk[i].qs[j] = 0x01u;
+        }
+      }
+      const size_t         zsz = fs_priv_sme2_packed_size_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q4_K, zn, 256u, 0u);
+      std::vector<uint8_t> zpacked(zsz);
+      fs_priv_sme2_pack_weights_v1_args_t zpa{};
+      zpa.struct_size = static_cast<uint32_t>(sizeof(zpa));
+      zpa.abi_version = FS_PRIV_SME2_ABI_V1;
+      zpa.src0        = zblk.data();
+      zpa.src0_dtype  = FS_DTYPE_Q4_K;
+      zpa.dst         = zpacked.data();
+      zpa.dst_bytes   = zpacked.size();
+      zpa.n_dim       = zn;
+      zpa.k_dim       = 256u;
+      CHECK(fs_priv_sme2_pack_weights_v1(&zpa) == FS_OK);
 
-    std::vector<float> zx(256u, 0.0f), zy(zn, 1.0f);
-    zx[0] = 1.0f;
-    for (uint32_t j = 1u; j < 32u; ++j) zx[j] = 0.003f;
-    fs_priv_sme2_gemv_packed_slice_v1_args_t zsa{};
-    zsa.struct_size       = static_cast<uint32_t>(sizeof(zsa));
-    zsa.abi_version       = FS_PRIV_SME2_ABI_V1;
-    zsa.packed_src0       = zpacked.data();
-    zsa.packed_src0_bytes = zpacked.size();
-    zsa.src1              = zx.data();
-    zsa.src1_dtype        = FS_DTYPE_F32;
-    zsa.dst               = zy.data();
-    zsa.dst_dtype         = FS_DTYPE_F32;
-    zsa.n_dim             = zn;
-    zsa.k_dim             = 256u;
-    zsa.slice_idx         = 0u;
-    zsa.slice_count       = 1u;
-    CHECK(fs_priv_sme2_gemv_packed_slice_v1(&zsa) == FS_OK);
-    for (uint32_t i = 0; i < zn; ++i) {
-      CHECK(std::fabs(zy[i]) <= 1e-6f);
+      std::vector<float> zx(256u, 0.0f), zy(zn, 1.0f);
+      zx[0] = 1.0f;
+      for (uint32_t j = 1u; j < 32u; ++j) zx[j] = 0.003f;
+      fs_priv_sme2_gemv_packed_slice_v1_args_t zsa{};
+      zsa.struct_size       = static_cast<uint32_t>(sizeof(zsa));
+      zsa.abi_version       = FS_PRIV_SME2_ABI_V1;
+      zsa.packed_src0       = zpacked.data();
+      zsa.packed_src0_bytes = zpacked.size();
+      zsa.src1              = zx.data();
+      zsa.src1_dtype        = FS_DTYPE_F32;
+      zsa.dst               = zy.data();
+      zsa.dst_dtype         = FS_DTYPE_F32;
+      zsa.n_dim             = zn;
+      zsa.k_dim             = 256u;
+      zsa.slice_idx         = 0u;
+      zsa.slice_count       = 1u;
+      CHECK(fs_priv_sme2_gemv_packed_slice_v1(&zsa) == FS_OK);
+      for (uint32_t i = 0; i < zn; ++i) {
+        CHECK(std::fabs(zy[i]) <= 1e-6f);
+      }
     }
   }
 
