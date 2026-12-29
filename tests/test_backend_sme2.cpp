@@ -13,6 +13,7 @@
 #include "fs_sme2_kernels.h"
 #include "ggml_freesilicon.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
