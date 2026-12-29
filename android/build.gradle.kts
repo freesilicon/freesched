@@ -3,8 +3,10 @@
 import com.android.build.gradle.tasks.BundleAar
 import java.io.FilterOutputStream
 import java.io.OutputStream
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.time.LocalDateTime
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
@@ -17,12 +19,24 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false
 }
 
-// Repackage all Android library AARs so embedded .so payloads are ZIP_STORED
+// Bundle Apache-2.0 LICENSE (and optional THIRD_PARTY_NOTICES.txt) and
+// repackage all Android library AARs so embedded .so payloads are ZIP_STORED
 // at 16 KiB-aligned offsets (required for 16 KiB Android page-size compliance).
+val rootLicenseFile = rootProject.projectDir.parentFile.resolve("LICENSE")
+val noticesFile = rootProject.projectDir.parentFile.resolve("THIRD_PARTY_NOTICES.txt")
 subprojects {
     tasks.withType<BundleAar>().configureEach {
+        inputs.file(rootLicenseFile)
+        if (noticesFile.isFile) {
+            inputs.file(noticesFile)
+        }
         doLast {
             val aarFile = archiveFile.get().asFile
+            require(rootLicenseFile.isFile) {
+                "Missing repository root LICENSE: ${rootLicenseFile.absolutePath}"
+            }
+            val licenseBytes = rootLicenseFile.readBytes()
+            val noticesBytes = if (noticesFile.isFile) noticesFile.readBytes() else null
             val tmpFile = Files.createTempFile(aarFile.parentFile.toPath(), aarFile.name, ".tmp").toFile()
             val pageAlign = 16384L
             try {
@@ -40,9 +54,11 @@ subprojects {
                 ZipFile(aarFile).use { zf ->
                     CountingStream(tmpFile.outputStream().buffered()).use { counter ->
                         ZipOutputStream(counter).use { zos ->
+                            val existingEntries = mutableSetOf<String>()
                             val entries = zf.entries()
                             while (entries.hasMoreElements()) {
                                 val entry = entries.nextElement()
+                                existingEntries.add(entry.name)
                                 if (entry.name.endsWith(".so") && !entry.isDirectory) {
                                     val data = zf.getInputStream(entry).use { it.readBytes() }
                                     val crc = CRC32().apply { update(data) }
@@ -95,15 +111,40 @@ subprojects {
                                     zos.closeEntry()
                                 }
                             }
+                            val reproTime = LocalDateTime.of(1980, 2, 1, 0, 0)
+                            val metaEntries = buildList {
+                                if ("META-INF/LICENSE" !in existingEntries) {
+                                    add("META-INF/LICENSE" to licenseBytes)
+                                }
+                                if (noticesBytes != null && "META-INF/THIRD_PARTY_NOTICES.txt" !in existingEntries) {
+                                    add("META-INF/THIRD_PARTY_NOTICES.txt" to noticesBytes)
+                                }
+                            }
+                            for ((metaName, payload) in metaEntries) {
+                                zos.putNextEntry(ZipEntry(metaName).apply {
+                                    method = ZipEntry.DEFLATED
+                                    timeLocal = reproTime
+                                })
+                                zos.write(payload)
+                                zos.closeEntry()
+                            }
                         }
                     }
                 }
-                Files.move(
-                    tmpFile.toPath(),
-                    aarFile.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE,
-                )
+                try {
+                    Files.move(
+                        tmpFile.toPath(),
+                        aarFile.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE,
+                    )
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(
+                        tmpFile.toPath(),
+                        aarFile.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                }
             } catch (t: Throwable) {
                 tmpFile.delete()
                 throw t
