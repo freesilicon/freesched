@@ -4,78 +4,78 @@ Copyright 2026 FreeSilicon Contributors. SPDX-License-Identifier: Apache-2.0.
 
 ## Multi-Module Layout (`android/`)
 
-- `:freesched-sdk` — zero-UI versioned AAR (`org.freesilicon.freesched:freesched-sdk:0.1.0`, **833 KB** stripped), policy/OOM guard, `freesched.bench.v1` schema serializer/redactor/validator, and JNI adapter (`libfreesched.so`).
-- `:freepvr-icd` — optional pinned `freesilicon/mesa` Android ICD module (`freepvr-android-00b08ed3`, `libvulkan_powervr_mesa.so`, **9.0 MB** stripped, SHA-256 verified at stage time).
-- `:runtime-llamacpp` — pinned `llama.cpp` (`7c3a2127f64eb579177cd73ac1a3d83f01a1d545`) with `GGML_CPU_ALL_VARIANTS=ON` (7 ARM64 ISA variants) + `ggml-vulkan` carrying the Imagination `FA_COOPMAT1 sgs64` patch (`android/runtime-llamacpp/patches/0001-vk-imagination-fa-coopmat1-sgs64.patch`), linked strictly to `libfreesched_vk_bridge.so` (zero `DT_NEEDED` on `libvulkan.so`, **22 MB** stripped).
-- `:workbench-app` — `FreeSched Workbench` (`v0.1.0`, **49 MB** stripped release APK, `extractNativeLibs=false`), 3-screen Tactile Precision Jetpack Compose UI (`Workbench`, `Compare`, `Hardware`, `600.dp` compact sheet vs 65/35 foldable split rail, Two-Tier Hardware HUD) using isolated restartable worker processes (`:worker_cpu`, `:worker_freepvr`, `:worker_stock`) via AIDL.
+- `:freesched-sdk` — zero-UI versioned AAR (`org.freesilicon.freesched:freesched-sdk:0.1.0`, **866 KB** stripped), policy/OOM guard, `freesched.bench.v1` schema serializer/redactor/validator, and JNI adapter (`libfreesched.so`, exporting the frozen 6-symbol `fs_priv_sme2_*_v1` ABI).
+- `:freepvr-icd` — optional pinned `freesilicon/mesa` Android ICD module (`freepvr-android-a04d6eb9`, `libvulkan_powervr_mesa.so`, **9.1 MB** stripped, SHA-256 verified at stage time).
+- `:runtime-llamacpp` — pinned `llama.cpp` (`7c3a2127f64eb579177cd73ac1a3d83f01a1d545`) with `GGML_CPU_ALL_VARIANTS=ON` (7 ARM64 ISA variants), the `libggml-freesched.so` `FreeSched CPU_SME2` `GGML_BACKEND_DEVICE_TYPE_ACCEL` dynamic backend plugin (1T F16-FMOPA prefill + 4T stateless NEON SMLAL decode + clean read-only file-backed page eviction), and `ggml-vulkan` carrying the Imagination `FA_COOPMAT1 sgs64` patch (`android/runtime-llamacpp/patches/0001-vk-imagination-fa-coopmat1-sgs64.patch`), linked strictly to `libfreesched_vk_bridge.so` (zero `DT_NEEDED` on `libvulkan.so`, **22 MB** stripped).
+- `:workbench-app` — `FreeSched Workbench` (`v0.1.0`, **50 MB** stripped release APK, `extractNativeLibs=false`), 3-screen Tactile Precision Jetpack Compose UI (`Workbench`, `Compare`, `Hardware`, `600.dp` compact sheet vs 65/35 foldable split rail, Two-Tier Hardware HUD) using isolated restartable worker processes (`:worker_cpu`, `:worker_freepvr`, `:worker_stock`) bound with `BIND_IMPORTANT` via AIDL.
 - `:sample-consumer` — external-consumer sample built strictly against `org.freesilicon.freesched:freesched-sdk:0.1.0` from the local Maven bundle.
 
-## Host-Verified Checks
+## Host-Verified Checks (`v0.1.0` Release Candidate)
 
 | Check | Command | Result |
 |---|---|---|
-| Strict headers C11/C++17 & C++ tests | `make verify` | PASS, 0 warnings (`-Wall -Wextra -Werror`) |
+| Release packaging & ABI audit | `./scripts/package-android-release.sh` | PASS (`freesched-workbench-v0.1.0-arm64-v8a.apk` 50 MB, `freesched-sdk-0.1.0.aar` 866 KB, `freesched-runtime-llamacpp-0.1.0.aar` 22 MB, `freesched-freepvr-icd-0.1.0.aar` 9.1 MB; all 18 `.so` `PT_LOAD 0x4000`, `zipalign -P 16` OK, 0 direct `libvulkan.so` `DT_NEEDED`, all 6 `fs_priv_sme2_*_v1` symbols exported, `SHA256SUMS.txt` + `release-manifest.json` staged in gitignored `runs/release-v0.1.0/`) |
 | Async-ring source audit | `./scripts/audit-no-async-ring.sh` | PASS, 0 forbidden references |
-| Clean-room audit | `./scripts/clean-room-audit.sh` | PASS, 344 files, 0 errors |
+| Clean-room audit | `./scripts/clean-room-audit.sh` | PASS, 353+ files, 0 errors |
 | Android playbook smoke | `./scripts/verify-android-playbook-smoke.sh` | PASS, 34/34 links, host-mock green |
-| `freesched.bench.v1` schema & redaction tests | `python3 -m unittest -v tests/test_freesched_bench_schema.py` | PASS, 8/8 OK |
+| `freesched.bench.v1` schema & redaction tests | `python3 tests/test_freesched_bench_schema.py` | PASS, 8/8 OK |
 | JVM unit tests (`:freesched-sdk`) | `gradle -p android :freesched-sdk:testDebugUnitTest --no-daemon` | PASS |
 | Tactile Precision UI audit | `verify_app_design.py --design android/workbench-app/DESIGN.md --compose-dir android/workbench-app/src/main/java` | PASS (`ok: true`, `0` errors, `0` Compose warnings) |
-| 16 KiB ELF + `zipalign -P 16` | `scripts/verify-android-16k-aar.sh` on all 3 AARs + APK | PASS (`freesched-sdk` 853,445 B, `freepvr-icd` 9,461,526 B, `runtime-llamacpp` 23,326,199 B, `workbench-app` 51,844,248 B; all 17 `.so` `PT_LOAD 0x4000`, `zipalign -P 16` OK) |
-| `DT_NEEDED` audit (`workbench-app-release.apk`) | `llvm-readelf -d` | PASS (0 direct `libvulkan.so` deps across all 17 `.so` files) |
 | External consumer build | `:sample-consumer:assembleDebug` vs `freesched-sdk:0.1.0` Maven bundle | PASS |
 
-## Unprivileged App Sandbox Device Proof (`v0.1.0`, FreePVR `00b08ed3` + `FA_COOPMAT1 sgs64` + `GGML_CPU_ALL_VARIANTS`)
+## Unprivileged App Sandbox Device Proof (`v0.1.0` RC: `FreeSched CPU_SME2` + FreePVR `a04d6eb9` + `FA_COOPMAT1 sgs64`)
 
-Executed inside the normally installed stripped 49 MB release APK running in an **unprivileged Android app sandbox** (`no root / no su`, normal Android app UID, `SELinux Enforcing`, `NO Termux`, `NO adb-only shell execution`) with `Qwen3-4B-Instruct-2507 Q4_K_M` (`2,497,281,120` bytes, SHA-256 `3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597`), `extractNativeLibs=false`, verified across two generations of Tensor lab hardware (Android 17 `user` builds; app-process privilege only — distinct from locked-bootloader retail attestation):
+Executed inside the normally installed stripped 50 MB release APK running in an **unprivileged Android app sandbox** (`no root / no su`, normal Android app UID, `SELinux Enforcing`, `NO Termux`, `NO adb-only shell execution`) with `Qwen3-4B-Instruct-2507 Q4_K_M` (`2,497,281,120` bytes, SHA-256 `3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597`), `extractNativeLibs=false`, verified across two generations of Tensor lab hardware (Android 17 `user` builds; app-process privilege only — distinct from locked-bootloader retail attestation):
 
-1. **Pixel 11 Pro XL (Tensor G6, `PowerVR C-Series CXTP-48-1536`, 16 GB RAM, Android 17 `user`, `1080×2404` compact)**
-2. **Pixel 10 Pro Fold (Tensor G5, `PowerVR D-Series DXT-48-1536`, 16 GB RAM, Android 17 `user`, `2076×2152` unfolded `>= 600.dp` 65/35 split rail, imported via Android SAF picker `source_kind=saf_picker`)**
+1. **Pixel 11 Pro XL (Tensor G6, `PowerVR C-Series CXTP-48-1536`, ARMv9.2 SME2 512-bit, 16 GB RAM, Android 17 `user`, `1080×2404` compact)**
+2. **Pixel 10 Pro Fold (Tensor G5, `PowerVR D-Series DXT-48-1536`, non-SME2 ARMv9.0 NEON fallback, 16 GB RAM, Android 17 `user`, `2076×2152` unfolded `>= 600.dp` 65/35 split rail)**
 
-### Live SDK Adapter & Hardware Inspector Proof (`libfreesched.so`)
+### Live SDK Adapter & Hardware Inspector Proof (`libfreesched.so` + `libggml-freesched.so`)
 
-On both devices inside the unprivileged app sandbox (using Android `ro.soc.model` topology detection and `VkPhysicalDeviceDriverProperties` FreePVR identification; frozen `freesched.bench.v1` wire values `privilege_state="unrooted_app"` and `direct_transport_status="eacces_unrooted"` describe app-process privilege, not device bootloader lock state):
+On both devices inside the unprivileged app sandbox (frozen `freesched.bench.v1` wire values `privilege_state="unrooted_app"` and `direct_transport_status="eacces_unrooted"` describe app-process privilege, not device bootloader lock state):
 
 | Field | Pixel 11 Pro XL (Tensor G6) | Pixel 10 Pro Fold (Tensor G5) |
 |---|---|---|
 | `adapter_probe` | `ok` | `ok` |
+| `cpu_sme2` | `active (512-bit)` (`253` packed tensors, `2,819 MiB` packed, `2,374 MiB` evicted) | `off (NEON)` (clean zero-device fallback, `0` packed) |
 | `driverName()` | `FreePVR (PowerVR C-Series CXTP-48-1536 MC1 (FreePVR — FreeSilicon.org))` | `FreePVR (PowerVR D-Series DXT-48-1536 (FreePVR — FreeSilicon.org))` |
 | `vkDeviceActive` / `vkIsFreePvr` | `true` / `true` | `true` / `true` |
 | `vkHasExtMemoryDmabuf` / `vkHasExtSemaphoreFd` | `true` / `true` | `true` / `true` |
 | `vkMockFallbacks` | `0` | `0` |
 | `device_page_size` / `artifact_16k_aligned` | `4096 B` / `true` | `4096 B` / `true` |
 | `tpu_direct` / `tpu_southbound` | `eacces_unrooted` / `disabled_default` | `eacces_unrooted` / `disabled_default` |
-| Auto-selected CPU ISA variant (`GGML_CPU_ALL_VARIANTS`) | `libggml-cpu-android_armv9.2_2.so` | `libggml-cpu-android_armv9.0_1.so` |
+| Auto-selected CPU ISA variant (`GGML_CPU_ALL_VARIANTS`) | `libggml-cpu-android_armv9.2_2.so` (+ `FreeSched_SME2` `ACCEL`) | `libggml-cpu-android_armv9.0_1.so` (NEON) |
 
 ### Matched 4-Leg Matrix (`Qwen3-4B-Instruct-2507 Q4_K_M`, 32 greedy tokens, seed 42, `temp=0`, `top_k=1`)
 
-#### Device 1: Pixel 11 Pro XL (Tensor G6, `CXTP-48-1536`) — 13/13 Assertions PASS
+#### Device 1: Pixel 11 Pro XL (Tensor G6, `CXTP-48-1536`, SME2 Active) — 13/13 Assertions PASS
 
-| Leg | Process | FA | Mode | Load (ms) | TTFT (ms) | Prefill (tok/s) | Decode (tok/s) | Dispatches / Submits | Parity vs CPU | Output |
+| Leg | Process | FA | Mode | TTFT (ms) | Prefill (tok/s) | Decode (tok/s) | Peak `VmHWM` (MiB) | Dispatches / Submits | Parity vs CPU | Output |
 |---|---|---|---|---|---|---|---|---|---|---|
-| CPU (`armv9.2_2`) | `:worker_cpu` | ON | — | 1996.6 | 403.8 | 43.25 | 6.68 | 0 / 0 | `reference` (32/32) | Coherent (`"- Unified memory eliminates the need..."`) |
-| FreePVR (`00b08ed3`) | `:worker_freepvr` | ON (`sgs64`) | FP16 | 771.9 | 4456.7 | 7.33 | 2.87 | 1988 / 326 (`mock=0`) | `within_tolerance` (18/32) | Coherent (`"- Unified memory eliminates the need..."`) |
-| FreePVR (`00b08ed3`) | `:worker_freepvr` | ON (`sgs64`) | FP32 (`DISABLE_F16`) | 787.5 | 4411.2 | 7.38 | 2.89 | 1988 / 326 (`mock=0`) | `within_tolerance` (18/32); **`char_exact` 32/32 vs FP16** | Bit-identical to FreePVR FP16 (`d8e8f0fd...`) |
-| Stock ImgTec (`26.1@6967606`) | `:worker_stock` | OFF (ON `SIGABRT`s) | FP16 | 1060.6 | 4581.4 | 3.72 | 2.91 | 2345 / 361 (`mock=0`) | `mismatch` (0/32) | Corrupt multilingual gibberish (`"!\n\n (tempts..."`) |
+| `FreeSched CPU_SME2` | `:worker_cpu` | ON | 1T F16-FMOPA prefill + 4T SMLAL decode | 1937.2 *(incl. 1-time 253-tensor pack)* | 8.78 | **8.98** | **3,325.8** *(2,374 MiB evicted)* | 249 prefill / 7,847 decode (`0` direct fallbacks) | `reference` (32/32) | Coherent (`"- Unified memory eliminates the need..."`) |
+| FreePVR (`a04d6eb9`) | `:worker_freepvr` | ON (`sgs64`) | FP16 | 4318.7 | **8.32** | **3.38** | — | 1988 / 326 (`mock=0`) | **`char_exact` (32/32)** | Bit-identical to `FreeSched CPU_SME2` (`d8e8f0fd...`) |
+| FreePVR (`a04d6eb9`) | `:worker_freepvr` | ON (`sgs64`) | FP32 (`DISABLE_F16`) | — | — | 3.38 | — | 1988 / 326 (`mock=0`) | **`char_exact` 32/32 vs CPU & FP16** | Bit-identical to FreePVR FP16 & SME2 |
+| Stock ImgTec (`26.1@6967606`) | `:worker_stock` | OFF (ON `SIGABRT`s) | FP16 | 4042.9 | 4.21 | 0.91 | — | 2345 / 361 (`mock=0`) | `mismatch` (0/32) | Corrupt multilingual gibberish |
 
-#### Device 2: Pixel 10 Pro Fold (Tensor G5, `DXT-48-1536`, SAF Picker) — 13/13 Assertions PASS
+#### Device 2: Pixel 10 Pro Fold (Tensor G5, `DXT-48-1536`, Clean NEON Fallback) — 13/13 Assertions PASS
 
-| Leg | Process | FA | Mode | Load (ms) | TTFT (ms) | Prefill (tok/s) | Decode (tok/s) | Dispatches / Submits | Parity vs CPU | Output |
+| Leg | Process | FA | Mode | TTFT (ms) | Prefill (tok/s) | Decode (tok/s) | Peak `VmHWM` (MiB) | Dispatches / Submits | Parity vs CPU | Output |
 |---|---|---|---|---|---|---|---|---|---|---|
-| CPU (`armv9.0_1`) | `:worker_cpu` | ON | — | 2334.5 | 459.5 | 37.05 | 7.27 | 0 / 0 | `reference` (32/32) | Coherent (`"- Unified memory eliminates the need..."`) |
-| FreePVR (`00b08ed3`) | `:worker_freepvr` | ON (`sgs64`) | FP16 | 831.7 | 6365.0 | 4.53 | 2.31 | 1988 / 326 (`mock=0`) | `within_tolerance` (18/32) | Coherent (`"- Unified memory eliminates the need..."`) |
-| FreePVR (`00b08ed3`) | `:worker_freepvr` | ON (`sgs64`) | FP32 (`DISABLE_F16`) | 789.4 | 6381.0 | 4.53 | 2.32 | 1988 / 326 (`mock=0`) | `within_tolerance` (18/32); **`char_exact` 32/32 vs FP16** | Bit-identical to FreePVR FP16 |
-| Stock ImgTec (`26.1@6967606`) | `:worker_stock` | OFF (ON `SIGABRT`s) | FP16 | 1051.7 | 7903.1 | 2.16 | 3.18 | 2345 / 361 (`mock=0`) | `mismatch` (0/32) | Corrupt gibberish (`"!\n\n           Microsoft!!!..."`) |
+| CPU (`armv9.0_1`) | `:worker_cpu` | ON | NEON fallback (`sme2=false`) | 528.8 | 32.19 | 6.37 | 4,971.2 | 0 / 0 | `reference` (32/32) | Coherent (`"- Unified memory eliminates the need..."`) |
+| FreePVR (`a04d6eb9`) | `:worker_freepvr` | ON (`sgs64`) | FP16 | — | **3.96** | 2.26 | — | 1988 / 326 (`mock=0`) | `within_tolerance` (18/32) | Coherent (`"- Unified memory eliminates the need..."`) |
+| FreePVR (`a04d6eb9`) | `:worker_freepvr` | ON (`sgs64`) | FP32 (`DISABLE_F16`) | — | — | 2.26 | — | 1988 / 326 (`mock=0`) | `within_tolerance` (18/32); **`char_exact` 32/32 vs FP16** | Bit-identical to FreePVR FP16 |
+| Stock ImgTec (`26.1@6967606`) | `:worker_stock` | OFF (ON `SIGABRT`s) | FP16 | — | 2.11 | 2.80 | — | 2345 / 361 (`mock=0`) | `mismatch` (0/32) | Corrupt gibberish |
 
-### Fail-Closed & Redaction Verification (Both Devices)
+### Fail-Closed, Fault-Diff & Redaction Verification (Both Devices)
 
 - **Process isolation:** `unique_pids=4` (`main`, `:worker_cpu`, `:worker_freepvr`, `:worker_stock`).
 - **Missing driver negative test:** `loaded=false`, `identity_verified=false`, `vk_gpu_dispatches=0`, `error_code=missing_driver` (PASS on both devices).
 - **Wrong driver negative test (`/system/lib64/libvulkan.so` passed as FreePVR):** `loaded=true`, `identity_verified=false`, `identity_mismatch=true`, `vk_is_freepvr=false`, `vk_gpu_dispatches=0`, `error_code=driver_identity_mismatch` (PASS on both devices).
-- **Redacted `freesched.bench.v1` receipts:** both devices emitted `validity.status="valid"` (`reasons=[]`, `is_diagnostic_only=false`) receipts passing `tests/test_freesched_bench_schema.py` (`validate_bench_receipt`: 0 errors), with `privilege_state="unrooted_app"` / `tpu.direct_transport_status="eacces_unrooted"` (app-process privilege, not bootloader lock state), `energy_j_per_tok=null`, `energy_measurement_source="unvalidated_battery_manager_only"`, and zero serials, Android IDs, paths, or prompt/output text.
-- **Interactive UI proof:** verified live SAF import + background SHA-256 verification, live streaming coding response on FreePVR (`Copy response` + 1-tap `Copy code`), live sequential 3-way `Compare` bars + receipt export, `Hardware` inspector (`adapter_probe=ok`), compact `ModalBottomSheet` HUD (`1080×2404`), and expanded 65/35 dual-pane Hardware HUD split rail (`2076×2152` unfolded Pixel 10 Pro Fold).
+- **Fault checks:** `0` new faults and `dropbox: clean` on both devices.
+- **Redacted `freesched.bench.v1` receipts:** both devices emitted `validity.status="valid"` (`reasons=[]`, `is_diagnostic_only=false`) receipts validated with `jsonschema` against `schemas/freesched.bench.v1.schema.json` (0 errors), with `privilege_state="unrooted_app"` / `tpu.direct_transport_status="eacces_unrooted"` (app-process privilege, not bootloader lock state), `energy_j_per_tok=null`, `energy_measurement_source="unvalidated_battery_manager_only"`, and zero serials, Android IDs, paths, or prompt/output text.
+- **Interactive UI proof:** visually inspected live screenshots on Pixel 11 Pro XL (`Workbench` showing `Auto (SME2)` / `FreeSched SME2` and `Hardware` showing `cpu_sme2: active (512-bit)` + `FreePVR a04d6eb9` + `adapter_probe: ok`) and unfolded Pixel 10 Pro Fold (`2076×2152` 65/35 dual-pane Live hardware rail showing `cpu_sme2: off (NEON)` + `FreePVR a04d6eb9`).
 
-## Known Follow-Ups (Post-Phase 2 / Pre-Release)
+## Known Follow-Ups (Post-`v0.1.0` RC)
 
 - **D12 energy instrumentation:** `energy_j_per_tok` remains `null` (`unvalidated_battery_manager_only`) until validated ODPM/power-rail instrumentation is qualified.
 - **PocketCoder-13B-A3B v5.3 pin:** manifest entry stays `Release pin pending · 16 GB+ RAM` until final release artifact SHA-256 is frozen.

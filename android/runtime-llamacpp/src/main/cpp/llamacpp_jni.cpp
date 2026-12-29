@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "ggml-backend.h"
+#include "ggml_freesched_sme2.h"
 #include "llama.h"
 #include "vk_icd_bridge.h"
 
@@ -33,7 +34,24 @@ std::string g_cpu_variant = "unknown";
 bool g_backend_initialized = false;
 bool g_vulkan_enabled = false;
 bool g_vulkan_f16_disabled = false;
+bool g_sme2_loaded = false;
 std::atomic<bool> g_cancel_requested{false};
+
+double read_peak_rss_mib() {
+  FILE* fp = std::fopen("/proc/self/status", "r");
+  if (!fp) return 0.0;
+  char line[256];
+  double mib = 0.0;
+  while (std::fgets(line, sizeof(line), fp)) {
+    unsigned long long kib = 0;
+    if (std::sscanf(line, "VmHWM: %llu kB", &kib) == 1) {
+      mib = static_cast<double>(kib) / 1024.0;
+      break;
+    }
+  }
+  std::fclose(fp);
+  return mib;
+}
 
 static const char* const kAndroidCpuVariants[] = {
     "libggml-cpu-android_armv9.2_2.so",
@@ -346,6 +364,17 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeInitBackends(
       return -3;
     }
     LOGI("loaded Vulkan backend from %s", vk_load);
+  } else if (fs_sme2_plugin_probe_available() == 1) {
+    const std::string sme2_file = dir + "/libggml-freesched.so";
+    const char* sme2_load =
+        (access(sme2_file.c_str(), R_OK) == 0) ? sme2_file.c_str() : "libggml-freesched.so";
+    ggml_backend_reg_t sme2_reg = ggml_backend_load(sme2_load);
+    if (sme2_reg) {
+      g_sme2_loaded = true;
+      LOGI("loaded FreeSched SME2 ACCEL backend from %s", sme2_load);
+    } else {
+      LOGI("FreeSched SME2 ACCEL backend load skipped (%s); falling back to NEON", sme2_load);
+    }
   }
 
   llama_backend_init();
@@ -382,6 +411,41 @@ JNIEXPORT jstring JNICALL
 Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGetCpuVariant(
     JNIEnv* env, jclass /*clazz*/) {
   return to_jstring(env, g_cpu_variant);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeProbeSme2(
+    JNIEnv* /*env*/, jclass /*clazz*/) {
+  return fs_sme2_plugin_probe_available() == 1 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGetSme2Telemetry(
+    JNIEnv* env, jclass /*clazz*/) {
+  fs_sme2_plugin_telemetry_t tel{};
+  fs_sme2_plugin_get_telemetry(&tel);
+  jlong vals[9] = {
+      static_cast<jlong>(tel.symbols_resolved),
+      static_cast<jlong>(tel.sme2_available),
+      static_cast<jlong>(tel.sme2_active),
+      static_cast<jlong>(tel.prefill_dispatches),
+      static_cast<jlong>(tel.decode_dispatches),
+      static_cast<jlong>(tel.direct_fallbacks),
+      static_cast<jlong>(tel.packed_tensors),
+      static_cast<jlong>(tel.packed_bytes),
+      static_cast<jlong>(tel.evicted_bytes),
+  };
+  jlongArray arr = env->NewLongArray(9);
+  if (arr) {
+    env->SetLongArrayRegion(arr, 0, 9, vals);
+  }
+  return arr;
+}
+
+JNIEXPORT jdouble JNICALL
+Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGetPeakRssMib(
+    JNIEnv* /*env*/, jclass /*clazz*/) {
+  return static_cast<jdouble>(read_peak_rss_mib());
 }
 
 JNIEXPORT void JNICALL
@@ -447,11 +511,11 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeLoadModelFromFd(
   std::vector<ggml_backend_dev_t> devs;
   if (want_gpu && gpu_dev) {
     devs.push_back(gpu_dev);
+    if (cpu_dev) {
+      devs.push_back(cpu_dev);
+    }
+    devs.push_back(nullptr);
   }
-  if (cpu_dev) {
-    devs.push_back(cpu_dev);
-  }
-  devs.push_back(nullptr);
 
   const int dup_fd = dup(static_cast<int>(fd));
   if (dup_fd < 0) {
@@ -474,9 +538,14 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeLoadModelFromFd(
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = want_gpu ? n_gpu_layers : 0;
     mp.load_mode = mode;
-    mp.devices = devs.data();
+    /* Keep mp.devices null on CPU/SME2 legs so llama_context orders ACCEL (FreeSched_SME2) before CPU. */
+    mp.devices = want_gpu ? devs.data() : nullptr;
     mp.main_gpu = 0;
     mp.split_mode = LLAMA_SPLIT_MODE_NONE;
+    if (!want_gpu && g_sme2_loaded) {
+      /* Avoid CPU_REPACK duplicating weights when FreeSched_SME2 owns packed dispatch. */
+      mp.use_extra_bufts = false;
+    }
     return llama_model_load_from_file_ptr(fp, mp);
   };
 
@@ -531,6 +600,7 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeUnloadModel(
     JNIEnv* /*env*/, jclass /*clazz*/, jlong handle) {
   auto* h = reinterpret_cast<LoadedModelHandle*>(static_cast<uintptr_t>(handle));
   if (!h) return;
+  fs_sme2_plugin_clear_cache();
   if (h->model) {
     llama_model_free(h->model);
     h->model = nullptr;
@@ -569,8 +639,17 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
   cp.n_ctx = static_cast<uint32_t>(h->n_ctx);
   cp.n_batch = static_cast<uint32_t>(h->n_ctx < 256 ? h->n_ctx : 256);
   cp.n_ubatch = cp.n_batch;
-  cp.n_threads = h->n_threads;
-  cp.n_threads_batch = h->n_threads;
+  if (!h->use_vulkan && g_sme2_loaded) {
+    /* Keep ggml-cpu single-threaded (-t 1 -tb 1) so its spinning threadpool does not contend
+     * with FreeSched_SME2's 1T F16-FMOPA prefill or multi-thread stateless SMLAL decode pool. */
+    cp.n_threads = 1;
+    cp.n_threads_batch = 1;
+    fs_sme2_plugin_set_decode_threads(h->n_threads);
+    fs_sme2_plugin_reset_counters();
+  } else {
+    cp.n_threads = h->n_threads;
+    cp.n_threads_batch = h->n_threads;
+  }
   cp.flash_attn_type =
       flash_attn_enabled ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
 

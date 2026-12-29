@@ -121,6 +121,33 @@ set(LLAMA_BUILD_APP OFF CACHE BOOL "" FORCE)
 
 add_subdirectory("${FREESCHED_LLAMACPP_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/build-llama")
 
+# Dynamic GGML ACCEL plugin wrapping libfreesched.so's frozen 6-symbol fs_priv_sme2_*_v1 ABI.
+add_library(ggml-freesched SHARED
+  ggml_freesched_sme2.cpp
+)
+target_include_directories(ggml-freesched PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+target_include_directories(ggml-freesched SYSTEM PRIVATE
+  "${FREESCHED_LLAMACPP_DIR}/ggml/include"
+  "${FREESCHED_LLAMACPP_DIR}/ggml/src"
+)
+target_compile_definitions(ggml-freesched PRIVATE GGML_BACKEND_SHARED GGML_BACKEND_BUILD GGML_BACKEND_DL)
+target_compile_features(ggml-freesched PRIVATE cxx_std_17)
+target_compile_options(ggml-freesched PRIVATE
+  -Wall -Wextra -Werror -Wno-deprecated-declarations
+)
+target_link_options(ggml-freesched PRIVATE
+  -Wl,-z,max-page-size=16384
+  -Wl,-z,common-page-size=16384
+)
+target_link_libraries(ggml-freesched PRIVATE
+  ggml
+  ggml-base
+  ${LOG_LIB}
+  ${CMAKE_DL_LIBS}
+)
+
 add_library(freesched_llamacpp SHARED
   llamacpp_jni.cpp
 )
@@ -142,6 +169,7 @@ target_link_libraries(freesched_llamacpp PRIVATE
   ggml
   ggml-base
   freesched_vk_bridge
+  ggml-freesched
   ${LOG_LIB}
   ${ANDROID_LIB}
 )
