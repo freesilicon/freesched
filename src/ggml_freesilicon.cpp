@@ -65,6 +65,7 @@ static fs_status_t ggml_fs_validate_desc(const ggml_fs_tensor_desc_t* desc, int 
     case FS_DTYPE_Q8_0:
     case FS_DTYPE_Q4_0:
     case FS_DTYPE_Q4_K:
+    case FS_DTYPE_Q6_K:
       break;
     default:
       return FS_ERR_INVALID_ARG;
@@ -72,8 +73,8 @@ static fs_status_t ggml_fs_validate_desc(const ggml_fs_tensor_desc_t* desc, int 
   if (require_fp_act && desc->dtype != FS_DTYPE_F32 && desc->dtype != FS_DTYPE_F16) {
     return FS_ERR_INVALID_ARG;
   }
-  const bool is_quant =
-      (desc->dtype == FS_DTYPE_Q8_0 || desc->dtype == FS_DTYPE_Q4_0 || desc->dtype == FS_DTYPE_Q4_K);
+  const bool is_quant = (desc->dtype == FS_DTYPE_Q8_0 || desc->dtype == FS_DTYPE_Q4_0 ||
+                         desc->dtype == FS_DTYPE_Q4_K || desc->dtype == FS_DTYPE_Q6_K);
   size_t elem      = 0u;
   size_t blk_bytes = 0u;
   size_t blk_elems = 1u;
@@ -84,8 +85,11 @@ static fs_status_t ggml_fs_validate_desc(const ggml_fs_tensor_desc_t* desc, int 
     } else if (desc->dtype == FS_DTYPE_Q4_0) {
       blk_bytes = sizeof(fs_block_q4_0_t);
       blk_elems = FS_QK8_0;
-    } else {
+    } else if (desc->dtype == FS_DTYPE_Q4_K) {
       blk_bytes = sizeof(fs_block_q4_k_t);
+      blk_elems = FS_QK_K;
+    } else {
+      blk_bytes = sizeof(fs_block_q6_k_t);
       blk_elems = FS_QK_K;
     }
     elem = 1u; /* placeholder; span is block-based below */

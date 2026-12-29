@@ -82,6 +82,37 @@ void fs_sme2_pack_q4_k(const void* src, size_t src_stride, size_t row_bytes, siz
                        void* dst);
 
 /*
+ * FP32 -> FP16 x1 activation panel packer for 2-way F16 -> F32 FMOPA.
+ * Packs rows <= L of `count` FP32 values into ceil(count / 2) vectors where each 32-bit lane r
+ * holds [f16(src[r][2t]), f16(src[r][2t+1])]. Missing rows and odd trailing halfword are zeroed.
+ */
+void fs_sme2_pack_f32_to_f16_x1(const float* src, size_t src_stride, size_t count, size_t rows,
+                                void* dst);
+/*
+ * Packs Q4_0 blocks for 2-way F16 -> F32 FMOPA (18 vectors per 32-element block):
+ *   [0..1]: d (binary16 across SVL columns), [2..17]: 16 nibble-pair vectors where byte c holds
+ *   lo = q[col=c, 2t], hi = q[col=c, 2t+1] matching 16-bit LUTI4 order.
+ */
+void fs_sme2_pack_q4_0_f16(const void* src, size_t src_stride, size_t row_bytes, size_t rows,
+                           void* dst);
+/*
+ * Packs Q4_K super-blocks for 2-way F16 -> F32 FMOPA (160 vectors per 256-element super-block):
+ *   [0..31]:  8 sub-blocks x (2 vecs d_s_f16, 2 vecs -m_s_f16),
+ *   [32..159]: 128 nibble-pair vectors (16 per sub-block) in 16-bit LUTI4 order.
+ * Destination must hold at least (row_bytes / 144) * 160 * SVL bytes.
+ */
+void fs_sme2_pack_q4_k_f16(const void* src, size_t src_stride, size_t row_bytes, size_t rows,
+                           void* dst);
+/*
+ * Packs Q6_K super-blocks for 2-way F16 -> F32 FMOPA (288 vectors per 256-element super-block):
+ *   [0..31]:   16 sub-blocks x 2 vecs of d_s_f16 (SVL halfwords per sub-block),
+ *   [32..287]: 128 K-pair steps x 2 vecs of signed int8_t pairs [q(col, 2t), q(col, 2t+1)].
+ * Destination must hold at least (row_bytes / 210) * 288 * SVL bytes.
+ */
+void fs_sme2_pack_q6_k_f16(const void* src, size_t src_stride, size_t row_bytes, size_t rows,
+                           void* dst);
+
+/*
  * fs_sme2_pack_words_x1() of FP32 rows narrowed to INT8 on the way. Returns false, with dst
  * unspecified, unless every one of the count values per row is an integer in [-128, 127].
  */
@@ -126,6 +157,27 @@ void fs_sme2_gemm_q4_0(size_t steps, const void* a, const void* b, float* out, s
  */
 void fs_sme2_gemm_q4_k(size_t steps, const void* a, const void* b, float* out, size_t out_stride,
                        size_t rows, size_t cols, bool resume);
+/*
+ * 2-way F16 -> F32 FMOPA kernels (needs caps.f16f32).
+ * `a` holds FP16 x1 panels (16 vectors per 32-element block / 128 vectors per 256-element block);
+ * `b` holds fs_sme2_pack_q4_0_f16() or fs_sme2_pack_q4_k_f16() panels.
+ */
+void fs_sme2_gemm_q4_0_f16(size_t steps, const void* a, const void* b, float* out,
+                           size_t out_stride, size_t rows, size_t cols, bool resume);
+void fs_sme2_gemm_q4_k_f16(size_t steps, const void* a, const void* b, float* out,
+                           size_t out_stride, size_t rows, size_t cols, bool resume);
+void fs_sme2_gemm_q6_k_f16(size_t steps, const void* a, const void* b, float* out,
+                           size_t out_stride, size_t rows, size_t cols, bool resume);
+/*
+ * Single activation row (FP16 x[K]) against persistent F16-FMOPA packed panels using Z-register
+ * FMLALB/FMLALT widening accumulate into FP32 (full 4*L column width at M == 1).
+ */
+void fs_sme2_gemv_q4_0_f16(size_t blocks, const uint16_t* x, const void* b, float* out,
+                           size_t cols);
+void fs_sme2_gemv_q4_k_f16(size_t blocks, const uint16_t* x, const void* b, float* out,
+                           size_t cols);
+void fs_sme2_gemv_q6_k_f16(size_t blocks, const uint16_t* x, const void* b, float* out,
+                           size_t cols);
 
 /*
  * Dequantizes and transposes Q8_0 rows through ZA in one pass:

@@ -19,6 +19,7 @@
 static_assert(sizeof(fs_block_q8_0_t) == 34u, "fs_block_q8_0_t must be 34 bytes");
 static_assert(sizeof(fs_block_q4_0_t) == 18u, "fs_block_q4_0_t must be 18 bytes");
 static_assert(sizeof(fs_block_q4_k_t) == 144u, "fs_block_q4_k_t must be 144 bytes");
+static_assert(sizeof(fs_block_q6_k_t) == 210u, "fs_block_q6_k_t must be 210 bytes");
 
 #define FS_BUF_MAGIC 0x4653444255463031ULL /* "FSDBUF01" */
 
@@ -133,10 +134,12 @@ fs_backend_ops_t fs_backend_sme2_ops(bool allow_native);
 #define FS_PRIV_SME2_ABI_V1 1u
 enum fs_priv_sme2_flags {
   FS_PRIV_SME2_FLAG_NONE                       = 0u,
-  /* Opt in to FP32-FMOPA dense Q4_K prefill (default routes dense Q4_K to CPU i8mm until SMOPA). */
+  /* Opt in to FP32-FMOPA dense Q4_K prefill on hardware without F16->F32 FMOPA. */
   FS_PRIV_SME2_FLAG_ENABLE_Q4_K_FP32           = (1u << 0),
   /* Return FS_ERR_BUSY instead of running inline scalar fallback when SME2 lane is busy. */
-  FS_PRIV_SME2_FLAG_RETURN_BUSY_ON_CONTENTION  = (1u << 1)
+  FS_PRIV_SME2_FLAG_RETURN_BUSY_ON_CONTENTION  = (1u << 1),
+  /* Opt in to 2-way F16->F32 FMOPA fast path for Q4_K/Q4_0 when caps.f16f32 is present. */
+  FS_PRIV_SME2_FLAG_FAST_F16                   = (1u << 2)
 };
 
 typedef struct fs_priv_sme2_mul_mat_v1_args {
@@ -158,6 +161,55 @@ typedef struct fs_priv_sme2_mul_mat_v1_args {
   uint32_t    k_dim;
 } fs_priv_sme2_mul_mat_v1_args_t;
 
+typedef struct fs_priv_sme2_pack_weights_v1_args {
+  uint32_t    struct_size;
+  uint32_t    abi_version;
+  uint32_t    flags;
+  uint32_t    reserved;
+  const void* src0;
+  fs_dtype_t  src0_dtype;
+  size_t      src0_row_bytes;
+  void*       dst;
+  size_t      dst_bytes;
+  uint32_t    n_dim;
+  uint32_t    k_dim;
+} fs_priv_sme2_pack_weights_v1_args_t;
+
+typedef struct fs_priv_sme2_mul_mat_packed_v1_args {
+  uint32_t    struct_size;
+  uint32_t    abi_version;
+  uint32_t    flags;
+  uint32_t    reserved;
+  const void* packed_src0;
+  size_t      packed_src0_bytes;
+  const void* src1;
+  fs_dtype_t  src1_dtype;
+  size_t      src1_row_bytes;
+  void*       dst;
+  fs_dtype_t  dst_dtype;
+  size_t      dst_row_bytes;
+  uint32_t    m_dim;
+  uint32_t    n_dim;
+  uint32_t    k_dim;
+} fs_priv_sme2_mul_mat_packed_v1_args_t;
+
+typedef struct fs_priv_sme2_gemv_packed_slice_v1_args {
+  uint32_t    struct_size;
+  uint32_t    abi_version;
+  uint32_t    flags;
+  uint32_t    reserved;
+  const void* packed_src0;
+  size_t      packed_src0_bytes;
+  const void* src1;
+  fs_dtype_t  src1_dtype;
+  void*       dst;
+  fs_dtype_t  dst_dtype;
+  uint32_t    n_dim;
+  uint32_t    k_dim;
+  uint32_t    slice_idx;
+  uint32_t    slice_count;
+} fs_priv_sme2_gemv_packed_slice_v1_args_t;
+
 extern "C" {
 int         fs_priv_sme2_supports_v1(uint32_t   abi_version,
                                      fs_dtype_t weight_dtype,
@@ -166,6 +218,15 @@ int         fs_priv_sme2_supports_v1(uint32_t   abi_version,
                                      uint32_t   k_dim,
                                      uint32_t   flags);
 fs_status_t fs_priv_sme2_mul_mat_v1(const fs_priv_sme2_mul_mat_v1_args_t* args);
+size_t      fs_priv_sme2_packed_size_v1(uint32_t   abi_version,
+                                        fs_dtype_t weight_dtype,
+                                        uint32_t   n_dim,
+                                        uint32_t   k_dim,
+                                        uint32_t   flags);
+fs_status_t fs_priv_sme2_pack_weights_v1(const fs_priv_sme2_pack_weights_v1_args_t* args);
+fs_status_t fs_priv_sme2_mul_mat_packed_v1(const fs_priv_sme2_mul_mat_packed_v1_args_t* args);
+fs_status_t fs_priv_sme2_gemv_packed_slice_v1(
+    const fs_priv_sme2_gemv_packed_slice_v1_args_t* args);
 }
 
 /* Router & topology internal helpers */

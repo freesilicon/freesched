@@ -217,6 +217,38 @@ float fs_dot_row(const void* a_row,
         }
       }
     }
+  } else if (b_dtype == FS_DTYPE_Q6_K) {
+    const uint32_t         nblocks = k_dim / FS_QK_K;
+    const fs_block_q6_k_t* row_blk =
+        static_cast<const fs_block_q6_k_t*>(b_base) + static_cast<size_t>(n_row) * nblocks;
+    for (uint32_t blk = 0; blk < nblocks; ++blk) {
+      const float    d      = fs_f16_to_f32_impl(row_blk[blk].d);
+      const uint8_t* ql     = row_blk[blk].ql;
+      const uint8_t* qh     = row_blk[blk].qh;
+      const int8_t*  sc     = row_blk[blk].scales;
+      const uint32_t base_k = blk * FS_QK_K;
+      for (uint32_t half = 0; half < 2u; ++half) {
+        const uint32_t h_off = base_k + half * 128u;
+        for (uint32_t l = 0; l < 32u; ++l) {
+          const uint32_t is = l / 16u;
+          const int      q1 = static_cast<int>((ql[l] & 0x0fu) | (((qh[l] >> 0u) & 3u) << 4u)) - 32;
+          const int      q2 = static_cast<int>((ql[l + 32u] & 0x0fu) | (((qh[l] >> 2u) & 3u) << 4u)) - 32;
+          const int      q3 = static_cast<int>((ql[l] >> 4u) | (((qh[l] >> 4u) & 3u) << 4u)) - 32;
+          const int      q4 = static_cast<int>((ql[l + 32u] >> 4u) | (((qh[l] >> 6u) & 3u) << 4u)) - 32;
+          acc += static_cast<double>(fs_read_act(a_row, a_dtype, h_off + l)) *
+                 static_cast<double>(d * static_cast<float>(sc[is + 0u]) * static_cast<float>(q1));
+          acc += static_cast<double>(fs_read_act(a_row, a_dtype, h_off + l + 32u)) *
+                 static_cast<double>(d * static_cast<float>(sc[is + 2u]) * static_cast<float>(q2));
+          acc += static_cast<double>(fs_read_act(a_row, a_dtype, h_off + l + 64u)) *
+                 static_cast<double>(d * static_cast<float>(sc[is + 4u]) * static_cast<float>(q3));
+          acc += static_cast<double>(fs_read_act(a_row, a_dtype, h_off + l + 96u)) *
+                 static_cast<double>(d * static_cast<float>(sc[is + 6u]) * static_cast<float>(q4));
+        }
+        ql += 64u;
+        qh += 32u;
+        sc += 8u;
+      }
+    }
   }
   return static_cast<float>(acc);
 }
@@ -230,7 +262,8 @@ static fs_status_t fs_ref_execute_gemm(const fs_op_desc_t* op) {
       (op->k_dim % FS_QK8_0) != 0u) {
     return FS_ERR_INVALID_ARG;
   }
-  if (op->weight_dtype == FS_DTYPE_Q4_K && (op->k_dim % FS_QK_K) != 0u) {
+  if ((op->weight_dtype == FS_DTYPE_Q4_K || op->weight_dtype == FS_DTYPE_Q6_K) &&
+      (op->k_dim % FS_QK_K) != 0u) {
     return FS_ERR_INVALID_ARG;
   }
   const size_t a_stride =
@@ -262,7 +295,7 @@ static fs_status_t fs_ref_execute_swiglu(const fs_op_desc_t* op) {
       ((op->k_dim % FS_QK8_0) != 0u || (op->h_dim % FS_QK8_0) != 0u)) {
     return FS_ERR_INVALID_ARG;
   }
-  if (op->weight_dtype == FS_DTYPE_Q4_K &&
+  if ((op->weight_dtype == FS_DTYPE_Q4_K || op->weight_dtype == FS_DTYPE_Q6_K) &&
       ((op->k_dim % FS_QK_K) != 0u || (op->h_dim % FS_QK_K) != 0u)) {
     return FS_ERR_INVALID_ARG;
   }
@@ -444,12 +477,13 @@ static int fs_weight_bytes(uint32_t rows, uint32_t k, fs_dtype_t dtype, size_t* 
     if (!fs_mul_size(static_cast<size_t>(k / FS_QK8_0), blk, &row_bytes)) {
       return 0;
     }
-  } else if (dtype == FS_DTYPE_Q4_K) {
+  } else if (dtype == FS_DTYPE_Q4_K || dtype == FS_DTYPE_Q6_K) {
     if ((k % FS_QK_K) != 0u) {
       *unread = 1;
       return 1;
     }
-    if (!fs_mul_size(static_cast<size_t>(k / FS_QK_K), sizeof(fs_block_q4_k_t), &row_bytes)) {
+    const size_t blk = (dtype == FS_DTYPE_Q4_K) ? sizeof(fs_block_q4_k_t) : sizeof(fs_block_q6_k_t);
+    if (!fs_mul_size(static_cast<size_t>(k / FS_QK_K), blk, &row_bytes)) {
       return 0;
     }
   } else if (dtype == FS_DTYPE_F16) {
@@ -493,7 +527,8 @@ static fs_status_t fs_check_gemm_bounds(const fs_op_desc_t* op) {
       (op->k_dim % FS_QK8_0) != 0u) {
     return FS_OK;
   }
-  if (op->weight_dtype == FS_DTYPE_Q4_K && (op->k_dim % FS_QK_K) != 0u) {
+  if ((op->weight_dtype == FS_DTYPE_Q4_K || op->weight_dtype == FS_DTYPE_Q6_K) &&
+      (op->k_dim % FS_QK_K) != 0u) {
     return FS_OK;
   }
   if (op->m_dim == 0u || op->n_dim == 0u) {
@@ -571,7 +606,7 @@ static fs_status_t fs_check_swiglu_bounds(const fs_op_desc_t* op) {
       ((op->k_dim % FS_QK8_0) != 0u || (op->h_dim % FS_QK8_0) != 0u)) {
     return FS_OK;
   }
-  if (op->weight_dtype == FS_DTYPE_Q4_K &&
+  if ((op->weight_dtype == FS_DTYPE_Q4_K || op->weight_dtype == FS_DTYPE_Q6_K) &&
       ((op->k_dim % FS_QK_K) != 0u || (op->h_dim % FS_QK_K) != 0u)) {
     return FS_OK;
   }
