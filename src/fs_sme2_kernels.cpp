@@ -26,13 +26,18 @@
 namespace {
 
 #if defined(__aarch64__) && defined(__linux__)
-/* Linux arm64 uapi asm/hwcap.h AT_HWCAP2 bits, spelled out for older sysroots. */
+/* Linux arm64 uapi asm/hwcap.h AT_HWCAP / AT_HWCAP2 bits, spelled out for older sysroots. */
+constexpr unsigned long kHwcapAsimddp    = 1UL << 20;
+constexpr unsigned long kHwcap2I8mm      = 1UL << 13;
 constexpr unsigned long kHwcap2Sme       = 1UL << 23;
 constexpr unsigned long kHwcap2SmeI16I64 = 1UL << 24;
 constexpr unsigned long kHwcap2SmeI8I32  = 1UL << 26;
 constexpr unsigned long kHwcap2SmeF16F32 = 1UL << 28;
 constexpr unsigned long kHwcap2SmeF32F32 = 1UL << 29;
 constexpr unsigned long kHwcap2Sme2      = 1UL << 37;
+#ifndef AT_HWCAP
+#define AT_HWCAP 16
+#endif
 #ifndef AT_HWCAP2
 #define AT_HWCAP2 26
 #endif
@@ -48,6 +53,7 @@ fs_sme2_caps detect_caps(void) {
   fs_sme2_caps caps = {};
   caps.compiled     = FS_SME2_KERNELS_COMPILED != 0;
 #if defined(__aarch64__) && defined(__linux__)
+  const unsigned long hwcap  = getauxval(AT_HWCAP);
   const unsigned long hwcap2 = getauxval(AT_HWCAP2);
   caps.sme                   = (hwcap2 & kHwcap2Sme) != 0UL;
   caps.sme2                  = (hwcap2 & kHwcap2Sme2) != 0UL;
@@ -55,13 +61,17 @@ fs_sme2_caps detect_caps(void) {
   caps.f16f32                = (hwcap2 & kHwcap2SmeF16F32) != 0UL;
   caps.i8i32                 = (hwcap2 & kHwcap2SmeI8I32) != 0UL;
   caps.i16i64                = (hwcap2 & kHwcap2SmeI16I64) != 0UL;
+  caps.dotprod               = (hwcap & kHwcapAsimddp) != 0UL;
+  caps.i8mm                  = (hwcap2 & kHwcap2I8mm) != 0UL;
 #elif defined(__aarch64__) && defined(__APPLE__)
-  caps.sme    = sysctl_flag("hw.optional.arm.FEAT_SME");
-  caps.sme2   = sysctl_flag("hw.optional.arm.FEAT_SME2");
-  caps.f32f32 = sysctl_flag("hw.optional.arm.SME_F32F32");
-  caps.f16f32 = sysctl_flag("hw.optional.arm.SME_F16F32");
-  caps.i8i32  = sysctl_flag("hw.optional.arm.SME_I8I32");
-  caps.i16i64 = sysctl_flag("hw.optional.arm.FEAT_SME_I16I64");
+  caps.sme     = sysctl_flag("hw.optional.arm.FEAT_SME");
+  caps.sme2    = sysctl_flag("hw.optional.arm.FEAT_SME2");
+  caps.f32f32  = sysctl_flag("hw.optional.arm.SME_F32F32");
+  caps.f16f32  = sysctl_flag("hw.optional.arm.SME_F16F32");
+  caps.i8i32   = sysctl_flag("hw.optional.arm.SME_I8I32");
+  caps.i16i64  = sysctl_flag("hw.optional.arm.FEAT_SME_I16I64");
+  caps.dotprod = sysctl_flag("hw.optional.arm.FEAT_DotProd");
+  caps.i8mm    = sysctl_flag("hw.optional.arm.FEAT_I8MM");
 #endif
   caps.usable = caps.compiled && caps.sme && caps.sme2 && caps.f32f32 && caps.i8i32;
   return caps;
