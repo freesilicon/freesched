@@ -1145,6 +1145,7 @@ static fs_status_t fs_vulkan_dmabuf_init(void* user_data, const fs_topology_t* t
 
     if (!st->dl_handle) {
       const char* dl_err = dlerror();
+      (void)dl_err;
       FS_VK_DIAG_WARN("dlopen failed loader='%s' err='%s'", loader ? loader : "(null)",
                       dl_err ? dl_err : "unknown");
     }
