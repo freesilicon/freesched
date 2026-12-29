@@ -18,6 +18,7 @@
 
 static_assert(sizeof(fs_block_q8_0_t) == 34u, "fs_block_q8_0_t must be 34 bytes");
 static_assert(sizeof(fs_block_q4_0_t) == 18u, "fs_block_q4_0_t must be 18 bytes");
+static_assert(sizeof(fs_block_q4_k_t) == 144u, "fs_block_q4_k_t must be 144 bytes");
 
 #define FS_BUF_MAGIC 0x4653444255463031ULL /* "FSDBUF01" */
 
@@ -92,6 +93,12 @@ fs_status_t fs_install_builtin_backends(fs_context_t* ctx);
 void        fs_shutdown_backends(fs_context_t* ctx);
 fs_status_t fs_ref_execute_any_internal(const fs_op_desc_t* op);
 fs_status_t fs_ref_check_op_bounds(const fs_op_desc_t* op);
+float       fs_dot_row(const void* a_row,
+                       fs_dtype_t  a_dtype,
+                       const void* b_base,
+                       fs_dtype_t  b_dtype,
+                       uint32_t    n_row,
+                       uint32_t    k_dim);
 float       fs_ref_apply_activation(float x, fs_activation_t act);
 
 /* SME2 CPU backend (fs_backend_sme2.cpp) */
@@ -104,10 +111,62 @@ enum fs_sme2_path_t {
   FS_SME2_PATH_DOT         = 5  /* Few-row GEMM as in-order dot products, no ZA */
 };
 
-/* Runs op on the calling thread; out_path (optional) reports the kernel used. */
+/* Runs op inline on the calling thread under single-lane SME2 admission control. */
 fs_status_t fs_sme2_execute(const fs_op_desc_t* op, fs_sme2_path_t* out_path);
+/* Direct host-pointer strided GEMM inline on calling thread (single-lane SME2 admission). */
+fs_status_t fs_sme2_gemm_direct(const void* src0, fs_dtype_t src0_dtype, size_t src0_row_bytes,
+                                const void* src1, fs_dtype_t src1_dtype, size_t src1_row_bytes,
+                                void* dst, fs_dtype_t dst_dtype, size_t dst_row_bytes,
+                                uint32_t m_dim, uint32_t n_dim, uint32_t k_dim,
+                                bool return_busy_on_contention, fs_sme2_path_t* out_path);
 /* Reference-backed ops when !allow_native or the CPU lacks SME2. */
 fs_backend_ops_t fs_backend_sme2_ops(bool allow_native);
+
+/*
+ * Private, version-checked cross-DSO SME2 dispatch seam for in-tree / benchmark
+ * ggml plugins dynamically linked against libfreesched.so.
+ *
+ * Intentionally excluded from installed public headers so the
+ * public C11 ABI stays narrow while libfreesched.so remains the single
+ * process-wide owner of Tensor G6's shared SME2 admission lock.
+ */
+#define FS_PRIV_SME2_ABI_V1 1u
+enum fs_priv_sme2_flags {
+  FS_PRIV_SME2_FLAG_NONE                       = 0u,
+  /* Opt in to FP32-FMOPA dense Q4_K prefill (default routes dense Q4_K to CPU i8mm until SMOPA). */
+  FS_PRIV_SME2_FLAG_ENABLE_Q4_K_FP32           = (1u << 0),
+  /* Return FS_ERR_BUSY instead of running inline scalar fallback when SME2 lane is busy. */
+  FS_PRIV_SME2_FLAG_RETURN_BUSY_ON_CONTENTION  = (1u << 1)
+};
+
+typedef struct fs_priv_sme2_mul_mat_v1_args {
+  uint32_t    struct_size;
+  uint32_t    abi_version;
+  uint32_t    flags;
+  uint32_t    reserved;
+  const void* src0;
+  fs_dtype_t  src0_dtype;
+  size_t      src0_row_bytes;
+  const void* src1;
+  fs_dtype_t  src1_dtype;
+  size_t      src1_row_bytes;
+  void*       dst;
+  fs_dtype_t  dst_dtype;
+  size_t      dst_row_bytes;
+  uint32_t    m_dim;
+  uint32_t    n_dim;
+  uint32_t    k_dim;
+} fs_priv_sme2_mul_mat_v1_args_t;
+
+extern "C" {
+int         fs_priv_sme2_supports_v1(uint32_t   abi_version,
+                                     fs_dtype_t weight_dtype,
+                                     uint32_t   m_dim,
+                                     uint32_t   n_dim,
+                                     uint32_t   k_dim,
+                                     uint32_t   flags);
+fs_status_t fs_priv_sme2_mul_mat_v1(const fs_priv_sme2_mul_mat_v1_args_t* args);
+}
 
 /* Router & topology internal helpers */
 fs_status_t fs_topology_probe_mode(fs_hw_profile_t profile_hint,

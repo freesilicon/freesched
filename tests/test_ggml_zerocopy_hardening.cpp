@@ -251,6 +251,30 @@ int main(void) {
     int sup = 1;
     CHECK(plan_one(be, &w, &x, &o, &sup) != FS_OK && sup == 0, "Q4_0 with F32 pitch rejected");
   }
+  {
+    /* Well-formed Q4_K: ne0=256 -> nb0=144, nb1=144. */
+    ggml_fs_tensor_desc_t w = desc2d("W", FS_DTYPE_Q4_K, 256, 4, 144, 144, f.bw);
+    ggml_fs_tensor_desc_t x = desc2d("X", FS_DTYPE_F32, 256, 2, 4, 1024, f.bx);
+    ggml_fs_tensor_desc_t o = desc2d("O", FS_DTYPE_F32, 4, 2, 4, 16, f.bo);
+    int sup = 0;
+    CHECK(plan_one(be, &w, &x, &o, &sup) == FS_OK && sup == 1, "well-formed Q4_K accepted");
+  }
+  {
+    /* Ragged Q4_K inner (128 is not a multiple of FS_QK_K=256) must be rejected. */
+    ggml_fs_tensor_desc_t w = desc2d("W", FS_DTYPE_Q4_K, 128, 4, 144, 144, f.bw);
+    ggml_fs_tensor_desc_t x = desc2d("X", FS_DTYPE_F32, 128, 2, 4, 512, f.bx);
+    ggml_fs_tensor_desc_t o = desc2d("O", FS_DTYPE_F32, 4, 2, 4, 16, f.bo);
+    int sup = 1;
+    CHECK(plan_one(be, &w, &x, &o, &sup) != FS_OK && sup == 0, "ragged Q4_K inner rejected");
+  }
+  {
+    /* Q4_K with wrong nb0 (18 instead of 144) must be rejected. */
+    ggml_fs_tensor_desc_t w = desc2d("W", FS_DTYPE_Q4_K, 256, 4, 18, 18, f.bw);
+    ggml_fs_tensor_desc_t x = desc2d("X", FS_DTYPE_F32, 256, 2, 4, 1024, f.bx);
+    ggml_fs_tensor_desc_t o = desc2d("O", FS_DTYPE_F32, 4, 2, 4, 16, f.bo);
+    int sup = 1;
+    CHECK(plan_one(be, &w, &x, &o, &sup) != FS_OK && sup == 0, "Q4_K wrong nb0 rejected");
+  }
   /* --- Unaligned base: imported buffer at offset 1 --- */
   {
     void* mem = std::calloc(1, 8192);
@@ -310,7 +334,7 @@ int main(void) {
         case 1: t->ne[1] = static_cast<int64_t>(rng_next(&s) % 4000u) - 100; break;
         case 2: t->nb[0] = static_cast<size_t>(rng_next(&s) % 500u); break;
         case 3: t->nb[1] = static_cast<size_t>(1ULL << (rng_next(&s) % 40u)); break;
-        case 4: t->dtype = static_cast<fs_dtype_t>(rng_next(&s) % 6u); break; /* valid enums only */
+        case 4: t->dtype = static_cast<fs_dtype_t>(rng_next(&s) % 7u); break; /* valid enums only */
         case 5: t->buf = (rng_next(&s) & 1u) ? f.bw : f.bo; break;
         case 6: t->ne[2] = static_cast<int64_t>(rng_next(&s) % 3u) - 1; break;
         default: break;

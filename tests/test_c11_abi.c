@@ -23,6 +23,7 @@
 
 _Static_assert(sizeof(fs_block_q8_0_t) == 34u, "fs_block_q8_0_t must be 34 bytes");
 _Static_assert(sizeof(fs_block_q4_0_t) == 18u, "fs_block_q4_0_t must be 18 bytes");
+_Static_assert(sizeof(fs_block_q4_k_t) == 144u, "fs_block_q4_k_t must be 144 bytes");
 _Static_assert(FS_ACT_SILU == 4, "FS_ACT_SILU must match libfreetpu FREETPU_ACT_SILU");
 _Static_assert(FS_ACT_GELU == 5, "FS_ACT_GELU must match libfreetpu FREETPU_ACT_GELU");
 

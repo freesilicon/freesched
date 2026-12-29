@@ -52,7 +52,8 @@ typedef enum ggml_fs_op {
  *     and nb[i+1] == nb[i] * ne[i]); transposed/non-contiguous tensors
  *     are rejected rather than reinterpreted.
  *   - Quantization: Q8_0/Q4_0 inners must satisfy ne[0] % FS_QK8_0 == 0
- *     with block-stride pitch. I32 and out-of-range dtypes are rejected.
+ *     and Q4_K inners must satisfy ne[0] % FS_QK_K == 0, with block-stride
+ *     pitch. I32 and out-of-range dtypes are rejected.
  *   - Span/alignment: ne[] * element size is overflow-checked and must
  *     fit within [buf->offset, buf->size); the base address must be
  *     aligned to the element and to buf->min_align when set.

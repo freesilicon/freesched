@@ -5,6 +5,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "ggml_freesilicon.h"
+#include "fs_internal.h"
+#include "fs_sme2_kernels.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -62,6 +64,7 @@ static fs_status_t ggml_fs_validate_desc(const ggml_fs_tensor_desc_t* desc, int 
     case FS_DTYPE_I8:
     case FS_DTYPE_Q8_0:
     case FS_DTYPE_Q4_0:
+    case FS_DTYPE_Q4_K:
       break;
     default:
       return FS_ERR_INVALID_ARG;
@@ -69,12 +72,23 @@ static fs_status_t ggml_fs_validate_desc(const ggml_fs_tensor_desc_t* desc, int 
   if (require_fp_act && desc->dtype != FS_DTYPE_F32 && desc->dtype != FS_DTYPE_F16) {
     return FS_ERR_INVALID_ARG;
   }
-  const bool is_quant = (desc->dtype == FS_DTYPE_Q8_0 || desc->dtype == FS_DTYPE_Q4_0);
-  size_t     elem     = 0u;
-  size_t     blk_bytes = 0u;
+  const bool is_quant =
+      (desc->dtype == FS_DTYPE_Q8_0 || desc->dtype == FS_DTYPE_Q4_0 || desc->dtype == FS_DTYPE_Q4_K);
+  size_t elem      = 0u;
+  size_t blk_bytes = 0u;
+  size_t blk_elems = 1u;
   if (is_quant) {
-    blk_bytes = (desc->dtype == FS_DTYPE_Q8_0) ? sizeof(fs_block_q8_0_t) : sizeof(fs_block_q4_0_t);
-    elem      = 1u; /* placeholder; span is block-based below */
+    if (desc->dtype == FS_DTYPE_Q8_0) {
+      blk_bytes = sizeof(fs_block_q8_0_t);
+      blk_elems = FS_QK8_0;
+    } else if (desc->dtype == FS_DTYPE_Q4_0) {
+      blk_bytes = sizeof(fs_block_q4_0_t);
+      blk_elems = FS_QK8_0;
+    } else {
+      blk_bytes = sizeof(fs_block_q4_k_t);
+      blk_elems = FS_QK_K;
+    }
+    elem = 1u; /* placeholder; span is block-based below */
   } else {
     switch (desc->dtype) {
       case FS_DTYPE_F32: elem = sizeof(float); break;
@@ -82,7 +96,7 @@ static fs_status_t ggml_fs_validate_desc(const ggml_fs_tensor_desc_t* desc, int 
       default:           elem = sizeof(int8_t); break; /* FS_DTYPE_I8 */
     }
   }
-  if (is_quant && (desc->ne[0] <= 0 || (static_cast<uint64_t>(desc->ne[0]) % FS_QK8_0) != 0u)) {
+  if (is_quant && (desc->ne[0] <= 0 || (static_cast<uint64_t>(desc->ne[0]) % blk_elems) != 0u)) {
     return FS_ERR_INVALID_ARG;
   }
   for (int i = 0; i < 4; ++i) {
@@ -97,7 +111,7 @@ static fs_status_t ggml_fs_validate_desc(const ggml_fs_tensor_desc_t* desc, int 
   for (int i = 1; i < 4; ++i) {
     size_t factor = static_cast<size_t>(desc->ne[i - 1]);
     if (i == 1 && is_quant) {
-      factor /= FS_QK8_0;
+      factor /= blk_elems;
     }
     size_t expect = 0u;
     if (!ggml_fs_mul_checked(desc->nb[i - 1], factor, &expect)) {
@@ -113,7 +127,7 @@ static fs_status_t ggml_fs_validate_desc(const ggml_fs_tensor_desc_t* desc, int 
     return FS_ERR_OVERFLOW;
   }
   if (is_quant) {
-    span /= FS_QK8_0;
+    span /= blk_elems;
   }
   for (int i = 1; i < 4; ++i) {
     if (!ggml_fs_mul_checked(span, static_cast<size_t>(desc->ne[i]), &span)) {
