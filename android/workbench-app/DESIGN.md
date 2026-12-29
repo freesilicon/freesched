@@ -31,7 +31,7 @@ Accents follow the **Mineral Optical Triad** and appear strictly on `6.dp` statu
 | --- | --- | --- | --- |
 | Primary Focus (Slate-Cobalt) | `#7B9ED9` | `#335C99` | Primary CTA, active focus ring (`1.5.dp`) |
 | Optical Ready (Sage Emerald) | `#5BB98C` | `#228B5B` | `6.dp` verified driver / pass dot |
-| Hardware / Thermal (Warm Quartz) | `#D99B52` | `#B46924` | Thermal caution / unrooted EACCES / Stock Vulkan dot |
+| Hardware / Thermal (Warm Quartz) | `#D99B52` | `#B46924` | Thermal caution / app-sandbox EACCES / Stock Vulkan dot |
 | Signal Error (Muted Coral) | `#E06C75` | `#C93B47` | Fail-closed mismatch / OOM refusal / crash dot |
 
 Under Material You dynamic theming, when `scheme.primary` chroma `C >= 5.0`, semantic hues rotate toward `scheme.primary` by at most `15.0 deg` in CIELCh (`L=92, C=24` light container / `L=30, C=45` light ink; `L=30, C=30` dark container / `L=90, C=20` dark ink). `tertiary` is reserved strictly for non-status structural markers.

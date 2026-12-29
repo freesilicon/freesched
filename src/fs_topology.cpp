@@ -399,7 +399,7 @@ static fs_hw_profile_t fs_detect_profile_from_env_or_os(int* out_is_mock) {
   }
 #ifdef __ANDROID__
   {
-    /* Unrooted Android SELinux denies /proc/device-tree/compatible; use standard ro.* props. */
+    /* Android app sandbox (SELinux) denies /proc/device-tree/compatible; use standard ro.* props. */
     const char* prop_keys[] = {"ro.soc.model", "ro.hardware", "ro.product.model"};
     for (const char* key : prop_keys) {
       char val[PROP_VALUE_MAX] = {};

@@ -25,16 +25,16 @@ Copyright 2026 FreeSilicon Contributors. SPDX-License-Identifier: Apache-2.0.
 | `DT_NEEDED` audit (`workbench-app-release.apk`) | `llvm-readelf -d` | PASS (0 direct `libvulkan.so` deps across all 17 `.so` files) |
 | External consumer build | `:sample-consumer:assembleDebug` vs `freesched-sdk:0.1.0` Maven bundle | PASS |
 
-## Unrooted Retail Device Proof (`v0.1.0`, FreePVR `00b08ed3` + `FA_COOPMAT1 sgs64` + `GGML_CPU_ALL_VARIANTS`)
+## Unprivileged App Sandbox Device Proof (`v0.1.0`, FreePVR `00b08ed3` + `FA_COOPMAT1 sgs64` + `GGML_CPU_ALL_VARIANTS`)
 
-Executed inside the normally installed stripped 49 MB release APK (`NO Termux`, `NO root`, `NO adb-only shell execution`) with `Qwen3-4B-Instruct-2507 Q4_K_M` (`2,497,281,120` bytes, SHA-256 `3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597`), `extractNativeLibs=false`, verified across two generations of unrooted retail Tensor hardware:
+Executed inside the normally installed stripped 49 MB release APK running in an **unprivileged Android app sandbox** (`no root / no su`, normal Android app UID, `SELinux Enforcing`, `NO Termux`, `NO adb-only shell execution`) with `Qwen3-4B-Instruct-2507 Q4_K_M` (`2,497,281,120` bytes, SHA-256 `3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597`), `extractNativeLibs=false`, verified across two generations of Tensor lab hardware (Android 17 `user` builds; app-process privilege only — distinct from locked-bootloader retail attestation):
 
 1. **Pixel 11 Pro XL (Tensor G6, `PowerVR C-Series CXTP-48-1536`, 16 GB RAM, Android 17 `user`, `1080×2404` compact)**
 2. **Pixel 10 Pro Fold (Tensor G5, `PowerVR D-Series DXT-48-1536`, 16 GB RAM, Android 17 `user`, `2076×2152` unfolded `>= 600.dp` 65/35 split rail, imported via Android SAF picker `source_kind=saf_picker`)**
 
 ### Live SDK Adapter & Hardware Inspector Proof (`libfreesched.so`)
 
-On both unrooted retail devices (using Android `ro.soc.model` topology detection and `VkPhysicalDeviceDriverProperties` FreePVR identification):
+On both devices inside the unprivileged app sandbox (using Android `ro.soc.model` topology detection and `VkPhysicalDeviceDriverProperties` FreePVR identification; frozen `freesched.bench.v1` wire values `privilege_state="unrooted_app"` and `direct_transport_status="eacces_unrooted"` describe app-process privilege, not device bootloader lock state):
 
 | Field | Pixel 11 Pro XL (Tensor G6) | Pixel 10 Pro Fold (Tensor G5) |
 |---|---|---|
@@ -72,7 +72,7 @@ On both unrooted retail devices (using Android `ro.soc.model` topology detection
 - **Process isolation:** `unique_pids=4` (`main`, `:worker_cpu`, `:worker_freepvr`, `:worker_stock`).
 - **Missing driver negative test:** `loaded=false`, `identity_verified=false`, `vk_gpu_dispatches=0`, `error_code=missing_driver` (PASS on both devices).
 - **Wrong driver negative test (`/system/lib64/libvulkan.so` passed as FreePVR):** `loaded=true`, `identity_verified=false`, `identity_mismatch=true`, `vk_is_freepvr=false`, `vk_gpu_dispatches=0`, `error_code=driver_identity_mismatch` (PASS on both devices).
-- **Redacted `freesched.bench.v1` receipts:** both devices emitted `validity.status="valid"` (`reasons=[]`, `is_diagnostic_only=false`) receipts passing `tests/test_freesched_bench_schema.py` (`validate_bench_receipt`: 0 errors), with `energy_j_per_tok=null`, `energy_measurement_source="unvalidated_battery_manager_only"`, and zero serials, Android IDs, paths, or prompt/output text.
+- **Redacted `freesched.bench.v1` receipts:** both devices emitted `validity.status="valid"` (`reasons=[]`, `is_diagnostic_only=false`) receipts passing `tests/test_freesched_bench_schema.py` (`validate_bench_receipt`: 0 errors), with `privilege_state="unrooted_app"` / `tpu.direct_transport_status="eacces_unrooted"` (app-process privilege, not bootloader lock state), `energy_j_per_tok=null`, `energy_measurement_source="unvalidated_battery_manager_only"`, and zero serials, Android IDs, paths, or prompt/output text.
 - **Interactive UI proof:** verified live SAF import + background SHA-256 verification, live streaming coding response on FreePVR (`Copy response` + 1-tap `Copy code`), live sequential 3-way `Compare` bars + receipt export, `Hardware` inspector (`adapter_probe=ok`), compact `ModalBottomSheet` HUD (`1080×2404`), and expanded 65/35 dual-pane Hardware HUD split rail (`2076×2152` unfolded Pixel 10 Pro Fold).
 
 ## Known Follow-Ups (Post-Phase 2 / Pre-Release)

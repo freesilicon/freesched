@@ -143,7 +143,7 @@ fun WorkbenchApp(
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
-                                        text = "unrooted · ${state.hardware.buildType} · 16 KiB aligned",
+                                        text = "app sandbox · ${state.hardware.buildType} · 16 KiB",
                                         style = InstrumentTypography.meta,
                                         color = cs.onSurfaceVariant,
                                         maxLines = 1,

@@ -1108,7 +1108,7 @@ fun HardwareHudContent(
             }
 
             SpecRow("device_model", "${hw.deviceModel} (${hw.socName})")
-            SpecRow("privilege_state", "unrooted · ${hw.buildType}")
+            SpecRow("privilege_state", "app sandbox (no root) · ${hw.buildType}")
             SpecRow("driverName()", hw.driverName)
             SpecRow(
                 "vkIsFreePvr",
