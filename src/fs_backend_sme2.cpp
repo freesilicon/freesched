@@ -1727,12 +1727,14 @@ static bool quantize_x_subblocks_checked(const float* x, size_t k_dim, size_t su
   return true;
 }
 
+#ifndef FS_NEON_DOT_DISPATCH
 #if !defined(__AARCH64EB__) && \
     ((defined(__clang__) && __clang_major__ >= 14) || \
      (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11))
 #define FS_NEON_DOT_DISPATCH 1
 #else
 #define FS_NEON_DOT_DISPATCH 0
+#endif
 #endif
 
 #if FS_NEON_DOT_DISPATCH
@@ -2221,12 +2223,19 @@ bool gemv_packed_slice_cpu(const fs_sme2_packed_hdr_t& hdr, const uint8_t* panel
   int8_t*  qx_p    = reinterpret_cast<int8_t*>(work.data + off_qx);
   float*   dx_p    = reinterpret_cast<float*>(work.data + off_dx);
   float*   qsum_p  = reinterpret_cast<float*>(work.data + off_qsum);
-  int32_t* qisum_p = reinterpret_cast<int32_t*>(work.data + off_qsum);
-  const fs_sme2_caps& caps = fs_sme2_probe();
+#if FS_NEON_DOT_DISPATCH
+  int32_t*            qisum_p = reinterpret_cast<int32_t*>(work.data + off_qsum);
+  const fs_sme2_caps& caps    = fs_sme2_probe();
+#endif
   const bool x_all_normal = quantize_x_subblocks_checked(
       x, k_dim, sub_len, qx_p, dx_p,
       wdtype == FS_DTYPE_Q4_K ? qsum_p : nullptr,
-      wdtype == FS_DTYPE_Q4_0 ? qisum_p : nullptr);
+#if FS_NEON_DOT_DISPATCH
+      wdtype == FS_DTYPE_Q4_0 ? qisum_p : nullptr
+#else
+      nullptr
+#endif
+  );
   if (!x_all_normal) {
     for (size_t g = 0; g < n_xsum; ++g) {
       float        s  = 0.0f;
