@@ -1182,7 +1182,7 @@ int fs_gov_lmkd_evaluate_admission(const fs_gov_config_t *cfg,
         out_decision->reason_flags |= FS_GOV_LMKD_REASON_INCOMPRESSIBLE_WEIGHTS;
     }
 
-    const uint64_t eff_model_bytes = (w_ratio <= 1.05f)
+    const uint64_t eff_model_bytes = (req->pinned_mlock_or_dmabuf || w_ratio <= 1.05f)
         ? req->model_bytes
         : static_cast<uint64_t>(static_cast<double>(req->model_bytes) / static_cast<double>(w_ratio));
     const uint64_t total_eff_bytes =

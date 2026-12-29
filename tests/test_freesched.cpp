@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -533,11 +534,11 @@ static bool test_heterogeneous_llm_pipeline_and_parity() {
   auto* pw16 = static_cast<uint16_t*>(f16_w->host_ptr);
   std::vector<float> a_ref16(4u * 32u), w_ref16(8u * 32u), c_ref16(4u * 8u), c_act16(4u * 8u);
   for (uint32_t i = 0; i < 4u * 32u; ++i) {
-    pa16[i]    = fs_f32_to_f16(0.25f * static_cast<float>((i % 7u) - 3));
+    pa16[i]    = fs_f32_to_f16(0.25f * static_cast<float>(static_cast<int>(i % 7u) - 3));
     a_ref16[i] = fs_f16_to_f32(pa16[i]);
   }
   for (uint32_t i = 0; i < 8u * 32u; ++i) {
-    pw16[i]    = fs_f32_to_f16(0.5f * static_cast<float>((i % 5u) - 2));
+    pw16[i]    = fs_f32_to_f16(0.5f * static_cast<float>(static_cast<int>(i % 5u) - 2));
     w_ref16[i] = fs_f16_to_f32(pw16[i]);
   }
   fs_op_desc_t op16;
@@ -2239,6 +2240,33 @@ static bool test_router_policy_and_extreme_cost_guards() {
   return true;
 }
 
+static bool test_parity_nonfinite_fail_closed() {
+  const float nan_v  = std::numeric_limits<float>::quiet_NaN();
+  const float inf_v  = std::numeric_limits<float>::infinity();
+  const float good[] = {1.0f, 2.0f, 3.0f, 4.0f};
+  const float cases[][4] = {
+      {1.0f, nan_v, 3.0f, 4.0f},
+      {1.0f, inf_v, 3.0f, 4.0f},
+      {1.0f, -inf_v, 3.0f, 4.0f},
+  };
+  for (const auto& bad : cases) {
+    fs_parity_t par{};
+    par.exact_match = 1;
+    CHECK(fs_compute_parity_f32(bad, good, 4u, &par) == FS_ERR_INVALID_ARG);
+    CHECK(par.exact_match == 0);
+    CHECK(par.count == 4u);
+    CHECK(std::isnan(par.max_abs_err) && std::isnan(par.rmse) && std::isnan(par.nmse));
+
+    par = {};
+    par.exact_match = 1;
+    CHECK(fs_compute_parity_f32(good, bad, 4u, &par) == FS_ERR_INVALID_ARG);
+    CHECK(par.exact_match == 0);
+    CHECK(par.count == 4u);
+    CHECK(std::isnan(par.max_abs_err) && std::isnan(par.rmse) && std::isnan(par.nmse));
+  }
+  return true;
+}
+
 int main() {
   struct {
     const char* name;
@@ -2259,6 +2287,7 @@ int main() {
       {"opp_precision_and_sram_routing", test_opp_precision_and_sram_routing},
       {"sync_bridge_dispatch_and_opp_telemetry", test_sync_bridge_dispatch_and_opp_telemetry},
       {"router_policy_and_extreme_cost_guards", test_router_policy_and_extreme_cost_guards},
+      {"parity_nonfinite_fail_closed", test_parity_nonfinite_fail_closed},
   };
 
   int passed = 0;

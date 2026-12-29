@@ -32,7 +32,12 @@ constexpr unsigned long kHwcap2I8mm      = 1UL << 13;
 constexpr unsigned long kHwcap2Sme       = 1UL << 23;
 constexpr unsigned long kHwcap2SmeI16I64 = 1UL << 24;
 constexpr unsigned long kHwcap2SmeI8I32  = 1UL << 26;
-constexpr unsigned long kHwcap2SmeF16F32 = 1UL << 28;
+#ifdef HWCAP2_SME_F16F32
+constexpr unsigned long kHwcap2SmeF16F32 = HWCAP2_SME_F16F32;
+static_assert(kHwcap2SmeF16F32 == (1UL << 27), "HWCAP2_SME_F16F32 must match Linux arm64 bit 27");
+#else
+constexpr unsigned long kHwcap2SmeF16F32 = 1UL << 27;
+#endif
 constexpr unsigned long kHwcap2SmeF32F32 = 1UL << 29;
 constexpr unsigned long kHwcap2Sme2      = 1UL << 37;
 #ifndef AT_HWCAP

@@ -36,6 +36,7 @@
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 #ifndef MFD_CLOEXEC
 #define MFD_CLOEXEC 0x0001U
@@ -44,6 +45,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -51,6 +53,62 @@ namespace {
 
 constexpr size_t  kWeightAlignBytes        = 16u;
 constexpr int32_t kNnDeviceAcceleratorType = 4;
+
+#if defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__) || defined(__unix__)
+int poll_fd_monotonic(int fd, short events, int timeout_ms, short* out_revents) {
+  struct pollfd pfd;
+  pfd.fd      = fd;
+  pfd.events  = events;
+  pfd.revents = 0;
+
+  if (timeout_ms <= 0) {
+    int rc = 0;
+    do {
+      rc = poll(&pfd, 1, timeout_ms);
+    } while (rc < 0 && errno == EINTR);
+    if (out_revents) *out_revents = pfd.revents;
+    return rc;
+  }
+
+  struct timespec now;
+  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+    int rc = 0;
+    do {
+      rc = poll(&pfd, 1, timeout_ms);
+    } while (rc < 0 && errno == EINTR);
+    if (out_revents) *out_revents = pfd.revents;
+    return rc;
+  }
+
+  const int64_t deadline_ns = static_cast<int64_t>(now.tv_sec) * 1000000000LL +
+                              static_cast<int64_t>(now.tv_nsec) +
+                              static_cast<int64_t>(timeout_ms) * 1000000LL;
+  int remaining_ms = timeout_ms;
+  for (;;) {
+    pfd.revents = 0;
+    const int rc = poll(&pfd, 1, remaining_ms);
+    if (rc >= 0 || errno != EINTR) {
+      if (out_revents) *out_revents = pfd.revents;
+      return rc;
+    }
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+      if (out_revents) *out_revents = pfd.revents;
+      return -1;
+    }
+    const int64_t now_ns = static_cast<int64_t>(now.tv_sec) * 1000000000LL +
+                           static_cast<int64_t>(now.tv_nsec);
+    const int64_t diff_ns = deadline_ns - now_ns;
+    if (diff_ns <= 0) {
+      if (out_revents) *out_revents = 0;
+      return 0;
+    }
+    const int64_t rem = (diff_ns + 999999LL) / 1000000LL;
+    remaining_ms = (rem > static_cast<int64_t>(std::numeric_limits<int>::max()))
+                       ? std::numeric_limits<int>::max()
+                       : static_cast<int>(rem);
+  }
+}
+#endif
 
 size_t align_up_size(size_t val, size_t align) {
   if (align == 0u) return val;
@@ -1007,15 +1065,10 @@ fs_status_t android_start_compute_with_deps(void*  /*ud*/,
 
   /* Serial fallback: wait on wait_sync_fd if present, then synchronous compute. */
   if (wait_sync_fd >= 0) {
-    struct pollfd pfd;
-    pfd.fd      = wait_sync_fd;
-    pfd.events  = POLLIN;
-    pfd.revents = 0;
-    int prc     = 0;
-    do {
-      prc = poll(&pfd, 1, 5000);
-    } while (prc < 0 && errno == EINTR);
-    if (prc <= 0) {
+    short     revents = 0;
+    const int prc     = poll_fd_monotonic(wait_sync_fd, POLLIN, 5000, &revents);
+    if (prc <= 0 || (revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 ||
+        (revents & POLLIN) == 0) {
       android_free_event(nullptr, ev);
       return (prc == 0) ? FS_ERR_TIMEOUT : FS_ERR_IO;
     }
@@ -1032,7 +1085,7 @@ fs_status_t android_wait_event(void* /*ud*/, void* event_handle, uint32_t /*time
   auto* ev = static_cast<AndroidExecEvent*>(event_handle);
   if (!ev || !ev->out_event) return FS_OK;
   AndroidNdkRuntime& rt = android_ndk_rt();
-  if (!rt.nn_event_wait) return FS_OK;
+  if (!rt.nn_event_wait) return FS_ERR_UNSUPPORTED;
   return (rt.nn_event_wait(ev->out_event) == kNnNoError) ? FS_OK : FS_ERR_IO;
 }
 
@@ -1183,19 +1236,16 @@ fs_status_t posix_sync_fd_poll(void* /*ud*/, int sync_fd, uint32_t timeout_ms, i
     return FS_OK;
   }
 #if defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__) || defined(__unix__)
-  struct pollfd pfd;
-  pfd.fd      = sync_fd;
-  pfd.events  = POLLIN;
-  pfd.revents = 0;
   const int t = (timeout_ms > static_cast<uint32_t>(std::numeric_limits<int>::max()))
                     ? std::numeric_limits<int>::max()
                     : static_cast<int>(timeout_ms);
-  int rc = 0;
-  do {
-    rc = poll(&pfd, 1, t);
-  } while (rc < 0 && errno == EINTR);
+  short     revents = 0;
+  const int rc      = poll_fd_monotonic(sync_fd, POLLIN, t, &revents);
   if (rc < 0) return FS_ERR_IO;
-  *out_signaled = (rc > 0 && (pfd.revents & (POLLIN | POLLERR | POLLHUP)) != 0) ? 1 : 0;
+  if (rc > 0 && (revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+    return FS_ERR_DEVICE;
+  }
+  *out_signaled = (rc > 0 && (revents & POLLIN) != 0) ? 1 : 0;
   return (*out_signaled != 0 || timeout_ms == 0u) ? FS_OK : FS_ERR_TIMEOUT;
 #else
   (void)timeout_ms;
@@ -1262,6 +1312,7 @@ struct fs_ahb_ring_slot {
   void*                     event_handle        = nullptr;
   int                       canceled            = 0;
   int                       handoff_in_progress = 0;
+  bool                      reserved            = false;
 };
 
 } /* namespace */
@@ -1536,11 +1587,12 @@ fs_status_t fs_nnapi_ffn_pack_conv1x1_weights(const fs_nnapi_ffn_conv1x1_spec_t*
                                               const float*                       b2,
                                               int                                create_memfd,
                                               fs_nnapi_conv1x1_packed_t*         out_packed) {
-  if (!valid_ffn_spec(spec) || !w1_row_major || !w2_row_major || !out_packed) {
-    return FS_ERR_INVALID_ARG;
-  }
+  if (!out_packed) return FS_ERR_INVALID_ARG;
   std::memset(out_packed, 0, sizeof(*out_packed));
   out_packed->weight_memfd = -1;
+  if (!valid_ffn_spec(spec) || !w1_row_major || !w2_row_major) {
+    return FS_ERR_INVALID_ARG;
+  }
 
   size_t w1_elems = 0u, w1_bytes = 0u, b1_bytes = 0u;
   size_t w2_elems = 0u, w2_bytes = 0u, b2_bytes = 0u;
@@ -2051,7 +2103,9 @@ fs_status_t fs_ahb_nnapi_acquire_slot(fs_ahb_nnapi_pipeline_t* pipe, uint32_t* o
   if (!pipe || !out_slot_index) return FS_ERR_INVALID_ARG;
   std::lock_guard<std::mutex> lock(pipe->mu);
   for (uint32_t i = 0u; i < pipe->slots.size(); ++i) {
-    if (pipe->slots[i].state == FS_AHB_SLOT_IDLE && pipe->slots[i].handoff_in_progress == 0) {
+    if (pipe->slots[i].state == FS_AHB_SLOT_IDLE && !pipe->slots[i].reserved &&
+        pipe->slots[i].handoff_in_progress == 0) {
+      pipe->slots[i].reserved = true;
       *out_slot_index = i;
       return FS_OK;
     }
@@ -2134,6 +2188,7 @@ fs_status_t fs_ahb_nnapi_submit_gpu_stage(fs_ahb_nnapi_pipeline_t* pipe,
     }
   }
 
+  slot.reserved        = false;
   slot.generation++;
   slot.active_token_id = next_pipeline_token(pipe);
   slot.g2n_sync_fd     = g2n_sync_fd;
@@ -2322,6 +2377,7 @@ fs_status_t fs_ahb_nnapi_complete_slot(fs_ahb_nnapi_pipeline_t* pipe,
 
   slot.active_token_id = 0u;
   slot.canceled        = 0;
+  slot.reserved        = false;
   slot.state           = FS_AHB_SLOT_IDLE;
   pipe->completed_drains++;
   if (!was_canceled && completion_status == FS_OK) {

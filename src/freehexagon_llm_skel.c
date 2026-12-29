@@ -760,10 +760,12 @@ static void fh_rope(float *vec, uint32_t heads, uint32_t head_dim,
 /* Parallel slice execution                                                  */
 /* ------------------------------------------------------------------------- */
 
+static uint32_t fh_threads_used(fh_inst_t *in);
+
 static void fh_exec_slice(fh_inst_t *in, uint32_t tid, uint32_t use_hvx) {
   fh_job_t *job = &in->job;
   const fh_dsp_model_table_t *tab = in->tab;
-  uint32_t nthreads = (in->num_threads != 0u) ? in->num_threads : 1u;
+  uint32_t nthreads = fh_threads_used(in);
   uint32_t start;
   uint32_t end;
   uint32_t i;
