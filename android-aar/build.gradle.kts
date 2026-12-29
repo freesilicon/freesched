@@ -89,7 +89,7 @@ tasks.withType<BundleAar>().configureEach {
         val noticesBytes = (
             "FreeSched Android Prefab AAR — Third-Party Notices\n" +
                 "=================================================\n\n" +
-                "1. freesched (libfreesched.so)\n" +
+                "1. freesched (libfreesched.a)\n" +
                 "   License: Apache-2.0 (see META-INF/LICENSE)\n\n" +
                 "2. Android NDK libc++_shared.so\n" +
                 "   License: Apache-2.0 WITH LLVM-exception\n" +

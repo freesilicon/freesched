@@ -62,9 +62,10 @@ enum class CompareProfile(
     val label: String,
     val maxTokens: Int,
     val reps: Int,
+    val warmupReps: Int,
 ) {
-    QUICK("quick", "Quick", 32, 1),
-    PROOF("proof", "Proof", 64, 3),
+    QUICK("quick", "Quick", 32, 1, 0),
+    PROOF("proof", "Proof", 64, 5, 1),
 }
 
 @Immutable
@@ -560,11 +561,12 @@ class WorkbenchController(private val context: Context) {
                 flashAttn: Boolean,
                 disableF16: Boolean,
                 reps: Int,
+                warmupReps: Int,
                 label: String,
             ): LegAggregate {
-                val before = probeHardware()
                 val runs = mutableListOf<JSONObject>()
-                for (rep in 1..reps.coerceAtLeast(1)) {
+                var warmupFailed = false
+                for (w in 1..warmupReps.coerceAtLeast(0)) {
                     if (compareCancelled) {
                         runs += JSONObject().apply {
                             put("ok", false)
@@ -573,14 +575,37 @@ class WorkbenchController(private val context: Context) {
                             put("failure_reason", "cancelled_by_user")
                             put("output_text", "")
                         }
+                        warmupFailed = true
                         break
                     }
-                    val suffix = if (reps > 1) " (rep $rep/$reps)" else ""
-                    onProgress("Running $label$suffix...")
-                    val r = runOne(backend, flashAttn, disableF16)
-                    runs += r
-                    if (!r.optBoolean("ok", false)) {
+                    onProgress("Warming up $label ($w/$warmupReps)...")
+                    val wr = runOne(backend, flashAttn, disableF16)
+                    if (!wr.optBoolean("ok", false)) {
+                        runs += wr
+                        warmupFailed = true
                         break
+                    }
+                }
+                val before = probeHardware()
+                if (!warmupFailed) {
+                    for (rep in 1..reps.coerceAtLeast(1)) {
+                        if (compareCancelled) {
+                            runs += JSONObject().apply {
+                                put("ok", false)
+                                put("actual_backend", backend.wireId)
+                                put("failure_code", "cancelled")
+                                put("failure_reason", "cancelled_by_user")
+                                put("output_text", "")
+                            }
+                            break
+                        }
+                        val suffix = if (reps > 1) " (rep $rep/$reps)" else ""
+                        onProgress("Running $label$suffix...")
+                        val r = runOne(backend, flashAttn, disableF16)
+                        runs += r
+                        if (!r.optBoolean("ok", false)) {
+                            break
+                        }
                     }
                 }
                 val after = probeHardware()
@@ -603,8 +628,8 @@ class WorkbenchController(private val context: Context) {
                 )
             }
 
-            val cpuAgg = runReps(BackendId.CPU, true, false, profile.reps, "CPU reference (${profile.label})")
-            val fpvrAgg = runReps(BackendId.FREEPVR, true, false, profile.reps, "FreePVR (${FreePvrIcdProvider.RELEASE_TAG})")
+            val cpuAgg = runReps(BackendId.CPU, true, false, profile.reps, profile.warmupReps, "CPU reference (${profile.label})")
+            val fpvrAgg = runReps(BackendId.FREEPVR, true, false, profile.reps, profile.warmupReps, "FreePVR (${FreePvrIcdProvider.RELEASE_TAG})")
 
             var fp32Summary: String? = null
             if (includeFp32 && !compareCancelled) {
@@ -618,7 +643,7 @@ class WorkbenchController(private val context: Context) {
                     "${"%.2f".format(Locale.US, tps32)} t/s"
             }
 
-            val stockAgg = runReps(BackendId.STOCK_VULKAN, false, false, profile.reps, "Stock Vulkan (FA off)")
+            val stockAgg = runReps(BackendId.STOCK_VULKAN, false, false, profile.reps, profile.warmupReps, "Stock Vulkan (FA off)")
 
             val cpuRaw = cpuAgg.representative
             val cpuTokens = jsonIntList(cpuRaw.optJSONArray("token_ids"))
@@ -710,7 +735,7 @@ class WorkbenchController(private val context: Context) {
                     topK = 1,
                     topP = 1.0,
                     reps = profile.reps,
-                    warmupReps = 0,
+                    warmupReps = profile.warmupReps,
                 ),
                 policy = PolicyInfo(
                     requestedMode = "compare_all",
@@ -725,11 +750,24 @@ class WorkbenchController(private val context: Context) {
                 legs = receiptLegs,
             )
 
+            val validationErrors = BenchReceiptV1.validate(receipt)
+            val finalReceipt = if (receipt.validity.status == "valid" && validationErrors.isNotEmpty()) {
+                receipt.copy(
+                    validity = Validity(
+                        status = "invalid",
+                        reasons = receipt.validity.reasons + validationErrors.map { "schema_validation_failed:$it" },
+                        isDiagnosticOnly = true,
+                    ),
+                )
+            } else {
+                receipt
+            }
+
             CompareRunResult(
                 legs = legsView,
                 fp32Summary = fp32Summary,
-                receiptJson = receipt.toJson(2),
-                validityStatus = receipt.validity.status,
+                receiptJson = finalReceipt.toJson(2),
+                validityStatus = finalReceipt.validity.status,
             )
         }
     }

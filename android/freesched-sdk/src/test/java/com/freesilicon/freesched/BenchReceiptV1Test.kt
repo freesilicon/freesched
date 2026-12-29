@@ -181,6 +181,35 @@ class BenchReceiptV1Test {
     }
 
     @Test
+    fun proofProfileRequiresWarmupAndFiveMeasuredReps() {
+        val base = sampleReceipt()
+        val validProofLeg = base.legs.first().copy(
+            timing = base.legs.first().timing.copy(
+                ttftMsSamples = listOf(5000.0, 5010.0, 4990.0, 5005.0, 4995.0),
+            ),
+        )
+        val validProof = base.copy(
+            workload = base.workload.copy(profile = "proof", reps = 5, warmupReps = 1),
+            legs = listOf(validProofLeg),
+        )
+        assertEquals(emptyList<String>(), BenchReceiptV1.validate(validProof))
+
+        val legacyProofLeg = base.legs.first().copy(
+            timing = base.legs.first().timing.copy(
+                ttftMsSamples = listOf(5000.0, 5010.0, 4990.0),
+            ),
+        )
+        val legacyProof = base.copy(
+            workload = base.workload.copy(profile = "proof", reps = 3, warmupReps = 0),
+            legs = listOf(legacyProofLeg),
+        )
+        assertTrue(
+            BenchReceiptV1.validate(legacyProof)
+                .any { it.contains("warmup_reps >= 1 and reps >= 5") },
+        )
+    }
+
+    @Test
     fun rejectsFrozenSchemaStructuralViolations() {
         val base = sampleReceipt()
         assertTrue(
