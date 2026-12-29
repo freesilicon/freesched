@@ -719,6 +719,302 @@ alignas(64) const float kUnsignedNibbleValues[16] = {
     0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f,
     8.0f, 9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f};
 
+/*
+ * 16-bit LUTI4 reads entry i from the low 16 bits of 32-bit slot i in ZT0 (offset 4*i bytes).
+ * Slot i holds IEEE-754 binary16(i - 8) for Q4_0 and binary16(i) for Q4_K.
+ */
+alignas(64) const uint16_t kSignedNibbleF16[32] = {
+    0xc800u, 0u, 0xc700u, 0u, 0xc600u, 0u, 0xc500u, 0u,
+    0xc400u, 0u, 0xc200u, 0u, 0xc000u, 0u, 0xbc00u, 0u,
+    0x0000u, 0u, 0x3c00u, 0u, 0x4000u, 0u, 0x4200u, 0u,
+    0x4400u, 0u, 0x4500u, 0u, 0x4600u, 0u, 0x4700u, 0u};
+
+alignas(64) const uint16_t kUnsignedNibbleF16[32] = {
+    0x0000u, 0u, 0x3c00u, 0u, 0x4000u, 0u, 0x4200u, 0u,
+    0x4400u, 0u, 0x4500u, 0u, 0x4600u, 0u, 0x4700u, 0u,
+    0x4800u, 0u, 0x4880u, 0u, 0x4900u, 0u, 0x4980u, 0u,
+    0x4a00u, 0u, 0x4a80u, 0u, 0x4b00u, 0u, 0x4b80u, 0u};
+
+void fs_sme2_pack_f32_to_f16_x1(const float* src, size_t src_stride, size_t count, size_t rows,
+                                void* dst) {
+  if (count == 0u || rows == 0u) {
+    return;
+  }
+  __asm__ volatile(
+      FS_SME2_ASM
+      "smstart\n\t"
+      "ptrue   p0.b\n\t"
+      "ptrue   pn8.b\n\t"
+      "cntw    x11\n\t"
+      "mov     x8, #0\n\t"
+      "1:\n\t"
+      "whilelo pn9.s, x8, %[count], vlx2\n\t"
+      "zero    {za0.s}\n\t"
+      "add     x9, %[src], x8, lsl #2\n\t"
+      "mov     x12, #0\n\t"
+      "2:\n\t"
+      "ld1w    {z0.s-z1.s}, pn9/z, [x9]\n\t"
+      "add     x9, x9, %[sstride]\n\t"
+      "fcvt    z2.h, {z0.s-z1.s}\n\t"
+      "mova    za0h.s[w12, 0], p0/m, z2.s\n\t"
+      "add     x12, x12, #1\n\t"
+      "cmp     x12, %[rows]\n\t"
+      "b.lo    2b\n\t"
+      "sub     x13, %[count], x8\n\t"
+      "add     x13, x13, #1\n\t"
+      "lsr     x13, x13, #1\n\t"
+      "mov     x12, #0\n\t"
+      "3:\n\t"
+      "mova    {z0.s-z3.s}, za0v.s[w12, 0:3]\n\t"
+      "st1b    {z0.b-z3.b}, pn8, [%[dst]]\n\t"
+      "addvl   %[dst], %[dst], #4\n\t"
+      "add     x12, x12, #4\n\t"
+      "cmp     x12, x11\n\t"
+      "b.hs    4f\n\t"
+      "subs    x13, x13, #4\n\t"
+      "b.hi    3b\n\t"
+      "4:\n\t"
+      "incw    x8, all, mul #2\n\t"
+      "cmp     x8, %[count]\n\t"
+      "b.lo    1b\n\t"
+      "smstop\n\t"
+      : [dst] "+&r"(dst)
+      : [src] "r"(src), [sstride] "r"(src_stride), [count] "r"(count), [rows] "r"(rows)
+      : FS_SME2_CLOBBERS);
+}
+
+/*
+ * Column pair in zE/zO without cross-lane shuffle: for each column c,
+ * LO[c] = (lo(O[c]) << 4) | lo(E[c]) and zO[c] = (hi(O[c]) << 4) | hi(E[c]),
+ * matching 16-bit LUTI4 lane ordering (lo -> even halfword 2t, hi -> odd halfword 2t+1).
+ */
+#define FS_SME2_Q4_F16_PAIR(E, O, LO)              \
+  "mov     " LO ".d, z" E ".d\n\t"                 \
+  "sli     " LO ".b, z" O ".b, #4\n\t"             \
+  "sri     z" O ".b, z" E ".b, #4\n\t"
+
+void fs_sme2_pack_q4_0_f16(const void* src, size_t src_stride, size_t row_bytes, size_t rows,
+                           void* dst) {
+  size_t blocks = row_bytes / 18u; /* sizeof(fs_block_q4_0_t) */
+  if (blocks == 0u) {
+    return;
+  }
+  fs_sme2_pack_bytes(src, src_stride, row_bytes, rows, dst);
+  __asm__ volatile(
+      FS_SME2_ASM
+      "smstart sm\n\t"
+      "ptrue   p0.b\n\t"
+      "ptrue   pn8.b\n\t"
+      "1:\n\t"
+      "ld1b    {z0.b-z1.b}, pn8/z, [%[dst]]\n\t"
+      "zip     {z0.b-z1.b}, z0.b, z1.b\n\t"
+      "st1b    {z0.b-z1.b}, pn8, [%[dst]]\n\t"
+      "addvl   %[dst], %[dst], #2\n\t"
+      "ld1b    {z0.b-z3.b}, pn8/z, [%[dst]]\n\t"
+      "ld1b    {z4.b-z7.b}, pn8/z, [%[dst], #4, mul vl]\n\t"
+      "ld1b    {z8.b-z11.b}, pn8/z, [%[dst], #8, mul vl]\n\t"
+      "ld1b    {z12.b-z15.b}, pn8/z, [%[dst], #12, mul vl]\n\t"
+      FS_SME2_Q4_F16_PAIR("0", "1", "z16")
+      FS_SME2_Q4_F16_PAIR("2", "3", "z17")
+      FS_SME2_Q4_F16_PAIR("4", "5", "z18")
+      FS_SME2_Q4_F16_PAIR("6", "7", "z19")
+      FS_SME2_Q4_F16_PAIR("8", "9", "z20")
+      FS_SME2_Q4_F16_PAIR("10", "11", "z21")
+      FS_SME2_Q4_F16_PAIR("12", "13", "z22")
+      FS_SME2_Q4_F16_PAIR("14", "15", "z23")
+      "st1b    {z16.b-z19.b}, pn8, [%[dst]]\n\t"
+      "st1b    {z20.b-z23.b}, pn8, [%[dst], #4, mul vl]\n\t"
+      "addvl   %[dst], %[dst], #8\n\t"
+      "st1b    {z1.b}, p0, [%[dst]]\n\t"
+      "st1b    {z3.b}, p0, [%[dst], #1, mul vl]\n\t"
+      "st1b    {z5.b}, p0, [%[dst], #2, mul vl]\n\t"
+      "st1b    {z7.b}, p0, [%[dst], #3, mul vl]\n\t"
+      "st1b    {z9.b}, p0, [%[dst], #4, mul vl]\n\t"
+      "st1b    {z11.b}, p0, [%[dst], #5, mul vl]\n\t"
+      "st1b    {z13.b}, p0, [%[dst], #6, mul vl]\n\t"
+      "st1b    {z15.b}, p0, [%[dst], #7, mul vl]\n\t"
+      "addvl   %[dst], %[dst], #8\n\t"
+      "subs    %[blocks], %[blocks], #1\n\t"
+      "b.ne    1b\n\t"
+      "smstop  sm\n\t"
+      : [dst] "+&r"(dst), [blocks] "+&r"(blocks)
+      :
+      : FS_SME2_CLOBBERS);
+}
+
+/* Converts byte vectors sc (z20.b) and mn (z24.b) to fp16 d_s (z20-z21) and -m_s (z22-z23) and stores 4 vecs. */
+#define FS_SME2_Q4_K_EMIT_F16_SUB_SCALES           \
+  "uunpk   {z20.h-z21.h}, z20.b\n\t"               \
+  "uunpk   {z20.s-z23.s}, {z20.h-z21.h}\n\t"       \
+  "scvtf   {z20.s-z23.s}, {z20.s-z23.s}\n\t"       \
+  "fmul    z20.s, z20.s, z12.s\n\t"                \
+  "fmul    z21.s, z21.s, z13.s\n\t"                \
+  "fmul    z22.s, z22.s, z14.s\n\t"                \
+  "fmul    z23.s, z23.s, z15.s\n\t"                \
+  "fcvt    z20.h, {z20.s-z21.s}\n\t"               \
+  "fcvt    z21.h, {z22.s-z23.s}\n\t"               \
+  "uunpk   {z24.h-z25.h}, z24.b\n\t"               \
+  "uunpk   {z24.s-z27.s}, {z24.h-z25.h}\n\t"       \
+  "scvtf   {z24.s-z27.s}, {z24.s-z27.s}\n\t"       \
+  "fmul    z24.s, z24.s, z16.s\n\t"                \
+  "fmul    z25.s, z25.s, z17.s\n\t"                \
+  "fmul    z26.s, z26.s, z18.s\n\t"                \
+  "fmul    z27.s, z27.s, z19.s\n\t"                \
+  "fcvt    z22.h, {z24.s-z25.s}\n\t"               \
+  "fcvt    z23.h, {z26.s-z27.s}\n\t"               \
+  "st1h    {z20.h-z23.h}, pn8, [%[d]]\n\t"         \
+  "addvl   %[d], %[d], #4\n\t"
+
+void fs_sme2_pack_q4_k_f16(const void* src, size_t src_stride, size_t row_bytes, size_t rows,
+                           void* dst) {
+  size_t blocks = row_bytes / 144u; /* sizeof(fs_block_q4_k_t) */
+  if (blocks == 0u) {
+    return;
+  }
+  const size_t svl = fs_sme2_svl_bytes();
+  /* 160 - 144 = 16 vectors slack per block: write pointer never overtakes unread source. */
+  uint8_t* s = static_cast<uint8_t*>(dst) + blocks * 16u * svl;
+  uint8_t* d = static_cast<uint8_t*>(dst);
+  fs_sme2_pack_bytes(src, src_stride, row_bytes, rows, s);
+  __asm__ volatile(
+      FS_SME2_ASM
+      "smstart sm\n\t"
+      "ptrue   p0.b\n\t"
+      "ptrue   pn8.b\n\t"
+      "1:\n\t"
+      /* Load d -> FP32 z12..z15; load dmin -> FP32 -dmin in z16..z19. */
+      "ld1b    {z20.b-z21.b}, pn8/z, [%[s]]\n\t"
+      "addvl   %[s], %[s], #2\n\t"
+      "zip     {z20.b-z21.b}, z20.b, z21.b\n\t"
+      "uunpk   {z12.s-z15.s}, {z20.h-z21.h}\n\t"
+      "fcvt    z12.s, p0/m, z12.h\n\t"
+      "fcvt    z13.s, p0/m, z13.h\n\t"
+      "fcvt    z14.s, p0/m, z14.h\n\t"
+      "fcvt    z15.s, p0/m, z15.h\n\t"
+      "ld1b    {z20.b-z21.b}, pn8/z, [%[s]]\n\t"
+      "addvl   %[s], %[s], #2\n\t"
+      "zip     {z20.b-z21.b}, z20.b, z21.b\n\t"
+      "uunpk   {z16.s-z19.s}, {z20.h-z21.h}\n\t"
+      "fcvt    z16.s, p0/m, z16.h\n\t"
+      "fcvt    z17.s, p0/m, z17.h\n\t"
+      "fcvt    z18.s, p0/m, z18.h\n\t"
+      "fcvt    z19.s, p0/m, z19.h\n\t"
+      "fneg    z16.s, p0/m, z16.s\n\t"
+      "fneg    z17.s, p0/m, z17.s\n\t"
+      "fneg    z18.s, p0/m, z18.s\n\t"
+      "fneg    z19.s, p0/m, z19.s\n\t"
+      /* Load all 12 packed scale/min vectors into z0..z11. */
+      "ld1b    {z0.b-z3.b}, pn8/z, [%[s]]\n\t"
+      "ld1b    {z4.b-z7.b}, pn8/z, [%[s], #4, mul vl]\n\t"
+      "ld1b    {z8.b-z11.b}, pn8/z, [%[s], #8, mul vl]\n\t"
+      "addvl   %[s], %[s], #12\n\t"
+      "mov     z28.b, #63\n\t"
+      /* Sub-block 0..3: sc = scales[0..3] & 63, mn = scales[4..7] & 63. */
+      "and     z20.d, z0.d, z28.d\n\t"
+      "and     z24.d, z4.d, z28.d\n\t"
+      FS_SME2_Q4_K_EMIT_F16_SUB_SCALES
+      "and     z20.d, z1.d, z28.d\n\t"
+      "and     z24.d, z5.d, z28.d\n\t"
+      FS_SME2_Q4_K_EMIT_F16_SUB_SCALES
+      "and     z20.d, z2.d, z28.d\n\t"
+      "and     z24.d, z6.d, z28.d\n\t"
+      FS_SME2_Q4_K_EMIT_F16_SUB_SCALES
+      "and     z20.d, z3.d, z28.d\n\t"
+      "and     z24.d, z7.d, z28.d\n\t"
+      FS_SME2_Q4_K_EMIT_F16_SUB_SCALES
+      /* Sub-block 4..7: low 4 bits in scales[8..11], top 2 bits in scales[0..3]/[4..7]. */
+      "lsr     z29.b, z0.b, #6\n\t"
+      "mov     z20.d, z8.d\n\t"
+      "sli     z20.b, z29.b, #4\n\t"
+      "lsr     z29.b, z4.b, #6\n\t"
+      "lsr     z24.b, z8.b, #4\n\t"
+      "sli     z24.b, z29.b, #4\n\t"
+      FS_SME2_Q4_K_EMIT_F16_SUB_SCALES
+      "lsr     z29.b, z1.b, #6\n\t"
+      "mov     z20.d, z9.d\n\t"
+      "sli     z20.b, z29.b, #4\n\t"
+      "lsr     z29.b, z5.b, #6\n\t"
+      "lsr     z24.b, z9.b, #4\n\t"
+      "sli     z24.b, z29.b, #4\n\t"
+      FS_SME2_Q4_K_EMIT_F16_SUB_SCALES
+      "lsr     z29.b, z2.b, #6\n\t"
+      "mov     z20.d, z10.d\n\t"
+      "sli     z20.b, z29.b, #4\n\t"
+      "lsr     z29.b, z6.b, #6\n\t"
+      "lsr     z24.b, z10.b, #4\n\t"
+      "sli     z24.b, z29.b, #4\n\t"
+      FS_SME2_Q4_K_EMIT_F16_SUB_SCALES
+      "lsr     z29.b, z3.b, #6\n\t"
+      "mov     z20.d, z11.d\n\t"
+      "sli     z20.b, z29.b, #4\n\t"
+      "lsr     z29.b, z7.b, #6\n\t"
+      "lsr     z24.b, z11.b, #4\n\t"
+      "sli     z24.b, z29.b, #4\n\t"
+      FS_SME2_Q4_K_EMIT_F16_SUB_SCALES
+      /* Four 64-element groups: each reads 32 qs vecs, emits 16 LO-pair then 16 HI-pair vecs. */
+      "mov     x12, #4\n\t"
+      "2:\n\t"
+      "ld1b    {z0.b-z3.b}, pn8/z, [%[s]]\n\t"
+      "ld1b    {z4.b-z7.b}, pn8/z, [%[s], #4, mul vl]\n\t"
+      "ld1b    {z8.b-z11.b}, pn8/z, [%[s], #8, mul vl]\n\t"
+      "ld1b    {z12.b-z15.b}, pn8/z, [%[s], #12, mul vl]\n\t"
+      "addvl   %[s], %[s], #16\n\t"
+      FS_SME2_Q4_F16_PAIR("0", "1", "z16")
+      FS_SME2_Q4_F16_PAIR("2", "3", "z17")
+      FS_SME2_Q4_F16_PAIR("4", "5", "z18")
+      FS_SME2_Q4_F16_PAIR("6", "7", "z19")
+      FS_SME2_Q4_F16_PAIR("8", "9", "z20")
+      FS_SME2_Q4_F16_PAIR("10", "11", "z21")
+      FS_SME2_Q4_F16_PAIR("12", "13", "z22")
+      FS_SME2_Q4_F16_PAIR("14", "15", "z23")
+      "st1b    {z16.b-z19.b}, pn8, [%[d]]\n\t"
+      "st1b    {z20.b-z23.b}, pn8, [%[d], #4, mul vl]\n\t"
+      "mov     z24.d, z1.d\n\t"
+      "mov     z25.d, z3.d\n\t"
+      "mov     z26.d, z5.d\n\t"
+      "mov     z27.d, z7.d\n\t"
+      "mov     z28.d, z9.d\n\t"
+      "mov     z29.d, z11.d\n\t"
+      "mov     z30.d, z13.d\n\t"
+      "mov     z31.d, z15.d\n\t"
+      "ld1b    {z0.b-z3.b}, pn8/z, [%[s]]\n\t"
+      "ld1b    {z4.b-z7.b}, pn8/z, [%[s], #4, mul vl]\n\t"
+      "ld1b    {z8.b-z11.b}, pn8/z, [%[s], #8, mul vl]\n\t"
+      "ld1b    {z12.b-z15.b}, pn8/z, [%[s], #12, mul vl]\n\t"
+      "addvl   %[s], %[s], #16\n\t"
+      FS_SME2_Q4_F16_PAIR("0", "1", "z16")
+      FS_SME2_Q4_F16_PAIR("2", "3", "z17")
+      FS_SME2_Q4_F16_PAIR("4", "5", "z18")
+      FS_SME2_Q4_F16_PAIR("6", "7", "z19")
+      FS_SME2_Q4_F16_PAIR("8", "9", "z20")
+      FS_SME2_Q4_F16_PAIR("10", "11", "z21")
+      FS_SME2_Q4_F16_PAIR("12", "13", "z22")
+      FS_SME2_Q4_F16_PAIR("14", "15", "z23")
+      "st1b    {z16.b-z19.b}, pn8, [%[d], #8, mul vl]\n\t"
+      "st1b    {z20.b-z23.b}, pn8, [%[d], #12, mul vl]\n\t"
+      "addvl   %[d], %[d], #16\n\t"
+      "st1b    {z24.b-z27.b}, pn8, [%[d]]\n\t"
+      "st1b    {z28.b-z31.b}, pn8, [%[d], #4, mul vl]\n\t"
+      "addvl   %[d], %[d], #8\n\t"
+      "st1b    {z1.b}, p0, [%[d]]\n\t"
+      "st1b    {z3.b}, p0, [%[d], #1, mul vl]\n\t"
+      "st1b    {z5.b}, p0, [%[d], #2, mul vl]\n\t"
+      "st1b    {z7.b}, p0, [%[d], #3, mul vl]\n\t"
+      "st1b    {z9.b}, p0, [%[d], #4, mul vl]\n\t"
+      "st1b    {z11.b}, p0, [%[d], #5, mul vl]\n\t"
+      "st1b    {z13.b}, p0, [%[d], #6, mul vl]\n\t"
+      "st1b    {z15.b}, p0, [%[d], #7, mul vl]\n\t"
+      "addvl   %[d], %[d], #8\n\t"
+      "subs    x12, x12, #1\n\t"
+      "b.ne    2b\n\t"
+      "subs    %[blocks], %[blocks], #1\n\t"
+      "b.ne    1b\n\t"
+      "smstop  sm\n\t"
+      : [s] "+&r"(s), [d] "+&r"(d), [blocks] "+&r"(blocks)
+      :
+      : FS_SME2_CLOBBERS);
+}
+
 void fs_sme2_pack_q4_k(const void* src, size_t src_stride, size_t row_bytes, size_t rows,
                        void* dst) {
   size_t blocks = row_bytes / 144u; /* sizeof(fs_block_q4_k_t) */
@@ -976,6 +1272,222 @@ void fs_sme2_gemm_q4_k(size_t steps, const void* a, const void* b, float* out, s
                    FS_SME2_PANEL_END("", FS_SME2_NO_UNIT)
                    : FS_SME2_GEMM_OPERANDS
                    : FS_SME2_GEMM_INPUTS, [resume] "r"(resume), [table] "r"(kUnsignedNibbleValues)
+                   : FS_SME2_CLOBBERS);
+}
+
+/* One 2-way F16 -> F32 FMOPA step: decodes 64 cols x 2 K-elements from nibble vector ZN. */
+#define FS_SME2_Q4_0_F16_STEP(A, ZN)               \
+  "luti4   {z4.h-z5.h}, zt0, " ZN "[0]\n\t"        \
+  "luti4   {z6.h-z7.h}, zt0, " ZN "[1]\n\t"        \
+  "fmul    z4.h, z4.h, z20.h\n\t"                  \
+  "fmul    z5.h, z5.h, z21.h\n\t"                  \
+  "fmul    z6.h, z6.h, z22.h\n\t"                  \
+  "fmul    z7.h, z7.h, z23.h\n\t"                  \
+  FS_SME2_MOPA_X4("fmopa", "h", A)
+
+#define FS_SME2_Q4_K_F16_STEP(A, ZN)               \
+  "luti4   {z4.h-z5.h}, zt0, " ZN "[0]\n\t"        \
+  "luti4   {z6.h-z7.h}, zt0, " ZN "[1]\n\t"        \
+  "fmad    z4.h, p0/m, z20.h, z24.h\n\t"           \
+  "fmad    z5.h, p0/m, z21.h, z25.h\n\t"           \
+  "fmad    z6.h, p0/m, z22.h, z26.h\n\t"           \
+  "fmad    z7.h, p0/m, z23.h, z27.h\n\t"           \
+  FS_SME2_MOPA_X4("fmopa", "h", A)
+
+void fs_sme2_gemm_q4_0_f16(size_t steps, const void* a, const void* b, float* out,
+                           size_t out_stride, size_t rows, size_t cols, bool resume) {
+  __asm__ volatile(FS_SME2_ASM FS_SME2_GEMM_ENTER
+                   "ldr     zt0, [%[table]]\n\t"
+                   FS_SME2_PANEL_BEGIN
+                   FS_SME2_PANEL_RESUME
+                   "2:\n\t"
+                   "ld1h    {z16.h-z17.h}, pn8/z, [x9]\n\t"
+                   "addvl   x9, x9, #2\n\t"
+                   "zip1    z20.h, z16.h, z16.h\n\t"
+                   "zip2    z21.h, z16.h, z16.h\n\t"
+                   "zip1    z22.h, z17.h, z17.h\n\t"
+                   "zip2    z23.h, z17.h, z17.h\n\t"
+                   "mov     x13, #4\n\t"
+                   "3:\n\t"
+                   "ld1w    {z0.s-z3.s}, pn8/z, [%[a]]\n\t"
+                   "ld1b    {z16.b-z19.b}, pn8/z, [x9]\n\t"
+                   FS_SME2_Q4_0_F16_STEP("z0", "z16")
+                   FS_SME2_Q4_0_F16_STEP("z1", "z17")
+                   FS_SME2_Q4_0_F16_STEP("z2", "z18")
+                   FS_SME2_Q4_0_F16_STEP("z3", "z19")
+                   "addvl   %[a], %[a], #4\n\t"
+                   "addvl   x9, x9, #4\n\t"
+                   "subs    x13, x13, #1\n\t"
+                   "b.ne    3b\n\t"
+                   "subs    x10, x10, #1\n\t"
+                   "b.ne    2b\n\t"
+                   FS_SME2_PANEL_END("", FS_SME2_NO_UNIT)
+                   : FS_SME2_GEMM_OPERANDS
+                   : FS_SME2_GEMM_INPUTS, [resume] "r"(resume), [table] "r"(kSignedNibbleF16)
+                   : FS_SME2_CLOBBERS);
+}
+
+void fs_sme2_gemm_q4_k_f16(size_t steps, const void* a, const void* b, float* out,
+                           size_t out_stride, size_t rows, size_t cols, bool resume) {
+  __asm__ volatile(FS_SME2_ASM FS_SME2_GEMM_ENTER
+                   "ldr     zt0, [%[table]]\n\t"
+                   FS_SME2_PANEL_BEGIN
+                   FS_SME2_PANEL_RESUME
+                   "2:\n\t"
+                   /* Scales live in [0..31] (x14); nibbles live in [32..159] (x9). */
+                   "mov     x14, x9\n\t"
+                   "addvl   x9, x9, #16\n\t"
+                   "addvl   x9, x9, #16\n\t"
+                   "mov     x12, #8\n\t"
+                   "3:\n\t"
+                   "ld1h    {z16.h-z19.h}, pn8/z, [x14]\n\t"
+                   "addvl   x14, x14, #4\n\t"
+                   "zip1    z20.h, z16.h, z16.h\n\t"
+                   "zip2    z21.h, z16.h, z16.h\n\t"
+                   "zip1    z22.h, z17.h, z17.h\n\t"
+                   "zip2    z23.h, z17.h, z17.h\n\t"
+                   "zip1    z24.h, z18.h, z18.h\n\t"
+                   "zip2    z25.h, z18.h, z18.h\n\t"
+                   "zip1    z26.h, z19.h, z19.h\n\t"
+                   "zip2    z27.h, z19.h, z19.h\n\t"
+                   "mov     x13, #4\n\t"
+                   "4:\n\t"
+                   "ld1w    {z0.s-z3.s}, pn8/z, [%[a]]\n\t"
+                   "ld1b    {z16.b-z19.b}, pn8/z, [x9]\n\t"
+                   FS_SME2_Q4_K_F16_STEP("z0", "z16")
+                   FS_SME2_Q4_K_F16_STEP("z1", "z17")
+                   FS_SME2_Q4_K_F16_STEP("z2", "z18")
+                   FS_SME2_Q4_K_F16_STEP("z3", "z19")
+                   "addvl   %[a], %[a], #4\n\t"
+                   "addvl   x9, x9, #4\n\t"
+                   "subs    x13, x13, #1\n\t"
+                   "b.ne    4b\n\t"
+                   "subs    x12, x12, #1\n\t"
+                   "b.ne    3b\n\t"
+                   "subs    x10, x10, #1\n\t"
+                   "b.ne    2b\n\t"
+                   FS_SME2_PANEL_END("", FS_SME2_NO_UNIT)
+                   : FS_SME2_GEMM_OPERANDS
+                   : FS_SME2_GEMM_INPUTS, [resume] "r"(resume), [table] "r"(kUnsignedNibbleF16)
+                   : FS_SME2_CLOBBERS);
+}
+
+#define FS_SME2_GEMV_F16_ACC                       \
+  "fmlalb  z28.s, z4.h, z0.h\n\t"                  \
+  "fmlalt  z28.s, z4.h, z0.h\n\t"                  \
+  "fmlalb  z29.s, z5.h, z0.h\n\t"                  \
+  "fmlalt  z29.s, z5.h, z0.h\n\t"                  \
+  "fmlalb  z30.s, z6.h, z0.h\n\t"                  \
+  "fmlalt  z30.s, z6.h, z0.h\n\t"                  \
+  "fmlalb  z31.s, z7.h, z0.h\n\t"                  \
+  "fmlalt  z31.s, z7.h, z0.h\n\t"
+
+#define FS_SME2_GEMV_Q4_0_F16_STEP(ZN, XOFF)       \
+  "ld1rw   {z0.s}, p0/z, [%[x], #" XOFF "]\n\t"    \
+  "luti4   {z4.h-z5.h}, zt0, " ZN "[0]\n\t"        \
+  "luti4   {z6.h-z7.h}, zt0, " ZN "[1]\n\t"        \
+  "fmul    z4.h, z4.h, z20.h\n\t"                  \
+  "fmul    z5.h, z5.h, z21.h\n\t"                  \
+  "fmul    z6.h, z6.h, z22.h\n\t"                  \
+  "fmul    z7.h, z7.h, z23.h\n\t"                  \
+  FS_SME2_GEMV_F16_ACC
+
+#define FS_SME2_GEMV_Q4_K_F16_STEP(ZN, XOFF)       \
+  "ld1rw   {z0.s}, p0/z, [%[x], #" XOFF "]\n\t"    \
+  "luti4   {z4.h-z5.h}, zt0, " ZN "[0]\n\t"        \
+  "luti4   {z6.h-z7.h}, zt0, " ZN "[1]\n\t"        \
+  "fmad    z4.h, p0/m, z20.h, z24.h\n\t"           \
+  "fmad    z5.h, p0/m, z21.h, z25.h\n\t"           \
+  "fmad    z6.h, p0/m, z22.h, z26.h\n\t"           \
+  "fmad    z7.h, p0/m, z23.h, z27.h\n\t"           \
+  FS_SME2_GEMV_F16_ACC
+
+void fs_sme2_gemv_q4_0_f16(size_t blocks, const uint16_t* x, const void* b, float* out,
+                           size_t cols) {
+  __asm__ volatile(FS_SME2_ASM
+                   "smstart\n\t"
+                   "ptrue   p0.b\n\t"
+                   "ptrue   pn8.b\n\t"
+                   "whilelo pn9.s, xzr, %[cols], vlx4\n\t"
+                   "ldr     zt0, [%[table]]\n\t"
+                   "mov     z28.s, #0\n\t"
+                   "mov     z29.s, #0\n\t"
+                   "mov     z30.s, #0\n\t"
+                   "mov     z31.s, #0\n\t"
+                   "1:\n\t"
+                   "ld1h    {z16.h-z17.h}, pn8/z, [%[b]]\n\t"
+                   "addvl   %[b], %[b], #2\n\t"
+                   "zip1    z20.h, z16.h, z16.h\n\t"
+                   "zip2    z21.h, z16.h, z16.h\n\t"
+                   "zip1    z22.h, z17.h, z17.h\n\t"
+                   "zip2    z23.h, z17.h, z17.h\n\t"
+                   "mov     x13, #4\n\t"
+                   "2:\n\t"
+                   "ld1b    {z16.b-z19.b}, pn8/z, [%[b]]\n\t"
+                   "addvl   %[b], %[b], #4\n\t"
+                   FS_SME2_GEMV_Q4_0_F16_STEP("z16", "0")
+                   FS_SME2_GEMV_Q4_0_F16_STEP("z17", "4")
+                   FS_SME2_GEMV_Q4_0_F16_STEP("z18", "8")
+                   FS_SME2_GEMV_Q4_0_F16_STEP("z19", "12")
+                   "add     %[x], %[x], #16\n\t"
+                   "subs    x13, x13, #1\n\t"
+                   "b.ne    2b\n\t"
+                   "subs    %[blocks], %[blocks], #1\n\t"
+                   "b.ne    1b\n\t"
+                   "st1w    {z28.s-z31.s}, pn9, [%[out]]\n\t"
+                   "smstop\n\t"
+                   : [blocks] "+&r"(blocks), [x] "+&r"(x), [b] "+&r"(b)
+                   : [out] "r"(out), [cols] "r"(cols), [table] "r"(kSignedNibbleF16)
+                   : FS_SME2_CLOBBERS);
+}
+
+void fs_sme2_gemv_q4_k_f16(size_t blocks, const uint16_t* x, const void* b, float* out,
+                           size_t cols) {
+  __asm__ volatile(FS_SME2_ASM
+                   "smstart\n\t"
+                   "ptrue   p0.b\n\t"
+                   "ptrue   pn8.b\n\t"
+                   "whilelo pn9.s, xzr, %[cols], vlx4\n\t"
+                   "ldr     zt0, [%[table]]\n\t"
+                   "mov     z28.s, #0\n\t"
+                   "mov     z29.s, #0\n\t"
+                   "mov     z30.s, #0\n\t"
+                   "mov     z31.s, #0\n\t"
+                   "1:\n\t"
+                   "mov     x14, %[b]\n\t"
+                   "addvl   %[b], %[b], #16\n\t"
+                   "addvl   %[b], %[b], #16\n\t"
+                   "mov     x12, #8\n\t"
+                   "2:\n\t"
+                   "ld1h    {z16.h-z19.h}, pn8/z, [x14]\n\t"
+                   "addvl   x14, x14, #4\n\t"
+                   "zip1    z20.h, z16.h, z16.h\n\t"
+                   "zip2    z21.h, z16.h, z16.h\n\t"
+                   "zip1    z22.h, z17.h, z17.h\n\t"
+                   "zip2    z23.h, z17.h, z17.h\n\t"
+                   "zip1    z24.h, z18.h, z18.h\n\t"
+                   "zip2    z25.h, z18.h, z18.h\n\t"
+                   "zip1    z26.h, z19.h, z19.h\n\t"
+                   "zip2    z27.h, z19.h, z19.h\n\t"
+                   "mov     x13, #4\n\t"
+                   "3:\n\t"
+                   "ld1b    {z16.b-z19.b}, pn8/z, [%[b]]\n\t"
+                   "addvl   %[b], %[b], #4\n\t"
+                   FS_SME2_GEMV_Q4_K_F16_STEP("z16", "0")
+                   FS_SME2_GEMV_Q4_K_F16_STEP("z17", "4")
+                   FS_SME2_GEMV_Q4_K_F16_STEP("z18", "8")
+                   FS_SME2_GEMV_Q4_K_F16_STEP("z19", "12")
+                   "add     %[x], %[x], #16\n\t"
+                   "subs    x13, x13, #1\n\t"
+                   "b.ne    3b\n\t"
+                   "subs    x12, x12, #1\n\t"
+                   "b.ne    2b\n\t"
+                   "subs    %[blocks], %[blocks], #1\n\t"
+                   "b.ne    1b\n\t"
+                   "st1w    {z28.s-z31.s}, pn9, [%[out]]\n\t"
+                   "smstop\n\t"
+                   : [blocks] "+&r"(blocks), [x] "+&r"(x), [b] "+&r"(b)
+                   : [out] "r"(out), [cols] "r"(cols), [table] "r"(kUnsignedNibbleF16)
                    : FS_SME2_CLOBBERS);
 }
 
@@ -1284,6 +1796,12 @@ void fs_sme2_pack_q4_0(const void*, size_t, size_t, size_t, void*) {}
 
 void fs_sme2_pack_q4_k(const void*, size_t, size_t, size_t, void*) {}
 
+void fs_sme2_pack_f32_to_f16_x1(const float*, size_t, size_t, size_t, void*) {}
+
+void fs_sme2_pack_q4_0_f16(const void*, size_t, size_t, size_t, void*) {}
+
+void fs_sme2_pack_q4_k_f16(const void*, size_t, size_t, size_t, void*) {}
+
 void fs_sme2_gemm_f32(size_t, const void*, const void*, float*, size_t, size_t, size_t, bool) {}
 
 void fs_sme2_transpose_q8_0(const void*, size_t, size_t, size_t, float*, size_t) {}
@@ -1296,6 +1814,10 @@ void fs_sme2_gemv_q8_0(size_t, const float*, const void*, float*, size_t) {}
 
 void fs_sme2_gemv_q4_0(size_t, const float*, const void*, float*, size_t) {}
 
+void fs_sme2_gemv_q4_0_f16(size_t, const uint16_t*, const void*, float*, size_t) {}
+
+void fs_sme2_gemv_q4_k_f16(size_t, const uint16_t*, const void*, float*, size_t) {}
+
 void fs_sme2_gemm_f16f16(size_t, const void*, const void*, float*, size_t, size_t, size_t, bool) {}
 
 void fs_sme2_gemm_f16(size_t, const void*, const void*, float*, size_t, size_t, size_t, bool) {}
@@ -1305,6 +1827,12 @@ void fs_sme2_gemm_q8_0(size_t, const void*, const void*, float*, size_t, size_t,
 void fs_sme2_gemm_q4_0(size_t, const void*, const void*, float*, size_t, size_t, size_t, bool) {}
 
 void fs_sme2_gemm_q4_k(size_t, const void*, const void*, float*, size_t, size_t, size_t, bool) {}
+
+void fs_sme2_gemm_q4_0_f16(size_t, const void*, const void*, float*, size_t, size_t, size_t, bool) {
+}
+
+void fs_sme2_gemm_q4_k_f16(size_t, const void*, const void*, float*, size_t, size_t, size_t, bool) {
+}
 
 void fs_sme2_gemm_q8_0_i8(size_t, const void*, const void*, const float*, float*, float*, size_t,
                           size_t, size_t) {}
