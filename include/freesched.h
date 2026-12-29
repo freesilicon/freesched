@@ -33,6 +33,8 @@ extern "C" {
 #define FS_API_VERSION_PATCH 0u
 
 #define FS_QK8_0                    32u
+#define FS_QK_K                     256u
+#define FS_K_SCALE_SIZE             12u
 #define FS_MAX_NAME_LEN             64u
 #define FS_MAX_OPP_POINTS           16u
 #define FS_MAX_SERIAL_BUSES         8u
@@ -98,7 +100,8 @@ enum fs_cap_flags {
   FS_CAP_VK_COOP_MATRIX     = (1u << 15), /* VK_KHR_cooperative_matrix */
   FS_CAP_VK_INT8_DOT        = (1u << 16), /* VK_KHR_shader_integer_dot_product (DP4A/u8dot) */
   FS_CAP_VK_STORAGE_8_16    = (1u << 17), /* VK_KHR_8bit_storage + VK_KHR_16bit_storage */
-  FS_CAP_HTP_VLUT4          = (1u << 18)  /* Hexagon HVX 4-bit vlut codebook decode */
+  FS_CAP_HTP_VLUT4          = (1u << 18), /* Hexagon HVX 4-bit vlut codebook decode */
+  FS_CAP_Q4_K               = (1u << 19)  /* GGML Q4_K 256-element super-block weights */
 };
 
 typedef enum fs_hw_profile {
@@ -200,7 +203,8 @@ typedef enum fs_dtype {
   FS_DTYPE_I8   = 2,
   FS_DTYPE_Q8_0 = 3,
   FS_DTYPE_Q4_0 = 4,
-  FS_DTYPE_I32  = 5
+  FS_DTYPE_I32  = 5,
+  FS_DTYPE_Q4_K = 6
 } fs_dtype_t;
 
 /* Matches enum freetpu_activation in freetpu.h */
@@ -223,6 +227,13 @@ typedef struct __attribute__((packed)) fs_block_q4_0 {
   uint16_t d;
   uint8_t  qs[FS_QK8_0 / 2];
 } fs_block_q4_0_t;
+
+typedef struct __attribute__((packed)) fs_block_q4_k {
+  uint16_t d;
+  uint16_t dmin;
+  uint8_t  scales[FS_K_SCALE_SIZE];
+  uint8_t  qs[FS_QK_K / 2];
+} fs_block_q4_k_t;
 #else
 #pragma pack(push, 1)
 typedef struct fs_block_q8_0 {
@@ -234,6 +245,13 @@ typedef struct fs_block_q4_0 {
   uint16_t d;
   uint8_t  qs[FS_QK8_0 / 2];
 } fs_block_q4_0_t;
+
+typedef struct fs_block_q4_k {
+  uint16_t d;
+  uint16_t dmin;
+  uint8_t  scales[FS_K_SCALE_SIZE];
+  uint8_t  qs[FS_QK_K / 2];
+} fs_block_q4_k_t;
 #pragma pack(pop)
 #endif
 

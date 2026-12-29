@@ -28,6 +28,7 @@ static double fs_dtype_bytes_per_elem(fs_dtype_t dtype) {
     case FS_DTYPE_I8:   return 1.0;
     case FS_DTYPE_Q8_0: return 34.0 / 32.0;
     case FS_DTYPE_Q4_0: return 18.0 / 32.0;
+    case FS_DTYPE_Q4_K: return 144.0 / 256.0;
     default:            return 4.0;
   }
 }
@@ -144,7 +145,7 @@ float fs_estimate_op_internal(const fs_context_t* ctx, const fs_dev_info_t* dev,
   fs_estimate_op_work(op, &flops, &bytes, &weight_bytes);
   const uint32_t threshold = prefill_threshold > 0u ? prefill_threshold : FS_DEFAULT_PREFILL_M;
   const bool is_quant = op->weight_dtype == FS_DTYPE_I8 || op->weight_dtype == FS_DTYPE_Q8_0 ||
-                        op->weight_dtype == FS_DTYPE_Q4_0;
+                        op->weight_dtype == FS_DTYPE_Q4_0 || op->weight_dtype == FS_DTYPE_Q4_K;
   const double device_int8 = static_cast<double>(dev->peak_tops_int8) * 1000.0;
   const bool quant_gpu = is_quant && dev->dev == FS_DEV_GPU_VK;
   bool fp16_dequant = quant_gpu && (dev->prefer_fp16_dequant ||
@@ -206,6 +207,8 @@ float fs_estimate_op_internal(const fs_context_t* ctx, const fs_dev_info_t* dev,
       }
     } else if (dev->dev == FS_DEV_GPU_VK) {
       total_us *= 1.60; /* Vulkan command submission & underfilled warp penalty at low M */
+    } else if (dev->dev == FS_DEV_CPU_SME2 && (dev->caps & FS_CAP_SME2_MATMUL) != 0u) {
+      total_us += 185.0; /* Prefer SME2 over NEON on CPU while keeping TPU/GPU primary */
     } else if (fs_dev_is_cpu(dev->dev)) {
       total_us += 200.0; /* Keep CPU free for attention/control when TPU/GPU are online */
     }
@@ -221,6 +224,8 @@ float fs_estimate_op_internal(const fs_context_t* ctx, const fs_dev_info_t* dev,
       }
     } else if ((dev->dev == FS_DEV_TPU || fs_dev_is_htp(dev->dev)) && op->m_dim >= threshold) {
       total_us *= 1.45; /* Multi-tile M-chunking overhead on the decode accelerator */
+    } else if (dev->dev == FS_DEV_CPU_SME2 && (dev->caps & FS_CAP_SME2_MATMUL) != 0u) {
+      total_us += 235.0; /* Prefer SME2 over NEON on CPU while keeping GPU/TPU primary */
     } else if (fs_dev_is_cpu(dev->dev)) {
       total_us += 250.0; /* Offload bulk prefill/vision GEMMs off CPU when accelerators are online */
     }
@@ -230,6 +235,8 @@ float fs_estimate_op_internal(const fs_context_t* ctx, const fs_dev_info_t* dev,
     } else if (op->m_dim < threshold && !spilling &&
                (dev->dev == FS_DEV_TPU || fs_dev_is_htp(dev->dev))) {
       total_us *= 0.55;
+    } else if (dev->dev == FS_DEV_CPU_SME2 && (dev->caps & FS_CAP_SME2_MATMUL) != 0u) {
+      total_us += 145.0; /* Prefer SME2 over NEON on CPU unless TPU/GPU are online */
     } else if (fs_dev_is_cpu(dev->dev)) {
       total_us += 160.0; /* Prefer TPU/GPU for generic GEMM unless CPU is only option */
     }

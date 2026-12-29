@@ -72,6 +72,14 @@ void fs_sme2_pack_f32_x4(const void* src, size_t src_stride, size_t row_bytes, s
  */
 void fs_sme2_pack_q4_0(const void* src, size_t src_stride, size_t row_bytes, size_t rows,
                        void* dst);
+/*
+ * Packs Q4_K super-blocks (144 bytes per 256 elements) into 148 vectors per super-block:
+ *   [0..1]: d (binary16), [2..3]: dmin (binary16), [4..19]: interleaved 6-bit sc/mn bytes for
+ *   the 8 sub-blocks, [20..147]: 128 LUTI4-ordered nibble vectors (16 per sub-block).
+ * Destination must hold at least (row_bytes / 144) * 148 * SVL bytes.
+ */
+void fs_sme2_pack_q4_k(const void* src, size_t src_stride, size_t row_bytes, size_t rows,
+                       void* dst);
 
 /*
  * fs_sme2_pack_words_x1() of FP32 rows narrowed to INT8 on the way. Returns false, with dst
@@ -111,6 +119,13 @@ void fs_sme2_gemm_q8_0(size_t steps, const void* a, const void* b, float* out, s
                        size_t rows, size_t cols, bool resume);
 void fs_sme2_gemm_q4_0(size_t steps, const void* a, const void* b, float* out, size_t out_stride,
                        size_t rows, size_t cols, bool resume);
+/*
+ * Same contract with Q4_K super-blocks. `steps` counts 256-element super-blocks, a holds 256
+ * FP32 vectors per super-block and b is one fs_sme2_pack_q4_k() panel. Dequantization runs
+ * beside the outer products via LUTI4 + FMAD, forming fma(d * sc, q, -(dmin * m)).
+ */
+void fs_sme2_gemm_q4_k(size_t steps, const void* a, const void* b, float* out, size_t out_stride,
+                       size_t rows, size_t cols, bool resume);
 
 /*
  * Dequantizes and transposes Q8_0 rows through ZA in one pass:
@@ -127,13 +142,19 @@ void fs_sme2_transpose_q8_0(const void* src, size_t src_stride, size_t blocks, s
  * fs_sme2_gemm_f32() takes.
  */
 void fs_sme2_expand_q4_0(size_t blocks, const void* packed, float* dst);
+/*
+ * Expands a fs_sme2_pack_q4_k() panel into the FP32 x4 panel of 256 * blocks steps that
+ * fs_sme2_gemm_f32() takes.
+ */
+void fs_sme2_expand_q4_k(size_t blocks, const void* packed, float* dst);
 
 /*
- * One activation row x[32 * blocks] against the same packed panel: out[c] = sum(x[k] * B[c][k]).
- * Block sums are formed before the scale is applied, as in the packed records.
+ * One activation row x[32 * blocks] (or x[256 * blocks] for Q4_K) against the same packed panel:
+ * out[c] = sum(x[k] * B[c][k]). Block sums are formed before the scale is applied.
  */
 void fs_sme2_gemv_q8_0(size_t blocks, const float* x, const void* b, float* out, size_t cols);
 void fs_sme2_gemv_q4_0(size_t blocks, const float* x, const void* b, float* out, size_t cols);
+void fs_sme2_gemv_q4_k(size_t blocks, const float* x, const void* b, float* out, size_t cols);
 
 /*
  * Q8_0 with INT8 A (x1 panels of 8 vectors per block): exact INT32 block sums, accumulated in

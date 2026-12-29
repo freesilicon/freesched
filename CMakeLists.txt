@@ -62,6 +62,7 @@ if (ANDROID)
   target_link_options(freesched_jni PRIVATE
     -Wl,-z,max-page-size=16384
     -Wl,-z,common-page-size=16384
+    -Wl,--undefined=ggml_fs_mul_mat_sme2
     -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/android/src/main/cpp/freesched.map)
   set_target_properties(freesched_jni PROPERTIES OUTPUT_NAME freesched)
 endif()

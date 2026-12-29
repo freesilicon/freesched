@@ -152,7 +152,8 @@ static void fs_fill_profile_laguna(fs_topology_t* topo, int is_mock) {
   fs_dev_info_t& neon       = topo->devices[FS_DEV_CPU_NEON];
   neon.dev                  = FS_DEV_CPU_NEON;
   neon.available            = 1;
-  neon.caps                 = base_mem | FS_CAP_FP16 | FS_CAP_INT8 | FS_CAP_Q8_0 | FS_CAP_Q4_0;
+  neon.caps                 = base_mem | FS_CAP_FP16 | FS_CAP_INT8 | FS_CAP_Q8_0 | FS_CAP_Q4_0 |
+                              FS_CAP_Q4_K;
   fs_copy_str(neon.name, sizeof(neon.name), "ARMv9 NEON CPU");
   neon.peak_gflops_fp16     = 240.0f;
   neon.peak_tops_int8       = 0.96f;
@@ -229,7 +230,8 @@ static void fs_fill_profile_malibu(fs_topology_t* topo, int is_mock) {
   fs_dev_info_t& neon       = topo->devices[FS_DEV_CPU_NEON];
   neon.dev                  = FS_DEV_CPU_NEON;
   neon.available            = 1;
-  neon.caps                 = base_mem | FS_CAP_FP16 | FS_CAP_INT8 | FS_CAP_Q8_0 | FS_CAP_Q4_0;
+  neon.caps                 = base_mem | FS_CAP_FP16 | FS_CAP_INT8 | FS_CAP_Q8_0 | FS_CAP_Q4_0 |
+                              FS_CAP_Q4_K;
   fs_copy_str(neon.name, sizeof(neon.name), "ARMv9 NEON CPU");
   neon.peak_gflops_fp16     = 320.0f;
   neon.peak_tops_int8       = 1.28f;
@@ -245,7 +247,7 @@ static void fs_fill_profile_malibu(fs_topology_t* topo, int is_mock) {
   sme2.dev                  = FS_DEV_CPU_SME2;
   sme2.available            = 1;
   sme2.caps                 = base_mem | FS_CAP_SME2_MATMUL | FS_CAP_FP16 | FS_CAP_INT8 |
-                              FS_CAP_Q8_0 | FS_CAP_Q4_0;
+                              FS_CAP_Q8_0 | FS_CAP_Q4_0 | FS_CAP_Q4_K;
   fs_copy_str(sme2.name, sizeof(sme2.name), "ARMv9 SME2 CPU");
   sme2.peak_gflops_fp16     = 1200.0f;
   sme2.peak_tops_int8       = 4.8f;
@@ -300,7 +302,8 @@ static void fs_fill_profile_iq9075(fs_topology_t* topo, int is_mock) {
   fs_dev_info_t& neon       = topo->devices[FS_DEV_CPU_NEON];
   neon.dev                  = FS_DEV_CPU_NEON;
   neon.available            = 1;
-  neon.caps                 = base_mem | FS_CAP_FP16 | FS_CAP_INT8 | FS_CAP_Q8_0 | FS_CAP_Q4_0;
+  neon.caps                 = base_mem | FS_CAP_FP16 | FS_CAP_INT8 | FS_CAP_Q8_0 | FS_CAP_Q4_0 |
+                              FS_CAP_Q4_K;
   fs_copy_str(neon.name, sizeof(neon.name), "Kryo Gen 6 NEON CPU");
   neon.peak_gflops_fp16     = 480.0f;
   neon.peak_tops_int8       = 1.92f;

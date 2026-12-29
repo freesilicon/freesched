@@ -52,7 +52,8 @@ typedef enum ggml_fs_op {
  *     and nb[i+1] == nb[i] * ne[i]); transposed/non-contiguous tensors
  *     are rejected rather than reinterpreted.
  *   - Quantization: Q8_0/Q4_0 inners must satisfy ne[0] % FS_QK8_0 == 0
- *     with block-stride pitch. I32 and out-of-range dtypes are rejected.
+ *     and Q4_K inners must satisfy ne[0] % FS_QK_K == 0, with block-stride
+ *     pitch. I32 and out-of-range dtypes are rejected.
  *   - Span/alignment: ne[] * element size is overflow-checked and must
  *     fit within [buf->offset, buf->size); the base address must be
  *     aligned to the element and to buf->min_align when set.
@@ -116,6 +117,33 @@ fs_status_t        ggml_fs_graph_compute(ggml_fs_backend_t*      backend,
 
 fs_status_t        ggml_fs_get_telemetry(const ggml_fs_backend_t* backend,
                                          fs_telemetry_t*          out_telemetry);
+
+/* Runtime CPU SME2 capability query (1 if SME2 kernels are usable, 0 -> NEON fallback). */
+int                ggml_fs_sme2_available(void);
+size_t             ggml_fs_sme2_svl_bytes(void);
+
+/*
+ * Direct zero-copy host-pointer MUL_MAT dispatch for llama.cpp / ggml callers:
+ *   dst[m, n] = sum_k src1[m, k] * src0[n, k]
+ *
+ * Row strides are in bytes (0 = tightly packed). Supports F32, F16, I8, Q8_0,
+ * Q4_0, and Q4_K weights with F32 or F16 activations and outputs. Uses
+ * FS_DEV_CPU_SME2 when runtime SME2 is available and falls back cleanly to
+ * portable CPU/NEON execution on non-SME2 hardware. n_threads <= 1 runs inline.
+ */
+fs_status_t        ggml_fs_mul_mat_sme2(const void* src0,
+                                        fs_dtype_t  src0_dtype,
+                                        size_t      src0_row_bytes,
+                                        const void* src1,
+                                        fs_dtype_t  src1_dtype,
+                                        size_t      src1_row_bytes,
+                                        void*       dst,
+                                        fs_dtype_t  dst_dtype,
+                                        size_t      dst_row_bytes,
+                                        uint32_t    m_dim,
+                                        uint32_t    n_dim,
+                                        uint32_t    k_dim,
+                                        uint32_t    n_threads);
 
 #ifdef __cplusplus
 } /* extern "C" */

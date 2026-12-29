@@ -32,6 +32,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <pthread.h>
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -240,29 +241,89 @@ void store_act(const fs_op_desc_t* op, fs_activation_t act, size_t first, const 
 /* Where a kernel writes FP32 results: the output itself, or scratch when it holds F16. */
 struct out_panel {
   float* data;
-  size_t stride; /* in elements */
+  size_t stride_bytes; /* bytes between rows */
 };
 
-out_panel output_panel(const fs_op_desc_t* op, size_t m0, size_t n0, size_t cols, float* tmp) {
-  if (op->act_dtype == FS_DTYPE_F16) {
-    return {tmp, cols};
+struct gemm_view {
+  const void*     a;
+  fs_dtype_t      a_dtype;
+  size_t          a_stride;
+  const void*     b;
+  fs_dtype_t      b_dtype;
+  size_t          b_stride;
+  void*           c;
+  fs_dtype_t      c_dtype;
+  size_t          c_stride;
+  fs_activation_t activation;
+  size_t          m_dim;
+  size_t          n_dim;
+  size_t          k_dim;
+};
+
+void store_act_ptr(void* dst_base, fs_dtype_t dtype, fs_activation_t act, const float* src,
+                   size_t count) {
+  if (dtype == FS_DTYPE_F16) {
+    uint16_t* dst = static_cast<uint16_t*>(dst_base);
+    if (act == FS_ACT_NONE) {
+      narrow_f16(src, count, dst);
+      return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+      dst[i] = fs_f32_to_f16(fs_ref_apply_activation(src[i], act));
+    }
+    return;
   }
-  return {static_cast<float*>(op->output->host_ptr) + m0 * op->n_dim + n0, op->n_dim};
+  float* dst = static_cast<float*>(dst_base);
+  if (act == FS_ACT_NONE) {
+    if (dst != src) {
+      std::memcpy(dst, src, count * sizeof(float));
+    }
+    return;
+  }
+  for (size_t i = 0; i < count; ++i) {
+    dst[i] = fs_ref_apply_activation(src[i], act);
+  }
+}
+
+out_panel output_panel_view(const gemm_view& v, size_t m0, size_t n0, size_t cols, float* tmp) {
+  if (v.c_dtype == FS_DTYPE_F16) {
+    return {tmp, cols * sizeof(float)};
+  }
+  uint8_t* row = static_cast<uint8_t*>(v.c) + m0 * v.c_stride;
+  return {reinterpret_cast<float*>(row) + n0, v.c_stride};
 }
 
 /* Applies the activation and narrows to F16 where the kernel could not store in place. */
-void finish_panel(const fs_op_desc_t* op, const out_panel& out, size_t m0, size_t n0, size_t rows,
-                  size_t nc) {
-  if (op->act_dtype != FS_DTYPE_F16 && op->activation == FS_ACT_NONE) {
+void finish_panel_view(const gemm_view& v, const out_panel& out, size_t m0, size_t n0, size_t rows,
+                       size_t nc) {
+  if (v.c_dtype != FS_DTYPE_F16 && v.activation == FS_ACT_NONE) {
     return;
   }
+  const size_t c_elem = v.c_dtype == FS_DTYPE_F16 ? 2u : 4u;
   for (size_t i = 0; i < rows; ++i) {
-    store_act(op, op->activation, (m0 + i) * op->n_dim + n0, out.data + i * out.stride, nc);
+    uint8_t*     dst = static_cast<uint8_t*>(v.c) + (m0 + i) * v.c_stride + n0 * c_elem;
+    const float* src = reinterpret_cast<const float*>(
+        reinterpret_cast<const uint8_t*>(out.data) + i * out.stride_bytes);
+    store_act_ptr(dst, v.c_dtype, v.activation, src, nc);
   }
 }
 
 /* Largest |a[i]| as raw FP32 bits; >= kInfBits when any value is Inf or NaN. */
 constexpr uint32_t kInfBits = 0x7f800000u;
+
+uint32_t max_abs_bits_rows(const uint8_t* base, size_t stride, size_t rows, size_t cols) {
+  uint32_t max_bits = 0u;
+  for (size_t r = 0; r < rows; ++r) {
+    const float* row = reinterpret_cast<const float*>(base + r * stride);
+    for (size_t i = 0; i < cols; ++i) {
+      uint32_t bits = 0u;
+      std::memcpy(&bits, &row[i], sizeof(bits));
+      bits &= 0x7fffffffu;
+      max_bits = bits > max_bits ? bits : max_bits;
+    }
+  }
+  return max_bits;
+}
 
 uint32_t max_abs_bits(const float* a, size_t count) {
   uint32_t max_bits = 0u;
@@ -310,9 +371,20 @@ void pack_q4_0_f32(const void* src, size_t src_stride, size_t row_bytes, size_t 
   fs_sme2_expand_q4_0(blocks, nibbles, static_cast<float*>(dst));
 }
 
-fmopa_plan plan_fmopa(const fs_op_desc_t* op, size_t row_panels) {
+static_assert(sizeof(fs_block_q4_k_t) * 32u == 18u * FS_QK_K,
+              "Q4_K bytes per 32 elements must be exact");
+
+/* Q4_K rows as an FP32 panel; the packed super-block panel goes behind it in dst. */
+void pack_q4_k_f32(const void* src, size_t src_stride, size_t row_bytes, size_t rows, void* dst) {
+  const size_t blocks = row_bytes / sizeof(fs_block_q4_k_t);
+  uint8_t*     packed = static_cast<uint8_t*>(dst) + blocks * FS_QK_K * kTiles * fs_sme2_svl_bytes();
+  fs_sme2_pack_q4_k(src, src_stride, row_bytes, rows, packed);
+  fs_sme2_expand_q4_k(blocks, packed, static_cast<float*>(dst));
+}
+
+fmopa_plan plan_fmopa(fs_dtype_t weight_dtype, fs_dtype_t act_dtype, size_t row_panels) {
   const bool expand = row_panels > kFusedPanels;
-  switch (op->weight_dtype) {
+  switch (weight_dtype) {
     case FS_DTYPE_Q8_0:
       if (expand) {
         return {1u, sizeof(fs_block_q8_0_t), kTiles, 1u, 4u, pack_q8_0_f32, fs_sme2_gemm_f32,
@@ -328,8 +400,15 @@ fmopa_plan plan_fmopa(const fs_op_desc_t* op, size_t row_panels) {
       }
       return {32u, sizeof(fs_block_q4_0_t), sizeof(fs_block_q4_0_t), 32u, 4u,
               fs_sme2_pack_q4_0, fs_sme2_gemm_q4_0, fs_sme2_gemv_q4_0};
+    case FS_DTYPE_Q4_K:
+      if (expand) {
+        /* One vector more than the FP32 panel needs: room for 148/256 packed vectors. */
+        return {1u, 18u, kTiles + 1u, 1u, 4u, pack_q4_k_f32, fs_sme2_gemm_f32, nullptr};
+      }
+      return {FS_QK_K, 18u, 148u, FS_QK_K, 4u, fs_sme2_pack_q4_k, fs_sme2_gemm_q4_k,
+              fs_sme2_gemv_q4_k};
     case FS_DTYPE_F16:
-      if (op->act_dtype == FS_DTYPE_F16 && fs_sme2_probe().f16f32) {
+      if (act_dtype == FS_DTYPE_F16 && fs_sme2_probe().f16f32) {
         return {2u, 64u, kTiles, 1u, 2u, fs_sme2_pack_words_x4, fs_sme2_gemm_f16f16, nullptr};
       }
       return {2u, 64u, kTiles, 2u, 4u, fs_sme2_pack_words_x4, fs_sme2_gemm_f16, nullptr};
@@ -338,25 +417,24 @@ fmopa_plan plan_fmopa(const fs_op_desc_t* op, size_t row_panels) {
   }
 }
 
-/* K elements per block, a multiple of 32: keeps the panels of a block in L2. */
+/* K elements per block, a multiple of 256: keeps the panels of a block in L2. */
 constexpr size_t kFmopaK = 1024u;
 
-/* Computes output rows [m_begin, M). */
-bool gemm_fmopa(const fs_op_desc_t* op, size_t svl, size_t m_begin) {
+/* Computes output rows [m_begin, M) for a strided GEMM view. */
+bool gemm_fmopa(const gemm_view& v, size_t svl, size_t m_begin) {
   const size_t     lanes   = svl / 4u;
   const size_t     cols    = kTiles * lanes;
-  const size_t     m_dim   = op->m_dim;
-  const size_t     n_dim   = op->n_dim;
-  const size_t     k_dim   = op->k_dim;
+  const size_t     m_dim   = v.m_dim;
+  const size_t     n_dim   = v.n_dim;
+  const size_t     k_dim   = v.k_dim;
   const size_t     chunk   = min_size(kChunkPanels * lanes, m_dim - m_begin);
-  const bool       f16_act = op->act_dtype == FS_DTYPE_F16;
-  const fmopa_plan plan    = plan_fmopa(op, div_ceil(chunk, lanes));
+  const bool       f16_in  = v.a_dtype == FS_DTYPE_F16;
+  const bool       f16_out = v.c_dtype == FS_DTYPE_F16;
+  const fmopa_plan plan    = plan_fmopa(v.b_dtype, v.a_dtype, div_ceil(chunk, lanes));
   const bool       gemv    = m_dim - m_begin == 1u && plan.gemv != nullptr;
   const size_t     k_block = !gemv && k_dim > kFmopaK + kFmopaK / 2u ? kFmopaK : k_dim;
   const size_t     steps   = div_ceil(k_block, plan.k_step); /* of the largest block */
-  const size_t     a_row   = k_dim * plan.a_elem;
-  const size_t     b_row   = k_dim * plan.b_block / 32u;
-  const uint8_t*   b       = static_cast<const uint8_t*>(op->input_b->host_ptr);
+  const uint8_t*   b       = static_cast<const uint8_t*>(v.b);
   /* F16 outputs keep FP32 partial sums for every column until the last K block. */
   const size_t     c_cols  = k_block < k_dim ? div_ceil(n_dim, cols) * cols : cols;
 
@@ -364,23 +442,36 @@ bool gemm_fmopa(const fs_op_desc_t* op, size_t svl, size_t m_begin) {
   const size_t     a_vecs = gemv ? 0u : div_ceil(chunk, lanes) * steps * plan.a_vectors + 3u;
   scratch<uint8_t> a_pack(a_vecs * svl);
   scratch<uint8_t> b_pack((steps * plan.b_vectors + 3u * kTiles) * svl);
-  scratch<float>   a_tmp(f16_act && plan.a_elem == 4u ? chunk * k_dim : 0u);
-  scratch<float>   c_tmp(f16_act ? chunk * c_cols : 0u);
+  scratch<float>   a_tmp(f16_in && plan.a_elem == 4u ? chunk * k_dim : 0u);
+  scratch<float>   c_tmp(f16_out ? chunk * c_cols : 0u);
   if (!a_pack.data || !b_pack.data || !a_tmp.data || !c_tmp.data) {
     return false;
   }
 
   for (size_t m0 = m_begin; m0 < m_dim; m0 += chunk) {
-    const size_t rows = min_size(chunk, m_dim - m0);
-    const void*  a    = nullptr;
+    const size_t   rows  = min_size(chunk, m_dim - m0);
+    const uint8_t* a     = nullptr;
+    size_t         a_row = 0u;
     if (plan.a_elem == 4u) {
-      const float* x = load_act(op->input_a, op->act_dtype, m0 * k_dim, rows * k_dim, a_tmp.data);
-      if (op->weight_dtype == FS_DTYPE_Q8_0 && max_abs_bits(x, rows * k_dim) >= kInfBits) {
+      if (f16_in) {
+        for (size_t r = 0; r < rows; ++r) {
+          const auto* src = reinterpret_cast<const uint16_t*>(
+              static_cast<const uint8_t*>(v.a) + (m0 + r) * v.a_stride);
+          widen_f16(src, k_dim, a_tmp.data + r * k_dim);
+        }
+        a     = reinterpret_cast<const uint8_t*>(a_tmp.data);
+        a_row = k_dim * sizeof(float);
+      } else {
+        a     = static_cast<const uint8_t*>(v.a) + m0 * v.a_stride;
+        a_row = v.a_stride;
+      }
+      if ((v.b_dtype == FS_DTYPE_Q8_0 || v.b_dtype == FS_DTYPE_Q4_K) &&
+          max_abs_bits_rows(a, a_row, rows, k_dim) >= kInfBits) {
         return false; /* NaN/Inf activations: the reference defines propagation */
       }
-      a = x;
     } else {
-      a = static_cast<const uint16_t*>(op->input_a->host_ptr) + m0 * k_dim;
+      a     = static_cast<const uint8_t*>(v.a) + m0 * v.a_stride;
+      a_row = v.a_stride;
     }
     for (size_t k0 = 0; k0 < k_dim; k0 += k_block) {
       const size_t kc      = min_size(k_block, k_dim - k0);
@@ -388,23 +479,23 @@ bool gemm_fmopa(const fs_op_desc_t* op, size_t svl, size_t m_begin) {
       const size_t a_panel = kc_step * plan.a_vectors * svl;
       const size_t b_bytes = kc * plan.b_block / 32u;
       for (size_t r = 0; r < rows && !gemv; r += lanes) {
-        fs_sme2_pack_words_x1(static_cast<const uint8_t*>(a) + r * a_row + k0 * plan.a_elem, a_row,
-                              kc * plan.a_elem, min_size(lanes, rows - r),
-                              a_pack.data + (r / lanes) * a_panel);
+        fs_sme2_pack_words_x1(a + r * a_row + k0 * plan.a_elem, a_row, kc * plan.a_elem,
+                              min_size(lanes, rows - r), a_pack.data + (r / lanes) * a_panel);
       }
       for (size_t n0 = 0; n0 < n_dim; n0 += cols) {
         const size_t nc = min_size(cols, n_dim - n0);
-        plan.pack(b + n0 * b_row + k0 * plan.b_block / 32u, b_row, b_bytes, nc, b_pack.data);
+        plan.pack(b + n0 * v.b_stride + k0 * plan.b_block / 32u, v.b_stride, b_bytes, nc,
+                  b_pack.data);
         const out_panel out =
-            output_panel(op, m0, n0, cols, c_tmp.data + (c_cols > cols ? n0 * chunk : 0u));
+            output_panel_view(v, m0, n0, cols, c_tmp.data + (c_cols > cols ? n0 * chunk : 0u));
         if (gemv) {
-          plan.gemv(kc_step, static_cast<const float*>(a), b_pack.data, out.data, nc);
+          plan.gemv(kc_step, reinterpret_cast<const float*>(a), b_pack.data, out.data, nc);
         } else {
-          plan.gemm(kc_step, a_pack.data, b_pack.data, out.data, out.stride * 4u, rows, nc,
+          plan.gemm(kc_step, a_pack.data, b_pack.data, out.data, out.stride_bytes, rows, nc,
                     k0 != 0u);
         }
         if (k0 + kc == k_dim) {
-          finish_panel(op, out, m0, n0, rows, nc);
+          finish_panel_view(v, out, m0, n0, rows, nc);
         }
       }
     }
@@ -504,15 +595,66 @@ bool pack_digits(const float* a, size_t rows, size_t k_dim, size_t limbs, size_t
   return true;
 }
 
+size_t tight_weight_row_bytes(fs_dtype_t dtype, size_t k_dim) {
+  switch (dtype) {
+    case FS_DTYPE_F32:  return k_dim * sizeof(float);
+    case FS_DTYPE_F16:  return k_dim * sizeof(uint16_t);
+    case FS_DTYPE_I8:   return k_dim;
+    case FS_DTYPE_Q8_0: return (k_dim / FS_QK8_0) * sizeof(fs_block_q8_0_t);
+    case FS_DTYPE_Q4_0: return (k_dim / FS_QK8_0) * sizeof(fs_block_q4_0_t);
+    case FS_DTYPE_Q4_K: return (k_dim / FS_QK_K) * sizeof(fs_block_q4_k_t);
+    default:            return 0u;
+  }
+}
+
+gemm_view view_from_op(const fs_op_desc_t* op) {
+  const size_t a_elem = op->act_dtype == FS_DTYPE_F16 ? 2u : 4u;
+  return {op->input_a->host_ptr,
+          op->act_dtype,
+          static_cast<size_t>(op->k_dim) * a_elem,
+          op->input_b->host_ptr,
+          op->weight_dtype,
+          tight_weight_row_bytes(op->weight_dtype, op->k_dim),
+          op->output->host_ptr,
+          op->act_dtype,
+          static_cast<size_t>(op->n_dim) * a_elem,
+          op->activation,
+          op->m_dim,
+          op->n_dim,
+          op->k_dim};
+}
+
+const float* load_act_rows(const gemm_view& v, size_t m0, size_t rows, float* tmp) {
+  if (v.a_dtype == FS_DTYPE_F32 && v.a_stride == v.k_dim * sizeof(float)) {
+    return static_cast<const float*>(v.a) + m0 * v.k_dim;
+  }
+  const auto* base = static_cast<const uint8_t*>(v.a) + m0 * v.a_stride;
+  for (size_t r = 0; r < rows; ++r) {
+    if (v.a_dtype == FS_DTYPE_F16) {
+      widen_f16(reinterpret_cast<const uint16_t*>(base + r * v.a_stride), v.k_dim,
+                tmp + r * v.k_dim);
+    } else {
+      std::memcpy(tmp + r * v.k_dim, base + r * v.a_stride, v.k_dim * sizeof(float));
+    }
+  }
+  return tmp;
+}
+
+void store_view_row(const gemm_view& v, size_t m, size_t n0, const float* src, size_t count) {
+  const size_t c_elem = v.c_dtype == FS_DTYPE_F16 ? 2u : 4u;
+  uint8_t*     dst    = static_cast<uint8_t*>(v.c) + m * v.c_stride + n0 * c_elem;
+  store_act_ptr(dst, v.c_dtype, v.activation, src, count);
+}
+
 /*
  * I8 rows whose activations do not fit a 31-bit grid. The FP32 x INT8 product is
  * exact in FP64 and every lane accumulates in K order, so this matches the
  * reference bit for bit while running kExactLanes outputs at once.
  */
-void gemm_i8_exact_lanes(const fs_op_desc_t* op, const float* a, size_t m0, size_t rows) {
-  const size_t  n_dim = op->n_dim;
-  const size_t  k_dim = op->k_dim;
-  const int8_t* b     = static_cast<const int8_t*>(op->input_b->host_ptr);
+void gemm_i8_exact_lanes(const gemm_view& v, const float* a, size_t m0, size_t rows) {
+  const size_t   n_dim = v.n_dim;
+  const size_t   k_dim = v.k_dim;
+  const uint8_t* b     = static_cast<const uint8_t*>(v.b);
   for (size_t m = 0; m < rows; ++m) {
     const float* a_row = a + m * k_dim;
     for (size_t n0 = 0; n0 < n_dim; n0 += kExactLanes) {
@@ -521,14 +663,15 @@ void gemm_i8_exact_lanes(const fs_op_desc_t* op, const float* a, size_t m0, size
       for (size_t k = 0; k < k_dim; ++k) {
         const double x = static_cast<double>(a_row[k]);
         for (size_t j = 0; j < nc; ++j) {
-          acc[j] += x * static_cast<double>(b[(n0 + j) * k_dim + k]);
+          const int8_t w = reinterpret_cast<const int8_t*>(b + (n0 + j) * v.b_stride)[k];
+          acc[j] += x * static_cast<double>(w);
         }
       }
       float out[kExactLanes];
       for (size_t j = 0; j < nc; ++j) {
         out[j] = static_cast<float>(acc[j]);
       }
-      store_act(op, op->activation, (m0 + m) * n_dim + n0, out, nc);
+      store_view_row(v, m0 + m, n0, out, nc);
     }
   }
 }
@@ -567,27 +710,28 @@ bool float_units(const double* units, size_t rows, float* out, bool* all_one) {
 }
 
 /* I8 weights, bit-identical to the reference for every activation. */
-bool gemm_i8(const fs_op_desc_t* op, size_t svl, fs_sme2_path_t* path) {
-  const size_t  lanes = svl / 4u;
-  const size_t  cols  = kTiles * lanes;
-  const size_t  m_dim = op->m_dim;
-  const size_t  n_dim = op->n_dim;
-  const size_t  k_dim = op->k_dim;
-  const size_t  words = div_ceil(k_dim, 4u);
-  const size_t  chunk = min_size(kChunkPanels * lanes, m_dim);
-  const bool    f16   = op->act_dtype == FS_DTYPE_F16;
-  const int8_t* b     = static_cast<const int8_t*>(op->input_b->host_ptr);
+bool gemm_i8(const gemm_view& v, size_t svl, fs_sme2_path_t* path) {
+  const size_t   lanes   = svl / 4u;
+  const size_t   cols    = kTiles * lanes;
+  const size_t   m_dim   = v.m_dim;
+  const size_t   n_dim   = v.n_dim;
+  const size_t   k_dim   = v.k_dim;
+  const size_t   words   = div_ceil(k_dim, 4u);
+  const size_t   chunk   = min_size(kChunkPanels * lanes, m_dim);
+  const bool     need_a  = v.a_dtype == FS_DTYPE_F16 || v.a_stride != k_dim * sizeof(float);
+  const bool     f16_out = v.c_dtype == FS_DTYPE_F16;
+  const uint8_t* b       = static_cast<const uint8_t*>(v.b);
 
   /* Bytes of the packed activation panels at a given digit count. */
   const auto a_bytes = [&](size_t limbs) {
     return (div_ceil(chunk * limbs, lanes) * words + 3u) * svl;
   };
-  scratch<float>  a_tmp(f16 ? chunk * k_dim : 0u);
+  scratch<float>  a_tmp(need_a ? chunk * k_dim : 0u);
   scratch<double> units(chunk);
   scratch<float>  units_f32(chunk);
   scratch<int8_t> a_one(a_bytes(1u));
   scratch<int8_t> b_pack(fs_align_up(words, 4u) * kTiles * svl);
-  scratch<float>  c_tmp(f16 ? chunk * cols : 0u);
+  scratch<float>  c_tmp(f16_out ? chunk * cols : 0u);
   if (!a_tmp.data || !units.data || !units_f32.data || !a_one.data || !b_pack.data ||
       !c_tmp.data) {
     return false;
@@ -596,7 +740,7 @@ bool gemm_i8(const fs_op_desc_t* op, size_t svl, fs_sme2_path_t* path) {
   *path = FS_SME2_PATH_SMOPA;
   for (size_t m0 = 0; m0 < m_dim; m0 += chunk) {
     const size_t rows = min_size(chunk, m_dim - m0);
-    const float* a    = load_act(op->input_a, op->act_dtype, m0 * k_dim, rows * k_dim, a_tmp.data);
+    const float* a    = load_act_rows(v, m0, rows, a_tmp.data);
     const bool   one  = k_dim <= kMaxExactK &&
                      pack_digits(a, rows, k_dim, 1u, svl, units.data, a_one.data);
     const size_t     limbs = one ? 1u : kMaxLimbs;
@@ -608,7 +752,7 @@ bool gemm_i8(const fs_op_desc_t* op, size_t svl, fs_sme2_path_t* path) {
     }
     if (!one && (k_dim > kMaxExactK ||
                  !pack_digits(a, rows, k_dim, kMaxLimbs, svl, units.data, a_wide.data))) {
-      gemm_i8_exact_lanes(op, a, m0, rows);
+      gemm_i8_exact_lanes(v, a, m0, rows);
       *path = FS_SME2_PATH_EXACT_LANES;
       continue;
     }
@@ -619,12 +763,12 @@ bool gemm_i8(const fs_op_desc_t* op, size_t svl, fs_sme2_path_t* path) {
 
     for (size_t n0 = 0; n0 < n_dim; n0 += cols) {
       const size_t nc = min_size(cols, n_dim - n0);
-      fs_sme2_pack_words_x4(b + n0 * k_dim, k_dim, k_dim, nc, b_pack.data);
+      fs_sme2_pack_words_x4(b + n0 * v.b_stride, v.b_stride, k_dim, nc, b_pack.data);
       if (direct) {
-        const out_panel out = output_panel(op, m0, n0, cols, c_tmp.data);
+        const out_panel out = output_panel_view(v, m0, n0, cols, c_tmp.data);
         fs_sme2_gemm_i8(words, a_pack, b_pack.data, all_one ? nullptr : units_f32.data,
-                        out.data, out.stride * 4u, rows, nc);
-        finish_panel(op, out, m0, n0, rows, nc);
+                        out.data, out.stride_bytes, rows, nc);
+        finish_panel_view(v, out, m0, n0, rows, nc);
         continue;
       }
       fs_sme2_gemm_i8_i32(words, a_pack, b_pack.data, acc.data, cols * 4u, digit_rows, nc);
@@ -634,7 +778,7 @@ bool gemm_i8(const fs_op_desc_t* op, size_t svl, fs_sme2_path_t* path) {
           digit[l] = acc.data + (m * limbs + l) * cols;
         }
         combine_i32(digit, limbs, units.data[m], nc, out_row.data);
-        store_act(op, op->activation, (m0 + m) * n_dim + n0, out_row.data, nc);
+        store_view_row(v, m0 + m, n0, out_row.data, nc);
       }
     }
   }
@@ -642,26 +786,27 @@ bool gemm_i8(const fs_op_desc_t* op, size_t svl, fs_sme2_path_t* path) {
 }
 
 /* Q8_0 chunks whose activations are not INT8-valued continue on gemm_fmopa(). */
-bool gemm_q8_smopa(const fs_op_desc_t* op, size_t svl, fs_sme2_path_t* path) {
-  const size_t lanes  = svl / 4u;
-  const size_t cols   = kTiles * lanes;
-  const size_t m_dim  = op->m_dim;
-  const size_t n_dim  = op->n_dim;
-  const size_t k_dim  = op->k_dim;
-  const size_t words  = k_dim / 4u;
-  const size_t chunk  = min_size(kChunkPanels * lanes, m_dim);
-  const size_t blocks = k_dim / FS_QK8_0;
-  const size_t b_row  = blocks * sizeof(fs_block_q8_0_t);
-  const auto*  b      = static_cast<const uint8_t*>(op->input_b->host_ptr);
-  const bool   f16    = op->act_dtype == FS_DTYPE_F16;
+bool gemm_q8_smopa(const gemm_view& v, size_t svl, fs_sme2_path_t* path) {
+  const size_t lanes   = svl / 4u;
+  const size_t cols    = kTiles * lanes;
+  const size_t m_dim   = v.m_dim;
+  const size_t n_dim   = v.n_dim;
+  const size_t k_dim   = v.k_dim;
+  const size_t words   = k_dim / 4u;
+  const size_t chunk   = min_size(kChunkPanels * lanes, m_dim);
+  const size_t blocks  = k_dim / FS_QK8_0;
+  const size_t b_row   = blocks * sizeof(fs_block_q8_0_t);
+  const auto*  b       = static_cast<const uint8_t*>(v.b);
+  const bool   need_a  = v.a_dtype == FS_DTYPE_F16 || v.a_stride != k_dim * sizeof(float);
+  const bool   f16_out = v.c_dtype == FS_DTYPE_F16;
 
-  scratch<float>   a_tmp(f16 ? chunk * k_dim : 0u);
+  scratch<float>   a_tmp(need_a ? chunk * k_dim : 0u);
   scratch<double>  units(chunk);
   scratch<float>   units_f32(chunk);
   scratch<int8_t>  a_pack((div_ceil(chunk, lanes) * words + 3u) * svl);
   scratch<uint8_t> b_pack(fs_align_up(b_row, 4u) * svl);
   scratch<float>   acc(cols * lanes);
-  scratch<float>   c_tmp(f16 ? chunk * cols : 0u);
+  scratch<float>   c_tmp(f16_out ? chunk * cols : 0u);
   if (!a_tmp.data || !units.data || !units_f32.data || !a_pack.data || !b_pack.data ||
       !acc.data || !c_tmp.data) {
     return false;
@@ -670,20 +815,20 @@ bool gemm_q8_smopa(const fs_op_desc_t* op, size_t svl, fs_sme2_path_t* path) {
   *path = FS_SME2_PATH_SMOPA;
   for (size_t m0 = 0; m0 < m_dim; m0 += chunk) {
     const size_t rows = min_size(chunk, m_dim - m0);
-    const float* a    = load_act(op->input_a, op->act_dtype, m0 * k_dim, rows * k_dim, a_tmp.data);
+    const float* a    = load_act_rows(v, m0, rows, a_tmp.data);
     bool         ones = false;
     if (!pack_digits(a, rows, k_dim, 1u, svl, units.data, a_pack.data) ||
         !float_units(units.data, rows, units_f32.data, &ones)) {
       *path = FS_SME2_PATH_FMOPA;
-      return gemm_fmopa(op, svl, m0);
+      return gemm_fmopa(v, svl, m0);
     }
     for (size_t n0 = 0; n0 < n_dim; n0 += cols) {
       const size_t nc = min_size(cols, n_dim - n0);
-      fs_sme2_pack_bytes(b + n0 * b_row, b_row, b_row, nc, b_pack.data);
-      const out_panel out = output_panel(op, m0, n0, cols, c_tmp.data);
+      fs_sme2_pack_bytes(b + n0 * v.b_stride, v.b_stride, b_row, nc, b_pack.data);
+      const out_panel out = output_panel_view(v, m0, n0, cols, c_tmp.data);
       fs_sme2_gemm_q8_0_i8(blocks, a_pack.data, b_pack.data, units_f32.data, acc.data, out.data,
-                           out.stride * 4u, rows, nc);
-      finish_panel(op, out, m0, n0, rows, nc);
+                           out.stride_bytes, rows, nc);
+      finish_panel_view(v, out, m0, n0, rows, nc);
     }
   }
   return true;
@@ -826,14 +971,14 @@ size_t dot_row_limit(fs_dtype_t weights) {
 }
 
 /* False when the op has too many rows for this path or its activations need another kernel. */
-bool gemm_dot(const fs_op_desc_t* op, fs_sme2_path_t* path) {
-  const size_t m_dim  = op->m_dim;
-  const size_t n_dim  = op->n_dim;
-  const size_t k_dim  = op->k_dim;
-  const size_t blocks = k_dim / FS_QK8_0;
-  const void*  b      = op->input_b->host_ptr;
-  const bool   digits = op->weight_dtype == FS_DTYPE_I8 || op->weight_dtype == FS_DTYPE_Q8_0;
-  if (m_dim > dot_row_limit(op->weight_dtype) || (digits && k_dim > kMaxExactK)) {
+bool gemm_dot(const gemm_view& v, fs_sme2_path_t* path) {
+  const size_t   m_dim  = v.m_dim;
+  const size_t   n_dim  = v.n_dim;
+  const size_t   k_dim  = v.k_dim;
+  const size_t   blocks = k_dim / FS_QK8_0;
+  const uint8_t* b      = static_cast<const uint8_t*>(v.b);
+  const bool     digits = v.b_dtype == FS_DTYPE_I8 || v.b_dtype == FS_DTYPE_Q8_0;
+  if (m_dim > dot_row_limit(v.b_dtype) || (digits && k_dim > kMaxExactK)) {
     return false;
   }
   scratch<float>  a_tmp(m_dim * k_dim);
@@ -842,7 +987,7 @@ bool gemm_dot(const fs_op_desc_t* op, fs_sme2_path_t* path) {
   if (!a_tmp.data || !a_int.data || !out.data) {
     return false;
   }
-  const float* a = load_act(op->input_a, op->act_dtype, 0u, m_dim * k_dim, a_tmp.data);
+  const float* a = load_act_rows(v, 0u, m_dim, a_tmp.data);
   if (digits) {
     for (size_t m = 0; m < m_dim; ++m) {
       if (!narrow_row(a + m * k_dim, k_dim, a_int.data + m * k_dim)) {
@@ -851,66 +996,364 @@ bool gemm_dot(const fs_op_desc_t* op, fs_sme2_path_t* path) {
     }
   }
   for (size_t n = 0; n < n_dim; ++n) {
+    const uint8_t* b_row = b + n * v.b_stride;
     for (size_t m = 0; m < m_dim; ++m) {
       const float*  af = a + m * k_dim;
       const int8_t* ai = a_int.data + m * k_dim;
       float         y  = 0.0f;
-      switch (op->weight_dtype) {
+      switch (v.b_dtype) {
         case FS_DTYPE_I8:
-          y = static_cast<float>(dot_i8(ai, static_cast<const int8_t*>(b) + n * k_dim, k_dim));
+          y = static_cast<float>(dot_i8(ai, reinterpret_cast<const int8_t*>(b_row), k_dim));
           break;
         case FS_DTYPE_Q8_0:
-          y = dot_q8_0(ai, static_cast<const fs_block_q8_0_t*>(b) + n * blocks, blocks);
+          y = dot_q8_0(ai, reinterpret_cast<const fs_block_q8_0_t*>(b_row), blocks);
           break;
         case FS_DTYPE_F16:
-          y = dot_f16(af, static_cast<const uint16_t*>(b) + n * k_dim, k_dim);
+          y = dot_f16(af, reinterpret_cast<const uint16_t*>(b_row), k_dim);
           break;
         default:
-          y = dot_f32(af, static_cast<const float*>(b) + n * k_dim, k_dim);
+          y = dot_f32(af, reinterpret_cast<const float*>(b_row), k_dim);
           break;
       }
       out.data[m * n_dim + n] = y;
     }
   }
-  store_act(op, op->activation, 0u, out.data, m_dim * n_dim);
+  for (size_t m = 0; m < m_dim; ++m) {
+    store_view_row(v, m, 0u, out.data + m * n_dim, n_dim);
+  }
   *path = FS_SME2_PATH_DOT;
   return true;
 }
 
 #else
 
-bool gemm_dot(const fs_op_desc_t*, fs_sme2_path_t*) { return false; }
+bool gemm_dot(const gemm_view&, fs_sme2_path_t*) { return false; }
 
 #endif
 
-/* Returns false when the reference must handle the op (shape, dtype, or scratch). */
-bool run_gemm(const fs_op_desc_t* op, fs_sme2_path_t* path) {
-  if (!has_host(op->input_a) || !has_host(op->input_b) || !has_host(op->output) ||
-      op->m_dim == 0u || op->n_dim == 0u || op->k_dim == 0u || !fs_sme2_thread_ready()) {
+/* Returns false when the reference must handle the view (shape, dtype, or scratch). */
+bool run_gemm_view(const gemm_view& v, fs_sme2_path_t* path) {
+  if (!v.a || !v.b || !v.c || v.m_dim == 0u || v.n_dim == 0u || v.k_dim == 0u ||
+      !fs_sme2_thread_ready()) {
     return false;
   }
-  const bool blocked = op->weight_dtype == FS_DTYPE_Q8_0 || op->weight_dtype == FS_DTYPE_Q4_0;
-  if (blocked && (op->k_dim % FS_QK8_0) != 0u) {
+  if ((v.b_dtype == FS_DTYPE_Q8_0 || v.b_dtype == FS_DTYPE_Q4_0) && (v.k_dim % FS_QK8_0) != 0u) {
     return false;
   }
-  if (gemm_dot(op, path)) {
+  if (v.b_dtype == FS_DTYPE_Q4_K && (v.k_dim % FS_QK_K) != 0u) {
+    return false;
+  }
+  if (gemm_dot(v, path)) {
     return true;
   }
   /* Read per call: Linux lets each thread select its own streaming vector length. */
   const size_t svl = fs_sme2_svl_bytes();
-  switch (op->weight_dtype) {
+  switch (v.b_dtype) {
     case FS_DTYPE_F32:
     case FS_DTYPE_F16:
     case FS_DTYPE_Q4_0:
+    case FS_DTYPE_Q4_K:
       *path = FS_SME2_PATH_FMOPA;
-      return gemm_fmopa(op, svl, 0u);
+      return gemm_fmopa(v, svl, 0u);
     case FS_DTYPE_I8:
-      return gemm_i8(op, svl, path);
+      return gemm_i8(v, svl, path);
     case FS_DTYPE_Q8_0:
-      return gemm_q8_smopa(op, svl, path);
+      return gemm_q8_smopa(v, svl, path);
     default:
       return false;
   }
+}
+
+bool run_gemm(const fs_op_desc_t* op, fs_sme2_path_t* path) {
+  if (!has_host(op->input_a) || !has_host(op->input_b) || !has_host(op->output)) {
+    return false;
+  }
+  return run_gemm_view(view_from_op(op), path);
+}
+
+/* Portable strided fallback when SME2 is unavailable or a caller holds live ZA. */
+float ref_dot_row_view(const float* a_row, const uint8_t* b_row, fs_dtype_t b_dtype, size_t k_dim) {
+  double acc = 0.0;
+  if (b_dtype == FS_DTYPE_F32) {
+    const auto* b = reinterpret_cast<const float*>(b_row);
+    for (size_t k = 0; k < k_dim; ++k) {
+      acc += static_cast<double>(a_row[k]) * static_cast<double>(b[k]);
+    }
+  } else if (b_dtype == FS_DTYPE_F16) {
+    const auto* b = reinterpret_cast<const uint16_t*>(b_row);
+    for (size_t k = 0; k < k_dim; ++k) {
+      acc += static_cast<double>(a_row[k]) * static_cast<double>(fs_f16_to_f32(b[k]));
+    }
+  } else if (b_dtype == FS_DTYPE_I8) {
+    const auto* b = reinterpret_cast<const int8_t*>(b_row);
+    for (size_t k = 0; k < k_dim; ++k) {
+      acc += static_cast<double>(a_row[k]) * static_cast<double>(b[k]);
+    }
+  } else if (b_dtype == FS_DTYPE_Q8_0) {
+    const size_t nblocks = k_dim / FS_QK8_0;
+    const auto*  blk     = reinterpret_cast<const fs_block_q8_0_t*>(b_row);
+    for (size_t i = 0; i < nblocks; ++i) {
+      const float  scale  = fs_f16_to_f32(blk[i].d);
+      const size_t base_k = i * FS_QK8_0;
+      for (size_t j = 0; j < FS_QK8_0; ++j) {
+        acc += static_cast<double>(a_row[base_k + j]) *
+               static_cast<double>(scale * static_cast<float>(blk[i].qs[j]));
+      }
+    }
+  } else if (b_dtype == FS_DTYPE_Q4_0) {
+    const size_t nblocks = k_dim / FS_QK8_0;
+    const auto*  blk     = reinterpret_cast<const fs_block_q4_0_t*>(b_row);
+    for (size_t i = 0; i < nblocks; ++i) {
+      const float  scale  = fs_f16_to_f32(blk[i].d);
+      const size_t base_k = i * FS_QK8_0;
+      for (size_t j = 0; j < FS_QK8_0 / 2u; ++j) {
+        const uint8_t p  = blk[i].qs[j];
+        const int     lo = static_cast<int>(p & 0x0fu) - 8;
+        const int     hi = static_cast<int>(p >> 4u) - 8;
+        acc += static_cast<double>(a_row[base_k + j]) *
+               static_cast<double>(scale * static_cast<float>(lo));
+        acc += static_cast<double>(a_row[base_k + j + 16u]) *
+               static_cast<double>(scale * static_cast<float>(hi));
+      }
+    }
+  } else if (b_dtype == FS_DTYPE_Q4_K) {
+    const size_t nblocks = k_dim / FS_QK_K;
+    const auto*  blk     = reinterpret_cast<const fs_block_q4_k_t*>(b_row);
+    for (size_t i = 0; i < nblocks; ++i) {
+      const float    d      = fs_f16_to_f32(blk[i].d);
+      const float    dmin   = fs_f16_to_f32(blk[i].dmin);
+      const uint8_t* scales = blk[i].scales;
+      const uint8_t* qs     = blk[i].qs;
+      const size_t   base_k = i * FS_QK_K;
+      for (size_t g = 0; g < 4u; ++g) {
+        const size_t is0 = 2u * g;
+        const size_t is1 = 2u * g + 1u;
+        uint8_t      sc0 = 0u, mn0 = 0u, sc1 = 0u, mn1 = 0u;
+        if (is0 < 4u) {
+          sc0 = static_cast<uint8_t>(scales[is0] & 63u);
+          mn0 = static_cast<uint8_t>(scales[is0 + 4u] & 63u);
+          sc1 = static_cast<uint8_t>(scales[is1] & 63u);
+          mn1 = static_cast<uint8_t>(scales[is1 + 4u] & 63u);
+        } else {
+          sc0 = static_cast<uint8_t>((scales[is0 + 4u] & 0x0fu) | ((scales[is0 - 4u] >> 6u) << 4u));
+          mn0 = static_cast<uint8_t>((scales[is0 + 4u] >> 4u) | ((scales[is0] >> 6u) << 4u));
+          sc1 = static_cast<uint8_t>((scales[is1 + 4u] & 0x0fu) | ((scales[is1 - 4u] >> 6u) << 4u));
+          mn1 = static_cast<uint8_t>((scales[is1 + 4u] >> 4u) | ((scales[is1] >> 6u) << 4u));
+        }
+        const float    d1 = d * static_cast<float>(sc0);
+        const float    m1 = dmin * static_cast<float>(mn0);
+        const float    d2 = d * static_cast<float>(sc1);
+        const float    m2 = dmin * static_cast<float>(mn1);
+        const uint8_t* q  = qs + g * 32u;
+        const size_t   gk = base_k + g * 64u;
+        for (size_t l = 0; l < 32u; ++l) {
+          acc += static_cast<double>(a_row[gk + l]) *
+                 static_cast<double>(d1 * static_cast<float>(q[l] & 0x0fu) - m1);
+        }
+        for (size_t l = 0; l < 32u; ++l) {
+          acc += static_cast<double>(a_row[gk + 32u + l]) *
+                 static_cast<double>(d2 * static_cast<float>(q[l] >> 4u) - m2);
+        }
+      }
+    }
+  }
+  return static_cast<float>(acc);
+}
+
+bool gemm_ref_view(const gemm_view& v) {
+  scratch<float> a_row_buf(v.k_dim);
+  scratch<float> out_row(v.n_dim);
+  if (!a_row_buf.data || !out_row.data) {
+    return false;
+  }
+  const auto* a_base = static_cast<const uint8_t*>(v.a);
+  const auto* b_base = static_cast<const uint8_t*>(v.b);
+  for (size_t m = 0; m < v.m_dim; ++m) {
+    const float* a_row = nullptr;
+    if (v.a_dtype == FS_DTYPE_F32) {
+      a_row = reinterpret_cast<const float*>(a_base + m * v.a_stride);
+    } else {
+      widen_f16(reinterpret_cast<const uint16_t*>(a_base + m * v.a_stride), v.k_dim,
+                a_row_buf.data);
+      a_row = a_row_buf.data;
+    }
+    for (size_t n = 0; n < v.n_dim; ++n) {
+      out_row.data[n] = ref_dot_row_view(a_row, b_base + n * v.b_stride, v.b_dtype, v.k_dim);
+    }
+    store_view_row(v, m, 0u, out_row.data, v.n_dim);
+  }
+  return true;
+}
+
+fs_status_t run_gemm_slice(const gemm_view& v, fs_sme2_path_t* out_path) {
+  fs_sme2_path_t path = FS_SME2_PATH_REFERENCE;
+  bool           done = false;
+  if (fs_sme2_probe().usable) {
+    done = run_gemm_view(v, &path);
+  }
+  if (!done) {
+    if (!gemm_ref_view(v)) {
+      return FS_ERR_NO_MEMORY;
+    }
+    path = FS_SME2_PATH_REFERENCE;
+  }
+  if (out_path) {
+    *out_path = path;
+  }
+  return FS_OK;
+}
+
+/* Reusable helper pool for multi-threaded N-tile dispatch in fs_sme2_gemm_direct(). */
+constexpr uint32_t kMaxDirectThreads = 16u;
+
+struct direct_pool {
+  pthread_mutex_t dispatch_mu = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_t mu          = PTHREAD_MUTEX_INITIALIZER;
+  pthread_cond_t  cv_work     = PTHREAD_COND_INITIALIZER;
+  pthread_cond_t  cv_done     = PTHREAD_COND_INITIALIZER;
+  pthread_t       threads[kMaxDirectThreads - 1u];
+  uint32_t        spawned     = 0u;
+  uint64_t        epoch       = 0u;
+  uint32_t        active      = 0u;
+  uint32_t        finished    = 0u;
+  bool            stop        = false;
+  gemm_view       slices[kMaxDirectThreads - 1u];
+  fs_status_t     statuses[kMaxDirectThreads - 1u];
+  fs_sme2_path_t  paths[kMaxDirectThreads - 1u];
+
+  struct worker_arg {
+    direct_pool* self;
+    uint32_t     index;
+  };
+  worker_arg args[kMaxDirectThreads - 1u];
+
+  static void* worker_main(void* raw) {
+    auto*        wa   = static_cast<worker_arg*>(raw);
+    direct_pool* self = wa->self;
+    const uint32_t id = wa->index;
+    uint64_t     seen = 0u;
+    for (;;) {
+      pthread_mutex_lock(&self->mu);
+      while (!self->stop && self->epoch == seen) {
+        pthread_cond_wait(&self->cv_work, &self->mu);
+      }
+      if (self->stop) {
+        pthread_mutex_unlock(&self->mu);
+        return nullptr;
+      }
+      seen = self->epoch;
+      const bool run_me = id < self->active;
+      gemm_view  job    = run_me ? self->slices[id] : gemm_view{};
+      pthread_mutex_unlock(&self->mu);
+
+      if (run_me) {
+        fs_sme2_path_t p  = FS_SME2_PATH_REFERENCE;
+        fs_status_t    st = run_gemm_slice(job, &p);
+        pthread_mutex_lock(&self->mu);
+        self->statuses[id] = st;
+        self->paths[id]    = p;
+        self->finished++;
+        if (self->finished == self->active) {
+          pthread_cond_signal(&self->cv_done);
+        }
+        pthread_mutex_unlock(&self->mu);
+      }
+    }
+  }
+
+  ~direct_pool() {
+    pthread_mutex_lock(&mu);
+    stop = true;
+    pthread_cond_broadcast(&cv_work);
+    pthread_mutex_unlock(&mu);
+    for (uint32_t i = 0; i < spawned; ++i) {
+      pthread_join(threads[i], nullptr);
+    }
+  }
+
+  fs_status_t run(const gemm_view& v, uint32_t n_threads, size_t tile_cols,
+                  fs_sme2_path_t* out_path) {
+    const size_t total_tiles = div_ceil(v.n_dim, tile_cols);
+    uint32_t     want        = n_threads > kMaxDirectThreads ? kMaxDirectThreads : n_threads;
+    if (static_cast<size_t>(want) > total_tiles) {
+      want = static_cast<uint32_t>(total_tiles);
+    }
+    if (want <= 1u) {
+      return run_gemm_slice(v, out_path);
+    }
+
+    if (pthread_mutex_trylock(&dispatch_mu) != 0) {
+      return run_gemm_slice(v, out_path);
+    }
+
+    const uint32_t need_helpers = want - 1u;
+    while (spawned < need_helpers) {
+      args[spawned] = {this, spawned};
+      if (pthread_create(&threads[spawned], nullptr, worker_main, &args[spawned]) != 0) {
+        break;
+      }
+      ++spawned;
+    }
+    const uint32_t helpers = spawned < need_helpers ? spawned : need_helpers;
+    if (helpers == 0u) {
+      pthread_mutex_unlock(&dispatch_mu);
+      return run_gemm_slice(v, out_path);
+    }
+
+    const uint32_t total_workers = helpers + 1u;
+    const size_t   c_elem        = v.c_dtype == FS_DTYPE_F16 ? 2u : 4u;
+    const auto     make_slice    = [&](uint32_t w) -> gemm_view {
+      const size_t t0 = (total_tiles * w) / total_workers;
+      const size_t t1 = (total_tiles * (w + 1u)) / total_workers;
+      const size_t n0 = t0 * tile_cols;
+      const size_t n1 = min_size(t1 * tile_cols, v.n_dim);
+      gemm_view    s  = v;
+      s.b             = static_cast<const uint8_t*>(v.b) + n0 * v.b_stride;
+      s.c             = static_cast<uint8_t*>(v.c) + n0 * c_elem;
+      s.n_dim         = n1 > n0 ? (n1 - n0) : 0u;
+      return s;
+    };
+
+    pthread_mutex_lock(&mu);
+    active   = helpers;
+    finished = 0u;
+    for (uint32_t i = 0; i < helpers; ++i) {
+      slices[i]   = make_slice(i + 1u);
+      statuses[i] = FS_OK;
+      paths[i]    = FS_SME2_PATH_REFERENCE;
+    }
+    ++epoch;
+    pthread_cond_broadcast(&cv_work);
+    pthread_mutex_unlock(&mu);
+
+    fs_sme2_path_t local_path = FS_SME2_PATH_REFERENCE;
+    fs_status_t    rc         = run_gemm_slice(make_slice(0u), &local_path);
+
+    pthread_mutex_lock(&mu);
+    while (finished < helpers) {
+      pthread_cond_wait(&cv_done, &mu);
+    }
+    for (uint32_t i = 0; i < helpers; ++i) {
+      if (rc == FS_OK && statuses[i] != FS_OK) {
+        rc = statuses[i];
+      }
+      if (local_path == FS_SME2_PATH_REFERENCE && paths[i] != FS_SME2_PATH_REFERENCE) {
+        local_path = paths[i];
+      }
+    }
+    pthread_mutex_unlock(&mu);
+    pthread_mutex_unlock(&dispatch_mu);
+
+    if (out_path) {
+      *out_path = local_path;
+    }
+    return rc;
+  }
+};
+
+direct_pool& get_direct_pool() {
+  static direct_pool pool;
+  return pool;
 }
 
 /* -------------------------------------------------------------------------
@@ -1106,6 +1549,68 @@ fs_status_t fs_sme2_execute(const fs_op_desc_t* op, fs_sme2_path_t* out_path) {
     *out_path = done ? path : FS_SME2_PATH_REFERENCE;
   }
   return done ? FS_OK : fs_ref_execute_any_internal(op);
+}
+
+fs_status_t fs_sme2_gemm_direct(const void* src0, fs_dtype_t src0_dtype, size_t src0_row_bytes,
+                                const void* src1, fs_dtype_t src1_dtype, size_t src1_row_bytes,
+                                void* dst, fs_dtype_t dst_dtype, size_t dst_row_bytes,
+                                uint32_t m_dim, uint32_t n_dim, uint32_t k_dim,
+                                uint32_t n_threads, fs_sme2_path_t* out_path) {
+  if (!src0 || !src1 || !dst || m_dim == 0u || n_dim == 0u || k_dim == 0u) {
+    return FS_ERR_INVALID_ARG;
+  }
+  if ((src1_dtype != FS_DTYPE_F32 && src1_dtype != FS_DTYPE_F16) ||
+      (dst_dtype != FS_DTYPE_F32 && dst_dtype != FS_DTYPE_F16)) {
+    return FS_ERR_INVALID_ARG;
+  }
+  switch (src0_dtype) {
+    case FS_DTYPE_F32:
+    case FS_DTYPE_F16:
+    case FS_DTYPE_I8:
+      break;
+    case FS_DTYPE_Q8_0:
+    case FS_DTYPE_Q4_0:
+      if ((k_dim % FS_QK8_0) != 0u) {
+        return FS_ERR_INVALID_ARG;
+      }
+      break;
+    case FS_DTYPE_Q4_K:
+      if ((k_dim % FS_QK_K) != 0u) {
+        return FS_ERR_INVALID_ARG;
+      }
+      break;
+    default:
+      return FS_ERR_INVALID_ARG;
+  }
+
+  const size_t min_b_row = tight_weight_row_bytes(src0_dtype, k_dim);
+  const size_t min_a_row = static_cast<size_t>(k_dim) * (src1_dtype == FS_DTYPE_F16 ? 2u : 4u);
+  const size_t min_c_row = static_cast<size_t>(n_dim) * (dst_dtype == FS_DTYPE_F16 ? 2u : 4u);
+  const size_t b_stride  = src0_row_bytes == 0u ? min_b_row : src0_row_bytes;
+  const size_t a_stride  = src1_row_bytes == 0u ? min_a_row : src1_row_bytes;
+  const size_t c_stride  = dst_row_bytes == 0u ? min_c_row : dst_row_bytes;
+  if (b_stride < min_b_row || a_stride < min_a_row || c_stride < min_c_row) {
+    return FS_ERR_INVALID_ARG;
+  }
+  const size_t a_align = src1_dtype == FS_DTYPE_F16 ? 2u : 4u;
+  const size_t c_align = dst_dtype == FS_DTYPE_F16 ? 2u : 4u;
+  const size_t b_align = (src0_dtype == FS_DTYPE_F32)   ? 4u
+                         : (src0_dtype == FS_DTYPE_I8)  ? 1u
+                                                        : 2u;
+  if ((reinterpret_cast<uintptr_t>(src0) % b_align) != 0u ||
+      (reinterpret_cast<uintptr_t>(src1) % a_align) != 0u ||
+      (reinterpret_cast<uintptr_t>(dst) % c_align) != 0u ||
+      (a_stride % a_align) != 0u || (c_stride % c_align) != 0u) {
+    return FS_ERR_INVALID_ARG;
+  }
+
+  const gemm_view view = {src1, src1_dtype, a_stride, src0, src0_dtype, b_stride,
+                          dst,  dst_dtype,  c_stride, FS_ACT_NONE, m_dim, n_dim, k_dim};
+  if (n_threads <= 1u) {
+    return run_gemm_slice(view, out_path);
+  }
+  const size_t tile_cols = fs_sme2_probe().usable ? fs_sme2_svl_bytes() : 16u;
+  return get_direct_pool().run(view, n_threads, tile_cols > 0u ? tile_cols : 16u, out_path);
 }
 
 fs_backend_ops_t fs_backend_sme2_ops(bool allow_native) {
