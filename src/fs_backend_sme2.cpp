@@ -28,11 +28,11 @@
 #include "fs_internal.h"
 #include "fs_sme2_kernels.h"
 
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <pthread.h>
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -1097,11 +1097,43 @@ bool gemm_ref_view(const gemm_view& v) {
   return true;
 }
 
-fs_status_t run_gemm_slice(const gemm_view& v, fs_sme2_path_t* out_path) {
+/*
+ * Single process-wide non-blocking admission guard for Tensor G6's single
+ * shared 512-bit SME2 unit. Both graph-API execution (fs_sme2_execute) and
+ * private plugin dispatch (fs_priv_sme2_mul_mat_v1) share this one atomic in
+ * libfreesched.so so concurrent callers never contend on ZA hardware.
+ */
+std::atomic<bool> g_sme2_lane_busy{false};
+
+struct Sme2LaneGuard {
+  bool owned = false;
+
+  Sme2LaneGuard() {
+    owned = !g_sme2_lane_busy.exchange(true, std::memory_order_acquire);
+  }
+  ~Sme2LaneGuard() {
+    if (owned) {
+      g_sme2_lane_busy.store(false, std::memory_order_release);
+    }
+  }
+  Sme2LaneGuard(const Sme2LaneGuard&)            = delete;
+  Sme2LaneGuard& operator=(const Sme2LaneGuard&) = delete;
+};
+
+fs_status_t run_gemm_slice(const gemm_view& v, bool return_busy_on_contention,
+                           fs_sme2_path_t* out_path) {
   fs_sme2_path_t path = FS_SME2_PATH_REFERENCE;
   bool           done = false;
   if (fs_sme2_probe().usable) {
-    done = run_gemm_view(v, &path);
+    Sme2LaneGuard lane;
+    if (lane.owned) {
+      done = run_gemm_view(v, &path);
+    } else if (return_busy_on_contention) {
+      if (out_path) {
+        *out_path = FS_SME2_PATH_REFERENCE;
+      }
+      return FS_ERR_BUSY;
+    }
   }
   if (!done) {
     if (!gemm_ref_view(v)) {
@@ -1113,159 +1145,6 @@ fs_status_t run_gemm_slice(const gemm_view& v, fs_sme2_path_t* out_path) {
     *out_path = path;
   }
   return FS_OK;
-}
-
-/* Reusable helper pool for multi-threaded N-tile dispatch in fs_sme2_gemm_direct(). */
-constexpr uint32_t kMaxDirectThreads = 16u;
-
-struct direct_pool {
-  pthread_mutex_t dispatch_mu = PTHREAD_MUTEX_INITIALIZER;
-  pthread_mutex_t mu          = PTHREAD_MUTEX_INITIALIZER;
-  pthread_cond_t  cv_work     = PTHREAD_COND_INITIALIZER;
-  pthread_cond_t  cv_done     = PTHREAD_COND_INITIALIZER;
-  pthread_t       threads[kMaxDirectThreads - 1u];
-  uint32_t        spawned     = 0u;
-  uint64_t        epoch       = 0u;
-  uint32_t        active      = 0u;
-  uint32_t        finished    = 0u;
-  bool            stop        = false;
-  gemm_view       slices[kMaxDirectThreads - 1u];
-  fs_status_t     statuses[kMaxDirectThreads - 1u];
-  fs_sme2_path_t  paths[kMaxDirectThreads - 1u];
-
-  struct worker_arg {
-    direct_pool* self;
-    uint32_t     index;
-  };
-  worker_arg args[kMaxDirectThreads - 1u];
-
-  static void* worker_main(void* raw) {
-    auto*        wa   = static_cast<worker_arg*>(raw);
-    direct_pool* self = wa->self;
-    const uint32_t id = wa->index;
-    uint64_t     seen = 0u;
-    for (;;) {
-      pthread_mutex_lock(&self->mu);
-      while (!self->stop && self->epoch == seen) {
-        pthread_cond_wait(&self->cv_work, &self->mu);
-      }
-      if (self->stop) {
-        pthread_mutex_unlock(&self->mu);
-        return nullptr;
-      }
-      seen = self->epoch;
-      const bool run_me = id < self->active;
-      gemm_view  job    = run_me ? self->slices[id] : gemm_view{};
-      pthread_mutex_unlock(&self->mu);
-
-      if (run_me) {
-        fs_sme2_path_t p  = FS_SME2_PATH_REFERENCE;
-        fs_status_t    st = run_gemm_slice(job, &p);
-        pthread_mutex_lock(&self->mu);
-        self->statuses[id] = st;
-        self->paths[id]    = p;
-        self->finished++;
-        if (self->finished == self->active) {
-          pthread_cond_signal(&self->cv_done);
-        }
-        pthread_mutex_unlock(&self->mu);
-      }
-    }
-  }
-
-  ~direct_pool() {
-    pthread_mutex_lock(&mu);
-    stop = true;
-    pthread_cond_broadcast(&cv_work);
-    pthread_mutex_unlock(&mu);
-    for (uint32_t i = 0; i < spawned; ++i) {
-      pthread_join(threads[i], nullptr);
-    }
-  }
-
-  fs_status_t run(const gemm_view& v, uint32_t n_threads, size_t tile_cols,
-                  fs_sme2_path_t* out_path) {
-    const size_t total_tiles = div_ceil(v.n_dim, tile_cols);
-    uint32_t     want        = n_threads > kMaxDirectThreads ? kMaxDirectThreads : n_threads;
-    if (static_cast<size_t>(want) > total_tiles) {
-      want = static_cast<uint32_t>(total_tiles);
-    }
-    if (want <= 1u) {
-      return run_gemm_slice(v, out_path);
-    }
-
-    if (pthread_mutex_trylock(&dispatch_mu) != 0) {
-      return run_gemm_slice(v, out_path);
-    }
-
-    const uint32_t need_helpers = want - 1u;
-    while (spawned < need_helpers) {
-      args[spawned] = {this, spawned};
-      if (pthread_create(&threads[spawned], nullptr, worker_main, &args[spawned]) != 0) {
-        break;
-      }
-      ++spawned;
-    }
-    const uint32_t helpers = spawned < need_helpers ? spawned : need_helpers;
-    if (helpers == 0u) {
-      pthread_mutex_unlock(&dispatch_mu);
-      return run_gemm_slice(v, out_path);
-    }
-
-    const uint32_t total_workers = helpers + 1u;
-    const size_t   c_elem        = v.c_dtype == FS_DTYPE_F16 ? 2u : 4u;
-    const auto     make_slice    = [&](uint32_t w) -> gemm_view {
-      const size_t t0 = (total_tiles * w) / total_workers;
-      const size_t t1 = (total_tiles * (w + 1u)) / total_workers;
-      const size_t n0 = t0 * tile_cols;
-      const size_t n1 = min_size(t1 * tile_cols, v.n_dim);
-      gemm_view    s  = v;
-      s.b             = static_cast<const uint8_t*>(v.b) + n0 * v.b_stride;
-      s.c             = static_cast<uint8_t*>(v.c) + n0 * c_elem;
-      s.n_dim         = n1 > n0 ? (n1 - n0) : 0u;
-      return s;
-    };
-
-    pthread_mutex_lock(&mu);
-    active   = helpers;
-    finished = 0u;
-    for (uint32_t i = 0; i < helpers; ++i) {
-      slices[i]   = make_slice(i + 1u);
-      statuses[i] = FS_OK;
-      paths[i]    = FS_SME2_PATH_REFERENCE;
-    }
-    ++epoch;
-    pthread_cond_broadcast(&cv_work);
-    pthread_mutex_unlock(&mu);
-
-    fs_sme2_path_t local_path = FS_SME2_PATH_REFERENCE;
-    fs_status_t    rc         = run_gemm_slice(make_slice(0u), &local_path);
-
-    pthread_mutex_lock(&mu);
-    while (finished < helpers) {
-      pthread_cond_wait(&cv_done, &mu);
-    }
-    for (uint32_t i = 0; i < helpers; ++i) {
-      if (rc == FS_OK && statuses[i] != FS_OK) {
-        rc = statuses[i];
-      }
-      if (local_path == FS_SME2_PATH_REFERENCE && paths[i] != FS_SME2_PATH_REFERENCE) {
-        local_path = paths[i];
-      }
-    }
-    pthread_mutex_unlock(&mu);
-    pthread_mutex_unlock(&dispatch_mu);
-
-    if (out_path) {
-      *out_path = local_path;
-    }
-    return rc;
-  }
-};
-
-direct_pool& get_direct_pool() {
-  static direct_pool pool;
-  return pool;
 }
 
 /* -------------------------------------------------------------------------
@@ -1441,9 +1320,13 @@ fs_status_t fs_sme2_execute(const fs_op_desc_t* op, fs_sme2_path_t* out_path) {
       case FS_OP_GEMM:
       case FS_OP_PREFILL_GEMM:
       case FS_OP_DECODE_GEMV:
-      case FS_OP_VISION_CONV:
-        done = run_gemm(op, &path);
+      case FS_OP_VISION_CONV: {
+        Sme2LaneGuard lane;
+        if (lane.owned) {
+          done = run_gemm(op, &path);
+        }
         break;
+      }
       case FS_OP_ATTN_SOFTMAX:
         done = run_softmax(op);
         break;
@@ -1467,7 +1350,7 @@ fs_status_t fs_sme2_gemm_direct(const void* src0, fs_dtype_t src0_dtype, size_t 
                                 const void* src1, fs_dtype_t src1_dtype, size_t src1_row_bytes,
                                 void* dst, fs_dtype_t dst_dtype, size_t dst_row_bytes,
                                 uint32_t m_dim, uint32_t n_dim, uint32_t k_dim,
-                                uint32_t n_threads, fs_sme2_path_t* out_path) {
+                                bool return_busy_on_contention, fs_sme2_path_t* out_path) {
   if (!src0 || !src1 || !dst || m_dim == 0u || n_dim == 0u || k_dim == 0u) {
     return FS_ERR_INVALID_ARG;
   }
@@ -1518,11 +1401,63 @@ fs_status_t fs_sme2_gemm_direct(const void* src0, fs_dtype_t src0_dtype, size_t 
 
   const gemm_view view = {src1, src1_dtype, a_stride, src0, src0_dtype, b_stride,
                           dst,  dst_dtype,  c_stride, FS_ACT_NONE, m_dim, n_dim, k_dim};
-  if (n_threads <= 1u) {
-    return run_gemm_slice(view, out_path);
+  return run_gemm_slice(view, return_busy_on_contention, out_path);
+}
+
+extern "C" int fs_priv_sme2_supports_v1(uint32_t   abi_version,
+                                        fs_dtype_t weight_dtype,
+                                        uint32_t   m_dim,
+                                        uint32_t   n_dim,
+                                        uint32_t   k_dim,
+                                        uint32_t   flags) {
+  if (abi_version != FS_PRIV_SME2_ABI_V1 || m_dim == 0u || n_dim == 0u || k_dim == 0u) {
+    return 0;
   }
-  const size_t tile_cols = fs_sme2_probe().usable ? fs_sme2_svl_bytes() : 16u;
-  return get_direct_pool().run(view, n_threads, tile_cols > 0u ? tile_cols : 16u, out_path);
+  const uint32_t known_flags =
+      FS_PRIV_SME2_FLAG_ENABLE_Q4_K_FP32 | FS_PRIV_SME2_FLAG_RETURN_BUSY_ON_CONTENTION;
+  if ((flags & ~known_flags) != 0u || !fs_sme2_probe().usable) {
+    return 0;
+  }
+  switch (weight_dtype) {
+    case FS_DTYPE_F32:
+    case FS_DTYPE_F16:
+    case FS_DTYPE_I8:
+      return 1;
+    case FS_DTYPE_Q8_0:
+    case FS_DTYPE_Q4_0:
+      return (k_dim % FS_QK8_0) == 0u ? 1 : 0;
+    case FS_DTYPE_Q4_K:
+      if ((k_dim % FS_QK_K) != 0u) {
+        return 0;
+      }
+      /* Default-route dense Q4_K prefill to stock CPU i8mm until SMOPA + repack lands;
+       * callers may explicitly opt in via FS_PRIV_SME2_FLAG_ENABLE_Q4_K_FP32. */
+      if (m_dim > 1u && (flags & FS_PRIV_SME2_FLAG_ENABLE_Q4_K_FP32) == 0u) {
+        return 0;
+      }
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+extern "C" fs_status_t fs_priv_sme2_mul_mat_v1(const fs_priv_sme2_mul_mat_v1_args_t* args) {
+  if (!args || args->struct_size != sizeof(*args) || args->abi_version != FS_PRIV_SME2_ABI_V1 ||
+      args->reserved != 0u) {
+    return FS_ERR_INVALID_ARG;
+  }
+  const uint32_t known_flags =
+      FS_PRIV_SME2_FLAG_ENABLE_Q4_K_FP32 | FS_PRIV_SME2_FLAG_RETURN_BUSY_ON_CONTENTION;
+  if ((args->flags & ~known_flags) != 0u) {
+    return FS_ERR_INVALID_ARG;
+  }
+  const bool busy_on_contention =
+      (args->flags & FS_PRIV_SME2_FLAG_RETURN_BUSY_ON_CONTENTION) != 0u;
+  return fs_sme2_gemm_direct(args->src0, args->src0_dtype, args->src0_row_bytes,
+                             args->src1, args->src1_dtype, args->src1_row_bytes,
+                             args->dst, args->dst_dtype, args->dst_row_bytes,
+                             args->m_dim, args->n_dim, args->k_dim,
+                             busy_on_contention, nullptr);
 }
 
 fs_backend_ops_t fs_backend_sme2_ops(bool allow_native) {

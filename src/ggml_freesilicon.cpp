@@ -481,30 +481,4 @@ fs_status_t ggml_fs_get_telemetry(const ggml_fs_backend_t* backend, fs_telemetry
   return fs_context_get_telemetry(backend->ctx, out_telemetry);
 }
 
-int ggml_fs_sme2_available(void) {
-  return fs_sme2_probe().usable ? 1 : 0;
-}
-
-size_t ggml_fs_sme2_svl_bytes(void) {
-  return fs_sme2_probe().usable ? fs_sme2_svl_bytes() : 0u;
-}
-
-fs_status_t ggml_fs_mul_mat_sme2(const void* src0,
-                                 fs_dtype_t  src0_dtype,
-                                 size_t      src0_row_bytes,
-                                 const void* src1,
-                                 fs_dtype_t  src1_dtype,
-                                 size_t      src1_row_bytes,
-                                 void*       dst,
-                                 fs_dtype_t  dst_dtype,
-                                 size_t      dst_row_bytes,
-                                 uint32_t    m_dim,
-                                 uint32_t    n_dim,
-                                 uint32_t    k_dim,
-                                 uint32_t    n_threads) {
-  return fs_sme2_gemm_direct(src0, src0_dtype, src0_row_bytes, src1, src1_dtype, src1_row_bytes,
-                             dst, dst_dtype, dst_row_bytes, m_dim, n_dim, k_dim, n_threads,
-                             nullptr);
-}
-
 } /* extern "C" */

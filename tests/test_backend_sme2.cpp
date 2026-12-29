@@ -695,19 +695,52 @@ void test_q4_k_kernels() {
   CHECK(worst <= 1e-4);
 }
 
-/* Direct ggml_fs_mul_mat_sme2() bridge: dtypes, strided rows, n_threads=1..4, and fallback. */
+/* Private version-checked SME2 dispatch bridge: dtypes, strided rows, Q4_K gating, and fallback. */
 void test_ggml_mul_mat_bridge() {
-  CHECK(ggml_fs_sme2_available() == (fs_sme2_probe().usable ? 1 : 0));
-  if (fs_sme2_probe().usable) {
-    CHECK(ggml_fs_sme2_svl_bytes() == fs_sme2_svl_bytes());
-  } else {
-    CHECK(ggml_fs_sme2_svl_bytes() == 0u);
-  }
+  const auto call_priv = [](const void* src0, fs_dtype_t src0_dtype, size_t src0_row_bytes,
+                            const void* src1, fs_dtype_t src1_dtype, size_t src1_row_bytes,
+                            void* dst, fs_dtype_t dst_dtype, size_t dst_row_bytes,
+                            uint32_t m_dim, uint32_t n_dim, uint32_t k_dim,
+                            uint32_t flags = FS_PRIV_SME2_FLAG_NONE) -> fs_status_t {
+    fs_priv_sme2_mul_mat_v1_args_t a{};
+    a.struct_size    = static_cast<uint32_t>(sizeof(a));
+    a.abi_version    = FS_PRIV_SME2_ABI_V1;
+    a.flags          = flags;
+    a.reserved       = 0u;
+    a.src0           = src0;
+    a.src0_dtype     = src0_dtype;
+    a.src0_row_bytes = src0_row_bytes;
+    a.src1           = src1;
+    a.src1_dtype     = src1_dtype;
+    a.src1_row_bytes = src1_row_bytes;
+    a.dst            = dst;
+    a.dst_dtype      = dst_dtype;
+    a.dst_row_bytes  = dst_row_bytes;
+    a.m_dim          = m_dim;
+    a.n_dim          = n_dim;
+    a.k_dim          = k_dim;
+    return fs_priv_sme2_mul_mat_v1(&a);
+  };
+
+  /* Selective dispatch policy (D6): Q4_0 wins by default; dense Q4_K prefill requires opt-in. */
+  const int usable = fs_sme2_probe().usable ? 1 : 0;
+  CHECK(fs_priv_sme2_supports_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q4_0, 256u, 256u, 256u,
+                                 FS_PRIV_SME2_FLAG_NONE) == usable);
+  CHECK(fs_priv_sme2_supports_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q4_K, 1u, 256u, 256u,
+                                 FS_PRIV_SME2_FLAG_NONE) == usable);
+  CHECK(fs_priv_sme2_supports_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q4_K, 256u, 256u, 256u,
+                                 FS_PRIV_SME2_FLAG_NONE) == 0);
+  CHECK(fs_priv_sme2_supports_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q4_K, 256u, 256u, 256u,
+                                 FS_PRIV_SME2_FLAG_ENABLE_Q4_K_FP32) == usable);
+  CHECK(fs_priv_sme2_supports_v1(FS_PRIV_SME2_ABI_V1 + 1u, FS_DTYPE_Q4_0, 16u, 16u, 32u,
+                                 FS_PRIV_SME2_FLAG_NONE) == 0);
+  CHECK(fs_priv_sme2_supports_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q4_0, 16u, 16u, 32u,
+                                 0x80000000u) == 0);
 
   rng r{20261228u};
   for (fs_dtype_t wtype : {FS_DTYPE_Q4_K, FS_DTYPE_Q4_0, FS_DTYPE_Q8_0, FS_DTYPE_F16, FS_DTYPE_F32}) {
     const uint32_t k = wtype == FS_DTYPE_Q4_K ? 512u : 128u;
-    const uint32_t n = 197u; /* non-multiple of SVL so multi-thread tail slice is exercised */
+    const uint32_t n = 197u; /* non-multiple of SVL so tail columns are exercised */
     for (uint32_t m : {1u, 19u}) {
       const size_t w_row_tight = weight_bytes(wtype, 1u, k);
       const size_t w_stride    = w_row_tight + 16u; /* deliberate padded row stride */
@@ -727,44 +760,57 @@ void test_ggml_mul_mat_bridge() {
         for (uint32_t x = 0; x < k; ++x) row[x] = r.unit();
       }
 
-      for (uint32_t nt : {1u, 2u, 3u, 4u}) {
-        std::vector<uint8_t> c_pad(m * c_stride, 0x7eu);
-        CHECK(ggml_fs_mul_mat_sme2(w_pad.data(), wtype, w_stride, a_pad.data(), FS_DTYPE_F32,
-                                   a_stride, c_pad.data(), FS_DTYPE_F32, c_stride, m, n, k,
-                                   nt) == FS_OK);
-        double worst = 0.0;
-        for (uint32_t i = 0; i < m; ++i) {
-          const float* a_row = reinterpret_cast<const float*>(a_pad.data() + i * a_stride);
-          const float* c_row = reinterpret_cast<const float*>(c_pad.data() + i * c_stride);
-          for (uint32_t j = 0; j < n; ++j) {
-            double acc = 0.0;
-            for (uint32_t x = 0; x < k; ++x) {
-              acc += static_cast<double>(a_row[x]) * weight_at(w_tight.data(), wtype, j, x, k);
-            }
-            const double err = std::fabs(acc - c_row[j]);
-            worst            = err > worst || std::isnan(err) ? err : worst;
+      std::vector<uint8_t> c_pad(m * c_stride, 0x7eu);
+      CHECK(call_priv(w_pad.data(), wtype, w_stride, a_pad.data(), FS_DTYPE_F32,
+                      a_stride, c_pad.data(), FS_DTYPE_F32, c_stride, m, n, k) == FS_OK);
+      double worst = 0.0;
+      for (uint32_t i = 0; i < m; ++i) {
+        const float* a_row = reinterpret_cast<const float*>(a_pad.data() + i * a_stride);
+        const float* c_row = reinterpret_cast<const float*>(c_pad.data() + i * c_stride);
+        for (uint32_t j = 0; j < n; ++j) {
+          double acc = 0.0;
+          for (uint32_t x = 0; x < k; ++x) {
+            acc += static_cast<double>(a_row[x]) * weight_at(w_tight.data(), wtype, j, x, k);
           }
+          const double err = std::fabs(acc - c_row[j]);
+          worst            = err > worst || std::isnan(err) ? err : worst;
         }
-        CHECK(worst <= 1e-4);
       }
+      CHECK(worst <= 1e-4);
     }
   }
 
-  /* Fail-closed argument validation */
+  /* Fail-closed argument & version validation */
   float dummy[16] = {};
-  CHECK(ggml_fs_mul_mat_sme2(nullptr, FS_DTYPE_Q4_K, 0u, dummy, FS_DTYPE_F32, 0u, dummy,
-                             FS_DTYPE_F32, 0u, 1u, 1u, 256u, 1u) == FS_ERR_INVALID_ARG);
-  CHECK(ggml_fs_mul_mat_sme2(dummy, FS_DTYPE_Q4_K, 0u, dummy, FS_DTYPE_F32, 0u, dummy,
-                             FS_DTYPE_F32, 0u, 1u, 1u, 128u, 1u) == FS_ERR_INVALID_ARG);
-  CHECK(ggml_fs_mul_mat_sme2(dummy, FS_DTYPE_I32, 0u, dummy, FS_DTYPE_F32, 0u, dummy,
-                             FS_DTYPE_F32, 0u, 1u, 1u, 32u, 1u) == FS_ERR_INVALID_ARG);
-  CHECK(ggml_fs_mul_mat_sme2(dummy, FS_DTYPE_F32, 4u, dummy, FS_DTYPE_F32, 0u, dummy,
-                             FS_DTYPE_F32, 0u, 1u, 1u, 4u, 1u) == FS_ERR_INVALID_ARG);
+  CHECK(fs_priv_sme2_mul_mat_v1(nullptr) == FS_ERR_INVALID_ARG);
+  {
+    fs_priv_sme2_mul_mat_v1_args_t bad{};
+    bad.struct_size = static_cast<uint32_t>(sizeof(bad) - 4u);
+    bad.abi_version = FS_PRIV_SME2_ABI_V1;
+    CHECK(fs_priv_sme2_mul_mat_v1(&bad) == FS_ERR_INVALID_ARG);
+    bad.struct_size = static_cast<uint32_t>(sizeof(bad));
+    bad.abi_version = FS_PRIV_SME2_ABI_V1 + 1u;
+    CHECK(fs_priv_sme2_mul_mat_v1(&bad) == FS_ERR_INVALID_ARG);
+    bad.abi_version = FS_PRIV_SME2_ABI_V1;
+    bad.reserved    = 1u;
+    CHECK(fs_priv_sme2_mul_mat_v1(&bad) == FS_ERR_INVALID_ARG);
+    bad.reserved    = 0u;
+    bad.flags       = 0x80000000u;
+    CHECK(fs_priv_sme2_mul_mat_v1(&bad) == FS_ERR_INVALID_ARG);
+  }
+  CHECK(call_priv(nullptr, FS_DTYPE_Q4_K, 0u, dummy, FS_DTYPE_F32, 0u, dummy,
+                  FS_DTYPE_F32, 0u, 1u, 1u, 256u) == FS_ERR_INVALID_ARG);
+  CHECK(call_priv(dummy, FS_DTYPE_Q4_K, 0u, dummy, FS_DTYPE_F32, 0u, dummy,
+                  FS_DTYPE_F32, 0u, 1u, 1u, 128u) == FS_ERR_INVALID_ARG);
+  CHECK(call_priv(dummy, FS_DTYPE_I32, 0u, dummy, FS_DTYPE_F32, 0u, dummy,
+                  FS_DTYPE_F32, 0u, 1u, 1u, 32u) == FS_ERR_INVALID_ARG);
+  CHECK(call_priv(dummy, FS_DTYPE_F32, 4u, dummy, FS_DTYPE_F32, 0u, dummy,
+                  FS_DTYPE_F32, 0u, 1u, 1u, 4u) == FS_ERR_INVALID_ARG);
   /* Misaligned weight row strides (F32/F16) must be rejected before typed row loads. */
-  CHECK(ggml_fs_mul_mat_sme2(dummy, FS_DTYPE_F32, 5u, dummy, FS_DTYPE_F32, 0u, dummy,
-                             FS_DTYPE_F32, 0u, 1u, 2u, 1u, 1u) == FS_ERR_INVALID_ARG);
-  CHECK(ggml_fs_mul_mat_sme2(dummy, FS_DTYPE_F16, 3u, dummy, FS_DTYPE_F32, 0u, dummy,
-                             FS_DTYPE_F32, 0u, 1u, 2u, 1u, 1u) == FS_ERR_INVALID_ARG);
+  CHECK(call_priv(dummy, FS_DTYPE_F32, 5u, dummy, FS_DTYPE_F32, 0u, dummy,
+                  FS_DTYPE_F32, 0u, 1u, 2u, 1u) == FS_ERR_INVALID_ARG);
+  CHECK(call_priv(dummy, FS_DTYPE_F16, 3u, dummy, FS_DTYPE_F32, 0u, dummy,
+                  FS_DTYPE_F32, 0u, 1u, 2u, 1u) == FS_ERR_INVALID_ARG);
 
   /* Q4_K M=1 zero-weight cancellation: every decoded weight is exactly 0 (q*d - dmin = 0),
    * so large canceling activations must still produce exact 0.0f. */
@@ -783,8 +829,8 @@ void test_ggml_mul_mat_bridge() {
     act[2] = -33554432.0f;
     act[3] = 1.0f;
     float out = 123.0f;
-    CHECK(ggml_fs_mul_mat_sme2(&blk, FS_DTYPE_Q4_K, 0u, act.data(), FS_DTYPE_F32, 0u, &out,
-                               FS_DTYPE_F32, 0u, 1u, 1u, FS_QK_K, 1u) == FS_OK);
+    CHECK(call_priv(&blk, FS_DTYPE_Q4_K, 0u, act.data(), FS_DTYPE_F32, 0u, &out,
+                    FS_DTYPE_F32, 0u, 1u, 1u, FS_QK_K) == FS_OK);
     CHECK(out == 0.0f);
   }
 
@@ -802,10 +848,10 @@ void test_ggml_mul_mat_bridge() {
       a16[i]        = fs_f32_to_f16(v);
       a32[i]        = fs_f16_to_f32(a16[i]);
     }
-    CHECK(ggml_fs_mul_mat_sme2(w.data(), FS_DTYPE_Q4_K, 0u, a16.data(), FS_DTYPE_F16, 0u,
-                               c32.data(), FS_DTYPE_F32, 0u, m, n, k, 2u) == FS_OK);
-    CHECK(ggml_fs_mul_mat_sme2(w.data(), FS_DTYPE_Q4_K, 0u, a32.data(), FS_DTYPE_F32, 0u,
-                               c16.data(), FS_DTYPE_F16, 0u, m, n, k, 2u) == FS_OK);
+    CHECK(call_priv(w.data(), FS_DTYPE_Q4_K, 0u, a16.data(), FS_DTYPE_F16, 0u,
+                    c32.data(), FS_DTYPE_F32, 0u, m, n, k) == FS_OK);
+    CHECK(call_priv(w.data(), FS_DTYPE_Q4_K, 0u, a32.data(), FS_DTYPE_F32, 0u,
+                    c16.data(), FS_DTYPE_F16, 0u, m, n, k) == FS_OK);
     for (size_t i = 0; i < m * n; ++i) {
       CHECK(std::fabs(c32[i] - fs_f16_to_f32(c16[i])) <= 0.03125f + 1e-4f);
     }
@@ -1249,31 +1295,119 @@ void test_zero_copy_handoff() {
   fs_context_destroy(ctx);
 }
 
-/* ZA is per-thread state: concurrent kernels must not disturb each other. */
+/* Single-lane SME2 admission: concurrent callers must never corrupt ZA state,
+ * producing bit-exact SME2 output when admitted and bit-exact reference output on fallback. */
 void test_concurrent_kernels() {
   constexpr uint32_t kM = 33u, kN = 40u, kK = 96u;
   rng                r{99u};
-  guarded            a(kM * kK * 4u), b(weight_bytes(FS_DTYPE_Q8_0, kN, kK)), want(kM * kN * 4u);
+  guarded            a(kM * kK * 4u), b(weight_bytes(FS_DTYPE_Q8_0, kN, kK));
+  guarded            want_sme2(kM * kN * 4u), want_ref(kM * kN * 4u);
   for (size_t i = 0; i < kM * kK; ++i) a.as<float>()[i] = r.unit();
   fill_weights(b.buf.host_ptr, FS_DTYPE_Q8_0, kN, kK, &r);
   fs_op_desc_t op = make_op(FS_OP_GEMM, kM, kN, kK);
   op.weight_dtype = FS_DTYPE_Q8_0;
   op.input_a      = &a.buf;
   op.input_b      = &b.buf;
-  op.output       = &want.buf;
+  op.output       = &want_sme2.buf;
   CHECK(fs_sme2_execute(&op, nullptr) == FS_OK);
+  op.output = &want_ref.buf;
+  CHECK(fs_ref_execute_any_internal(&op) == FS_OK);
 
   int                      bad[4] = {0, 0, 0, 0};
   std::vector<std::thread> pool;
   for (int& slot : bad) {
-    pool.emplace_back([&slot, &op, &want]() {
+    pool.emplace_back([&slot, &op, &want_sme2, &want_ref]() {
       guarded      c(kM * kN * 4u);
       fs_op_desc_t mine = op;
       mine.output       = &c.buf;
       for (int it = 0; it < 50; ++it) {
-        if (fs_sme2_execute(&mine, nullptr) != FS_OK ||
-            std::memcmp(c.buf.host_ptr, want.buf.host_ptr, c.buf.size) != 0) {
+        fs_sme2_path_t used_path = FS_SME2_PATH_REFERENCE;
+        if (fs_sme2_execute(&mine, &used_path) != FS_OK) {
           ++slot;
+          continue;
+        }
+        const void* expected = (used_path == FS_SME2_PATH_REFERENCE)
+                                   ? want_ref.buf.host_ptr
+                                   : want_sme2.buf.host_ptr;
+        if (std::memcmp(c.buf.host_ptr, expected, c.buf.size) != 0) {
+          ++slot;
+        }
+      }
+    });
+  }
+  for (std::thread& t : pool) t.join();
+  for (int slot : bad) CHECK(slot == 0);
+}
+
+/* 4-thread simultaneous graph (fs_sme2_execute) + private plugin (fs_priv_sme2_mul_mat_v1)
+ * submission verifying process-wide single-lane SME2 admission and clean contention fallback. */
+void test_concurrent_graph_and_plugin_admission() {
+  constexpr uint32_t kM = 17u, kN = 33u, kK = 256u;
+  rng                r{20261229u};
+  guarded            a(kM * kK * sizeof(float));
+  guarded            b(weight_bytes(FS_DTYPE_Q4_K, kN, kK));
+  guarded            want(kM * kN * sizeof(float));
+  {
+    float* a_f = static_cast<float*>(a.buf.host_ptr);
+    for (uint32_t i = 0; i < kM * kK; ++i) a_f[i] = r.unit();
+  }
+  fill_weights(b.buf.host_ptr, FS_DTYPE_Q4_K, kN, kK, &r);
+
+  fs_op_desc_t op{};
+  op.type         = FS_OP_GEMM;
+  op.act_dtype    = FS_DTYPE_F32;
+  op.weight_dtype = FS_DTYPE_Q4_K;
+  op.m_dim        = kM;
+  op.n_dim        = kN;
+  op.k_dim        = kK;
+  op.input_a      = &a.buf;
+  op.input_b      = &b.buf;
+  op.output       = &want.buf;
+  CHECK(fs_ref_execute_any_internal(&op) == FS_OK);
+
+  const float* want_f = static_cast<const float*>(want.buf.host_ptr);
+  int          bad[4] = {};
+  std::vector<std::thread> pool;
+  for (int tid = 0; tid < 4; ++tid) {
+    pool.emplace_back([&, tid]() {
+      guarded c(kM * kN * sizeof(float));
+      for (int it = 0; it < 40; ++it) {
+        fs_status_t st = FS_OK;
+        if ((tid & 1) == 0) {
+          fs_op_desc_t mine = op;
+          mine.output       = &c.buf;
+          st                = fs_sme2_execute(&mine, nullptr);
+        } else {
+          fs_priv_sme2_mul_mat_v1_args_t pa{};
+          pa.struct_size    = static_cast<uint32_t>(sizeof(pa));
+          pa.abi_version    = FS_PRIV_SME2_ABI_V1;
+          pa.flags          = (it % 4 == 0) ? FS_PRIV_SME2_FLAG_RETURN_BUSY_ON_CONTENTION
+                                            : FS_PRIV_SME2_FLAG_NONE;
+          pa.src0           = b.buf.host_ptr;
+          pa.src0_dtype     = FS_DTYPE_Q4_K;
+          pa.src1           = a.buf.host_ptr;
+          pa.src1_dtype     = FS_DTYPE_F32;
+          pa.dst            = c.buf.host_ptr;
+          pa.dst_dtype      = FS_DTYPE_F32;
+          pa.m_dim          = kM;
+          pa.n_dim          = kN;
+          pa.k_dim          = kK;
+          st                = fs_priv_sme2_mul_mat_v1(&pa);
+          if (st == FS_ERR_BUSY && (pa.flags & FS_PRIV_SME2_FLAG_RETURN_BUSY_ON_CONTENTION) != 0u) {
+            continue;
+          }
+        }
+        if (st != FS_OK) {
+          ++bad[tid];
+          continue;
+        }
+        const float* got = static_cast<const float*>(c.buf.host_ptr);
+        for (uint32_t i = 0; i < kM * kN; ++i) {
+          const double err = std::fabs(static_cast<double>(got[i]) - static_cast<double>(want_f[i]));
+          if (std::isnan(err) || err > 1e-4) {
+            ++bad[tid];
+            break;
+          }
         }
       }
     });
@@ -1302,6 +1436,7 @@ int main() {
   test_za_hygiene();
   test_zero_copy_handoff();
   test_concurrent_kernels();
+  test_concurrent_graph_and_plugin_admission();
   if (g_fails != 0) {
     std::fprintf(stderr, "test_backend_sme2: %d of %llu checks FAILED\n", g_fails,
                  static_cast<unsigned long long>(g_checks));

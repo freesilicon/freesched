@@ -191,23 +191,12 @@ int main(void) {
 
   fs_context_destroy(ctx);
 
-  /* Verify ggml_freesilicon C11 init/free seam and direct SME2 bridge */
+  /* Verify ggml_freesilicon C11 init/free seam */
   ggml_fs_backend_t* gg = ggml_fs_backend_init(&cfg);
   CHECK(gg != NULL);
   CHECK(strcmp(ggml_fs_backend_name(gg), "FreeSilicon") == 0);
   CHECK(ggml_fs_backend_is_mock(gg) == 1);
   ggml_fs_backend_free(gg);
-  {
-    const int    sme2_ok = ggml_fs_sme2_available();
-    const size_t svl     = ggml_fs_sme2_svl_bytes();
-    CHECK(sme2_ok == 0 || (sme2_ok == 1 && svl >= 16u));
-    float w_f32[4] = {1.0f, 2.0f, 3.0f, 4.0f};
-    float x_f32[2] = {5.0f, 6.0f};
-    float y_f32[2] = {0.0f, 0.0f};
-    CHECK(ggml_fs_mul_mat_sme2(w_f32, FS_DTYPE_F32, 0u, x_f32, FS_DTYPE_F32, 0u, y_f32,
-                               FS_DTYPE_F32, 0u, 1u, 2u, 2u, 1u) == FS_OK);
-    CHECK(fabsf(y_f32[0] - 17.0f) < 1e-5f && fabsf(y_f32[1] - 39.0f) < 1e-5f);
-  }
 
   /* Verify pocketcoder_runner C11 ABI types & graph config */
   pc_graph_config_t pc_cfg = pc_graph_config_default();
