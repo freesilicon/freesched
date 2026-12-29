@@ -90,17 +90,42 @@ object SchedulingPolicy {
         ramAvailableMib: Long,
     ): MemoryEligibility {
         val ramClass = classifyRamGb(ramTotalMib)
-        val modelMib = (modelSizeBytes + (1024L * 1024L - 1L)) / (1024L * 1024L)
+        if (modelSizeBytes <= 0L || contextLength <= 0 || ramAvailableMib < 0L) {
+            return MemoryEligibility(
+                allowed = false,
+                failureCode = FailureCode.OOM_GUARD_REFUSED,
+                reason = "invalid_memory_eligibility_input",
+                ramGbClass = ramClass,
+                requiredMib = Long.MAX_VALUE,
+                availableMib = ramAvailableMib,
+            )
+        }
+        val modelMib = (modelSizeBytes - 1L) / (1024L * 1024L) + 1L
         // Conservative runtime overhead: KV cache estimate + scratch + OS headroom.
         val kvEstimateMib = ((contextLength.toLong().coerceAtLeast(128L) * 256L) / 1024L) + 512L
         val safetyHeadroomMib = 1024L
-        val requiredMib = modelMib + kvEstimateMib + safetyHeadroomMib
+        val requiredMib = try {
+            Math.addExact(Math.addExact(modelMib, kvEstimateMib), safetyHeadroomMib)
+        } catch (_: ArithmeticException) {
+            Long.MAX_VALUE
+        }
 
         if (modelId == ReferenceModelManifest.POCKETCODER_13B_V53_ID && ramClass < 16) {
             return MemoryEligibility(
                 allowed = false,
                 failureCode = FailureCode.OOM_GUARD_REFUSED,
                 reason = "pocketcoder_13b_requires_qualified_16gb_device",
+                ramGbClass = ramClass,
+                requiredMib = requiredMib,
+                availableMib = ramAvailableMib,
+            )
+        }
+        val manifestMinRam = ReferenceModelManifest.findById(modelId)?.minRamGbClass ?: 8
+        if (ramClass < manifestMinRam) {
+            return MemoryEligibility(
+                allowed = false,
+                failureCode = FailureCode.OOM_GUARD_REFUSED,
+                reason = "model_requires_${manifestMinRam}gb_device_got_${ramClass}gb",
                 ramGbClass = ramClass,
                 requiredMib = requiredMib,
                 availableMib = ramAvailableMib,

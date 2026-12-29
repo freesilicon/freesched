@@ -9,6 +9,18 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="${FREESCHED_RELEASE_VERSION:-0.1.0}"
+if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || [[ "${VERSION}" == *".."* ]]; then
+  echo "ERROR: Invalid FREESCHED_RELEASE_VERSION='${VERSION}'" >&2
+  exit 1
+fi
+BUILD_GIT_SHA="$(git -C "${REPO_ROOT}" rev-parse HEAD)"
+if [ "${FREESCHED_ALLOW_DIRTY_RELEASE:-0}" != "1" ]; then
+  GIT_STATUS="$(git -C "${REPO_ROOT}" status --porcelain)"
+  if [ -n "${GIT_STATUS}" ]; then
+    echo "ERROR: Refusing release build from dirty or untracked working tree (set FREESCHED_ALLOW_DIRTY_RELEASE=1 for local dev staging)" >&2
+    exit 1
+  fi
+fi
 OUT_DIR="${REPO_ROOT}/runs/release-v${VERSION}"
 
 if [ -z "${ANDROID_HOME:-}" ] && [ -n "${ANDROID_SDK_ROOT:-}" ]; then
@@ -110,11 +122,16 @@ for sym in \
 done
 echo "OK all 6 frozen fs_priv_sme2_*_v1 symbols exported in libfreesched.so"
 
-if [ ! -f "${TMP_AUDIT}/lib/arm64-v8a/libggml-freesched.so" ]; then
-  echo "ERROR: libggml-freesched.so missing from workbench APK" >&2
+CPU_V92_SO="${TMP_AUDIT}/lib/arm64-v8a/libggml-cpu-android_armv9.2_2.so"
+if [ ! -f "${CPU_V92_SO}" ]; then
+  echo "ERROR: libggml-cpu-android_armv9.2_2.so missing from workbench APK" >&2
   exit 1
 fi
-echo "OK libggml-freesched.so packaged in workbench APK"
+if ! grep -aq "CPU_FREESCHED_SME2" "${CPU_V92_SO}"; then
+  echo "ERROR: CPU_FREESCHED_SME2 extra_buffer_type missing from libggml-cpu-android_armv9.2_2.so" >&2
+  exit 1
+fi
+echo "OK CPU_FREESCHED_SME2 extra_buffer_type linked in libggml-cpu-android_armv9.2_2.so"
 
 echo "=== [4/5] Stage versioned artifacts and SHA256SUMS.txt ==="
 rm -rf "${OUT_DIR}"
@@ -138,11 +155,31 @@ cp "${FREEPVR_AAR}" "${OUT_DIR}/freesched-freepvr-icd-${VERSION}.aar"
 )
 
 echo "=== [5/5] Write release-manifest.json ==="
-python3 - "${REPO_ROOT}" "${OUT_DIR}" "${VERSION}" <<'PY'
-import hashlib, json, os, subprocess, sys
-repo_root, out_dir, version = sys.argv[1:4]
+python3 - "${REPO_ROOT}" "${OUT_DIR}" "${VERSION}" "${BUILD_GIT_SHA}" <<'PY'
+import hashlib, json, os, sys, zipfile
+repo_root, out_dir, version, git_sha = sys.argv[1:5]
 pin = json.load(open(os.path.join(repo_root, "android", "freepvr-icd", "freepvr-pin.json")))
-git_sha = subprocess.check_output(["git", "-C", repo_root, "rev-parse", "HEAD"], text=True).strip()
+raw_so = os.path.join(repo_root, "runs", "android-deps", "freepvr", pin["so_name"])
+if os.path.isfile(raw_so):
+    got_raw = hashlib.sha256(open(raw_so, "rb").read()).hexdigest()
+    if got_raw != pin["so_sha256"]:
+        raise SystemExit(f"ERROR: FreePVR unstripped SHA-256 mismatch: raw={got_raw} pin={pin['so_sha256']}")
+apk_path = os.path.join(out_dir, f"freesched-workbench-v{version}-arm64-v8a.apk")
+aar_path = os.path.join(out_dir, f"freesched-freepvr-icd-{version}.aar")
+with zipfile.ZipFile(apk_path) as zf:
+    target = f"lib/arm64-v8a/{pin['so_name']}"
+    hits = [i for i in zf.infolist() if i.filename == target]
+    if len(hits) != 1:
+        raise SystemExit(f"ERROR: expected exactly 1 {target} in APK, found {len(hits)}")
+    apk_so_sha = hashlib.sha256(zf.read(hits[0])).hexdigest()
+with zipfile.ZipFile(aar_path) as zf:
+    target = f"jni/arm64-v8a/{pin['so_name']}"
+    hits = [i for i in zf.infolist() if i.filename == target]
+    if len(hits) != 1:
+        raise SystemExit(f"ERROR: expected exactly 1 {target} in AAR, found {len(hits)}")
+    aar_so_sha = hashlib.sha256(zf.read(hits[0])).hexdigest()
+if apk_so_sha != aar_so_sha:
+    raise SystemExit(f"ERROR: FreePVR stripped SHA-256 mismatch between APK ({apk_so_sha}) and AAR ({aar_so_sha})")
 artifacts = []
 for name in [
     f"freesched-workbench-v{version}-arm64-v8a.apk",
@@ -170,6 +207,7 @@ manifest = {
         "tag": pin["tag"],
         "commit": pin["commit"],
         "so_sha256": pin["so_sha256"],
+        "stripped_so_sha256": apk_so_sha,
     },
     "artifacts": artifacts,
 }

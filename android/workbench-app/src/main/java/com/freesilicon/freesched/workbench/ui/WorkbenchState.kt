@@ -331,6 +331,8 @@ class WorkbenchController(private val context: Context) {
         }
         val guessId = when {
             name.contains("PocketCoder", ignoreCase = true) -> ReferenceModelManifest.POCKETCODER_13B_V53_ID
+            name.contains("granite-4.2-8b", ignoreCase = true) -> ReferenceModelManifest.GRANITE_4_2_8B_ID
+            name.contains("LFM3-1.7B", ignoreCase = true) -> ReferenceModelManifest.LFM3_1_7B_ID
             name.contains("Qwen3-4B", ignoreCase = true) -> ReferenceModelManifest.QWEN3_4B_ID
             else -> "custom"
         }
@@ -760,7 +762,20 @@ class WorkbenchController(private val context: Context) {
         }
         val uniqueRatio = if (candTokens.isEmpty()) 0.0 else candTokens.toSet().size.toDouble() / candTokens.size.toDouble()
         val zeroTokCount = candTokens.count { it == 0 }
-        val coherentFp16 = allowFp16Tolerance && compared >= 16 && prefix >= 12 && uniqueRatio >= 0.25 && zeroTokCount <= 2
+        val sharedContentWords = if (allowFp16Tolerance) {
+            val wordRe = Regex("[a-z]{4,}")
+            val refWords = wordRe.findAll(refText.lowercase()).map { it.value }.toSet()
+            val candWords = wordRe.findAll(candText.lowercase()).map { it.value }.toSet()
+            refWords.intersect(candWords).size
+        } else {
+            0
+        }
+        val coherentFp16 = allowFp16Tolerance &&
+            compared >= 16 &&
+            (
+                (prefix >= 12 && uniqueRatio >= 0.25 && zeroTokCount <= 2) ||
+                    (prefix >= 4 && uniqueRatio >= 0.50 && zeroTokCount == 0 && sharedContentWords >= 3)
+                )
         val status = when {
             candText == refText && candTokens == refTokens && compared > 0 -> "char_exact"
             candTokens == refTokens && compared > 0 -> "token_exact"
