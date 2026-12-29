@@ -607,6 +607,7 @@ class Phase1GateRunner(
         receiptFile.writeText(receipt.toJson(2))
 
         val overallPass = hashMatch && eligibility.allowed && cpuOk && fpvrOk && fpvrParityOk &&
+            fpvrFp32Ok && fpvrFp16VsFp32Exact &&
             pidSet.size == 4 && negMissingPass && negWrongPass && schemaErrors.isEmpty()
         val fullThreeLegPass = overallPass && stockOk
         report.put("overall_pass", fullThreeLegPass)

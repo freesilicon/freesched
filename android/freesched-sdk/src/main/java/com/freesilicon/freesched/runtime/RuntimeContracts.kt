@@ -86,7 +86,7 @@ data class InferenceParams(
     val topP: Double = 1.0,
     val gpuLayers: Int = 0,
     val useMmap: Boolean = true,
-    val flashAttnEnabled: Boolean = true,
+    val flashAttnEnabled: Boolean = false,
     val disableVulkanF16: Boolean = false,
 )
 

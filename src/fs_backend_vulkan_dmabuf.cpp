@@ -1436,11 +1436,23 @@ static fs_status_t fs_vulkan_dmabuf_init(void* user_data, const fs_topology_t* t
                       dci.ppEnabledExtensionNames = minimal_exts.empty() ? nullptr : minimal_exts.data();
                       dev                         = nullptr;
                       dev_rc                      = create_dev(st->vk_phys_dev, &dci, nullptr, &dev);
-                      if (dev_rc != FS_VK_SUCCESS || !dev) {
+                      if (dev_rc == FS_VK_SUCCESS && dev) {
+                        st->has_coop_matrix  = 0;
+                        st->has_int8_dot     = 0;
+                        st->has_storage_8_16 = 0;
+                      } else if (!st->cfg.require_dmabuf_ext) {
                         dci.enabledExtensionCount   = 0u;
                         dci.ppEnabledExtensionNames = nullptr;
                         dev                         = nullptr;
                         dev_rc                      = create_dev(st->vk_phys_dev, &dci, nullptr, &dev);
+                        if (dev_rc == FS_VK_SUCCESS && dev) {
+                          st->has_ext_memory_fd     = 0;
+                          st->has_ext_memory_dmabuf = 0;
+                          st->has_ext_semaphore_fd  = 0;
+                          st->has_coop_matrix       = 0;
+                          st->has_int8_dot          = 0;
+                          st->has_storage_8_16      = 0;
+                        }
                       }
                     }
                     if (dev_rc == FS_VK_SUCCESS && dev) {
@@ -1620,13 +1632,25 @@ static int fs_vulkan_dmabuf_supports(void* user_data, const fs_op_desc_t* op) {
       return 0;
     }
     if (op->weight_dtype == FS_DTYPE_F32) {
+#ifdef __linux__
+      return (st->vk_pipe_f32 != 0u) ? 1 : 0;
+#else
       return 1;
+#endif
     }
     if (op->weight_dtype == FS_DTYPE_I8 && (op->k_dim % 4u) == 0u) {
+#ifdef __linux__
+      return (st->vk_pipe_i8 != 0u) ? 1 : 0;
+#else
       return 1;
+#endif
     }
     if (op->weight_dtype == FS_DTYPE_Q8_0 && (op->k_dim % 32u) == 0u) {
+#ifdef __linux__
+      return (st->vk_pipe_q8_0 != 0u) ? 1 : 0;
+#else
       return 1;
+#endif
     }
     return 0;
   }

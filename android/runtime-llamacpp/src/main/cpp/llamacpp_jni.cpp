@@ -286,6 +286,18 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeRequestCancel(
   g_cancel_requested.store(true, std::memory_order_relaxed);
 }
 
+JNIEXPORT void JNICALL
+Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeClearCancel(
+    JNIEnv* /*env*/, jclass /*clazz*/) {
+  g_cancel_requested.store(false, std::memory_order_relaxed);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeIsCancelRequested(
+    JNIEnv* /*env*/, jclass /*clazz*/) {
+  return g_cancel_requested.load(std::memory_order_relaxed) ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGetDeviceSummary(
     JNIEnv* env, jclass /*clazz*/) {
@@ -430,11 +442,17 @@ JNIEXPORT jstring JNICALL
 Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
     JNIEnv* env, jclass /*clazz*/, jlong handle, jstring jprompt, jint max_tokens, jint /*seed*/,
     jboolean flash_attn_enabled, jdoubleArray out_stats, jintArray out_token_ids, jobject callback) {
-  g_cancel_requested.store(false, std::memory_order_relaxed);
   auto* h = reinterpret_cast<LoadedModelHandle*>(static_cast<uintptr_t>(handle));
   if (!h || !h->model || max_tokens <= 0) {
     set_error("invalid generation arguments");
     return nullptr;
+  }
+  if (g_cancel_requested.load(std::memory_order_relaxed)) {
+    if (out_stats && env->GetArrayLength(out_stats) >= 6) {
+      jdouble zeros[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+      env->SetDoubleArrayRegion(out_stats, 0, 6, zeros);
+    }
+    return to_jstring(env, "");
   }
   const std::string prompt = from_jstring(env, jprompt);
   const llama_vocab* vocab = llama_model_get_vocab(h->model);
@@ -475,6 +493,15 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
   }
   prompt_tokens.resize(static_cast<size_t>(n_prompt));
 
+  /* Reserve KV headroom for generation and trim oldest tokens when prompt exceeds context budget. */
+  const int32_t gen_reserve = (max_tokens < h->n_ctx / 2) ? max_tokens : (h->n_ctx / 2);
+  const int32_t max_prompt = (h->n_ctx - gen_reserve > 1) ? (h->n_ctx - gen_reserve) : 1;
+  if (n_prompt > max_prompt) {
+    const size_t drop = static_cast<size_t>(n_prompt - max_prompt);
+    prompt_tokens.erase(prompt_tokens.begin(), prompt_tokens.begin() + static_cast<ptrdiff_t>(drop));
+    n_prompt = static_cast<int32_t>(prompt_tokens.size());
+  }
+
   llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
   llama_sampler* smpl = llama_sampler_chain_init(sparams);
   llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
@@ -488,12 +515,21 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
 
   const auto wall_start = std::chrono::steady_clock::now();
   const auto prefill_start = wall_start;
-  llama_batch batch = llama_batch_get_one(prompt_tokens.data(), n_prompt);
-  if (llama_decode(ctx, batch) != 0) {
-    llama_sampler_free(smpl);
-    llama_free(ctx);
-    set_error("prompt prefill llama_decode failed");
-    return nullptr;
+  const int32_t batch_cap = static_cast<int32_t>(cp.n_batch > 0u ? cp.n_batch : 1u);
+  bool cancelled_in_prefill = false;
+  for (int32_t off = 0; off < n_prompt; off += batch_cap) {
+    if (g_cancel_requested.load(std::memory_order_relaxed)) {
+      cancelled_in_prefill = true;
+      break;
+    }
+    const int32_t chunk = (n_prompt - off < batch_cap) ? (n_prompt - off) : batch_cap;
+    llama_batch batch = llama_batch_get_one(prompt_tokens.data() + off, chunk);
+    if (llama_decode(ctx, batch) != 0) {
+      llama_sampler_free(smpl);
+      llama_free(ctx);
+      set_error("prompt prefill llama_decode failed");
+      return nullptr;
+    }
   }
   const auto prefill_end = std::chrono::steady_clock::now();
 
@@ -505,7 +541,9 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
   bool got_first_token = false;
   auto decode_start = prefill_end;
 
-  for (int i = 0; i < max_tokens; ++i) {
+  const int32_t max_gen_room = (h->n_ctx - n_prompt > 0) ? (h->n_ctx - n_prompt) : 0;
+  const int32_t effective_max_tokens = (max_tokens < max_gen_room) ? max_tokens : max_gen_room;
+  for (int i = 0; !cancelled_in_prefill && i < effective_max_tokens; ++i) {
     if (g_cancel_requested.load(std::memory_order_relaxed)) {
       break;
     }

@@ -48,6 +48,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import kotlin.math.ceil
 
 enum class WorkbenchTab(val label: String) {
     WORKBENCH("Workbench"),
@@ -158,6 +159,7 @@ data class WorkbenchUiState(
     val turns: List<ChatTurn> = emptyList(),
     val streamingReply: String = "",
     val isGenerating: Boolean = false,
+    val isGateRunning: Boolean = false,
     val lastBackendUsed: String = "Auto (CPU)",
     val lastDriverVerified: String = "Verified: CPU (ARM64 default)",
     val lastFallbackCount: Long = 0L,
@@ -187,8 +189,11 @@ object FencedCodeExtractor {
 
 class WorkbenchController(private val context: Context) {
     private val workerClient = IsolatedWorkerClient(context)
+    @Volatile
+    private var compareCancelled = false
 
     fun cancelActiveRun() {
+        compareCancelled = true
         workerClient.cancelActiveRun()
     }
 
@@ -310,22 +315,15 @@ class WorkbenchController(private val context: Context) {
                 size = pfd.statSize.coerceAtLeast(0L)
             }
         }
-        val memInfo = ActivityManager.MemoryInfo()
-        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        am.getMemoryInfo(memInfo)
-        val totalMib = memInfo.totalMem / (1024L * 1024L)
-        val availMib = memInfo.availMem / (1024L * 1024L)
         val guessId = when {
             name.contains("PocketCoder", ignoreCase = true) -> ReferenceModelManifest.POCKETCODER_13B_V53_ID
             name.contains("Qwen3-4B", ignoreCase = true) -> ReferenceModelManifest.QWEN3_4B_ID
             else -> "custom"
         }
-        val elig = SchedulingPolicy.checkModelEligibility(
+        val elig = checkOperationEligibility(
             modelId = guessId,
             modelSizeBytes = size.coerceAtLeast(1L),
-            contextLength = 2048,
-            ramTotalMib = totalMib,
-            ramAvailableMib = availMib,
+            contextLength = IMPORT_BASE_CONTEXT_LENGTH,
         )
         return ImportedModelState(
             uri = uri,
@@ -354,17 +352,10 @@ class WorkbenchController(private val context: Context) {
         } ?: return initial.copy(hashing = false)
 
         val matched = ReferenceModelManifest.findBySha256(sha)
-        val memInfo = ActivityManager.MemoryInfo()
-        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        am.getMemoryInfo(memInfo)
-        val totalMib = memInfo.totalMem / (1024L * 1024L)
-        val availMib = memInfo.availMem / (1024L * 1024L)
-        val elig = SchedulingPolicy.checkModelEligibility(
+        val elig = checkOperationEligibility(
             modelId = matched?.id ?: initial.manifestId ?: "custom",
             modelSizeBytes = initial.sizeBytes.coerceAtLeast(1L),
-            contextLength = 2048,
-            ramTotalMib = totalMib,
-            ramAvailableMib = availMib,
+            contextLength = IMPORT_BASE_CONTEXT_LENGTH,
         )
         return initial.copy(
             displayName = matched?.displayName ?: initial.displayName,
@@ -375,6 +366,25 @@ class WorkbenchController(private val context: Context) {
             quantization = matched?.quantization ?: "GGUF",
             oomAllowed = elig.allowed,
             oomReason = elig.reason,
+        )
+    }
+
+    private fun checkOperationEligibility(
+        modelId: String,
+        modelSizeBytes: Long,
+        contextLength: Int,
+    ) = run {
+        val memInfo = ActivityManager.MemoryInfo()
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        am.getMemoryInfo(memInfo)
+        val totalMib = memInfo.totalMem / (1024L * 1024L)
+        val availMib = memInfo.availMem / (1024L * 1024L)
+        SchedulingPolicy.checkModelEligibility(
+            modelId = modelId,
+            modelSizeBytes = modelSizeBytes.coerceAtLeast(1L),
+            contextLength = contextLength,
+            ramTotalMib = totalMib,
+            ramAvailableMib = availMib,
         )
     }
 
@@ -390,13 +400,37 @@ class WorkbenchController(private val context: Context) {
         } else {
             requestedBackend
         }
+        val memInfo = ActivityManager.MemoryInfo()
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        am.getMemoryInfo(memInfo)
+        val totalMib = memInfo.totalMem / (1024L * 1024L)
+        val availMib = memInfo.availMem / (1024L * 1024L)
+        val ramClass = SchedulingPolicy.classifyRamGb(totalMib)
+        val ctxLen = chatContextLength(ramClass)
+        val maxTok = chatMaxTokens(ramClass)
+        val elig = SchedulingPolicy.checkModelEligibility(
+            modelId = model.manifestId ?: "custom",
+            modelSizeBytes = model.sizeBytes.coerceAtLeast(1L),
+            contextLength = ctxLen,
+            ramTotalMib = totalMib,
+            ramAvailableMib = availMib,
+        )
+        if (!elig.allowed) {
+            return JSONObject().apply {
+                put("ok", false)
+                put("actual_backend", effectiveBackend.wireId)
+                put("failure_code", "oom_guard_refused")
+                put("failure_reason", "oom_guard_refused:${elig.reason}")
+                put("output_text", "")
+            }
+        }
         val serviceClass = serviceClassFor(effectiveBackend)
         val req = JSONObject().apply {
             put("backend", effectiveBackend.wireId)
             put("prompt", conversationPrompt)
             put("prompt_id", "workbench_chat_turn")
-            put("max_tokens", 192)
-            put("context_length", 1024)
+            put("max_tokens", maxTok)
+            put("context_length", ctxLen)
             put("threads", 4)
             put("seed", 42)
             put("temperature", 0.0)
@@ -421,6 +455,22 @@ class WorkbenchController(private val context: Context) {
         val validityStatus: String,
     )
 
+    private data class LegAggregate(
+        val runs: List<JSONObject>,
+        val before: HardwareSnapshot,
+        val after: HardwareSnapshot,
+        val ttftSamples: List<Double>,
+        val ttftMedian: Double?,
+        val ttftP95: Double?,
+        val prefillMedian: Double?,
+        val decodeMedian: Double?,
+        val modelLoadMedian: Double?,
+        val totalWallMs: Double?,
+    ) {
+        val representative: JSONObject get() = runs.last()
+        val allOk: Boolean get() = runs.isNotEmpty() && runs.all { it.optBoolean("ok", false) }
+    }
+
     fun runCompare(
         model: ImportedModelState,
         profile: CompareProfile,
@@ -428,6 +478,15 @@ class WorkbenchController(private val context: Context) {
         hw: HardwareSnapshot,
         onProgress: (String) -> Unit,
     ): CompareRunResult {
+        compareCancelled = false
+        val elig = checkOperationEligibility(
+            modelId = model.manifestId ?: "custom",
+            modelSizeBytes = model.sizeBytes.coerceAtLeast(1L),
+            contextLength = COMPARE_CONTEXT_LENGTH,
+        )
+        if (!elig.allowed) {
+            error("Pre-load OOM guard refused compare: ${elig.reason}")
+        }
         val uri = model.uri ?: error("No model imported")
         val pfd = context.contentResolver.openFileDescriptor(uri, "r")
             ?: error("Unable to open model descriptor")
@@ -437,7 +496,7 @@ class WorkbenchController(private val context: Context) {
                 put("prompt", COMPARE_PROMPT)
                 put("prompt_id", COMPARE_PROMPT_ID)
                 put("max_tokens", profile.maxTokens)
-                put("context_length", 512)
+                put("context_length", COMPARE_CONTEXT_LENGTH)
                 put("threads", 4)
                 put("seed", 42)
                 put("temperature", 0.0)
@@ -450,8 +509,7 @@ class WorkbenchController(private val context: Context) {
                 backend: BackendId,
                 flashAttn: Boolean,
                 disableF16: Boolean,
-            ): Triple<JSONObject, HardwareSnapshot, HardwareSnapshot> {
-                val before = probeHardware()
+            ): JSONObject {
                 val req = JSONObject(baseReq.toString()).apply {
                     put("backend", backend.wireId)
                     put("gpu_layers", if (backend == BackendId.CPU) 0 else 999)
@@ -460,7 +518,7 @@ class WorkbenchController(private val context: Context) {
                 }
                 val dup = ParcelFileDescriptor.dup(sourcePfd.fileDescriptor)
                 Os.lseek(dup.fileDescriptor, 0L, OsConstants.SEEK_SET)
-                val raw = try {
+                return try {
                     dup.use {
                         JSONObject(workerClient.runInference(serviceClassFor(backend), it, req.toString()))
                     }
@@ -481,53 +539,99 @@ class WorkbenchController(private val context: Context) {
                         })
                     }
                 }
-                val after = probeHardware()
-                return Triple(raw, before, after)
             }
 
-            onProgress("Running CPU reference (${profile.label})...")
-            val (cpuRaw, cpuBefore, cpuAfter) = runOne(BackendId.CPU, true, false)
+            fun runReps(
+                backend: BackendId,
+                flashAttn: Boolean,
+                disableF16: Boolean,
+                reps: Int,
+                label: String,
+            ): LegAggregate {
+                val before = probeHardware()
+                val runs = mutableListOf<JSONObject>()
+                for (rep in 1..reps.coerceAtLeast(1)) {
+                    if (compareCancelled) {
+                        runs += JSONObject().apply {
+                            put("ok", false)
+                            put("actual_backend", backend.wireId)
+                            put("failure_code", "cancelled")
+                            put("failure_reason", "cancelled_by_user")
+                            put("output_text", "")
+                        }
+                        break
+                    }
+                    val suffix = if (reps > 1) " (rep $rep/$reps)" else ""
+                    onProgress("Running $label$suffix...")
+                    val r = runOne(backend, flashAttn, disableF16)
+                    runs += r
+                    if (!r.optBoolean("ok", false)) {
+                        break
+                    }
+                }
+                val after = probeHardware()
+                val ttftSamples = runs.mapNotNull { it.optDoubleOrNull("ttft_ms") }
+                val prefillSamples = runs.mapNotNull { it.optDoubleOrNull("prefill_tps") }
+                val decodeSamples = runs.mapNotNull { it.optDoubleOrNull("decode_tps") }
+                val loadSamples = runs.mapNotNull { it.optDoubleOrNull("model_load_ms") }
+                val wallSamples = runs.mapNotNull { it.optDoubleOrNull("total_wall_ms") }
+                return LegAggregate(
+                    runs = runs,
+                    before = before,
+                    after = after,
+                    ttftSamples = ttftSamples,
+                    ttftMedian = medianOf(ttftSamples),
+                    ttftP95 = p95Of(ttftSamples),
+                    prefillMedian = medianOf(prefillSamples),
+                    decodeMedian = medianOf(decodeSamples),
+                    modelLoadMedian = medianOf(loadSamples),
+                    totalWallMs = wallSamples.takeIf { it.isNotEmpty() }?.sum(),
+                )
+            }
 
-            onProgress("Running FreePVR (${FreePvrIcdProvider.RELEASE_TAG})...")
-            val (fpvrRaw, fpvrBefore, fpvrAfter) = runOne(BackendId.FREEPVR, true, false)
+            val cpuAgg = runReps(BackendId.CPU, true, false, profile.reps, "CPU reference (${profile.label})")
+            val fpvrAgg = runReps(BackendId.FREEPVR, true, false, profile.reps, "FreePVR (${FreePvrIcdProvider.RELEASE_TAG})")
 
             var fp32Summary: String? = null
-            if (includeFp32) {
+            if (includeFp32 && !compareCancelled) {
                 onProgress("Running FreePVR FP32 verification (GGML_VK_DISABLE_F16=1)...")
-                val (fp32Raw, _, _) = runOne(BackendId.FREEPVR, true, true)
-                val p32 = computeParity("cpu", cpuRaw, fp32Raw, allowFp16Tolerance = false)
+                val fp32Raw = runOne(BackendId.FREEPVR, true, true)
+                val p32VsCpu = computeParity("cpu", cpuAgg.representative, fp32Raw, allowFp16Tolerance = true)
+                val p16Vs32 = computeParity("freepvr_fp32", fp32Raw, fpvrAgg.representative, allowFp16Tolerance = false)
                 val tps32 = fp32Raw.optDouble("decode_tps", 0.0)
-                fp32Summary = "FP32 parity: ${p32.status} (${p32.matchingPrefixTokens ?: 0}/${p32.totalComparedTokens ?: 0}) · ${"%.2f".format(Locale.US, tps32)} t/s"
+                fp32Summary = "FP16 vs FP32: ${p16Vs32.status} (${p16Vs32.matchingPrefixTokens ?: 0}/${p16Vs32.totalComparedTokens ?: 0}) · " +
+                    "FP32 vs CPU: ${p32VsCpu.status} (${p32VsCpu.matchingPrefixTokens ?: 0}/${p32VsCpu.totalComparedTokens ?: 0}) · " +
+                    "${"%.2f".format(Locale.US, tps32)} t/s"
             }
 
-            onProgress("Running Stock Vulkan (FA off)...")
-            val (stockRaw, stockBefore, stockAfter) = runOne(BackendId.STOCK_VULKAN, false, false)
+            val stockAgg = runReps(BackendId.STOCK_VULKAN, false, false, profile.reps, "Stock Vulkan (FA off)")
 
+            val cpuRaw = cpuAgg.representative
             val cpuTokens = jsonIntList(cpuRaw.optJSONArray("token_ids"))
             val cpuParity = ParityInfo(null, "reference", cpuRaw.optStringOrNull("output_sha256"), cpuTokens.size, cpuTokens.size)
-            val fpvrParity = computeParity("cpu", cpuRaw, fpvrRaw, allowFp16Tolerance = true)
-            val stockParity = computeParity("cpu", cpuRaw, stockRaw, allowFp16Tolerance = true)
+            val fpvrParity = computeParity("cpu", cpuRaw, fpvrAgg.representative, allowFp16Tolerance = true)
+            val stockParity = computeParity("cpu", cpuRaw, stockAgg.representative, allowFp16Tolerance = true)
 
             val legsView = listOf(
-                toLegView("cpu", "CPU · ARM64", cpuRaw, cpuParity, cpuBefore, cpuAfter),
-                toLegView("freepvr", "FreePVR · ${FreePvrIcdProvider.RELEASE_TAG.removePrefix("freepvr-android-")}", fpvrRaw, fpvrParity, fpvrBefore, fpvrAfter),
-                toLegView("stock_vulkan", "Stock Vulkan · System", stockRaw, stockParity, stockBefore, stockAfter),
+                toLegView("cpu", "CPU · ARM64", cpuAgg, cpuParity),
+                toLegView("freepvr", "FreePVR · ${FreePvrIcdProvider.RELEASE_TAG.removePrefix("freepvr-android-")}", fpvrAgg, fpvrParity),
+                toLegView("stock_vulkan", "Stock Vulkan · System", stockAgg, stockParity),
             )
 
             val receiptLegs = listOf(
-                toReceiptLeg("cpu", ":worker_cpu", cpuRaw, cpuParity, cpuBefore, cpuAfter),
-                toReceiptLeg("freepvr", ":worker_freepvr", fpvrRaw, fpvrParity, fpvrBefore, fpvrAfter),
-                toReceiptLeg("stock_vulkan", ":worker_stock", stockRaw, stockParity, stockBefore, stockAfter),
+                toReceiptLeg("cpu", ":worker_cpu", cpuAgg, cpuParity),
+                toReceiptLeg("freepvr", ":worker_freepvr", fpvrAgg, fpvrParity),
+                toReceiptLeg("stock_vulkan", ":worker_stock", stockAgg, stockParity),
             )
 
             val reasons = mutableListOf<String>()
             if (!model.hashVerified) reasons += "unverified_custom_model"
-            if (!cpuRaw.optBoolean("ok", false)) reasons += "cpu_leg_failed"
-            if (!fpvrRaw.optBoolean("ok", false)) reasons += "freepvr_leg_failed"
+            if (!cpuAgg.allOk) reasons += "cpu_leg_failed"
+            if (!fpvrAgg.allOk) reasons += "freepvr_leg_failed"
             if (fpvrParity.status !in setOf("char_exact", "token_exact", "within_tolerance")) {
                 reasons += "freepvr_parity_mismatch"
             }
-            if (!stockRaw.optBoolean("ok", false)) reasons += "stock_vulkan_leg_failed"
+            if (!stockAgg.allOk) reasons += "stock_vulkan_leg_failed"
 
             val autoDecision = SchedulingPolicy.selectAutoBackend(Build.MODEL, model.manifestId ?: "custom")
             val receipt = BenchReceiptV1(
@@ -580,7 +684,7 @@ class WorkbenchController(private val context: Context) {
                     promptId = COMPARE_PROMPT_ID,
                     promptTokens = cpuRaw.optInt("prompt_tokens", 0),
                     maxTokens = profile.maxTokens,
-                    contextLength = 512,
+                    contextLength = COMPARE_CONTEXT_LENGTH,
                     threads = 4,
                     seed = 42,
                     temperature = 0.0,
@@ -650,33 +754,32 @@ class WorkbenchController(private val context: Context) {
     private fun toLegView(
         legId: String,
         title: String,
-        raw: JSONObject,
+        agg: LegAggregate,
         parity: ParityInfo,
-        before: HardwareSnapshot,
-        after: HardwareSnapshot,
     ): CompareLegView {
+        val raw = agg.representative
         val drv = raw.optJSONObject("driver") ?: JSONObject()
         return CompareLegView(
             legId = legId,
             title = title,
-            status = if (raw.optBoolean("ok", false)) "ok" else "failed",
+            status = if (agg.allOk) "ok" else "failed",
             driverName = drv.optString("driver_name", ""),
             driverInfo = drv.optString("driver_info", ""),
             isFreePvr = drv.optBoolean("vk_is_freepvr", false),
             identityVerified = drv.optBoolean("identity_verified", false),
-            decodeTps = raw.optDoubleOrNull("decode_tps"),
-            prefillTps = raw.optDoubleOrNull("prefill_tps"),
-            ttftMs = raw.optDoubleOrNull("ttft_ms"),
+            decodeTps = agg.decodeMedian,
+            prefillTps = agg.prefillMedian,
+            ttftMs = agg.ttftMedian,
             dispatches = drv.optLong("vk_gpu_dispatches", 0L),
             submits = drv.optLong("vk_queue_submits", 0L),
             mockFallbacks = drv.optLong("vk_mock_fallbacks", 0L),
             parityStatus = parity.status,
             parityPrefix = parity.matchingPrefixTokens,
             parityTotal = parity.totalComparedTokens,
-            thermalBefore = before.thermalHeadroom,
-            thermalAfter = after.thermalHeadroom,
-            batteryTempBefore = before.batteryTempC,
-            batteryTempAfter = after.batteryTempC,
+            thermalBefore = agg.before.thermalHeadroom,
+            thermalAfter = agg.after.thermalHeadroom,
+            batteryTempBefore = agg.before.batteryTempC,
+            batteryTempAfter = agg.after.batteryTempC,
             failureReason = raw.optStringOrNull("failure_reason"),
         )
     }
@@ -684,14 +787,12 @@ class WorkbenchController(private val context: Context) {
     private fun toReceiptLeg(
         legId: String,
         isolatedProcess: String,
-        raw: JSONObject,
+        agg: LegAggregate,
         parity: ParityInfo,
-        before: HardwareSnapshot,
-        after: HardwareSnapshot,
     ): LegInfo {
+        val raw = agg.representative
         val drv = raw.optJSONObject("driver") ?: JSONObject()
-        val ok = raw.optBoolean("ok", false)
-        val ttft = raw.optDoubleOrNull("ttft_ms")
+        val ok = agg.allOk
         return LegInfo(
             legId = legId,
             actualBackend = raw.optString("actual_backend", legId),
@@ -718,25 +819,25 @@ class WorkbenchController(private val context: Context) {
                 identityVerified = drv.optBoolean("identity_verified", false),
             ),
             timing = TimingInfo(
-                modelLoadMs = raw.optDoubleOrNull("model_load_ms"),
-                ttftMsSamples = if (ttft != null) listOf(ttft) else emptyList(),
-                ttftMsMedian = ttft,
-                ttftMsP95 = ttft,
-                prefillTpsMedian = raw.optDoubleOrNull("prefill_tps"),
-                decodeTpsMedian = raw.optDoubleOrNull("decode_tps"),
+                modelLoadMs = agg.modelLoadMedian,
+                ttftMsSamples = agg.ttftSamples,
+                ttftMsMedian = agg.ttftMedian,
+                ttftMsP95 = agg.ttftP95,
+                prefillTpsMedian = agg.prefillMedian,
+                decodeTpsMedian = agg.decodeMedian,
                 tokensGenerated = raw.optInt("generated_tokens", 0),
-                totalWallMs = raw.optDoubleOrNull("total_wall_ms"),
+                totalWallMs = agg.totalWallMs,
             ),
             parity = parity,
             telemetry = TelemetryInfo(
-                thermalHeadroomBefore = before.thermalHeadroom,
-                thermalHeadroomAfter = after.thermalHeadroom,
-                thermalStatusBefore = before.thermalStatus,
-                thermalStatusAfter = after.thermalStatus,
-                batteryTempCBefore = before.batteryTempC,
-                batteryTempCAfter = after.batteryTempC,
-                batteryLevelPctBefore = before.batteryPct,
-                batteryLevelPctAfter = after.batteryPct,
+                thermalHeadroomBefore = agg.before.thermalHeadroom,
+                thermalHeadroomAfter = agg.after.thermalHeadroom,
+                thermalStatusBefore = agg.before.thermalStatus,
+                thermalStatusAfter = agg.after.thermalStatus,
+                batteryTempCBefore = agg.before.batteryTempC,
+                batteryTempCAfter = agg.after.batteryTempC,
+                batteryLevelPctBefore = agg.before.batteryPct,
+                batteryLevelPctAfter = agg.after.batteryPct,
                 energyJPerTok = null,
                 energyMeasurementSource = "unvalidated_battery_manager_only",
                 energyUnvalidatedReason = "battery_manager_insufficient_for_d12_energy",
@@ -747,6 +848,24 @@ class WorkbenchController(private val context: Context) {
                 emptyList()
             },
         )
+    }
+
+    private fun medianOf(values: List<Double>): Double? {
+        if (values.isEmpty()) return null
+        val sorted = values.sorted()
+        val mid = sorted.size / 2
+        return if (sorted.size % 2 == 1) {
+            sorted[mid]
+        } else {
+            (sorted[mid - 1] + sorted[mid]) / 2.0
+        }
+    }
+
+    private fun p95Of(values: List<Double>): Double? {
+        if (values.isEmpty()) return null
+        val sorted = values.sorted()
+        val rank = ceil(0.95 * sorted.size).toInt().coerceIn(1, sorted.size)
+        return sorted[rank - 1]
     }
 
     private fun readCpuFeatures(): List<String> = try {
@@ -776,5 +895,11 @@ class WorkbenchController(private val context: Context) {
     companion object {
         const val COMPARE_PROMPT_ID = "unified_memory_3_bullets_v1"
         const val COMPARE_PROMPT = "Write a concise 3-bullet summary of why unified memory helps mobile GPU compute."
+        const val IMPORT_BASE_CONTEXT_LENGTH = 512
+        const val COMPARE_CONTEXT_LENGTH = 512
+
+        fun chatContextLength(ramGbClass: Int): Int = if (ramGbClass <= 8) 512 else 1024
+
+        fun chatMaxTokens(ramGbClass: Int): Int = if (ramGbClass <= 8) 128 else 192
     }
 }

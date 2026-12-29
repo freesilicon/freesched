@@ -6,6 +6,7 @@ import com.freesilicon.freesched.policy.ReferenceModelManifest
 import com.freesilicon.freesched.policy.SchedulingPolicy
 import com.freesilicon.freesched.runtime.BackendId
 import com.freesilicon.freesched.runtime.FailureCode
+import com.freesilicon.freesched.runtime.InferenceParams
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -66,5 +67,22 @@ class SchedulingPolicyTest {
         )
         assertFalse(long8gb.allowed)
         assertEquals(FailureCode.OOM_GUARD_REFUSED, long8gb.failureCode)
+
+        val short8gb = SchedulingPolicy.checkModelEligibility(
+            modelId = ReferenceModelManifest.QWEN3_4B_ID,
+            modelSizeBytes = ReferenceModelManifest.QWEN3_4B_SIZE_BYTES,
+            contextLength = 512,
+            ramTotalMib = 7_600L,
+            ramAvailableMib = 5_000L,
+        )
+        assertTrue(short8gb.allowed)
+        assertEquals(FailureCode.NONE, short8gb.failureCode)
+    }
+
+    @Test
+    fun inferenceParamsDefaultsFlashAttnToFalseForStockCompatibility() {
+        val params = InferenceParams(prompt = "hello", promptId = "test")
+        assertFalse(params.flashAttnEnabled)
+        assertFalse(params.disableVulkanF16)
     }
 }

@@ -67,6 +67,8 @@ object LlamaCppNative {
 
     external fun nativeGetCpuVariant(): String
     external fun nativeRequestCancel()
+    external fun nativeClearCancel()
+    external fun nativeIsCancelRequested(): Boolean
 
     external fun nativeGetDeviceSummary(): String
 
@@ -190,6 +192,8 @@ class LlamaCppRuntime(
         val gpuLayersReq = if (backend == BackendId.CPU || backend == BackendId.AUTO) 0 else params.gpuLayers
         val enableVulkan = backend == BackendId.STOCK_VULKAN || backend == BackendId.FREEPVR
 
+        LlamaCppNative.nativeClearCancel()
+
         if (enableVulkan) {
             val mode = if (backend == BackendId.FREEPVR) {
                 LlamaCppNative.BRIDGE_MODE_FREEPVR
@@ -303,7 +307,7 @@ class LlamaCppRuntime(
             val genCount = stats[1].toInt().coerceIn(0, tokenBuf.size)
             val tokenIds = tokenBuf.copyOf(genCount).toList()
             val outSha = sha256Utf8(text)
-            val okDispatches = !enableVulkan || snap.cmdDispatchCount > 0L
+            val okDispatches = !enableVulkan || snap.cmdDispatchCount > 0L || LlamaCppNative.nativeIsCancelRequested()
             val okIdentity = !enableVulkan || (
                 snap.identityVerified &&
                     !snap.identityMismatch &&
