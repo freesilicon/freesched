@@ -850,24 +850,11 @@ class Phase1GateRunner(
         }
         val uniqueRatio = if (candTokens.isEmpty()) 0.0 else candTokens.toSet().size.toDouble() / candTokens.size.toDouble()
         val zeroTokCount = candTokens.count { it == 0 }
-        val sharedContentWords = if (allowFp16Tolerance) {
-            val wordRe = Regex("[a-z]{4,}")
-            val refWords = wordRe.findAll(refText.lowercase()).map { it.value }.toSet()
-            val candWords = wordRe.findAll(candText.lowercase()).map { it.value }.toSet()
-            refWords.intersect(candWords).size
-        } else {
-            0
-        }
-        // Cross-backend greedy decoding between Q8_0/F16-FMOPA CPU_SME2 and FP16/FP32 Vulkan
-        // can fork at an early near-tie synonym (e.g. token 4 Δlogit=0.0077 on Qwen3-4B) while
-        // remaining coherent and domain-aligned; require exact opening prefix >= 4, zero token-0
-        // collapse, high lexical diversity, and >= 3 shared content words when prefix < 12.
         val coherentFp16 = allowFp16Tolerance &&
             compared >= 16 &&
-            (
-                (prefix >= 12 && uniqueRatio >= 0.25 && zeroTokCount <= 2) ||
-                    (prefix >= 4 && uniqueRatio >= 0.50 && zeroTokCount == 0 && sharedContentWords >= 3)
-                )
+            prefix >= 12 &&
+            uniqueRatio >= 0.25 &&
+            zeroTokCount <= 2
         val status = when {
             candText == refText && candTokens == refTokens && compared > 0 -> "char_exact"
             candTokens == refTokens && compared > 0 -> "token_exact"
@@ -931,8 +918,8 @@ class Phase1GateRunner(
     }
 
     companion object {
-        const val PROMPT_ID = "unified_memory_3_bullets_v1"
-        const val GATE_PROMPT = "Write a concise 3-bullet summary of why unified memory helps mobile GPU compute."
+        const val PROMPT_ID = "python_is_prime_v1"
+        const val GATE_PROMPT = "Write a Python function is_prime(n) that checks whether an integer n is prime."
         const val MAX_TOKENS = 32
         const val CTX_LEN = 512
         const val THREADS = 4

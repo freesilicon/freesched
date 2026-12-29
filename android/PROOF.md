@@ -46,25 +46,27 @@ On both devices inside the unprivileged app sandbox (frozen `freesched.bench.v1`
 | `tpu_direct` / `tpu_southbound` | `eacces_unrooted` / `disabled_default` | `eacces_unrooted` / `disabled_default` |
 | Auto-selected CPU ISA variant (`GGML_CPU_ALL_VARIANTS`) | `libggml-cpu-android_armv9.2_2.so` (`CPU_FREESCHED_SME2` `extra_buffer_type` index 0) | `libggml-cpu-android_armv9.0_1.so` (`CPU_REPACK` NEON) |
 
-### Matched 4-Leg Matrix (`Qwen3-4B-Instruct-2507 Q4_K_M`, 32 greedy tokens, seed 42, `temp=0`, `top_k=1`)
+### Matched 4-Leg Matrix (`Qwen3-4B-Instruct-2507 Q4_K_M`, `python_is_prime_v1`, 32 greedy tokens, seed 42, `temp=0`, `top_k=1`)
+
+All 6 verified CPU & FreePVR legs across both Tensor G6 and Tensor G5 produced the exact same 32-token output (`sha256: a787de0ab148...`, **`32/32 char_exact`**).
 
 #### Device 1: Pixel 11 Pro XL (Tensor G6, `CXTP-48-1536`, SME2 Active, `splits=1`) — 13/13 Assertions PASS
 
 | Leg | Process | FA | Mode | Load (ms) | TTFT (ms) | Prefill (tok/s) | Decode (tok/s) | Peak `VmHWM` (MiB) | Dispatches / Submits | Parity vs CPU | Output |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| `FreeSched CPU_SME2` | `:worker_cpu` | ON | Load-time pack + 1T F16-FMOPA prefill + 4T `USDOT`/`SDOT` decode (`extra_buffer_type`) | 1,742 | **395.4** | **43.06** | **7.80** *(vs 3.74 `CPU_REPACK`)* | **3,213.4** *(2,069 MiB evicted; -1,727 MiB vs `CPU_REPACK`)* | 249 prefill / 7,815 decode (`0` fallbacks) | `reference` (32/32) | Coherent (`"- Unified memory reduces data movement..."`) |
-| FreePVR (`fd3e5be7`) | `:worker_freepvr` | ON (`sgs64`) | FP16 | 726 | 4,381.6 | **9.05** *(2.14× Stock)* | **3.51** *(1.46× Stock)* | 2,527.9 | 1988 / 326 (`mock=0`) | `within_tolerance` (4/32 prefix; `Δlogit=0.0077` synonym fork) | Coherent (`"- Unified memory eliminates the need..."`) |
-| FreePVR (`fd3e5be7`) | `:worker_freepvr` | ON (`sgs64`) | FP32 (`DISABLE_F16`) | 985 | 4,401.1 | 8.48 | 3.51 | 2,527.2 | 1988 / 326 (`mock=0`) | `within_tolerance` vs CPU; **`char_exact` 32/32 vs FP16** | Bit-identical to FreePVR FP16 (`d8e8f0fd...`) |
-| Stock ImgTec (`26.1@6967606`) | `:worker_stock` | OFF (ON `SIGABRT`s) | FP16 | 902 | 4,034.6 | 4.22 | 2.41 | 2,822.2 | 2345 / 361 (`mock=0`) | `mismatch` (0/32) | Corrupt gibberish |
+| `FreeSched CPU_SME2` | `:worker_cpu` | ON | Load-time pack + 1T F16-FMOPA prefill + 4T `USDOT`/`SDOT` decode (`extra_buffer_type`) | 1,706 | 808.5 | 21.05 | **7.24** *(vs 3.74 `CPU_REPACK`)* | **3,213.5** *(2,069 MiB evicted; -1,727 MiB vs `CPU_REPACK`)* | 249 prefill / 7,815 decode (`0` fallbacks) | `reference` (32/32) | Coherent (`" A prime number is a natural number..."`, `a787de0ab148...`) |
+| FreePVR (`fd3e5be7`) | `:worker_freepvr` | ON (`sgs64`) | FP16 | 728 | 4,395.8 | **9.05** *(2.13× Stock)* | **3.51** *(2.37× Stock)* | 2,527.8 | 1988 / 326 (`mock=0`) | **`char_exact` (32/32)** | Bit-identical to `FreeSched CPU_SME2` (`a787de0ab148...`) |
+| FreePVR (`fd3e5be7`) | `:worker_freepvr` | ON (`sgs64`) | FP32 (`DISABLE_F16`) | 721 | 4,419.9 | 8.87 | 3.51 | 2,527.6 | 1988 / 326 (`mock=0`) | **`char_exact` 32/32 vs CPU & FP16** | Bit-identical (`a787de0ab148...`) |
+| Stock ImgTec (`26.1@6967606`) | `:worker_stock` | OFF (ON `SIGABRT`s) | FP16 | 884 | 4,013.6 | 4.24 | 1.48 | 2,822.3 | 2345 / 361 (`mock=0`) | `mismatch` (0/32) | Corrupt multilingual gibberish |
 
 #### Device 2: Pixel 10 Pro Fold (Tensor G5, `DXT-48-1536`, Clean NEON Fallback) — 13/13 Assertions PASS
 
 | Leg | Process | FA | Mode | Load (ms) | TTFT (ms) | Prefill (tok/s) | Decode (tok/s) | Peak `VmHWM` (MiB) | Dispatches / Submits | Parity vs CPU | Output |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| CPU (`armv9.0_1`) | `:worker_cpu` | ON | `CPU_REPACK` NEON fallback (`sme2=false`) | 1,849 | 396.7 | 42.92 | 9.00 | 4,974.0 | 0 / 0 | `reference` (32/32) | Coherent (`"- Unified memory eliminates the need..."`) |
-| FreePVR (`fd3e5be7`) | `:worker_freepvr` | ON (`sgs64`) | FP16 | 626 | 5,969.9 | **7.01** *(2.79× Stock)* | 2.51 | 2,563.2 | 1988 / 326 (`mock=0`) | `within_tolerance` (18/32) | Coherent (`"- Unified memory eliminates the need..."`) |
-| FreePVR (`fd3e5be7`) | `:worker_freepvr` | ON (`sgs64`) | FP32 (`DISABLE_F16`) | — | — | — | 2.51 | — | 1988 / 326 (`mock=0`) | `within_tolerance` (18/32); **`char_exact` 32/32 vs FP16** | Bit-identical to FreePVR FP16 |
-| Stock ImgTec (`26.1@6967606`) | `:worker_stock` | OFF (ON `SIGABRT`s) | FP16 | 803 | 6,786.2 | 2.51 | 3.48 | 2,858.5 | 2345 / 361 (`mock=0`) | `mismatch` (0/32) | Corrupt gibberish |
+| CPU (`armv9.0_1`) | `:worker_cpu` | ON | `CPU_REPACK` NEON fallback (`sme2=false`) | 1,811 | 386.9 | 44.02 | 9.00 | 4,973.6 | 0 / 0 | `reference` (32/32) | Coherent (`" A prime number is a natural number..."`, `a787de0ab148...`) |
+| FreePVR (`fd3e5be7`) | `:worker_freepvr` | ON (`sgs64`) | FP16 | 647 | 6,016.9 | **6.95** *(2.77× Stock)* | 2.50 | 2,563.1 | 1988 / 326 (`mock=0`) | **`char_exact` (32/32)** | Bit-identical to CPU & Tensor G6 (`a787de0ab148...`) |
+| FreePVR (`fd3e5be7`) | `:worker_freepvr` | ON (`sgs64`) | FP32 (`DISABLE_F16`) | 633 | 5,980.7 | 7.15 | 2.49 | 2,563.0 | 1988 / 326 (`mock=0`) | **`char_exact` 32/32 vs CPU & FP16** | Bit-identical (`a787de0ab148...`) |
+| Stock ImgTec (`26.1@6967606`) | `:worker_stock` | OFF (ON `SIGABRT`s) | FP16 | 802 | 6,769.4 | 2.51 | 3.43 | 2,858.2 | 2345 / 361 (`mock=0`) | `mismatch` (0/32) | Corrupt gibberish |
 
 ### Fail-Closed, Fault-Diff & Redaction Verification (Both Devices)
 
