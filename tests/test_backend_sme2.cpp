@@ -2233,6 +2233,154 @@ void test_q6_k_and_gemv_slice() {
     CHECK(fs_priv_sme2_mul_mat_packed_v1(&oma) == FS_OK);
     CHECK(std::isfinite(out) && out == 0.0f);
   }
+
+  /* 6. Exact zero-weight cancellation for Q4_0 (qs=0x88) and Q6_K (q6=32 -> 0) across both
+   * 64-col and general column branches of fs_priv_sme2_gemv_packed_slice_v1 (USDOT/SDOT/SMLAL). */
+  for (uint32_t zn : {1u, 64u}) {
+    /* Q4_0: d=1, all nibbles == 8 -> weight == 0 */
+    std::vector<fs_block_q4_0_t> z40(zn);
+    for (uint32_t i = 0; i < zn; ++i) {
+      z40[i].d = fs_f32_to_f16(1.0f);
+      for (uint8_t& q : z40[i].qs) q = 0x88u;
+    }
+    const size_t         sz40 = fs_priv_sme2_packed_size_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q4_0, zn, 32u, 0u);
+    std::vector<uint8_t> pk40(sz40);
+    fs_priv_sme2_pack_weights_v1_args_t pa40{};
+    pa40.struct_size = static_cast<uint32_t>(sizeof(pa40));
+    pa40.abi_version = FS_PRIV_SME2_ABI_V1;
+    pa40.src0        = z40.data();
+    pa40.src0_dtype  = FS_DTYPE_Q4_0;
+    pa40.dst         = pk40.data();
+    pa40.dst_bytes   = pk40.size();
+    pa40.n_dim       = zn;
+    pa40.k_dim       = 32u;
+    CHECK(fs_priv_sme2_pack_weights_v1(&pa40) == FS_OK);
+
+    std::vector<float> zx40(32u, 0.003f), zy40(zn, 1.0f);
+    zx40[0] = 1.0f;
+    fs_priv_sme2_gemv_packed_slice_v1_args_t sa40{};
+    sa40.struct_size       = static_cast<uint32_t>(sizeof(sa40));
+    sa40.abi_version       = FS_PRIV_SME2_ABI_V1;
+    sa40.packed_src0       = pk40.data();
+    sa40.packed_src0_bytes = pk40.size();
+    sa40.src1              = zx40.data();
+    sa40.src1_dtype        = FS_DTYPE_F32;
+    sa40.dst               = zy40.data();
+    sa40.dst_dtype         = FS_DTYPE_F32;
+    sa40.n_dim             = zn;
+    sa40.k_dim             = 32u;
+    sa40.slice_idx         = 0u;
+    sa40.slice_count       = 1u;
+    CHECK(fs_priv_sme2_gemv_packed_slice_v1(&sa40) == FS_OK);
+    for (uint32_t i = 0; i < zn; ++i) {
+      CHECK(std::fabs(zy40[i]) <= 1e-6f);
+    }
+
+    /* Q6_K: d=1, scales=1, ql=0, qh=0xaa (every 2-bit high part == 2 -> q6 == 32 -> q6-32 == 0) */
+    std::vector<fs_block_q6_k_t> z6k(zn);
+    std::memset(z6k.data(), 0, z6k.size() * sizeof(fs_block_q6_k_t));
+    for (uint32_t i = 0; i < zn; ++i) {
+      z6k[i].d = fs_f32_to_f16(1.0f);
+      for (int8_t& sc : z6k[i].scales) sc = 1;
+      for (uint8_t& h : z6k[i].qh) h = 0xaau;
+    }
+    const size_t         sz6k = fs_priv_sme2_packed_size_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q6_K, zn, 256u, 0u);
+    std::vector<uint8_t> pk6k(sz6k);
+    fs_priv_sme2_pack_weights_v1_args_t pa6k{};
+    pa6k.struct_size = static_cast<uint32_t>(sizeof(pa6k));
+    pa6k.abi_version = FS_PRIV_SME2_ABI_V1;
+    pa6k.src0        = z6k.data();
+    pa6k.src0_dtype  = FS_DTYPE_Q6_K;
+    pa6k.dst         = pk6k.data();
+    pa6k.dst_bytes   = pk6k.size();
+    pa6k.n_dim       = zn;
+    pa6k.k_dim       = 256u;
+    CHECK(fs_priv_sme2_pack_weights_v1(&pa6k) == FS_OK);
+
+    std::vector<float> zx6k(256u, 0.003f), zy6k(zn, 1.0f);
+    zx6k[0] = 1.0f;
+    fs_priv_sme2_gemv_packed_slice_v1_args_t sa6k{};
+    sa6k.struct_size       = static_cast<uint32_t>(sizeof(sa6k));
+    sa6k.abi_version       = FS_PRIV_SME2_ABI_V1;
+    sa6k.packed_src0       = pk6k.data();
+    sa6k.packed_src0_bytes = pk6k.size();
+    sa6k.src1              = zx6k.data();
+    sa6k.src1_dtype        = FS_DTYPE_F32;
+    sa6k.dst               = zy6k.data();
+    sa6k.dst_dtype         = FS_DTYPE_F32;
+    sa6k.n_dim             = zn;
+    sa6k.k_dim             = 256u;
+    sa6k.slice_idx         = 0u;
+    sa6k.slice_count       = 1u;
+    CHECK(fs_priv_sme2_gemv_packed_slice_v1(&sa6k) == FS_OK);
+    for (uint32_t i = 0; i < zn; ++i) {
+      CHECK(std::fabs(zy6k[i]) <= 1e-6f);
+    }
+  }
+
+  /* 7. Slice-count invariance (D7): uneven tail N=197 and slice_count > panels (1..16)
+   * produce identical output across Q4_K, Q4_0, and Q6_K. */
+  {
+    rng sr{20261229u};
+    for (fs_dtype_t wt : {FS_DTYPE_Q4_K, FS_DTYPE_Q4_0, FS_DTYPE_Q6_K}) {
+      const uint32_t sn = 197u;
+      const uint32_t sk = 256u;
+      std::vector<uint8_t> raw(weight_bytes(wt, sn, sk));
+      fill_weights(raw.data(), wt, sn, sk, &sr);
+      const size_t         psz = fs_priv_sme2_packed_size_v1(FS_PRIV_SME2_ABI_V1, wt, sn, sk, 0u);
+      std::vector<uint8_t> pk(psz);
+      fs_priv_sme2_pack_weights_v1_args_t pa{};
+      pa.struct_size = static_cast<uint32_t>(sizeof(pa));
+      pa.abi_version = FS_PRIV_SME2_ABI_V1;
+      pa.src0        = raw.data();
+      pa.src0_dtype  = wt;
+      pa.dst         = pk.data();
+      pa.dst_bytes   = pk.size();
+      pa.n_dim       = sn;
+      pa.k_dim       = sk;
+      CHECK(fs_priv_sme2_pack_weights_v1(&pa) == FS_OK);
+
+      std::vector<float> sx(sk), y_ref(sn, 0.0f);
+      for (float& v : sx) v = sr.unit();
+      fs_priv_sme2_gemv_packed_slice_v1_args_t sa{};
+      sa.struct_size       = static_cast<uint32_t>(sizeof(sa));
+      sa.abi_version       = FS_PRIV_SME2_ABI_V1;
+      sa.packed_src0       = pk.data();
+      sa.packed_src0_bytes = pk.size();
+      sa.src1              = sx.data();
+      sa.src1_dtype        = FS_DTYPE_F32;
+      sa.dst               = y_ref.data();
+      sa.dst_dtype         = FS_DTYPE_F32;
+      sa.n_dim             = sn;
+      sa.k_dim             = sk;
+      sa.slice_idx         = 0u;
+      sa.slice_count       = 1u;
+      CHECK(fs_priv_sme2_gemv_packed_slice_v1(&sa) == FS_OK);
+
+      for (uint32_t sc : {2u, 3u, 5u, 16u}) {
+        std::vector<float> y_sc(sn, -999.0f);
+        std::vector<std::thread> ths;
+        ths.reserve(sc);
+        std::atomic<int> err{0};
+        for (uint32_t si = 0u; si < sc; ++si) {
+          ths.emplace_back([&, si, sc]() {
+            fs_priv_sme2_gemv_packed_slice_v1_args_t la = sa;
+            la.dst         = y_sc.data();
+            la.slice_idx   = si;
+            la.slice_count = sc;
+            if (fs_priv_sme2_gemv_packed_slice_v1(&la) != FS_OK) {
+              err.fetch_add(1);
+            }
+          });
+        }
+        for (auto& th : ths) th.join();
+        CHECK(err.load() == 0);
+        for (uint32_t i = 0; i < sn; ++i) {
+          CHECK(y_sc[i] == y_ref[i]);
+        }
+      }
+    }
+  }
 }
 
 } /* namespace */

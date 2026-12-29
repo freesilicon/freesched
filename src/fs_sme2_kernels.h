@@ -32,6 +32,8 @@ struct fs_sme2_caps {
   bool f16f32;   /* FMOPA  ZA.S <- 2-way F16 x F16; the F16 kernel is optional */
   bool i8i32;    /* SMOPA  ZA.S <- 4-way I8 x I8 */
   bool i16i64;   /* Reported for diagnostics; no kernel depends on it */
+  bool dotprod;  /* FEAT_DotProd (SDOT) for fast packed NEON decode */
+  bool i8mm;     /* FEAT_I8MM (USDOT) for fast packed NEON decode */
   bool usable;   /* compiled && every feature the kernels need is present */
 };
 
