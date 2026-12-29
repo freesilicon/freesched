@@ -347,7 +347,7 @@ fun WorkbenchScreen(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (state.turns.isNotEmpty() && !state.isGenerating) {
+                if (state.turns.isNotEmpty() && !state.isBusy) {
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
@@ -586,7 +586,7 @@ fun WorkbenchScreen(
                     maxLines = 4,
                 )
             }
-            val canSend = !state.isGenerating &&
+            val canSend = !state.isBusy &&
                 promptText.isNotBlank() &&
                 state.importedModel?.uri != null &&
                 state.importedModel.oomAllowed &&
@@ -703,7 +703,7 @@ fun CompareScreen(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                val canRun = !state.isComparing &&
+                val canRun = !state.isBusy &&
                     state.importedModel?.uri != null &&
                     state.importedModel.oomAllowed &&
                     !state.importedModel.hashing
@@ -711,7 +711,7 @@ fun CompareScreen(
                     modifier = Modifier
                         .clip(RoundedCornerShape(16.dp))
                         .background(if (canRun) spectrum.focus else cs.surfaceContainerHigh)
-                        .clickable {
+                        .clickable(enabled = !state.isBusy && (state.importedModel == null || canRun)) {
                             if (state.importedModel == null) onPickModel() else if (canRun) onRunCompare()
                         }
                         .padding(horizontal = 14.dp, vertical = 10.dp),
@@ -719,6 +719,7 @@ fun CompareScreen(
                     Text(
                         text = when {
                             state.isComparing -> "Running..."
+                            state.isBusy -> "Busy..."
                             state.importedModel == null -> "Import"
                             else -> "Run 3-way"
                         },
@@ -741,7 +742,7 @@ fun CompareScreen(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
                             .background(if (active) cs.surfaceContainerHighest else cs.surfaceContainerLow)
-                            .clickable(enabled = !state.isComparing) { onSelectProfile(prof) }
+                            .clickable(enabled = !state.isBusy) { onSelectProfile(prof) }
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                     ) {
                         Text(
@@ -758,7 +759,7 @@ fun CompareScreen(
                         .weight(1f)
                         .clip(RoundedCornerShape(8.dp))
                         .background(if (state.includeFp32Check) cs.surfaceContainerHighest else cs.surfaceContainerLow)
-                        .clickable(enabled = !state.isComparing) { onToggleFp32() }
+                        .clickable(enabled = !state.isBusy) { onToggleFp32() }
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                 ) {
                     Text(

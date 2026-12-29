@@ -26,6 +26,7 @@ import com.freesilicon.freesched.workbench.ui.WorkbenchApp
 import com.freesilicon.freesched.workbench.ui.WorkbenchController
 import com.freesilicon.freesched.workbench.ui.WorkbenchUiState
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * In-memory process-scoped session holder (D18: zero disk/DB persistence).
@@ -36,6 +37,7 @@ private object WorkbenchSessionHolder {
     val ioExecutor = Executors.newSingleThreadExecutor()
     val workerExecutor = Executors.newSingleThreadExecutor()
     val mainHandler = Handler(Looper.getMainLooper())
+    val operationBusy = AtomicBoolean(false)
     var uiState by mutableStateOf(WorkbenchUiState())
 
     @Volatile
@@ -106,7 +108,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val state = WorkbenchSessionHolder.uiState
-            val activeWork = state.isGenerating || state.isComparing || state.isGateRunning
+            val activeWork = state.isBusy
             LaunchedEffect(activeWork) {
                 keepScreenOn(activeWork)
             }
@@ -138,11 +140,15 @@ class MainActivity : ComponentActivity() {
                     },
                     onSendPrompt = ::sendChatPrompt,
                     onStopGeneration = {
-                        WorkbenchSessionHolder.controller(applicationContext).cancelActiveRun()
+                        if (WorkbenchSessionHolder.uiState.isGenerating) {
+                            WorkbenchSessionHolder.controller(applicationContext).cancelActiveRun()
+                        }
                     },
                     onClearChat = {
-                        WorkbenchSessionHolder.updateState {
-                            it.copy(turns = emptyList(), streamingReply = "", statusNotice = "Session cleared")
+                        if (!WorkbenchSessionHolder.uiState.isBusy) {
+                            WorkbenchSessionHolder.updateState {
+                                it.copy(turns = emptyList(), streamingReply = "", statusNotice = "Session cleared")
+                            }
                         }
                     },
                     onCopyText = ::copyToClipboard,
@@ -217,6 +223,12 @@ class MainActivity : ComponentActivity() {
             }
             return
         }
+        if (!WorkbenchSessionHolder.operationBusy.compareAndSet(false, true)) {
+            WorkbenchSessionHolder.updateState {
+                it.copy(statusNotice = "Wait for the active worker operation to finish")
+            }
+            return
+        }
         val userTurn = ChatTurn(role = "user", text = prompt)
         val boundedHistory = (state.turns + userTurn).takeLast(MAX_MEMORY_TURNS)
         val promptChain = buildBoundedPromptChain(boundedHistory, state.hardware.ramGbClass)
@@ -275,6 +287,8 @@ class MainActivity : ComponentActivity() {
                         statusNotice = "Worker error: ${t.message ?: t.javaClass.simpleName}",
                     )
                 }
+            } finally {
+                WorkbenchSessionHolder.operationBusy.set(false)
             }
         }
     }
@@ -285,6 +299,12 @@ class MainActivity : ComponentActivity() {
         if (!model.oomAllowed) {
             WorkbenchSessionHolder.updateState {
                 it.copy(statusNotice = "Refused by OOM guard: ${model.oomReason}")
+            }
+            return
+        }
+        if (!WorkbenchSessionHolder.operationBusy.compareAndSet(false, true)) {
+            WorkbenchSessionHolder.updateState {
+                it.copy(statusNotice = "Wait for the active worker operation to finish")
             }
             return
         }
@@ -327,11 +347,16 @@ class MainActivity : ComponentActivity() {
                         compareProgress = "Compare failed: ${t.message ?: t.javaClass.simpleName}",
                     )
                 }
+            } finally {
+                WorkbenchSessionHolder.operationBusy.set(false)
             }
         }
     }
 
     private fun launchAutomatedGate(uri: Uri, label: String) {
+        if (!WorkbenchSessionHolder.operationBusy.compareAndSet(false, true)) {
+            return
+        }
         val appCtx = applicationContext
         WorkbenchSessionHolder.updateState { it.copy(isGateRunning = true) }
         WorkbenchSessionHolder.workerExecutor.execute {
@@ -342,11 +367,15 @@ class MainActivity : ComponentActivity() {
                 runner.runFromUri(uri, label)
             } finally {
                 WorkbenchSessionHolder.updateState { it.copy(isGateRunning = false) }
+                WorkbenchSessionHolder.operationBusy.set(false)
             }
         }
     }
 
     private fun runAutomatedGateAppFiles(modelName: String) {
+        if (!WorkbenchSessionHolder.operationBusy.compareAndSet(false, true)) {
+            return
+        }
         val appCtx = applicationContext
         WorkbenchSessionHolder.updateState { it.copy(isGateRunning = true) }
         WorkbenchSessionHolder.workerExecutor.execute {
@@ -357,6 +386,7 @@ class MainActivity : ComponentActivity() {
                 runner.run(modelName)
             } finally {
                 WorkbenchSessionHolder.updateState { it.copy(isGateRunning = false) }
+                WorkbenchSessionHolder.operationBusy.set(false)
             }
         }
     }

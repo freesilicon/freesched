@@ -175,7 +175,9 @@ data class WorkbenchUiState(
     val receiptJson: String? = null,
     val receiptValidStatus: String? = null,
     val hardware: HardwareSnapshot = HardwareSnapshot(),
-)
+) {
+    val isBusy: Boolean get() = isGenerating || isComparing || isGateRunning
+}
 
 object FencedCodeExtractor {
     private val FENCE_RE = Regex("```(?:[a-zA-Z0-9_+-]+)?\\n([\\s\\S]*?)```")

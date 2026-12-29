@@ -9,6 +9,7 @@
 #include <android/log.h>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -61,8 +62,111 @@ struct LoadedModelHandle {
   bool use_vulkan = false;
 };
 
+/* Return length of prefix consisting of complete UTF-8 sequences (plus any invalid bytes
+ * that cannot be completed by future tokens), leaving only a valid incomplete trailing sequence. */
+size_t utf8_complete_prefix_len(const std::string& s) {
+  size_t i = 0;
+  const size_t n = s.size();
+  while (i < n) {
+    const uint8_t c = static_cast<uint8_t>(s[i]);
+    if (c < 0x80u) {
+      ++i;
+    } else if ((c & 0xE0u) == 0xC0u) {
+      if (i + 2u > n) break;
+      const uint8_t c1 = static_cast<uint8_t>(s[i + 1u]);
+      i += ((c1 & 0xC0u) == 0x80u) ? 2u : 1u;
+    } else if ((c & 0xF0u) == 0xE0u) {
+      if (i + 3u > n) break;
+      const uint8_t c1 = static_cast<uint8_t>(s[i + 1u]);
+      const uint8_t c2 = static_cast<uint8_t>(s[i + 2u]);
+      if ((c1 & 0xC0u) != 0x80u) {
+        ++i;
+      } else if ((c2 & 0xC0u) != 0x80u) {
+        i += 2u;
+      } else {
+        i += 3u;
+      }
+    } else if ((c & 0xF8u) == 0xF0u) {
+      if (i + 4u > n) break;
+      const uint8_t c1 = static_cast<uint8_t>(s[i + 1u]);
+      const uint8_t c2 = static_cast<uint8_t>(s[i + 2u]);
+      const uint8_t c3 = static_cast<uint8_t>(s[i + 3u]);
+      if ((c1 & 0xC0u) != 0x80u) {
+        ++i;
+      } else if ((c2 & 0xC0u) != 0x80u) {
+        i += 2u;
+      } else if ((c3 & 0xC0u) != 0x80u) {
+        i += 3u;
+      } else {
+        i += 4u;
+      }
+    } else {
+      ++i;
+    }
+  }
+  return i;
+}
+
+/* Safely decode UTF-8 bytes into UTF-16 jchars for JNI NewString (CheckJNI-safe for
+ * 4-byte supplementary codepoints, NUL bytes, and malformed/truncated sequences). */
 jstring to_jstring(JNIEnv* env, const std::string& s) {
-  return env->NewStringUTF(s.c_str());
+  std::vector<jchar> utf16;
+  utf16.reserve(s.size());
+  size_t i = 0;
+  const size_t n = s.size();
+  while (i < n) {
+    const uint8_t c = static_cast<uint8_t>(s[i]);
+    if (c < 0x80u) {
+      utf16.push_back(static_cast<jchar>(c));
+      ++i;
+    } else if ((c & 0xE0u) == 0xC0u && i + 1u < n) {
+      const uint8_t c1 = static_cast<uint8_t>(s[i + 1u]);
+      if ((c1 & 0xC0u) == 0x80u) {
+        const uint32_t cp = ((c & 0x1Fu) << 6) | (c1 & 0x3Fu);
+        if (cp >= 0x80u) {
+          utf16.push_back(static_cast<jchar>(cp));
+          i += 2u;
+          continue;
+        }
+      }
+      utf16.push_back(static_cast<jchar>(0xFFFDu));
+      ++i;
+    } else if ((c & 0xF0u) == 0xE0u && i + 2u < n) {
+      const uint8_t c1 = static_cast<uint8_t>(s[i + 1u]);
+      const uint8_t c2 = static_cast<uint8_t>(s[i + 2u]);
+      if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u) {
+        const uint32_t cp = ((c & 0x0Fu) << 12) | ((c1 & 0x3Fu) << 6) | (c2 & 0x3Fu);
+        if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) {
+          utf16.push_back(static_cast<jchar>(cp));
+          i += 3u;
+          continue;
+        }
+      }
+      utf16.push_back(static_cast<jchar>(0xFFFDu));
+      ++i;
+    } else if ((c & 0xF8u) == 0xF0u && i + 3u < n) {
+      const uint8_t c1 = static_cast<uint8_t>(s[i + 1u]);
+      const uint8_t c2 = static_cast<uint8_t>(s[i + 2u]);
+      const uint8_t c3 = static_cast<uint8_t>(s[i + 3u]);
+      if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u && (c3 & 0xC0u) == 0x80u) {
+        const uint32_t cp =
+            ((c & 0x07u) << 18) | ((c1 & 0x3Fu) << 12) | ((c2 & 0x3Fu) << 6) | (c3 & 0x3Fu);
+        if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+          const uint32_t adj = cp - 0x10000u;
+          utf16.push_back(static_cast<jchar>(0xD800u + (adj >> 10)));
+          utf16.push_back(static_cast<jchar>(0xDC00u + (adj & 0x3FFu)));
+          i += 4u;
+          continue;
+        }
+      }
+      utf16.push_back(static_cast<jchar>(0xFFFDu));
+      ++i;
+    } else {
+      utf16.push_back(static_cast<jchar>(0xFFFDu));
+      ++i;
+    }
+  }
+  return env->NewString(utf16.data(), static_cast<jsize>(utf16.size()));
 }
 
 std::string from_jstring(JNIEnv* env, jstring js) {
@@ -534,6 +638,7 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
   const auto prefill_end = std::chrono::steady_clock::now();
 
   std::string output;
+  std::string utf8_pending;
   std::vector<int32_t> generated_ids;
   generated_ids.reserve(static_cast<size_t>(max_tokens));
 
@@ -562,12 +667,17 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
     char buf[256];
     const int32_t n = llama_token_to_piece(vocab, tok, buf, sizeof(buf), 0, false);
     if (n > 0) {
-      std::string piece(buf, static_cast<size_t>(n));
-      output += piece;
+      output.append(buf, static_cast<size_t>(n));
       if (callback && on_token_mid) {
-        jstring jp = to_jstring(env, piece);
-        env->CallVoidMethod(callback, on_token_mid, jp);
-        env->DeleteLocalRef(jp);
+        utf8_pending.append(buf, static_cast<size_t>(n));
+        const size_t ready = utf8_complete_prefix_len(utf8_pending);
+        if (ready > 0u) {
+          std::string chunk = utf8_pending.substr(0, ready);
+          utf8_pending.erase(0, ready);
+          jstring jp = to_jstring(env, chunk);
+          env->CallVoidMethod(callback, on_token_mid, jp);
+          env->DeleteLocalRef(jp);
+        }
       }
     }
 
@@ -582,6 +692,13 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
       llama_free(ctx);
       return nullptr;
     }
+  }
+
+  if (callback && on_token_mid && !utf8_pending.empty()) {
+    jstring jp = to_jstring(env, utf8_pending);
+    env->CallVoidMethod(callback, on_token_mid, jp);
+    env->DeleteLocalRef(jp);
+    utf8_pending.clear();
   }
 
   const auto wall_end = std::chrono::steady_clock::now();
