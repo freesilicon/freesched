@@ -1,6 +1,7 @@
 build/
 build-cmake/
 build-*/
+runs/
 dist/
 *.egg-info/
 python/*.egg-info/
@@ -12,5 +13,11 @@ __pycache__/
 *.a
 *.so
 *.dylib
+*.jks
+*.keystore
+android/local.properties
+android/.gradle/
+android/**/.cxx/
+android/**/build/
 .DS_Store
 compile_commands.json

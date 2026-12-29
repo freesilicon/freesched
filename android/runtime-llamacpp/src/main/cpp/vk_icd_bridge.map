@@ -1,0 +1,11 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+{
+  global:
+    fs_vk_bridge_*;
+    vkGetInstanceProcAddr;
+    vkGetDeviceProcAddr;
+    vkGetPhysicalDeviceFeatures2;
+    vkCmdCopyBuffer;
+  local:
+    *;
+};

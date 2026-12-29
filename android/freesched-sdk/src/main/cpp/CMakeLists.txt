@@ -4,7 +4,7 @@
 cmake_minimum_required(VERSION 3.22)
 project(freesched_android LANGUAGES C CXX)
 
-get_filename_component(FS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
+get_filename_component(FS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.." ABSOLUTE)
 
 add_library(freesched SHARED
   fs_jni.cpp
