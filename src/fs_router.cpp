@@ -29,6 +29,7 @@ static double fs_dtype_bytes_per_elem(fs_dtype_t dtype) {
     case FS_DTYPE_Q8_0: return 34.0 / 32.0;
     case FS_DTYPE_Q4_0: return 18.0 / 32.0;
     case FS_DTYPE_Q4_K: return 144.0 / 256.0;
+    case FS_DTYPE_Q6_K: return 210.0 / 256.0;
     default:            return 4.0;
   }
 }
@@ -145,7 +146,8 @@ float fs_estimate_op_internal(const fs_context_t* ctx, const fs_dev_info_t* dev,
   fs_estimate_op_work(op, &flops, &bytes, &weight_bytes);
   const uint32_t threshold = prefill_threshold > 0u ? prefill_threshold : FS_DEFAULT_PREFILL_M;
   const bool is_quant = op->weight_dtype == FS_DTYPE_I8 || op->weight_dtype == FS_DTYPE_Q8_0 ||
-                        op->weight_dtype == FS_DTYPE_Q4_0 || op->weight_dtype == FS_DTYPE_Q4_K;
+                        op->weight_dtype == FS_DTYPE_Q4_0 || op->weight_dtype == FS_DTYPE_Q4_K ||
+                        op->weight_dtype == FS_DTYPE_Q6_K;
   const double device_int8 = static_cast<double>(dev->peak_tops_int8) * 1000.0;
   const bool quant_gpu = is_quant && dev->dev == FS_DEV_GPU_VK;
   bool fp16_dequant = quant_gpu && (dev->prefer_fp16_dequant ||

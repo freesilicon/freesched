@@ -99,6 +99,7 @@ size_t weight_bytes(fs_dtype_t dtype, size_t n, size_t k) {
     case FS_DTYPE_Q8_0: return n * (k / FS_QK8_0) * sizeof(fs_block_q8_0_t);
     case FS_DTYPE_Q4_0: return n * (k / FS_QK8_0) * sizeof(fs_block_q4_0_t);
     case FS_DTYPE_Q4_K: return n * (k / FS_QK_K) * sizeof(fs_block_q4_k_t);
+    case FS_DTYPE_Q6_K: return n * (k / FS_QK_K) * sizeof(fs_block_q6_k_t);
     default:            return n * k * 4u;
   }
 }
@@ -122,13 +123,21 @@ void fill_weights(void* dst, fs_dtype_t dtype, size_t n, size_t k, rng* r) {
       blk[i].d = fs_f32_to_f16((0.25f + 0.75f * std::fabs(r->unit())) / 8.0f);
       for (uint8_t& q : blk[i].qs) q = static_cast<uint8_t>(r->next());
     }
-  } else {
+  } else if (dtype == FS_DTYPE_Q4_K) {
     fs_block_q4_k_t* blk = static_cast<fs_block_q4_k_t*>(dst);
     for (size_t i = 0; i < n * (k / FS_QK_K); ++i) {
       blk[i].d    = fs_f32_to_f16((0.25f + 0.75f * std::fabs(r->unit())) / 960.0f);
       blk[i].dmin = fs_f32_to_f16((0.25f + 0.75f * std::fabs(r->unit())) / 960.0f);
       for (uint8_t& s : blk[i].scales) s = static_cast<uint8_t>(r->next());
       for (uint8_t& q : blk[i].qs) q = static_cast<uint8_t>(r->next());
+    }
+  } else {
+    fs_block_q6_k_t* blk = static_cast<fs_block_q6_k_t*>(dst);
+    for (size_t i = 0; i < n * (k / FS_QK_K); ++i) {
+      blk[i].d = fs_f32_to_f16((0.25f + 0.75f * std::fabs(r->unit())) / 4096.0f);
+      for (uint8_t& v : blk[i].ql) v = static_cast<uint8_t>(r->next());
+      for (uint8_t& v : blk[i].qh) v = static_cast<uint8_t>(r->next());
+      for (int8_t& s : blk[i].scales) s = static_cast<int8_t>(r->i8());
     }
   }
 }
@@ -198,6 +207,23 @@ double weight_at(const void* b, fs_dtype_t dtype, size_t n, size_t k, size_t k_d
       const float   d_s    = fs_f16_to_f32(blk.d) * static_cast<float>(sc);
       const float   m_s    = fs_f16_to_f32(blk.dmin) * static_cast<float>(mn);
       return static_cast<double>(d_s * static_cast<float>(q) - m_s);
+    }
+    case FS_DTYPE_Q6_K: {
+      const fs_block_q6_k_t& blk =
+          static_cast<const fs_block_q6_k_t*>(b)[n * (k_dim / FS_QK_K) + k / FS_QK_K];
+      const size_t  in_blk = k % FS_QK_K;
+      const size_t  half   = in_blk / 128u;
+      const size_t  rem    = in_blk % 128u;
+      const size_t  quad   = rem / 32u;
+      const size_t  l      = rem % 32u;
+      const uint8_t ql_b   = blk.ql[half * 64u + (quad & 1u) * 32u + l];
+      const uint8_t qh_b   = blk.qh[half * 32u + l];
+      const uint8_t lo4    = (quad < 2u) ? (ql_b & 0x0fu) : (ql_b >> 4u);
+      const uint8_t hi2    = (qh_b >> (2u * quad)) & 3u;
+      const int     q      = static_cast<int>(lo4 | (hi2 << 4u)) - 32;
+      const int8_t  sc     = blk.scales[in_blk / 16u];
+      return static_cast<double>(fs_f16_to_f32(blk.d)) * static_cast<double>(sc) *
+             static_cast<double>(q);
     }
     default: return static_cast<const float*>(b)[n * k_dim + k];
   }
@@ -1682,6 +1708,57 @@ void test_priv_sme2_packed_bridge() {
     CHECK(fs_priv_sme2_mul_mat_packed_v1(&ma) == FS_ERR_INVALID_ARG);
   }
 
+  /* Odd Q4_0 block counts (k=32, 96) backed directly against a PROT_NONE guard page to prove
+   * fs_sme2_pack_bytes 4-vector stores never write past fs_priv_sme2_packed_size_v1(). */
+  for (uint32_t odd_k : {32u, 96u}) {
+    const uint32_t odd_n = 65u;
+    const size_t   sz =
+        fs_priv_sme2_packed_size_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q4_0, odd_n, odd_k, 0u);
+    CHECK(sz > 64u);
+    guarded src(weight_bytes(FS_DTYPE_Q4_0, odd_n, odd_k));
+    guarded dst_packed(sz);
+    fill_weights(src.buf.host_ptr, FS_DTYPE_Q4_0, odd_n, odd_k, &r);
+    fs_priv_sme2_pack_weights_v1_args_t pa{};
+    pa.struct_size = static_cast<uint32_t>(sizeof(pa));
+    pa.abi_version = FS_PRIV_SME2_ABI_V1;
+    pa.src0        = src.buf.host_ptr;
+    pa.src0_dtype  = FS_DTYPE_Q4_0;
+    pa.dst         = dst_packed.buf.host_ptr;
+    pa.dst_bytes   = sz;
+    pa.n_dim       = odd_n;
+    pa.k_dim       = odd_k;
+    CHECK(fs_priv_sme2_pack_weights_v1(&pa) == FS_OK);
+
+    std::vector<float> a_in(5u * odd_k), c_out(5u * odd_n);
+    for (float& v : a_in) v = r.unit();
+    fs_priv_sme2_mul_mat_packed_v1_args_t ma{};
+    ma.struct_size       = static_cast<uint32_t>(sizeof(ma));
+    ma.abi_version       = FS_PRIV_SME2_ABI_V1;
+    ma.packed_src0       = dst_packed.buf.host_ptr;
+    ma.packed_src0_bytes = sz;
+    ma.src1              = a_in.data();
+    ma.src1_dtype        = FS_DTYPE_F32;
+    ma.dst               = c_out.data();
+    ma.dst_dtype         = FS_DTYPE_F32;
+    ma.m_dim             = 5u;
+    ma.n_dim             = odd_n;
+    ma.k_dim             = odd_k;
+    CHECK(fs_priv_sme2_mul_mat_packed_v1(&ma) == FS_OK);
+    double worst = 0.0;
+    for (uint32_t i = 0; i < 5u; ++i) {
+      for (uint32_t j = 0; j < odd_n; ++j) {
+        double acc = 0.0;
+        for (uint32_t x = 0; x < odd_k; ++x) {
+          acc += static_cast<double>(a_in[i * odd_k + x]) *
+                 weight_at(src.buf.host_ptr, FS_DTYPE_Q4_0, j, x, odd_k);
+        }
+        const double err = std::fabs(acc - c_out[i * odd_n + j]);
+        worst            = err > worst || std::isnan(err) ? err : worst;
+      }
+    }
+    CHECK(worst <= 1.5e-2);
+  }
+
   /* Scale-overflow rejection during pack + graceful FP32 fallback on FAST_F16 on-demand. */
   {
     fs_block_q4_k_t blk{};
@@ -1792,6 +1869,273 @@ void test_priv_sme2_packed_bridge() {
   }
 }
 
+void test_q6_k_and_gemv_slice() {
+  const fs_sme2_caps& caps = fs_sme2_probe();
+  CHECK(fs_priv_sme2_supports_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q6_K, 16u, 64u, 255u, 0u) == 0);
+  CHECK(fs_priv_sme2_supports_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q6_K, 16u, 64u, 256u, 0u) ==
+        ((caps.usable && caps.f16f32) ? 1 : 0));
+
+  if (!caps.usable || !caps.f16f32) {
+    return;
+  }
+
+  rng r = {0x6b6b1234u};
+
+  /* 1. Q6_K packed GEMM + GEMV parity across F32/F16 I/O and non-aligned shapes. */
+  const uint32_t ms[] = {1u, 17u, 65u};
+  const uint32_t ns[] = {1u, 19u, 63u, 130u};
+  const uint32_t ks[] = {256u, 512u};
+  for (uint32_t k : ks) {
+    for (uint32_t n : ns) {
+      guarded b(weight_bytes(FS_DTYPE_Q6_K, n, k));
+      fill_weights(b.buf.host_ptr, FS_DTYPE_Q6_K, n, k, &r);
+      const size_t sz = fs_priv_sme2_packed_size_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q6_K, n, k, 0u);
+      CHECK(sz > 64u);
+      guarded packed(sz);
+      fs_priv_sme2_pack_weights_v1_args_t pa{};
+      pa.struct_size = static_cast<uint32_t>(sizeof(pa));
+      pa.abi_version = FS_PRIV_SME2_ABI_V1;
+      pa.src0        = b.buf.host_ptr;
+      pa.src0_dtype  = FS_DTYPE_Q6_K;
+      pa.dst         = packed.buf.host_ptr;
+      pa.dst_bytes   = sz;
+      pa.n_dim       = n;
+      pa.k_dim       = k;
+      CHECK(fs_priv_sme2_pack_weights_v1(&pa) == FS_OK);
+
+      for (uint32_t m : ms) {
+        for (int io = 0; io < 2; ++io) {
+          const fs_dtype_t at = (io == 0) ? FS_DTYPE_F32 : FS_DTYPE_F16;
+          const fs_dtype_t ct = (io == 0) ? FS_DTYPE_F32 : FS_DTYPE_F16;
+          guarded          a(m * k * (at == FS_DTYPE_F16 ? 2u : 4u));
+          guarded          c(m * n * (ct == FS_DTYPE_F16 ? 2u : 4u));
+          for (uint32_t i = 0; i < m * k; ++i) set_act(a.buf.host_ptr, at, i, r.unit());
+
+          fs_priv_sme2_mul_mat_packed_v1_args_t ma{};
+          ma.struct_size       = static_cast<uint32_t>(sizeof(ma));
+          ma.abi_version       = FS_PRIV_SME2_ABI_V1;
+          ma.packed_src0       = packed.buf.host_ptr;
+          ma.packed_src0_bytes = sz;
+          ma.src1              = a.buf.host_ptr;
+          ma.src1_dtype        = at;
+          ma.dst               = c.buf.host_ptr;
+          ma.dst_dtype         = ct;
+          ma.m_dim             = m;
+          ma.n_dim             = n;
+          ma.k_dim             = k;
+          CHECK(fs_priv_sme2_mul_mat_packed_v1(&ma) == FS_OK);
+
+          double worst = 0.0;
+          for (uint32_t row = 0; row < m; ++row) {
+            for (uint32_t col = 0; col < n; ++col) {
+              double ref = 0.0;
+              for (uint32_t kk = 0; kk < k; ++kk) {
+                ref += static_cast<double>(get_act(a.buf.host_ptr, at, row * k + kk)) *
+                       weight_at(b.buf.host_ptr, FS_DTYPE_Q6_K, col, kk, k);
+              }
+              const double got = static_cast<double>(get_act(c.buf.host_ptr, ct, row * n + col));
+              const double err = std::fabs(got - ref);
+              if (err > worst) worst = err;
+            }
+          }
+          CHECK(worst < 0.05);
+        }
+      }
+    }
+  }
+
+  /* 1b. Multi-K-block resume path (K = 2048 > kFmopaK * 1.5) for Q4_K, Q4_0, and Q6_K. */
+  const fs_dtype_t kblk_dtypes[] = {FS_DTYPE_Q4_K, FS_DTYPE_Q4_0, FS_DTYPE_Q6_K};
+  for (fs_dtype_t dt : kblk_dtypes) {
+    constexpr uint32_t kM = 19u, kN = 130u, kK = 2048u;
+    guarded            b(weight_bytes(dt, kN, kK));
+    fill_weights(b.buf.host_ptr, dt, kN, kK, &r);
+    const size_t sz = fs_priv_sme2_packed_size_v1(FS_PRIV_SME2_ABI_V1, dt, kN, kK, 0u);
+    CHECK(sz > 64u);
+    guarded packed(sz);
+    fs_priv_sme2_pack_weights_v1_args_t pa{};
+    pa.struct_size = static_cast<uint32_t>(sizeof(pa));
+    pa.abi_version = FS_PRIV_SME2_ABI_V1;
+    pa.src0        = b.buf.host_ptr;
+    pa.src0_dtype  = dt;
+    pa.dst         = packed.buf.host_ptr;
+    pa.dst_bytes   = sz;
+    pa.n_dim       = kN;
+    pa.k_dim       = kK;
+    CHECK(fs_priv_sme2_pack_weights_v1(&pa) == FS_OK);
+
+    for (int io = 0; io < 2; ++io) {
+      const fs_dtype_t at = (io == 0) ? FS_DTYPE_F32 : FS_DTYPE_F16;
+      const fs_dtype_t ct = (io == 0) ? FS_DTYPE_F32 : FS_DTYPE_F16;
+      guarded          a(kM * kK * (at == FS_DTYPE_F16 ? 2u : 4u));
+      guarded          c(kM * kN * (ct == FS_DTYPE_F16 ? 2u : 4u));
+      for (uint32_t i = 0; i < kM * kK; ++i) set_act(a.buf.host_ptr, at, i, r.unit());
+
+      fs_priv_sme2_mul_mat_packed_v1_args_t ma{};
+      ma.struct_size       = static_cast<uint32_t>(sizeof(ma));
+      ma.abi_version       = FS_PRIV_SME2_ABI_V1;
+      ma.packed_src0       = packed.buf.host_ptr;
+      ma.packed_src0_bytes = sz;
+      ma.src1              = a.buf.host_ptr;
+      ma.src1_dtype        = at;
+      ma.dst               = c.buf.host_ptr;
+      ma.dst_dtype         = ct;
+      ma.m_dim             = kM;
+      ma.n_dim             = kN;
+      ma.k_dim             = kK;
+      CHECK(fs_priv_sme2_mul_mat_packed_v1(&ma) == FS_OK);
+
+      double worst = 0.0;
+      for (uint32_t row = 0; row < kM; ++row) {
+        for (uint32_t col = 0; col < kN; ++col) {
+          double ref = 0.0;
+          for (uint32_t kk = 0; kk < kK; ++kk) {
+            ref += static_cast<double>(get_act(a.buf.host_ptr, at, row * kK + kk)) *
+                   weight_at(b.buf.host_ptr, dt, col, kk, kK);
+          }
+          const double got = static_cast<double>(get_act(c.buf.host_ptr, ct, row * kN + col));
+          const double err = std::fabs(got - ref);
+          if (err > worst) worst = err;
+        }
+      }
+      CHECK(worst < 0.15);
+    }
+  }
+
+  /* 2. Q6_K scale-overflow guard: |d| > 15.0f rejected on pack, falls back cleanly on direct. */
+  {
+    fs_block_q6_k_t blk{};
+    blk.d         = fs_f32_to_f16(20.0f);
+    blk.scales[0] = 1;
+    for (uint8_t& v : blk.ql) v = 0x11u; /* q = 1 - 32 = -31 */
+    for (uint8_t& v : blk.qh) v = 0u;
+    const size_t         sz = fs_priv_sme2_packed_size_v1(FS_PRIV_SME2_ABI_V1, FS_DTYPE_Q6_K, 1u, 256u, 0u);
+    std::vector<uint8_t> packed(sz);
+    fs_priv_sme2_pack_weights_v1_args_t pa{};
+    pa.struct_size = static_cast<uint32_t>(sizeof(pa));
+    pa.abi_version = FS_PRIV_SME2_ABI_V1;
+    pa.src0        = &blk;
+    pa.src0_dtype  = FS_DTYPE_Q6_K;
+    pa.dst         = packed.data();
+    pa.dst_bytes   = packed.size();
+    pa.n_dim       = 1u;
+    pa.k_dim       = 256u;
+    CHECK(fs_priv_sme2_pack_weights_v1(&pa) == FS_ERR_UNSUPPORTED);
+
+    std::vector<float> a(256u, 0.0f);
+    a[0] = 1.0f;
+    float out_direct = 0.0f;
+    fs_priv_sme2_mul_mat_v1_args_t da{};
+    da.struct_size = static_cast<uint32_t>(sizeof(da));
+    da.abi_version = FS_PRIV_SME2_ABI_V1;
+    da.flags       = FS_PRIV_SME2_FLAG_FAST_F16;
+    da.src0        = &blk;
+    da.src0_dtype  = FS_DTYPE_Q6_K;
+    da.src1        = a.data();
+    da.src1_dtype  = FS_DTYPE_F32;
+    da.dst         = &out_direct;
+    da.dst_dtype   = FS_DTYPE_F32;
+    da.m_dim       = 1u;
+    da.n_dim       = 1u;
+    da.k_dim       = 256u;
+    CHECK(fs_priv_sme2_mul_mat_v1(&da) == FS_OK);
+    /* k=0: ql[0]&0xf = 1, qh=0 -> q = 1 - 32 = -31, sc[0] = 1, d = 20 -> w = -620. */
+    CHECK(std::fabs(out_direct - (-620.0f)) <= 1e-3f);
+  }
+
+  /* 3. Stateless multi-thread pure-NEON fs_priv_sme2_gemv_packed_slice_v1 across Q4_K, Q4_0, Q6_K. */
+  const fs_dtype_t slice_dtypes[] = {FS_DTYPE_Q4_K, FS_DTYPE_Q4_0, FS_DTYPE_Q6_K};
+  const uint32_t   slice_ns[]     = {19u, 130u, 257u};
+  for (fs_dtype_t dt : slice_dtypes) {
+    const uint32_t k = (dt == FS_DTYPE_Q4_0) ? 96u : 512u;
+    for (uint32_t n : slice_ns) {
+      guarded b(weight_bytes(dt, n, k));
+      fill_weights(b.buf.host_ptr, dt, n, k, &r);
+      const size_t sz = fs_priv_sme2_packed_size_v1(FS_PRIV_SME2_ABI_V1, dt, n, k, 0u);
+      CHECK(sz > 64u);
+      guarded packed(sz);
+      fs_priv_sme2_pack_weights_v1_args_t pa{};
+      pa.struct_size = static_cast<uint32_t>(sizeof(pa));
+      pa.abi_version = FS_PRIV_SME2_ABI_V1;
+      pa.src0        = b.buf.host_ptr;
+      pa.src0_dtype  = dt;
+      pa.dst         = packed.buf.host_ptr;
+      pa.dst_bytes   = sz;
+      pa.n_dim       = n;
+      pa.k_dim       = k;
+      CHECK(fs_priv_sme2_pack_weights_v1(&pa) == FS_OK);
+
+      for (int io = 0; io < 2; ++io) {
+        const fs_dtype_t at = (io == 0) ? FS_DTYPE_F32 : FS_DTYPE_F16;
+        const fs_dtype_t ct = (io == 0) ? FS_DTYPE_F32 : FS_DTYPE_F16;
+        guarded          a(k * (at == FS_DTYPE_F16 ? 2u : 4u));
+        guarded          c(n * (ct == FS_DTYPE_F16 ? 2u : 4u));
+        for (uint32_t i = 0; i < k; ++i) set_act(a.buf.host_ptr, at, i, r.unit());
+
+        /* Test slice_count = 4 (and 8 when n=19 so some slices are empty no-ops). */
+        const uint32_t n_slices = (n == 19u) ? 8u : 4u;
+        int            bad[8]   = {};
+        std::vector<std::thread> pool;
+        for (uint32_t si = 0; si < n_slices; ++si) {
+          pool.emplace_back([&, si]() {
+            fs_priv_sme2_gemv_packed_slice_v1_args_t sa{};
+            sa.struct_size       = static_cast<uint32_t>(sizeof(sa));
+            sa.abi_version       = FS_PRIV_SME2_ABI_V1;
+            sa.packed_src0       = packed.buf.host_ptr;
+            sa.packed_src0_bytes = sz;
+            sa.src1              = a.buf.host_ptr;
+            sa.src1_dtype        = at;
+            sa.dst               = c.buf.host_ptr;
+            sa.dst_dtype         = ct;
+            sa.n_dim             = n;
+            sa.k_dim             = k;
+            sa.slice_idx         = si;
+            sa.slice_count       = n_slices;
+            if (fs_priv_sme2_gemv_packed_slice_v1(&sa) != FS_OK) {
+              ++bad[si];
+            }
+          });
+        }
+        for (std::thread& t : pool) t.join();
+        for (uint32_t si = 0; si < n_slices; ++si) CHECK(bad[si] == 0);
+
+        double worst = 0.0;
+        for (uint32_t col = 0; col < n; ++col) {
+          double ref = 0.0;
+          for (uint32_t kk = 0; kk < k; ++kk) {
+            ref += static_cast<double>(get_act(a.buf.host_ptr, at, kk)) *
+                   weight_at(b.buf.host_ptr, dt, col, kk, k);
+          }
+          const double got = static_cast<double>(get_act(c.buf.host_ptr, ct, col));
+          const double err = std::fabs(got - ref);
+          if (err > worst) worst = err;
+        }
+        CHECK(worst < 0.05);
+      }
+
+      /* Invalid slice args fail closed. */
+      fs_priv_sme2_gemv_packed_slice_v1_args_t bad_sa{};
+      bad_sa.struct_size       = static_cast<uint32_t>(sizeof(bad_sa));
+      bad_sa.abi_version       = FS_PRIV_SME2_ABI_V1;
+      bad_sa.packed_src0       = packed.buf.host_ptr;
+      bad_sa.packed_src0_bytes = sz;
+      std::vector<float> ax(k, 0.0f), cy(n, 0.0f);
+      bad_sa.src1        = ax.data();
+      bad_sa.src1_dtype  = FS_DTYPE_F32;
+      bad_sa.dst         = cy.data();
+      bad_sa.dst_dtype   = FS_DTYPE_F32;
+      bad_sa.n_dim       = n;
+      bad_sa.k_dim       = k;
+      bad_sa.slice_idx   = 0u;
+      bad_sa.slice_count = 0u;
+      CHECK(fs_priv_sme2_gemv_packed_slice_v1(&bad_sa) == FS_ERR_INVALID_ARG);
+      bad_sa.slice_idx   = 4u;
+      bad_sa.slice_count = 4u;
+      CHECK(fs_priv_sme2_gemv_packed_slice_v1(&bad_sa) == FS_ERR_INVALID_ARG);
+    }
+  }
+}
+
 } /* namespace */
 
 int main() {
@@ -1807,6 +2151,7 @@ int main() {
   test_q4_f16_kernels();
   test_ggml_mul_mat_bridge();
   test_priv_sme2_packed_bridge();
+  test_q6_k_and_gemv_slice();
   test_f16_output_rounding();
   test_int8_extremes();
   test_edge_semantics();

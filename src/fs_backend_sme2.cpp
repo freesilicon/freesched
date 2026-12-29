@@ -603,6 +603,7 @@ size_t tight_weight_row_bytes(fs_dtype_t dtype, size_t k_dim) {
     case FS_DTYPE_Q8_0: return (k_dim / FS_QK8_0) * sizeof(fs_block_q8_0_t);
     case FS_DTYPE_Q4_0: return (k_dim / FS_QK8_0) * sizeof(fs_block_q4_0_t);
     case FS_DTYPE_Q4_K: return (k_dim / FS_QK_K) * sizeof(fs_block_q4_k_t);
+    case FS_DTYPE_Q6_K: return (k_dim / FS_QK_K) * sizeof(fs_block_q6_k_t);
     default:            return 0u;
   }
 }
@@ -1118,10 +1119,11 @@ bool f16_act_rows_safe(const uint8_t* base, fs_dtype_t dtype, size_t stride, siz
 }
 
 /*
- * Verifies every Q4_0 / Q4_K block scale is finite and bounded so pre-multiplied FP16 sub-block
- * scales and dequantized FP16 weights cannot overflow binary16 (65504.0f):
+ * Verifies every Q4_0 / Q4_K / Q6_K block scale is finite and bounded so pre-multiplied FP16
+ * sub-block scales and dequantized FP16 weights cannot overflow binary16 (65504.0f):
  *   Q4_0: |d| <= 4096.0f -> |q - 8| * |d| <= 32768 < 65504.
  *   Q4_K: |d| <= 32.0f, |dmin| <= 512.0f -> |15 * 63 * d| + |63 * dmin| <= 62496 < 65504.
+ *   Q6_K: |d| <= 15.0f -> |32 * 128 * d| <= 61440 < 65504.
  */
 bool q4_scales_f16_safe(const uint8_t* b, size_t b_stride, fs_dtype_t dtype, size_t rows,
                         size_t k_dim) {
@@ -1153,16 +1155,30 @@ bool q4_scales_f16_safe(const uint8_t* b, size_t b_stride, fs_dtype_t dtype, siz
     }
     return true;
   }
+  if (dtype == FS_DTYPE_Q6_K) {
+    const size_t blocks = k_dim / FS_QK_K;
+    for (size_t r = 0; r < rows; ++r) {
+      const auto* row = reinterpret_cast<const fs_block_q6_k_t*>(b + r * b_stride);
+      for (size_t bi = 0; bi < blocks; ++bi) {
+        const float d = fs_f16_to_f32(row[bi].d);
+        if (!std::isfinite(d) || std::fabs(d) > 15.0f) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
   return false;
 }
 
 /*
- * Fast 2-way F16 -> F32 FMOPA GEMM for on-demand Q4_0 / Q4_K weights (needs caps.f16f32).
- * Returns false (letting caller fall back to exact FP32 FMOPA) if any activation or block scale
- * falls outside the safe finite binary16 range or scratch allocation fails.
+ * Fast 2-way F16 -> F32 FMOPA GEMM for on-demand Q4_0 / Q4_K / Q6_K weights (needs caps.f16f32).
+ * Returns false (letting caller fall back to exact FP32 FMOPA / reference) if any activation or
+ * block scale falls outside the safe finite binary16 range or scratch allocation fails.
  */
 bool gemm_q4_f16_ondemand(const gemm_view& v, size_t svl) {
-  if (!fs_sme2_probe().f16f32 || (v.b_dtype != FS_DTYPE_Q4_0 && v.b_dtype != FS_DTYPE_Q4_K) ||
+  if (!fs_sme2_probe().f16f32 ||
+      (v.b_dtype != FS_DTYPE_Q4_0 && v.b_dtype != FS_DTYPE_Q4_K && v.b_dtype != FS_DTYPE_Q6_K) ||
       v.m_dim == 0u || v.n_dim == 0u || v.k_dim == 0u) {
     return false;
   }
@@ -1173,23 +1189,26 @@ bool gemm_q4_f16_ondemand(const gemm_view& v, size_t svl) {
     return false;
   }
 
-  const size_t lanes       = svl / 4u;
-  const size_t cols        = kTiles * lanes;
-  const bool   is_q4_k     = v.b_dtype == FS_DTYPE_Q4_K;
-  const size_t blk_elems   = is_q4_k ? FS_QK_K : FS_QK8_0;
-  const size_t blk_bytes   = is_q4_k ? sizeof(fs_block_q4_k_t) : sizeof(fs_block_q4_0_t);
-  const size_t b_blk_vecs  = is_q4_k ? 160u : 18u;
-  const size_t a_blk_vecs  = blk_elems / 2u;
-  const size_t m_dim       = v.m_dim;
-  const size_t n_dim       = v.n_dim;
-  const size_t k_dim       = v.k_dim;
-  const bool   f16_in      = v.a_dtype == FS_DTYPE_F16;
-  const bool   f16_out     = v.c_dtype == FS_DTYPE_F16;
-  const bool   gemv        = m_dim == 1u;
-  const size_t chunk       = min_size(kChunkPanels * lanes, m_dim);
-  const size_t k_block     = !gemv && k_dim > kFmopaK + kFmopaK / 2u ? kFmopaK : k_dim;
-  const size_t max_blocks  = k_block / blk_elems;
-  const size_t c_cols      = k_block < k_dim ? div_ceil(n_dim, cols) * cols : cols;
+  const size_t lanes      = svl / 4u;
+  const size_t cols       = kTiles * lanes;
+  const bool   is_q4_k    = v.b_dtype == FS_DTYPE_Q4_K;
+  const bool   is_q6_k    = v.b_dtype == FS_DTYPE_Q6_K;
+  const size_t blk_elems  = (is_q4_k || is_q6_k) ? FS_QK_K : FS_QK8_0;
+  const size_t blk_bytes  = is_q6_k   ? sizeof(fs_block_q6_k_t)
+                            : is_q4_k ? sizeof(fs_block_q4_k_t)
+                                      : sizeof(fs_block_q4_0_t);
+  const size_t b_blk_vecs = is_q6_k ? 288u : (is_q4_k ? 160u : 18u);
+  const size_t a_blk_vecs = blk_elems / 2u;
+  const size_t m_dim      = v.m_dim;
+  const size_t n_dim      = v.n_dim;
+  const size_t k_dim      = v.k_dim;
+  const bool   f16_in     = v.a_dtype == FS_DTYPE_F16;
+  const bool   f16_out    = v.c_dtype == FS_DTYPE_F16;
+  const bool   gemv       = m_dim == 1u;
+  const size_t chunk      = min_size(kChunkPanels * lanes, m_dim);
+  const size_t k_block    = !gemv && k_dim > kFmopaK + kFmopaK / 2u ? kFmopaK : k_dim;
+  const size_t max_blocks = k_block / blk_elems;
+  const size_t c_cols     = k_block < k_dim ? div_ceil(n_dim, cols) * cols : cols;
 
   const size_t       a_vecs = gemv ? 0u : div_ceil(chunk, lanes) * max_blocks * a_blk_vecs + 3u;
   scratch<uint8_t>   a_pack(a_vecs * svl);
@@ -1208,17 +1227,21 @@ bool gemm_q4_f16_ondemand(const gemm_view& v, size_t svl) {
       narrow_f16(static_cast<const float*>(v.a), k_dim, a_row16.data);
       x16 = a_row16.data;
     }
-    const size_t blocks = k_dim / blk_elems;
+    const size_t blocks  = k_dim / blk_elems;
     const size_t b_bytes = blocks * blk_bytes;
     for (size_t n0 = 0; n0 < n_dim; n0 += cols) {
       const size_t nc = min_size(cols, n_dim - n0);
-      if (is_q4_k) {
+      if (is_q6_k) {
+        fs_sme2_pack_q6_k_f16(b_base + n0 * v.b_stride, v.b_stride, b_bytes, nc, b_pack.data);
+      } else if (is_q4_k) {
         fs_sme2_pack_q4_k_f16(b_base + n0 * v.b_stride, v.b_stride, b_bytes, nc, b_pack.data);
       } else {
         fs_sme2_pack_q4_0_f16(b_base + n0 * v.b_stride, v.b_stride, b_bytes, nc, b_pack.data);
       }
       const out_panel out = output_panel_view(v, 0u, n0, cols, c_tmp.data);
-      if (is_q4_k) {
+      if (is_q6_k) {
+        fs_sme2_gemv_q6_k_f16(blocks, x16, b_pack.data, out.data, nc);
+      } else if (is_q4_k) {
         fs_sme2_gemv_q4_k_f16(blocks, x16, b_pack.data, out.data, nc);
       } else {
         fs_sme2_gemv_q4_0_f16(blocks, x16, b_pack.data, out.data, nc);
@@ -1250,7 +1273,10 @@ bool gemm_q4_f16_ondemand(const gemm_view& v, size_t svl) {
       }
       for (size_t n0 = 0; n0 < n_dim; n0 += cols) {
         const size_t nc = min_size(cols, n_dim - n0);
-        if (is_q4_k) {
+        if (is_q6_k) {
+          fs_sme2_pack_q6_k_f16(b_base + n0 * v.b_stride + b_off, v.b_stride, b_bytes, nc,
+                                b_pack.data);
+        } else if (is_q4_k) {
           fs_sme2_pack_q4_k_f16(b_base + n0 * v.b_stride + b_off, v.b_stride, b_bytes, nc,
                                 b_pack.data);
         } else {
@@ -1259,7 +1285,10 @@ bool gemm_q4_f16_ondemand(const gemm_view& v, size_t svl) {
         }
         const out_panel out =
             output_panel_view(v, m0, n0, cols, c_tmp.data + (c_cols > cols ? n0 * chunk : 0u));
-        if (is_q4_k) {
+        if (is_q6_k) {
+          fs_sme2_gemm_q6_k_f16(blocks, a_pack.data, b_pack.data, out.data, out.stride_bytes, rows,
+                                nc, k0 != 0u);
+        } else if (is_q4_k) {
           fs_sme2_gemm_q4_k_f16(blocks, a_pack.data, b_pack.data, out.data, out.stride_bytes, rows,
                                 nc, k0 != 0u);
         } else {
@@ -1315,13 +1344,29 @@ bool compute_packed_layout(fs_dtype_t weight_dtype, uint32_t n_dim, uint32_t k_d
     }
     blocks   = k_dim / FS_QK_K;
     blk_vecs = 160u;
+  } else if (weight_dtype == FS_DTYPE_Q6_K) {
+    if ((k_dim % FS_QK_K) != 0u) {
+      return false;
+    }
+    blocks   = k_dim / FS_QK_K;
+    blk_vecs = 288u;
   } else {
     return false;
   }
-  if (blocks > SIZE_MAX / blk_vecs || (blocks * blk_vecs) > SIZE_MAX / svl) {
+  if (blocks > SIZE_MAX / blk_vecs) {
     return false;
   }
-  const size_t panel_bytes = blocks * blk_vecs * svl;
+  /* fs_sme2_pack_bytes writes in 4-vector groups; round panel vector count up to 4 so
+   * odd Q4_0 block counts (18 * odd) never overrun the final panel. */
+  const size_t raw_vecs = blocks * blk_vecs;
+  if (raw_vecs > SIZE_MAX - 3u) {
+    return false;
+  }
+  const size_t panel_vecs = fs_align_up(raw_vecs, 4u);
+  if (panel_vecs > SIZE_MAX / svl) {
+    return false;
+  }
+  const size_t panel_bytes = panel_vecs * svl;
   const size_t n_panels    = div_ceil(n_dim, svl);
   if (n_panels > (SIZE_MAX - sizeof(fs_sme2_packed_hdr_t)) / panel_bytes) {
     return false;
@@ -1339,11 +1384,11 @@ bool compute_packed_layout(fs_dtype_t weight_dtype, uint32_t n_dim, uint32_t k_d
 bool gemm_packed_ref_view(const fs_sme2_packed_hdr_t& hdr, const uint8_t* panels_base,
                           const void* src1, fs_dtype_t src1_dtype, size_t src1_stride,
                           void* dst, fs_dtype_t dst_dtype, size_t dst_stride, uint32_t m_dim) {
-  const size_t svl     = hdr.svl_bytes;
-  const size_t n_dim   = hdr.n_dim;
-  const size_t k_dim   = hdr.k_dim;
-  const bool   is_q4_k = static_cast<fs_dtype_t>(hdr.weight_dtype) == FS_DTYPE_Q4_K;
-  const size_t blocks  = is_q4_k ? (k_dim / FS_QK_K) : (k_dim / FS_QK8_0);
+  const size_t     svl    = hdr.svl_bytes;
+  const size_t     n_dim  = hdr.n_dim;
+  const size_t     k_dim  = hdr.k_dim;
+  const fs_dtype_t wdtype = static_cast<fs_dtype_t>(hdr.weight_dtype);
+  const size_t     blocks = (wdtype == FS_DTYPE_Q4_0) ? (k_dim / FS_QK8_0) : (k_dim / FS_QK_K);
 
   scratch<float> a_row_f(k_dim);
   scratch<float> out_row(n_dim);
@@ -1366,7 +1411,7 @@ bool gemm_packed_ref_view(const fs_sme2_packed_hdr_t& hdr, const uint8_t* panels
       const size_t   col   = n % svl;
       const uint8_t* panel = panels_base + np * static_cast<size_t>(hdr.panel_bytes);
       double         acc   = 0.0;
-      if (is_q4_k) {
+      if (wdtype == FS_DTYPE_Q4_K) {
         for (size_t bi = 0; bi < blocks; ++bi) {
           const uint8_t* sb      = panel + bi * 160u * svl;
           const uint8_t* scales  = sb;
@@ -1385,6 +1430,27 @@ bool gemm_packed_ref_view(const fs_sme2_packed_hdr_t& hdr, const uint8_t* panels
                   std::fma(static_cast<float>(pair & 0x0fu), ds, ms)));
               const float   w1   = fs_f16_to_f32(fs_f32_to_f16(
                   std::fma(static_cast<float>(pair >> 4u), ds, ms)));
+              acc += static_cast<double>(a_row_f.data[k_off + 2u * t]) * w0 +
+                     static_cast<double>(a_row_f.data[k_off + 2u * t + 1u]) * w1;
+            }
+          }
+        }
+      } else if (wdtype == FS_DTYPE_Q6_K) {
+        for (size_t bi = 0; bi < blocks; ++bi) {
+          const uint8_t* sb     = panel + bi * 288u * svl;
+          const uint8_t* scales = sb;
+          const uint8_t* quants = sb + 32u * svl;
+          for (size_t s = 0; s < 16u; ++s) {
+            uint16_t d_bits = 0u;
+            std::memcpy(&d_bits, scales + (s * 2u) * svl + col * 2u, sizeof(d_bits));
+            const float    ds    = fs_f16_to_f32(d_bits);
+            const uint8_t* sq    = quants + s * 16u * svl;
+            const size_t   k_off = bi * FS_QK_K + s * 16u;
+            for (size_t t = 0; t < 8u; ++t) {
+              const int8_t q0 = static_cast<int8_t>(sq[t * 2u * svl + 2u * col]);
+              const int8_t q1 = static_cast<int8_t>(sq[t * 2u * svl + 2u * col + 1u]);
+              const float  w0 = fs_f16_to_f32(fs_f32_to_f16(static_cast<float>(q0) * ds));
+              const float  w1 = fs_f16_to_f32(fs_f32_to_f16(static_cast<float>(q1) * ds));
               acc += static_cast<double>(a_row_f.data[k_off + 2u * t]) * w0 +
                      static_cast<double>(a_row_f.data[k_off + 2u * t + 1u]) * w1;
             }
@@ -1428,22 +1494,23 @@ bool gemm_packed_sme2(const fs_sme2_packed_hdr_t& hdr, const uint8_t* panels_bas
   if (!f16_act_rows_safe(a_base, src1_dtype, src1_stride, m_dim, hdr.k_dim)) {
     return false;
   }
-  const size_t lanes       = svl / 4u;
-  const size_t cols        = kTiles * lanes;
-  const bool   is_q4_k     = static_cast<fs_dtype_t>(hdr.weight_dtype) == FS_DTYPE_Q4_K;
-  const size_t blk_elems   = is_q4_k ? FS_QK_K : FS_QK8_0;
-  const size_t a_blk_vecs  = blk_elems / 2u;
-  const size_t n_dim       = hdr.n_dim;
-  const size_t k_dim       = hdr.k_dim;
-  const size_t blocks      = k_dim / blk_elems;
-  const bool   f16_in      = src1_dtype == FS_DTYPE_F16;
-  const bool   f16_out     = dst_dtype == FS_DTYPE_F16;
-  const size_t panel_bytes = static_cast<size_t>(hdr.panel_bytes);
+  const size_t     lanes       = svl / 4u;
+  const size_t     cols        = kTiles * lanes;
+  const fs_dtype_t wdtype      = static_cast<fs_dtype_t>(hdr.weight_dtype);
+  const bool       is_q4_k     = wdtype == FS_DTYPE_Q4_K;
+  const bool       is_q6_k     = wdtype == FS_DTYPE_Q6_K;
+  const size_t     blk_elems   = (is_q4_k || is_q6_k) ? FS_QK_K : FS_QK8_0;
+  const size_t     a_blk_vecs  = blk_elems / 2u;
+  const size_t     n_dim       = hdr.n_dim;
+  const size_t     k_dim       = hdr.k_dim;
+  const size_t     blocks      = k_dim / blk_elems;
+  const bool       f16_in      = src1_dtype == FS_DTYPE_F16;
+  const bool       f16_out     = dst_dtype == FS_DTYPE_F16;
+  const size_t     panel_bytes = static_cast<size_t>(hdr.panel_bytes);
 
-  const gemm_view v = {src1,  src1_dtype, src1_stride, nullptr,
-                       static_cast<fs_dtype_t>(hdr.weight_dtype), 0u,
-                       dst,   dst_dtype,  dst_stride,  FS_ACT_NONE,
-                       m_dim, n_dim,      k_dim};
+  const gemm_view v = {src1, src1_dtype, src1_stride, nullptr, wdtype, 0u,
+                       dst,  dst_dtype,  dst_stride,  FS_ACT_NONE,
+                       m_dim, n_dim,     k_dim};
 
   if (m_dim == 1u) {
     scratch<uint16_t> a_row16(f16_in ? 0u : k_dim);
@@ -1462,7 +1529,9 @@ bool gemm_packed_sme2(const fs_sme2_packed_hdr_t& hdr, const uint8_t* panels_bas
       const size_t    nc    = min_size(cols, n_dim - n0);
       const uint8_t*  panel = panels_base + (n0 / cols) * panel_bytes;
       const out_panel out   = output_panel_view(v, 0u, n0, cols, c_tmp.data);
-      if (is_q4_k) {
+      if (is_q6_k) {
+        fs_sme2_gemv_q6_k_f16(blocks, x16, panel, out.data, nc);
+      } else if (is_q4_k) {
         fs_sme2_gemv_q4_k_f16(blocks, x16, panel, out.data, nc);
       } else {
         fs_sme2_gemv_q4_0_f16(blocks, x16, panel, out.data, nc);
@@ -1472,40 +1541,613 @@ bool gemm_packed_sme2(const fs_sme2_packed_hdr_t& hdr, const uint8_t* panels_bas
     return true;
   }
 
-  const size_t     chunk   = min_size(kChunkPanels * lanes, m_dim);
-  const size_t     a_panel = blocks * a_blk_vecs * svl;
-  const size_t     a_vecs  = div_ceil(chunk, lanes) * blocks * a_blk_vecs + 3u;
+  const size_t     chunk      = min_size(kChunkPanels * lanes, m_dim);
+  const size_t     k_block    = k_dim > kFmopaK + kFmopaK / 2u ? kFmopaK : k_dim;
+  const size_t     max_blocks = k_block / blk_elems;
+  const size_t     b_blk_vecs = is_q6_k ? 288u : (is_q4_k ? 160u : 18u);
+  const size_t     c_cols     = k_block < k_dim ? div_ceil(n_dim, cols) * cols : cols;
+  const size_t     a_vecs     = div_ceil(chunk, lanes) * max_blocks * a_blk_vecs + 3u;
   scratch<uint8_t> a_pack(a_vecs * svl);
-  scratch<float>   c_tmp(f16_out ? chunk * cols : 0u);
+  scratch<float>   c_tmp(f16_out ? chunk * c_cols : 0u);
   if (!a_pack.data || !c_tmp.data) {
     return false;
   }
   for (size_t m0 = 0; m0 < m_dim; m0 += chunk) {
     const size_t rows = min_size(chunk, m_dim - m0);
-    for (size_t r = 0; r < rows; r += lanes) {
-      const size_t mr = min_size(lanes, rows - r);
-      uint8_t*     ap = a_pack.data + (r / lanes) * a_panel;
-      if (f16_in) {
-        fs_sme2_pack_words_x1(a_base + (m0 + r) * src1_stride, src1_stride, k_dim * 2u, mr, ap);
-      } else {
-        fs_sme2_pack_f32_to_f16_x1(
-            reinterpret_cast<const float*>(a_base + (m0 + r) * src1_stride), src1_stride, k_dim,
-            mr, ap);
+    for (size_t k0 = 0; k0 < k_dim; k0 += k_block) {
+      const size_t kc         = min_size(k_block, k_dim - k0);
+      const size_t kc_blocks  = kc / blk_elems;
+      const size_t a_panel    = kc_blocks * a_blk_vecs * svl;
+      const size_t b_blk_off  = (k0 / blk_elems) * b_blk_vecs * svl;
+      for (size_t r = 0; r < rows; r += lanes) {
+        const size_t mr = min_size(lanes, rows - r);
+        uint8_t*     ap = a_pack.data + (r / lanes) * a_panel;
+        if (f16_in) {
+          fs_sme2_pack_words_x1(a_base + (m0 + r) * src1_stride + k0 * 2u, src1_stride, kc * 2u,
+                                mr, ap);
+        } else {
+          fs_sme2_pack_f32_to_f16_x1(
+              reinterpret_cast<const float*>(a_base + (m0 + r) * src1_stride) + k0, src1_stride,
+              kc, mr, ap);
+        }
+      }
+      for (size_t n0 = 0; n0 < n_dim; n0 += cols) {
+        const size_t    nc    = min_size(cols, n_dim - n0);
+        const uint8_t*  panel = panels_base + (n0 / cols) * panel_bytes + b_blk_off;
+        const out_panel out   =
+            output_panel_view(v, m0, n0, cols, c_tmp.data + (c_cols > cols ? n0 * chunk : 0u));
+        if (is_q6_k) {
+          fs_sme2_gemm_q6_k_f16(kc_blocks, a_pack.data, panel, out.data, out.stride_bytes, rows,
+                                nc, k0 != 0u);
+        } else if (is_q4_k) {
+          fs_sme2_gemm_q4_k_f16(kc_blocks, a_pack.data, panel, out.data, out.stride_bytes, rows,
+                                nc, k0 != 0u);
+        } else {
+          fs_sme2_gemm_q4_0_f16(kc_blocks, a_pack.data, panel, out.data, out.stride_bytes, rows,
+                                nc, k0 != 0u);
+        }
+        if (k0 + kc == k_dim) {
+          finish_panel_view(v, out, m0, n0, rows, nc);
+        }
       }
     }
-    for (size_t n0 = 0; n0 < n_dim; n0 += cols) {
-      const size_t    nc    = min_size(cols, n_dim - n0);
-      const uint8_t*  panel = panels_base + (n0 / cols) * panel_bytes;
-      const out_panel out   = output_panel_view(v, m0, n0, cols, c_tmp.data);
-      if (is_q4_k) {
-        fs_sme2_gemm_q4_k_f16(blocks, a_pack.data, panel, out.data, out.stride_bytes, rows, nc,
-                              false);
-      } else {
-        fs_sme2_gemm_q4_0_f16(blocks, a_pack.data, panel, out.data, out.stride_bytes, rows, nc,
-                              false);
+  }
+  return true;
+}
+
+/*
+ * Stateless, pure-NEON (or portable scalar) M == 1 GEMV over a caller-selected slice of
+ * persistent packed panels. Uses zero SME2/ZA instructions and zero shared locks so multiple
+ * caller threads saturate multi-core LPDDR bandwidth during token decode.
+ */
+#if defined(__aarch64__)
+static inline void neon_fma_u8_16(const uint8x16_t q, float x, float32x4_t& s0, float32x4_t& s1,
+                                  float32x4_t& s2, float32x4_t& s3) {
+  const uint16x8_t u16_lo = vmovl_u8(vget_low_u8(q));
+  const uint16x8_t u16_hi = vmovl_u8(vget_high_u8(q));
+  s0 = vfmaq_n_f32(s0, vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16_lo))), x);
+  s1 = vfmaq_n_f32(s1, vcvtq_f32_u32(vmovl_u16(vget_high_u16(u16_lo))), x);
+  s2 = vfmaq_n_f32(s2, vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16_hi))), x);
+  s3 = vfmaq_n_f32(s3, vcvtq_f32_u32(vmovl_u16(vget_high_u16(u16_hi))), x);
+}
+
+static inline void neon_fma_s8_16(const int8x16_t q, float x, float32x4_t& s0, float32x4_t& s1,
+                                  float32x4_t& s2, float32x4_t& s3) {
+  const int16x8_t s16_lo = vmovl_s8(vget_low_s8(q));
+  const int16x8_t s16_hi = vmovl_s8(vget_high_s8(q));
+  s0 = vfmaq_n_f32(s0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16_lo))), x);
+  s1 = vfmaq_n_f32(s1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(s16_lo))), x);
+  s2 = vfmaq_n_f32(s2, vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16_hi))), x);
+  s3 = vfmaq_n_f32(s3, vcvtq_f32_s32(vmovl_s16(vget_high_s16(s16_hi))), x);
+}
+
+static inline void neon_load_f16_16(const uint16_t* src, float32x4_t& f0, float32x4_t& f1,
+                                    float32x4_t& f2, float32x4_t& f3) {
+  const uint16x8_t h0 = vld1q_u16(src);
+  const uint16x8_t h1 = vld1q_u16(src + 8);
+  f0 = vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(h0)));
+  f1 = vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(h0)));
+  f2 = vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(h1)));
+  f3 = vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(h1)));
+}
+
+/*
+ * Fast ARMv8.2+ FP16 NEON inner loops for M == 1 decode over persistent packed panels.
+ * Normalizes each 32- or 16-element activation sub-block to |x_h| <= 1.0f so FP16 partial sums
+ * are strictly bounded (<= 512 << 65504) and streams all 64 columns sequentially in one pass
+ * via TBL nibble-to-FP16 lookup (Q4_K/Q4_0) or direct VCVT.F16.S16 (Q6_K).
+ */
+#define FS_NEON_FP16 __attribute__((target("+fp16")))
+
+static const uint8_t kNibbleF16LoBytes[16] = {
+    0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+    0x00u, 0x80u, 0x00u, 0x80u, 0x00u, 0x80u, 0x00u, 0x80u};
+static const uint8_t kNibbleF16HiBytes[16] = {
+    0x00u, 0x3cu, 0x40u, 0x42u, 0x44u, 0x45u, 0x46u, 0x47u,
+    0x48u, 0x48u, 0x49u, 0x49u, 0x4au, 0x4au, 0x4bu, 0x4bu};
+
+FS_NEON_FP16 static inline void neon_q4_step16_fp16(const uint8_t* p, uint8x16_t mask0f,
+                                                    uint8x16_t lut_lo, uint8x16_t lut_hi,
+                                                    float16x8_t vx0, float16x8_t vx1,
+                                                    float16x8_t& u0, float16x8_t& u1) {
+  const uint8x16_t raw = vld1q_u8(p);
+  const uint8x16_t lo  = vandq_u8(raw, mask0f);
+  const uint8x16_t hi  = vshrq_n_u8(raw, 4);
+  const uint8x16_t l0  = vqtbl1q_u8(lut_lo, lo);
+  const uint8x16_t l1  = vqtbl1q_u8(lut_hi, lo);
+  const uint8x16_t h0  = vqtbl1q_u8(lut_lo, hi);
+  const uint8x16_t h1  = vqtbl1q_u8(lut_hi, hi);
+  u0 = vfmaq_f16(u0, vreinterpretq_f16_u8(vzip1q_u8(l0, l1)), vx0);
+  u1 = vfmaq_f16(u1, vreinterpretq_f16_u8(vzip2q_u8(l0, l1)), vx0);
+  u0 = vfmaq_f16(u0, vreinterpretq_f16_u8(vzip1q_u8(h0, h1)), vx1);
+  u1 = vfmaq_f16(u1, vreinterpretq_f16_u8(vzip2q_u8(h0, h1)), vx1);
+}
+
+FS_NEON_FP16 static inline void neon_q6_step16_fp16(const int8_t* p, float16x8_t vx0,
+                                                    float16x8_t vx1, float16x8_t& u0,
+                                                    float16x8_t& u1) {
+  const int8x16x2_t pair = vld2q_s8(p);
+  u0 = vfmaq_f16(u0, vcvtq_f16_s16(vmovl_s8(vget_low_s8(pair.val[0]))),  vx0);
+  u1 = vfmaq_f16(u1, vcvtq_f16_s16(vmovl_s8(vget_high_s8(pair.val[0]))), vx0);
+  u0 = vfmaq_f16(u0, vcvtq_f16_s16(vmovl_s8(vget_low_s8(pair.val[1]))),  vx1);
+  u1 = vfmaq_f16(u1, vcvtq_f16_s16(vmovl_s8(vget_high_s8(pair.val[1]))), vx1);
+}
+
+FS_NEON_FP16 static void gemv_q4k_panel_fp16(const uint8_t* panel, size_t blocks, size_t svl,
+                                             size_t cols_aligned, const float* x,
+                                             const float* x_sum, float* acc) {
+  const uint8x16_t mask0f = vdupq_n_u8(0x0fu);
+  const uint8x16_t lut_lo = vld1q_u8(kNibbleF16LoBytes);
+  const uint8x16_t lut_hi = vld1q_u8(kNibbleF16HiBytes);
+  for (size_t bi = 0; bi < blocks; ++bi) {
+    const uint8_t* sb      = panel + bi * 160u * svl;
+    const uint8_t* scales  = sb;
+    const uint8_t* nibbles = sb + 32u * svl;
+    for (size_t s = 0; s < 8u; ++s) {
+      const float     xs    = x_sum[bi * 8u + s];
+      const float*    x_sub = x + bi * FS_QK_K + s * 32u;
+      const uint8_t*  sn    = nibbles + s * 16u * svl;
+      const uint16_t* ds_p  = reinterpret_cast<const uint16_t*>(scales + (s * 4u) * svl);
+      const uint16_t* ms_p  = reinterpret_cast<const uint16_t*>(scales + (s * 4u + 2u) * svl);
+      float x_max = 0.0f;
+      for (size_t j = 0; j < 32u; ++j) {
+        const float ax = std::fabs(x_sub[j]);
+        if (ax > x_max) x_max = ax;
       }
-      finish_panel_view(v, out, m0, n0, rows, nc);
+      if (x_max == 0.0f) continue;
+      if (x_max < 1e-30f) {
+        for (size_t c = 0; c < cols_aligned; ++c) {
+          float sum = 0.0f;
+          for (size_t t = 0; t < 16u; ++t) {
+            const uint8_t pair = sn[t * svl + c];
+            sum += x_sub[2u * t] * static_cast<float>(pair & 0x0fu) +
+                   x_sub[2u * t + 1u] * static_cast<float>(pair >> 4u);
+          }
+          acc[c] += sum * fs_f16_to_f32(ds_p[c]) + xs * fs_f16_to_f32(ms_p[c]);
+        }
+        continue;
+      }
+      const float inv = 1.0f / x_max;
+      __fp16 xh[32];
+      for (size_t j = 0; j < 32u; ++j) xh[j] = static_cast<__fp16>(x_sub[j] * inv);
+
+      if (cols_aligned == 64u) {
+        float16x8_t a0 = vdupq_n_f16(0), a1 = vdupq_n_f16(0), a2 = vdupq_n_f16(0), a3 = vdupq_n_f16(0);
+        float16x8_t a4 = vdupq_n_f16(0), a5 = vdupq_n_f16(0), a6 = vdupq_n_f16(0), a7 = vdupq_n_f16(0);
+        for (size_t t = 0; t < 16u; ++t) {
+          const uint8_t* row = sn + t * svl;
+          const float16x8_t vx0 = vdupq_n_f16(xh[2u * t]);
+          const float16x8_t vx1 = vdupq_n_f16(xh[2u * t + 1u]);
+          neon_q4_step16_fp16(row + 0u,  mask0f, lut_lo, lut_hi, vx0, vx1, a0, a1);
+          neon_q4_step16_fp16(row + 16u, mask0f, lut_lo, lut_hi, vx0, vx1, a2, a3);
+          neon_q4_step16_fp16(row + 32u, mask0f, lut_lo, lut_hi, vx0, vx1, a4, a5);
+          neon_q4_step16_fp16(row + 48u, mask0f, lut_lo, lut_hi, vx0, vx1, a6, a7);
+        }
+        const float16x8_t sums[8] = {a0, a1, a2, a3, a4, a5, a6, a7};
+        const float32x4_t vxmax   = vdupq_n_f32(x_max);
+        for (size_t g = 0; g < 8u; ++g) {
+          const uint16x8_t dh = vld1q_u16(ds_p + g * 8u);
+          const uint16x8_t mh = vld1q_u16(ms_p + g * 8u);
+          const float32x4_t d0 = vmulq_f32(vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(dh))), vxmax);
+          const float32x4_t d1 = vmulq_f32(vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(dh))), vxmax);
+          const float32x4_t m0 = vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(mh)));
+          const float32x4_t m1 = vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(mh)));
+          const float32x4_t s0 = vcvt_f32_f16(vget_low_f16(sums[g]));
+          const float32x4_t s1 = vcvt_f32_f16(vget_high_f16(sums[g]));
+          vst1q_f32(acc + g * 8u + 0u, vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + g * 8u + 0u), s0, d0), m0, xs));
+          vst1q_f32(acc + g * 8u + 4u, vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + g * 8u + 4u), s1, d1), m1, xs));
+        }
+      } else {
+        for (size_t c0 = 0; c0 < cols_aligned; c0 += 16u) {
+          float16x8_t u0 = vdupq_n_f16(0), u1 = vdupq_n_f16(0);
+          for (size_t t = 0; t < 16u; ++t) {
+            const float16x8_t vx0 = vdupq_n_f16(xh[2u * t]);
+            const float16x8_t vx1 = vdupq_n_f16(xh[2u * t + 1u]);
+            const uint8x16_t  raw = vld1q_u8(sn + t * svl + c0);
+            const uint8x16_t  lo  = vandq_u8(raw, mask0f);
+            const uint8x16_t  hi  = vshrq_n_u8(raw, 4);
+            const uint8x16_t  l0  = vqtbl1q_u8(lut_lo, lo);
+            const uint8x16_t  l1  = vqtbl1q_u8(lut_hi, lo);
+            const uint8x16_t  h0  = vqtbl1q_u8(lut_lo, hi);
+            const uint8x16_t  h1  = vqtbl1q_u8(lut_hi, hi);
+            u0 = vfmaq_f16(u0, vreinterpretq_f16_u8(vzip1q_u8(l0, l1)), vx0);
+            u1 = vfmaq_f16(u1, vreinterpretq_f16_u8(vzip2q_u8(l0, l1)), vx0);
+            u0 = vfmaq_f16(u0, vreinterpretq_f16_u8(vzip1q_u8(h0, h1)), vx1);
+            u1 = vfmaq_f16(u1, vreinterpretq_f16_u8(vzip2q_u8(h0, h1)), vx1);
+          }
+          float32x4_t d0, d1, d2, d3, m0, m1, m2, m3;
+          neon_load_f16_16(ds_p + c0, d0, d1, d2, d3);
+          neon_load_f16_16(ms_p + c0, m0, m1, m2, m3);
+          const float32x4_t vxmax = vdupq_n_f32(x_max);
+          vst1q_f32(acc + c0 + 0u,  vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + c0 + 0u),  vcvt_f32_f16(vget_low_f16(u0)),  vmulq_f32(d0, vxmax)), m0, xs));
+          vst1q_f32(acc + c0 + 4u,  vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + c0 + 4u),  vcvt_f32_f16(vget_high_f16(u0)), vmulq_f32(d1, vxmax)), m1, xs));
+          vst1q_f32(acc + c0 + 8u,  vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + c0 + 8u),  vcvt_f32_f16(vget_low_f16(u1)),  vmulq_f32(d2, vxmax)), m2, xs));
+          vst1q_f32(acc + c0 + 12u, vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + c0 + 12u), vcvt_f32_f16(vget_high_f16(u1)), vmulq_f32(d3, vxmax)), m3, xs));
+        }
+      }
     }
+  }
+}
+
+FS_NEON_FP16 static void gemv_q40_panel_fp16(const uint8_t* panel, size_t blocks, size_t svl,
+                                             size_t cols_aligned, const float* x,
+                                             const float* x_sum, float* acc) {
+  const uint8x16_t mask0f = vdupq_n_u8(0x0fu);
+  const uint8x16_t lut_lo = vld1q_u8(kNibbleF16LoBytes);
+  const uint8x16_t lut_hi = vld1q_u8(kNibbleF16HiBytes);
+  for (size_t bi = 0; bi < blocks; ++bi) {
+    const uint8_t*  blk     = panel + bi * 18u * svl;
+    const uint16_t* d_p     = reinterpret_cast<const uint16_t*>(blk);
+    const uint8_t*  nibbles = blk + 2u * svl;
+    const float*    x_sub   = x + bi * FS_QK8_0;
+    const float     bias    = -8.0f * x_sum[bi];
+    float x_max = 0.0f;
+    for (size_t j = 0; j < 32u; ++j) {
+      const float ax = std::fabs(x_sub[j]);
+      if (ax > x_max) x_max = ax;
+    }
+    if (x_max == 0.0f) continue;
+    if (x_max < 1e-30f) {
+      for (size_t c = 0; c < cols_aligned; ++c) {
+        float sum = bias;
+        for (size_t t = 0; t < 16u; ++t) {
+          const uint8_t pair = nibbles[t * svl + c];
+          sum += x_sub[2u * t] * static_cast<float>(pair & 0x0fu) +
+                 x_sub[2u * t + 1u] * static_cast<float>(pair >> 4u);
+        }
+        acc[c] += sum * fs_f16_to_f32(d_p[c]);
+      }
+      continue;
+    }
+    const float inv = 1.0f / x_max;
+    __fp16 xh[32];
+    for (size_t j = 0; j < 32u; ++j) xh[j] = static_cast<__fp16>(x_sub[j] * inv);
+
+    if (cols_aligned == 64u) {
+      float16x8_t a0 = vdupq_n_f16(0), a1 = vdupq_n_f16(0), a2 = vdupq_n_f16(0), a3 = vdupq_n_f16(0);
+      float16x8_t a4 = vdupq_n_f16(0), a5 = vdupq_n_f16(0), a6 = vdupq_n_f16(0), a7 = vdupq_n_f16(0);
+      for (size_t t = 0; t < 16u; ++t) {
+        const uint8_t* row    = nibbles + t * svl;
+        const float16x8_t vx0 = vdupq_n_f16(xh[2u * t]);
+        const float16x8_t vx1 = vdupq_n_f16(xh[2u * t + 1u]);
+        neon_q4_step16_fp16(row + 0u,  mask0f, lut_lo, lut_hi, vx0, vx1, a0, a1);
+        neon_q4_step16_fp16(row + 16u, mask0f, lut_lo, lut_hi, vx0, vx1, a2, a3);
+        neon_q4_step16_fp16(row + 32u, mask0f, lut_lo, lut_hi, vx0, vx1, a4, a5);
+        neon_q4_step16_fp16(row + 48u, mask0f, lut_lo, lut_hi, vx0, vx1, a6, a7);
+      }
+      const float16x8_t sums[8] = {a0, a1, a2, a3, a4, a5, a6, a7};
+      const float32x4_t vbias   = vdupq_n_f32(bias);
+      for (size_t g = 0; g < 8u; ++g) {
+        const uint16x8_t  dh = vld1q_u16(d_p + g * 8u);
+        const float32x4_t d0 = vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(dh)));
+        const float32x4_t d1 = vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(dh)));
+        const float32x4_t s0 = vfmaq_n_f32(vbias, vcvt_f32_f16(vget_low_f16(sums[g])), x_max);
+        const float32x4_t s1 = vfmaq_n_f32(vbias, vcvt_f32_f16(vget_high_f16(sums[g])), x_max);
+        vst1q_f32(acc + g * 8u + 0u, vfmaq_f32(vld1q_f32(acc + g * 8u + 0u), s0, d0));
+        vst1q_f32(acc + g * 8u + 4u, vfmaq_f32(vld1q_f32(acc + g * 8u + 4u), s1, d1));
+      }
+    } else {
+      const float32x4_t vbias = vdupq_n_f32(bias);
+      for (size_t c0 = 0; c0 < cols_aligned; c0 += 16u) {
+        float16x8_t u0 = vdupq_n_f16(0), u1 = vdupq_n_f16(0);
+        for (size_t t = 0; t < 16u; ++t) {
+          const float16x8_t vx0 = vdupq_n_f16(xh[2u * t]);
+          const float16x8_t vx1 = vdupq_n_f16(xh[2u * t + 1u]);
+          const uint8x16_t  raw = vld1q_u8(nibbles + t * svl + c0);
+          const uint8x16_t  lo  = vandq_u8(raw, mask0f);
+          const uint8x16_t  hi  = vshrq_n_u8(raw, 4);
+          const uint8x16_t  l0  = vqtbl1q_u8(lut_lo, lo);
+          const uint8x16_t  l1  = vqtbl1q_u8(lut_hi, lo);
+          const uint8x16_t  h0  = vqtbl1q_u8(lut_lo, hi);
+          const uint8x16_t  h1  = vqtbl1q_u8(lut_hi, hi);
+          u0 = vfmaq_f16(u0, vreinterpretq_f16_u8(vzip1q_u8(l0, l1)), vx0);
+          u1 = vfmaq_f16(u1, vreinterpretq_f16_u8(vzip2q_u8(l0, l1)), vx0);
+          u0 = vfmaq_f16(u0, vreinterpretq_f16_u8(vzip1q_u8(h0, h1)), vx1);
+          u1 = vfmaq_f16(u1, vreinterpretq_f16_u8(vzip2q_u8(h0, h1)), vx1);
+        }
+        float32x4_t d0, d1, d2, d3;
+        neon_load_f16_16(d_p + c0, d0, d1, d2, d3);
+        vst1q_f32(acc + c0 + 0u,  vfmaq_f32(vld1q_f32(acc + c0 + 0u),  vfmaq_n_f32(vbias, vcvt_f32_f16(vget_low_f16(u0)),  x_max), d0));
+        vst1q_f32(acc + c0 + 4u,  vfmaq_f32(vld1q_f32(acc + c0 + 4u),  vfmaq_n_f32(vbias, vcvt_f32_f16(vget_high_f16(u0)), x_max), d1));
+        vst1q_f32(acc + c0 + 8u,  vfmaq_f32(vld1q_f32(acc + c0 + 8u),  vfmaq_n_f32(vbias, vcvt_f32_f16(vget_low_f16(u1)),  x_max), d2));
+        vst1q_f32(acc + c0 + 12u, vfmaq_f32(vld1q_f32(acc + c0 + 12u), vfmaq_n_f32(vbias, vcvt_f32_f16(vget_high_f16(u1)), x_max), d3));
+      }
+    }
+  }
+}
+
+FS_NEON_FP16 static void gemv_q6k_panel_fp16(const uint8_t* panel, size_t blocks, size_t svl,
+                                             size_t cols_aligned, const float* x, float* acc) {
+  for (size_t bi = 0; bi < blocks; ++bi) {
+    const uint8_t* sb     = panel + bi * 288u * svl;
+    const uint8_t* scales = sb;
+    const uint8_t* quants = sb + 32u * svl;
+    for (size_t s = 0; s < 16u; ++s) {
+      const float*    x_sub = x + bi * FS_QK_K + s * 16u;
+      const int8_t*   sq    = reinterpret_cast<const int8_t*>(quants + s * 16u * svl);
+      const uint16_t* ds_p  = reinterpret_cast<const uint16_t*>(scales + (s * 2u) * svl);
+      float x_max = 0.0f;
+      for (size_t j = 0; j < 16u; ++j) {
+        const float ax = std::fabs(x_sub[j]);
+        if (ax > x_max) x_max = ax;
+      }
+      if (x_max == 0.0f) continue;
+      if (x_max < 1e-30f) {
+        for (size_t c = 0; c < cols_aligned; ++c) {
+          float sum = 0.0f;
+          for (size_t t = 0; t < 8u; ++t) {
+            const int8_t q0 = sq[t * 2u * svl + 2u * c];
+            const int8_t q1 = sq[t * 2u * svl + 2u * c + 1u];
+            sum += x_sub[2u * t] * static_cast<float>(q0) +
+                   x_sub[2u * t + 1u] * static_cast<float>(q1);
+          }
+          acc[c] += sum * fs_f16_to_f32(ds_p[c]);
+        }
+        continue;
+      }
+      const float inv = 1.0f / x_max;
+      __fp16 xh[16];
+      for (size_t j = 0; j < 16u; ++j) xh[j] = static_cast<__fp16>(x_sub[j] * inv);
+
+      if (cols_aligned == 64u) {
+        float16x8_t a0 = vdupq_n_f16(0), a1 = vdupq_n_f16(0), a2 = vdupq_n_f16(0), a3 = vdupq_n_f16(0);
+        float16x8_t a4 = vdupq_n_f16(0), a5 = vdupq_n_f16(0), a6 = vdupq_n_f16(0), a7 = vdupq_n_f16(0);
+        for (size_t t = 0; t < 8u; ++t) {
+          const int8_t* row     = sq + t * 2u * svl;
+          const float16x8_t vx0 = vdupq_n_f16(xh[2u * t]);
+          const float16x8_t vx1 = vdupq_n_f16(xh[2u * t + 1u]);
+          neon_q6_step16_fp16(row + 0u,  vx0, vx1, a0, a1);
+          neon_q6_step16_fp16(row + 32u, vx0, vx1, a2, a3);
+          neon_q6_step16_fp16(row + 64u, vx0, vx1, a4, a5);
+          neon_q6_step16_fp16(row + 96u, vx0, vx1, a6, a7);
+        }
+        const float16x8_t sums[8] = {a0, a1, a2, a3, a4, a5, a6, a7};
+        const float32x4_t vxmax   = vdupq_n_f32(x_max);
+        for (size_t g = 0; g < 8u; ++g) {
+          const uint16x8_t  dh = vld1q_u16(ds_p + g * 8u);
+          const float32x4_t d0 = vmulq_f32(vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(dh))), vxmax);
+          const float32x4_t d1 = vmulq_f32(vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(dh))), vxmax);
+          vst1q_f32(acc + g * 8u + 0u, vfmaq_f32(vld1q_f32(acc + g * 8u + 0u), vcvt_f32_f16(vget_low_f16(sums[g])), d0));
+          vst1q_f32(acc + g * 8u + 4u, vfmaq_f32(vld1q_f32(acc + g * 8u + 4u), vcvt_f32_f16(vget_high_f16(sums[g])), d1));
+        }
+      } else {
+        const float32x4_t vxmax = vdupq_n_f32(x_max);
+        for (size_t c0 = 0; c0 < cols_aligned; c0 += 16u) {
+          float16x8_t u0 = vdupq_n_f16(0), u1 = vdupq_n_f16(0);
+          for (size_t t = 0; t < 8u; ++t) {
+            const int8x16x2_t pair = vld2q_s8(sq + t * 2u * svl + 2u * c0);
+            const float16x8_t vx0  = vdupq_n_f16(xh[2u * t]);
+            const float16x8_t vx1  = vdupq_n_f16(xh[2u * t + 1u]);
+            u0 = vfmaq_f16(u0, vcvtq_f16_s16(vmovl_s8(vget_low_s8(pair.val[0]))),  vx0);
+            u1 = vfmaq_f16(u1, vcvtq_f16_s16(vmovl_s8(vget_high_s8(pair.val[0]))), vx0);
+            u0 = vfmaq_f16(u0, vcvtq_f16_s16(vmovl_s8(vget_low_s8(pair.val[1]))),  vx1);
+            u1 = vfmaq_f16(u1, vcvtq_f16_s16(vmovl_s8(vget_high_s8(pair.val[1]))), vx1);
+          }
+          float32x4_t d0, d1, d2, d3;
+          neon_load_f16_16(ds_p + c0, d0, d1, d2, d3);
+          vst1q_f32(acc + c0 + 0u,  vfmaq_f32(vld1q_f32(acc + c0 + 0u),  vcvt_f32_f16(vget_low_f16(u0)),  vmulq_f32(d0, vxmax)));
+          vst1q_f32(acc + c0 + 4u,  vfmaq_f32(vld1q_f32(acc + c0 + 4u),  vcvt_f32_f16(vget_high_f16(u0)), vmulq_f32(d1, vxmax)));
+          vst1q_f32(acc + c0 + 8u,  vfmaq_f32(vld1q_f32(acc + c0 + 8u),  vcvt_f32_f16(vget_low_f16(u1)),  vmulq_f32(d2, vxmax)));
+          vst1q_f32(acc + c0 + 12u, vfmaq_f32(vld1q_f32(acc + c0 + 12u), vcvt_f32_f16(vget_high_f16(u1)), vmulq_f32(d3, vxmax)));
+        }
+      }
+    }
+  }
+}
+#endif
+
+bool gemv_packed_slice_cpu(const fs_sme2_packed_hdr_t& hdr, const uint8_t* panels_base,
+                           const void* src1, fs_dtype_t src1_dtype, void* dst,
+                           fs_dtype_t dst_dtype, size_t p_begin, size_t p_end) {
+  if (p_begin >= p_end) {
+    return true;
+  }
+  const size_t     svl         = hdr.svl_bytes;
+  const size_t     n_dim       = hdr.n_dim;
+  const size_t     k_dim       = hdr.k_dim;
+  const fs_dtype_t wdtype      = static_cast<fs_dtype_t>(hdr.weight_dtype);
+  const size_t     panel_bytes = static_cast<size_t>(hdr.panel_bytes);
+  const size_t     c_elem      = dst_dtype == FS_DTYPE_F16 ? 2u : 4u;
+
+  scratch<float> a_tmp(src1_dtype == FS_DTYPE_F16 ? k_dim : 0u);
+  if (!a_tmp.data) {
+    return false;
+  }
+  const float* x = nullptr;
+  if (src1_dtype == FS_DTYPE_F32) {
+    x = static_cast<const float*>(src1);
+  } else {
+    widen_f16(static_cast<const uint16_t*>(src1), k_dim, a_tmp.data);
+    x = a_tmp.data;
+  }
+
+  const size_t   n_xsum = (wdtype == FS_DTYPE_Q6_K) ? 0u : (k_dim / 32u);
+  scratch<float> x_sum(n_xsum);
+  if (!x_sum.data) {
+    return false;
+  }
+  for (size_t g = 0; g < n_xsum; ++g) {
+    float s = 0.0f;
+    const float* xg = x + g * 32u;
+    for (size_t j = 0; j < 32u; ++j) {
+      s += xg[j];
+    }
+    x_sum.data[g] = s;
+  }
+
+  float acc[256];
+  auto* dst_bytes = static_cast<uint8_t*>(dst);
+#if defined(__aarch64__)
+  bool x_all_finite = true;
+  for (size_t k = 0; k < k_dim; ++k) {
+    if (!std::isfinite(x[k])) {
+      x_all_finite = false;
+      break;
+    }
+  }
+  const bool use_fp16_neon = fs_sme2_probe().f16f32 && x_all_finite;
+#endif
+
+  for (size_t p = p_begin; p < p_end; ++p) {
+    const size_t   n0           = p * svl;
+    const size_t   nc           = min_size(svl, n_dim - n0);
+    const size_t   cols_aligned = fs_align_up(nc, 16u);
+    const uint8_t* panel        = panels_base + p * panel_bytes;
+    std::memset(acc, 0, cols_aligned * sizeof(float));
+
+    if (wdtype == FS_DTYPE_Q4_K) {
+      const size_t blocks = k_dim / FS_QK_K;
+#if defined(__aarch64__)
+      if (use_fp16_neon) {
+        gemv_q4k_panel_fp16(panel, blocks, svl, cols_aligned, x, x_sum.data, acc);
+        store_act_ptr(dst_bytes + n0 * c_elem, dst_dtype, FS_ACT_NONE, acc, nc);
+        continue;
+      }
+#endif
+      for (size_t bi = 0; bi < blocks; ++bi) {
+        const uint8_t* sb      = panel + bi * 160u * svl;
+        const uint8_t* scales  = sb;
+        const uint8_t* nibbles = sb + 32u * svl;
+        for (size_t s = 0; s < 8u; ++s) {
+          const float     xs    = x_sum.data[bi * 8u + s];
+          const float*    x_sub = x + bi * FS_QK_K + s * 32u;
+          const uint8_t*  sn    = nibbles + s * 16u * svl;
+          const uint16_t* ds_p  = reinterpret_cast<const uint16_t*>(scales + (s * 4u) * svl);
+          const uint16_t* ms_p  = reinterpret_cast<const uint16_t*>(scales + (s * 4u + 2u) * svl);
+#if defined(__aarch64__)
+          const uint8x16_t mask0f = vdupq_n_u8(0x0fu);
+          for (size_t c0 = 0; c0 < cols_aligned; c0 += 16u) {
+            float32x4_t s0 = vdupq_n_f32(0.0f);
+            float32x4_t s1 = vdupq_n_f32(0.0f);
+            float32x4_t s2 = vdupq_n_f32(0.0f);
+            float32x4_t s3 = vdupq_n_f32(0.0f);
+            for (size_t t = 0; t < 16u; ++t) {
+              const uint8x16_t raw = vld1q_u8(sn + t * svl + c0);
+              neon_fma_u8_16(vandq_u8(raw, mask0f), x_sub[2u * t], s0, s1, s2, s3);
+              neon_fma_u8_16(vshrq_n_u8(raw, 4), x_sub[2u * t + 1u], s0, s1, s2, s3);
+            }
+            float32x4_t d0, d1, d2, d3, m0, m1, m2, m3;
+            neon_load_f16_16(ds_p + c0, d0, d1, d2, d3);
+            neon_load_f16_16(ms_p + c0, m0, m1, m2, m3);
+            vst1q_f32(acc + c0 + 0u,  vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + c0 + 0u),  s0, d0), m0, xs));
+            vst1q_f32(acc + c0 + 4u,  vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + c0 + 4u),  s1, d1), m1, xs));
+            vst1q_f32(acc + c0 + 8u,  vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + c0 + 8u),  s2, d2), m2, xs));
+            vst1q_f32(acc + c0 + 12u, vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + c0 + 12u), s3, d3), m3, xs));
+          }
+#else
+          for (size_t c = 0; c < nc; ++c) {
+            float sum = 0.0f;
+            for (size_t t = 0; t < 16u; ++t) {
+              const uint8_t pair = sn[t * svl + c];
+              sum += x_sub[2u * t] * static_cast<float>(pair & 0x0fu) +
+                     x_sub[2u * t + 1u] * static_cast<float>(pair >> 4u);
+            }
+            acc[c] += sum * fs_f16_to_f32(ds_p[c]) + xs * fs_f16_to_f32(ms_p[c]);
+          }
+#endif
+        }
+      }
+    } else if (wdtype == FS_DTYPE_Q4_0) {
+      const size_t blocks = k_dim / FS_QK8_0;
+#if defined(__aarch64__)
+      if (use_fp16_neon) {
+        gemv_q40_panel_fp16(panel, blocks, svl, cols_aligned, x, x_sum.data, acc);
+        store_act_ptr(dst_bytes + n0 * c_elem, dst_dtype, FS_ACT_NONE, acc, nc);
+        continue;
+      }
+#endif
+      for (size_t bi = 0; bi < blocks; ++bi) {
+        const uint8_t*  blk     = panel + bi * 18u * svl;
+        const uint16_t* d_p     = reinterpret_cast<const uint16_t*>(blk);
+        const uint8_t*  nibbles = blk + 2u * svl;
+        const float*    x_sub   = x + bi * FS_QK8_0;
+        const float     bias    = -8.0f * x_sum.data[bi];
+#if defined(__aarch64__)
+        const uint8x16_t mask0f = vdupq_n_u8(0x0fu);
+        const float32x4_t vbias = vdupq_n_f32(bias);
+        for (size_t c0 = 0; c0 < cols_aligned; c0 += 16u) {
+          float32x4_t s0 = vbias;
+          float32x4_t s1 = vbias;
+          float32x4_t s2 = vbias;
+          float32x4_t s3 = vbias;
+          for (size_t t = 0; t < 16u; ++t) {
+            const uint8x16_t raw = vld1q_u8(nibbles + t * svl + c0);
+            neon_fma_u8_16(vandq_u8(raw, mask0f), x_sub[2u * t], s0, s1, s2, s3);
+            neon_fma_u8_16(vshrq_n_u8(raw, 4), x_sub[2u * t + 1u], s0, s1, s2, s3);
+          }
+          float32x4_t d0, d1, d2, d3;
+          neon_load_f16_16(d_p + c0, d0, d1, d2, d3);
+          vst1q_f32(acc + c0 + 0u,  vfmaq_f32(vld1q_f32(acc + c0 + 0u),  s0, d0));
+          vst1q_f32(acc + c0 + 4u,  vfmaq_f32(vld1q_f32(acc + c0 + 4u),  s1, d1));
+          vst1q_f32(acc + c0 + 8u,  vfmaq_f32(vld1q_f32(acc + c0 + 8u),  s2, d2));
+          vst1q_f32(acc + c0 + 12u, vfmaq_f32(vld1q_f32(acc + c0 + 12u), s3, d3));
+        }
+#else
+        for (size_t c = 0; c < nc; ++c) {
+          float sum = bias;
+          for (size_t t = 0; t < 16u; ++t) {
+            const uint8_t pair = nibbles[t * svl + c];
+            sum += x_sub[2u * t] * static_cast<float>(pair & 0x0fu) +
+                   x_sub[2u * t + 1u] * static_cast<float>(pair >> 4u);
+          }
+          acc[c] += sum * fs_f16_to_f32(d_p[c]);
+        }
+#endif
+      }
+    } else if (wdtype == FS_DTYPE_Q6_K) {
+      const size_t blocks = k_dim / FS_QK_K;
+#if defined(__aarch64__)
+      if (use_fp16_neon) {
+        gemv_q6k_panel_fp16(panel, blocks, svl, cols_aligned, x, acc);
+        store_act_ptr(dst_bytes + n0 * c_elem, dst_dtype, FS_ACT_NONE, acc, nc);
+        continue;
+      }
+#endif
+      for (size_t bi = 0; bi < blocks; ++bi) {
+        const uint8_t* sb     = panel + bi * 288u * svl;
+        const uint8_t* scales = sb;
+        const uint8_t* quants = sb + 32u * svl;
+        for (size_t s = 0; s < 16u; ++s) {
+          const float*    x_sub = x + bi * FS_QK_K + s * 16u;
+          const int8_t*   sq    = reinterpret_cast<const int8_t*>(quants + s * 16u * svl);
+          const uint16_t* ds_p  = reinterpret_cast<const uint16_t*>(scales + (s * 2u) * svl);
+#if defined(__aarch64__)
+          for (size_t c0 = 0; c0 < cols_aligned; c0 += 16u) {
+            float32x4_t s0 = vdupq_n_f32(0.0f);
+            float32x4_t s1 = vdupq_n_f32(0.0f);
+            float32x4_t s2 = vdupq_n_f32(0.0f);
+            float32x4_t s3 = vdupq_n_f32(0.0f);
+            for (size_t t = 0; t < 8u; ++t) {
+              const int8x16x2_t pair = vld2q_s8(sq + t * 2u * svl + 2u * c0);
+              neon_fma_s8_16(pair.val[0], x_sub[2u * t], s0, s1, s2, s3);
+              neon_fma_s8_16(pair.val[1], x_sub[2u * t + 1u], s0, s1, s2, s3);
+            }
+            float32x4_t d0, d1, d2, d3;
+            neon_load_f16_16(ds_p + c0, d0, d1, d2, d3);
+            vst1q_f32(acc + c0 + 0u,  vfmaq_f32(vld1q_f32(acc + c0 + 0u),  s0, d0));
+            vst1q_f32(acc + c0 + 4u,  vfmaq_f32(vld1q_f32(acc + c0 + 4u),  s1, d1));
+            vst1q_f32(acc + c0 + 8u,  vfmaq_f32(vld1q_f32(acc + c0 + 8u),  s2, d2));
+            vst1q_f32(acc + c0 + 12u, vfmaq_f32(vld1q_f32(acc + c0 + 12u), s3, d3));
+          }
+#else
+          for (size_t c = 0; c < nc; ++c) {
+            float sum = 0.0f;
+            for (size_t t = 0; t < 8u; ++t) {
+              const int8_t q0 = sq[t * 2u * svl + 2u * c];
+              const int8_t q1 = sq[t * 2u * svl + 2u * c + 1u];
+              sum += x_sub[2u * t] * static_cast<float>(q0) +
+                     x_sub[2u * t + 1u] * static_cast<float>(q1);
+            }
+            acc[c] += sum * fs_f16_to_f32(ds_p[c]);
+          }
+#endif
+        }
+      }
+    } else {
+      return false;
+    }
+
+    store_act_ptr(dst_bytes + n0 * c_elem, dst_dtype, FS_ACT_NONE, acc, nc);
   }
   return true;
 }
@@ -1541,7 +2183,8 @@ fs_status_t run_gemm_slice(const gemm_view& v, bool fast_f16, bool return_busy_o
     Sme2LaneGuard lane;
     if (lane.owned) {
       if (fast_f16 && fs_sme2_probe().f16f32 &&
-          (v.b_dtype == FS_DTYPE_Q4_K || v.b_dtype == FS_DTYPE_Q4_0) &&
+          (v.b_dtype == FS_DTYPE_Q4_K || v.b_dtype == FS_DTYPE_Q4_0 ||
+           v.b_dtype == FS_DTYPE_Q6_K) &&
           fs_sme2_thread_ready()) {
         done = gemm_q4_f16_ondemand(v, fs_sme2_svl_bytes());
         if (done) {
@@ -1753,6 +2396,7 @@ fs_status_t gemm_direct_impl(const void* src0, fs_dtype_t src0_dtype, size_t src
       }
       break;
     case FS_DTYPE_Q4_K:
+    case FS_DTYPE_Q6_K:
       if ((k_dim % FS_QK_K) != 0u) {
         return FS_ERR_INVALID_ARG;
       }
@@ -1874,6 +2518,8 @@ extern "C" int fs_priv_sme2_supports_v1(uint32_t   abi_version,
         return 0;
       }
       return 1;
+    case FS_DTYPE_Q6_K:
+      return ((k_dim % FS_QK_K) == 0u && caps.f16f32) ? 1 : 0;
     default:
       return 0;
   }
@@ -1935,7 +2581,8 @@ extern "C" fs_status_t fs_priv_sme2_pack_weights_v1(
   if (!caps.usable || !caps.f16f32) {
     return FS_ERR_UNSUPPORTED;
   }
-  if (args->src0_dtype != FS_DTYPE_Q4_0 && args->src0_dtype != FS_DTYPE_Q4_K) {
+  if (args->src0_dtype != FS_DTYPE_Q4_0 && args->src0_dtype != FS_DTYPE_Q4_K &&
+      args->src0_dtype != FS_DTYPE_Q6_K) {
     return FS_ERR_INVALID_ARG;
   }
   const size_t min_b_row = tight_weight_row_bytes(args->src0_dtype, args->k_dim);
@@ -1979,6 +2626,15 @@ extern "C" fs_status_t fs_priv_sme2_pack_weights_v1(
   uint8_t*     panels_out = static_cast<uint8_t*>(args->dst) + sizeof(hdr);
   const size_t cols       = svl;
   const bool   is_q4_k    = args->src0_dtype == FS_DTYPE_Q4_K;
+  const bool   is_q6_k    = args->src0_dtype == FS_DTYPE_Q6_K;
+  if (is_q6_k) {
+    for (size_t n0 = 0; n0 < args->n_dim; n0 += cols) {
+      const size_t nc  = min_size(cols, args->n_dim - n0);
+      uint8_t*     out = panels_out + (n0 / cols) * panel_bytes;
+      fs_sme2_pack_q6_k_f16(b_base + n0 * b_stride, b_stride, min_b_row, nc, out);
+    }
+    return FS_OK;
+  }
   while (g_sme2_lane_busy.exchange(true, std::memory_order_acquire)) {
     std::this_thread::yield();
   }
@@ -2065,6 +2721,55 @@ extern "C" fs_status_t fs_priv_sme2_mul_mat_packed_v1(
                               args->dst, args->dst_dtype, c_stride, args->m_dim)) {
       return FS_ERR_NO_MEMORY;
     }
+  }
+  return FS_OK;
+}
+
+extern "C" fs_status_t fs_priv_sme2_gemv_packed_slice_v1(
+    const fs_priv_sme2_gemv_packed_slice_v1_args_t* args) {
+  if (!args || args->struct_size != sizeof(*args) || args->abi_version != FS_PRIV_SME2_ABI_V1 ||
+      args->reserved != 0u) {
+    return FS_ERR_INVALID_ARG;
+  }
+  const uint32_t known_flags = FS_PRIV_SME2_FLAG_FAST_F16;
+  if ((args->flags & ~known_flags) != 0u || !args->packed_src0 || !args->src1 || !args->dst ||
+      args->packed_src0_bytes < sizeof(fs_sme2_packed_hdr_t) || args->n_dim == 0u ||
+      args->k_dim == 0u || args->slice_count == 0u || args->slice_idx >= args->slice_count) {
+    return FS_ERR_INVALID_ARG;
+  }
+  if ((args->src1_dtype != FS_DTYPE_F32 && args->src1_dtype != FS_DTYPE_F16) ||
+      (args->dst_dtype != FS_DTYPE_F32 && args->dst_dtype != FS_DTYPE_F16)) {
+    return FS_ERR_INVALID_ARG;
+  }
+  const size_t a_align = args->src1_dtype == FS_DTYPE_F16 ? 2u : 4u;
+  const size_t c_align = args->dst_dtype == FS_DTYPE_F16 ? 2u : 4u;
+  if ((reinterpret_cast<uintptr_t>(args->src1) % a_align) != 0u ||
+      (reinterpret_cast<uintptr_t>(args->dst) % c_align) != 0u) {
+    return FS_ERR_INVALID_ARG;
+  }
+
+  fs_sme2_packed_hdr_t hdr{};
+  std::memcpy(&hdr, args->packed_src0, sizeof(hdr));
+  if (hdr.magic != kPackedMagic || hdr.abi_version != FS_PRIV_SME2_ABI_V1 ||
+      hdr.n_dim != args->n_dim || hdr.k_dim != args->k_dim ||
+      args->packed_src0_bytes < hdr.total_bytes) {
+    return FS_ERR_INVALID_ARG;
+  }
+  size_t expect_panel = 0u, expect_total = 0u;
+  if (!compute_packed_layout(static_cast<fs_dtype_t>(hdr.weight_dtype), hdr.n_dim, hdr.k_dim,
+                             hdr.svl_bytes, &expect_panel, &expect_total) ||
+      hdr.panel_bytes != expect_panel || hdr.total_bytes != expect_total) {
+    return FS_ERR_INVALID_ARG;
+  }
+
+  const size_t   total_panels = div_ceil(hdr.n_dim, hdr.svl_bytes);
+  const size_t   p_begin      = (total_panels * args->slice_idx) / args->slice_count;
+  const size_t   p_end        = (total_panels * (args->slice_idx + 1u)) / args->slice_count;
+  const uint8_t* panels_base =
+      static_cast<const uint8_t*>(args->packed_src0) + sizeof(fs_sme2_packed_hdr_t);
+  if (!gemv_packed_slice_cpu(hdr, panels_base, args->src1, args->src1_dtype, args->dst,
+                             args->dst_dtype, p_begin, p_end)) {
+    return FS_ERR_NO_MEMORY;
   }
   return FS_OK;
 }

@@ -19,6 +19,7 @@
 static_assert(sizeof(fs_block_q8_0_t) == 34u, "fs_block_q8_0_t must be 34 bytes");
 static_assert(sizeof(fs_block_q4_0_t) == 18u, "fs_block_q4_0_t must be 18 bytes");
 static_assert(sizeof(fs_block_q4_k_t) == 144u, "fs_block_q4_k_t must be 144 bytes");
+static_assert(sizeof(fs_block_q6_k_t) == 210u, "fs_block_q6_k_t must be 210 bytes");
 
 #define FS_BUF_MAGIC 0x4653444255463031ULL /* "FSDBUF01" */
 
@@ -192,6 +193,23 @@ typedef struct fs_priv_sme2_mul_mat_packed_v1_args {
   uint32_t    k_dim;
 } fs_priv_sme2_mul_mat_packed_v1_args_t;
 
+typedef struct fs_priv_sme2_gemv_packed_slice_v1_args {
+  uint32_t    struct_size;
+  uint32_t    abi_version;
+  uint32_t    flags;
+  uint32_t    reserved;
+  const void* packed_src0;
+  size_t      packed_src0_bytes;
+  const void* src1;
+  fs_dtype_t  src1_dtype;
+  void*       dst;
+  fs_dtype_t  dst_dtype;
+  uint32_t    n_dim;
+  uint32_t    k_dim;
+  uint32_t    slice_idx;
+  uint32_t    slice_count;
+} fs_priv_sme2_gemv_packed_slice_v1_args_t;
+
 extern "C" {
 int         fs_priv_sme2_supports_v1(uint32_t   abi_version,
                                      fs_dtype_t weight_dtype,
@@ -207,6 +225,8 @@ size_t      fs_priv_sme2_packed_size_v1(uint32_t   abi_version,
                                         uint32_t   flags);
 fs_status_t fs_priv_sme2_pack_weights_v1(const fs_priv_sme2_pack_weights_v1_args_t* args);
 fs_status_t fs_priv_sme2_mul_mat_packed_v1(const fs_priv_sme2_mul_mat_packed_v1_args_t* args);
+fs_status_t fs_priv_sme2_gemv_packed_slice_v1(
+    const fs_priv_sme2_gemv_packed_slice_v1_args_t* args);
 }
 
 /* Router & topology internal helpers */

@@ -67,6 +67,7 @@ if (ANDROID)
     -Wl,--undefined=fs_priv_sme2_packed_size_v1
     -Wl,--undefined=fs_priv_sme2_pack_weights_v1
     -Wl,--undefined=fs_priv_sme2_mul_mat_packed_v1
+    -Wl,--undefined=fs_priv_sme2_gemv_packed_slice_v1
     -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/android/freesched-sdk/src/main/cpp/freesched.map)
   set_target_properties(freesched_jni PROPERTIES OUTPUT_NAME freesched)
 endif()

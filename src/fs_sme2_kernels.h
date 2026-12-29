@@ -103,6 +103,14 @@ void fs_sme2_pack_q4_0_f16(const void* src, size_t src_stride, size_t row_bytes,
  */
 void fs_sme2_pack_q4_k_f16(const void* src, size_t src_stride, size_t row_bytes, size_t rows,
                            void* dst);
+/*
+ * Packs Q6_K super-blocks for 2-way F16 -> F32 FMOPA (288 vectors per 256-element super-block):
+ *   [0..31]:   16 sub-blocks x 2 vecs of d_s_f16 (SVL halfwords per sub-block),
+ *   [32..287]: 128 K-pair steps x 2 vecs of signed int8_t pairs [q(col, 2t), q(col, 2t+1)].
+ * Destination must hold at least (row_bytes / 210) * 288 * SVL bytes.
+ */
+void fs_sme2_pack_q6_k_f16(const void* src, size_t src_stride, size_t row_bytes, size_t rows,
+                           void* dst);
 
 /*
  * fs_sme2_pack_words_x1() of FP32 rows narrowed to INT8 on the way. Returns false, with dst
@@ -158,6 +166,8 @@ void fs_sme2_gemm_q4_0_f16(size_t steps, const void* a, const void* b, float* ou
                            size_t out_stride, size_t rows, size_t cols, bool resume);
 void fs_sme2_gemm_q4_k_f16(size_t steps, const void* a, const void* b, float* out,
                            size_t out_stride, size_t rows, size_t cols, bool resume);
+void fs_sme2_gemm_q6_k_f16(size_t steps, const void* a, const void* b, float* out,
+                           size_t out_stride, size_t rows, size_t cols, bool resume);
 /*
  * Single activation row (FP16 x[K]) against persistent F16-FMOPA packed panels using Z-register
  * FMLALB/FMLALT widening accumulate into FP32 (full 4*L column width at M == 1).
@@ -165,6 +175,8 @@ void fs_sme2_gemm_q4_k_f16(size_t steps, const void* a, const void* b, float* ou
 void fs_sme2_gemv_q4_0_f16(size_t blocks, const uint16_t* x, const void* b, float* out,
                            size_t cols);
 void fs_sme2_gemv_q4_k_f16(size_t blocks, const uint16_t* x, const void* b, float* out,
+                           size_t cols);
+void fs_sme2_gemv_q6_k_f16(size_t blocks, const uint16_t* x, const void* b, float* out,
                            size_t cols);
 
 /*

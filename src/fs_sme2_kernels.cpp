@@ -13,6 +13,9 @@
  * ZA contents outlive the call.
  */
 #include "fs_sme2_kernels.h"
+#include "fs_internal.h"
+
+#include <cstring>
 
 #if defined(__aarch64__) && defined(__linux__)
 #include <sys/auxv.h>
@@ -1147,6 +1150,49 @@ void fs_sme2_pack_q4_k(const void* src, size_t src_stride, size_t row_bytes, siz
       : FS_SME2_CLOBBERS);
 }
 
+void fs_sme2_pack_q6_k_f16(const void* src, size_t src_stride, size_t row_bytes, size_t rows,
+                           void* dst) {
+  const size_t blocks = row_bytes / sizeof(fs_block_q6_k_t);
+  if (blocks == 0u) {
+    return;
+  }
+  const size_t svl = fs_sme2_svl_bytes();
+  const auto*  src_base = static_cast<const uint8_t*>(src);
+  auto*        dst_base = static_cast<uint8_t*>(dst);
+  int8_t       q[FS_QK_K];
+  for (size_t bi = 0; bi < blocks; ++bi) {
+    uint8_t* sb_dst = dst_base + bi * 288u * svl;
+    std::memset(sb_dst, 0, 288u * svl);
+    uint8_t* scales_dst = sb_dst;
+    uint8_t* quants_dst = sb_dst + 32u * svl;
+    for (size_t r = 0; r < rows; ++r) {
+      fs_block_q6_k_t blk{};
+      std::memcpy(&blk, src_base + r * src_stride + bi * sizeof(fs_block_q6_k_t), sizeof(blk));
+      const float d = fs_f16_to_f32(blk.d);
+      for (size_t s = 0; s < 16u; ++s) {
+        const uint16_t ds_f16 = fs_f32_to_f16(d * static_cast<float>(blk.scales[s]));
+        std::memcpy(scales_dst + (2u * s) * svl + 2u * r, &ds_f16, sizeof(ds_f16));
+      }
+      for (size_t half = 0; half < 2u; ++half) {
+        const uint8_t* ql    = blk.ql + half * 64u;
+        const uint8_t* qh    = blk.qh + half * 32u;
+        const size_t   h_off = half * 128u;
+        for (size_t l = 0; l < 32u; ++l) {
+          q[h_off + l]       = static_cast<int8_t>(static_cast<int>((ql[l] & 0x0fu) | (((qh[l] >> 0u) & 3u) << 4u)) - 32);
+          q[h_off + l + 32u] = static_cast<int8_t>(static_cast<int>((ql[l + 32u] & 0x0fu) | (((qh[l] >> 2u) & 3u) << 4u)) - 32);
+          q[h_off + l + 64u] = static_cast<int8_t>(static_cast<int>((ql[l] >> 4u) | (((qh[l] >> 4u) & 3u) << 4u)) - 32);
+          q[h_off + l + 96u] = static_cast<int8_t>(static_cast<int>((ql[l + 32u] >> 4u) | (((qh[l] >> 6u) & 3u) << 4u)) - 32);
+        }
+      }
+      for (size_t p = 0; p < 128u; ++p) {
+        uint8_t* pair_dst = quants_dst + (2u * p) * svl + 2u * r;
+        pair_dst[0]       = static_cast<uint8_t>(q[2u * p]);
+        pair_dst[1]       = static_cast<uint8_t>(q[2u * p + 1u]);
+      }
+    }
+  }
+}
+
 /* One dequantized Q4_0 element column in z4-z7: half HALF of the nibble vector in z16. */
 #define FS_SME2_Q4_COLUMN(HALF)                    \
   "luti4   {z4.s-z7.s}, zt0, z16[" HALF "]\n\t"    \
@@ -1372,6 +1418,59 @@ void fs_sme2_gemm_q4_k_f16(size_t steps, const void* a, const void* b, float* ou
                    : FS_SME2_CLOBBERS);
 }
 
+#define FS_SME2_Q6_K_F16_STEP(A, ZLO, ZHI)         \
+  "sunpk   {z4.h-z7.h}, {" ZLO ".b-" ZHI ".b}\n\t" \
+  "scvtf   z4.h, p0/m, z4.h\n\t"                   \
+  "scvtf   z5.h, p0/m, z5.h\n\t"                   \
+  "scvtf   z6.h, p0/m, z6.h\n\t"                   \
+  "scvtf   z7.h, p0/m, z7.h\n\t"                   \
+  "fmul    z4.h, z4.h, z20.h\n\t"                  \
+  "fmul    z5.h, z5.h, z21.h\n\t"                  \
+  "fmul    z6.h, z6.h, z22.h\n\t"                  \
+  "fmul    z7.h, z7.h, z23.h\n\t"                  \
+  FS_SME2_MOPA_X4("fmopa", "h", A)
+
+void fs_sme2_gemm_q6_k_f16(size_t steps, const void* a, const void* b, float* out,
+                           size_t out_stride, size_t rows, size_t cols, bool resume) {
+  __asm__ volatile(FS_SME2_ASM FS_SME2_GEMM_ENTER
+                   FS_SME2_PANEL_BEGIN
+                   FS_SME2_PANEL_RESUME
+                   "2:\n\t"
+                   /* Scales live in [0..31] (x14); signed 6-bit pairs live in [32..287] (x9). */
+                   "mov     x14, x9\n\t"
+                   "addvl   x9, x9, #16\n\t"
+                   "addvl   x9, x9, #16\n\t"
+                   "mov     x12, #16\n\t"
+                   "3:\n\t"
+                   "ld1h    {z16.h-z17.h}, pn8/z, [x14]\n\t"
+                   "addvl   x14, x14, #2\n\t"
+                   "zip1    z20.h, z16.h, z16.h\n\t"
+                   "zip2    z21.h, z16.h, z16.h\n\t"
+                   "zip1    z22.h, z17.h, z17.h\n\t"
+                   "zip2    z23.h, z17.h, z17.h\n\t"
+                   "mov     x13, #2\n\t"
+                   "4:\n\t"
+                   "ld1w    {z0.s-z3.s}, pn8/z, [%[a]]\n\t"
+                   "ld1b    {z16.b-z19.b}, pn8/z, [x9]\n\t"
+                   FS_SME2_Q6_K_F16_STEP("z0", "z16", "z17")
+                   FS_SME2_Q6_K_F16_STEP("z1", "z18", "z19")
+                   "ld1b    {z16.b-z19.b}, pn8/z, [x9, #4, mul vl]\n\t"
+                   FS_SME2_Q6_K_F16_STEP("z2", "z16", "z17")
+                   FS_SME2_Q6_K_F16_STEP("z3", "z18", "z19")
+                   "addvl   %[a], %[a], #4\n\t"
+                   "addvl   x9, x9, #8\n\t"
+                   "subs    x13, x13, #1\n\t"
+                   "b.ne    4b\n\t"
+                   "subs    x12, x12, #1\n\t"
+                   "b.ne    3b\n\t"
+                   "subs    x10, x10, #1\n\t"
+                   "b.ne    2b\n\t"
+                   FS_SME2_PANEL_END("", FS_SME2_NO_UNIT)
+                   : FS_SME2_GEMM_OPERANDS
+                   : FS_SME2_GEMM_INPUTS, [resume] "r"(resume)
+                   : FS_SME2_CLOBBERS);
+}
+
 #define FS_SME2_GEMV_F16_ACC                       \
   "fmlalb  z28.s, z4.h, z0.h\n\t"                  \
   "fmlalt  z28.s, z4.h, z0.h\n\t"                  \
@@ -1488,6 +1587,65 @@ void fs_sme2_gemv_q4_k_f16(size_t blocks, const uint16_t* x, const void* b, floa
                    "smstop\n\t"
                    : [blocks] "+&r"(blocks), [x] "+&r"(x), [b] "+&r"(b)
                    : [out] "r"(out), [cols] "r"(cols), [table] "r"(kUnsignedNibbleF16)
+                   : FS_SME2_CLOBBERS);
+}
+
+#define FS_SME2_GEMV_Q6_K_F16_STEP(ZLO, ZHI, XOFF) \
+  "ld1rw   {z0.s}, p0/z, [%[x], #" XOFF "]\n\t"    \
+  "sunpk   {z4.h-z7.h}, {" ZLO ".b-" ZHI ".b}\n\t" \
+  "scvtf   z4.h, p0/m, z4.h\n\t"                   \
+  "scvtf   z5.h, p0/m, z5.h\n\t"                   \
+  "scvtf   z6.h, p0/m, z6.h\n\t"                   \
+  "scvtf   z7.h, p0/m, z7.h\n\t"                   \
+  "fmul    z4.h, z4.h, z20.h\n\t"                  \
+  "fmul    z5.h, z5.h, z21.h\n\t"                  \
+  "fmul    z6.h, z6.h, z22.h\n\t"                  \
+  "fmul    z7.h, z7.h, z23.h\n\t"                  \
+  FS_SME2_GEMV_F16_ACC
+
+void fs_sme2_gemv_q6_k_f16(size_t blocks, const uint16_t* x, const void* b, float* out,
+                           size_t cols) {
+  __asm__ volatile(FS_SME2_ASM
+                   "smstart\n\t"
+                   "ptrue   p0.b\n\t"
+                   "ptrue   pn8.b\n\t"
+                   "whilelo pn9.s, xzr, %[cols], vlx4\n\t"
+                   "mov     z28.s, #0\n\t"
+                   "mov     z29.s, #0\n\t"
+                   "mov     z30.s, #0\n\t"
+                   "mov     z31.s, #0\n\t"
+                   "1:\n\t"
+                   "mov     x14, %[b]\n\t"
+                   "addvl   %[b], %[b], #16\n\t"
+                   "addvl   %[b], %[b], #16\n\t"
+                   "mov     x12, #16\n\t"
+                   "2:\n\t"
+                   "ld1h    {z16.h-z17.h}, pn8/z, [x14]\n\t"
+                   "addvl   x14, x14, #2\n\t"
+                   "zip1    z20.h, z16.h, z16.h\n\t"
+                   "zip2    z21.h, z16.h, z16.h\n\t"
+                   "zip1    z22.h, z17.h, z17.h\n\t"
+                   "zip2    z23.h, z17.h, z17.h\n\t"
+                   "mov     x13, #2\n\t"
+                   "3:\n\t"
+                   "ld1b    {z16.b-z19.b}, pn8/z, [%[b]]\n\t"
+                   FS_SME2_GEMV_Q6_K_F16_STEP("z16", "z17", "0")
+                   FS_SME2_GEMV_Q6_K_F16_STEP("z18", "z19", "4")
+                   "ld1b    {z16.b-z19.b}, pn8/z, [%[b], #4, mul vl]\n\t"
+                   FS_SME2_GEMV_Q6_K_F16_STEP("z16", "z17", "8")
+                   FS_SME2_GEMV_Q6_K_F16_STEP("z18", "z19", "12")
+                   "addvl   %[b], %[b], #8\n\t"
+                   "add     %[x], %[x], #16\n\t"
+                   "subs    x13, x13, #1\n\t"
+                   "b.ne    3b\n\t"
+                   "subs    x12, x12, #1\n\t"
+                   "b.ne    2b\n\t"
+                   "subs    %[blocks], %[blocks], #1\n\t"
+                   "b.ne    1b\n\t"
+                   "st1w    {z28.s-z31.s}, pn9, [%[out]]\n\t"
+                   "smstop\n\t"
+                   : [blocks] "+&r"(blocks), [x] "+&r"(x), [b] "+&r"(b)
+                   : [out] "r"(out), [cols] "r"(cols)
                    : FS_SME2_CLOBBERS);
 }
 
@@ -1802,6 +1960,8 @@ void fs_sme2_pack_q4_0_f16(const void*, size_t, size_t, size_t, void*) {}
 
 void fs_sme2_pack_q4_k_f16(const void*, size_t, size_t, size_t, void*) {}
 
+void fs_sme2_pack_q6_k_f16(const void*, size_t, size_t, size_t, void*) {}
+
 void fs_sme2_gemm_f32(size_t, const void*, const void*, float*, size_t, size_t, size_t, bool) {}
 
 void fs_sme2_transpose_q8_0(const void*, size_t, size_t, size_t, float*, size_t) {}
@@ -1818,6 +1978,8 @@ void fs_sme2_gemv_q4_0_f16(size_t, const uint16_t*, const void*, float*, size_t)
 
 void fs_sme2_gemv_q4_k_f16(size_t, const uint16_t*, const void*, float*, size_t) {}
 
+void fs_sme2_gemv_q6_k_f16(size_t, const uint16_t*, const void*, float*, size_t) {}
+
 void fs_sme2_gemm_f16f16(size_t, const void*, const void*, float*, size_t, size_t, size_t, bool) {}
 
 void fs_sme2_gemm_f16(size_t, const void*, const void*, float*, size_t, size_t, size_t, bool) {}
@@ -1832,6 +1994,9 @@ void fs_sme2_gemm_q4_0_f16(size_t, const void*, const void*, float*, size_t, siz
 }
 
 void fs_sme2_gemm_q4_k_f16(size_t, const void*, const void*, float*, size_t, size_t, size_t, bool) {
+}
+
+void fs_sme2_gemm_q6_k_f16(size_t, const void*, const void*, float*, size_t, size_t, size_t, bool) {
 }
 
 void fs_sme2_gemm_q8_0_i8(size_t, const void*, const void*, const float*, float*, float*, size_t,
