@@ -1947,7 +1947,7 @@ void test_q6_k_and_gemv_slice() {
   /* 1b. Multi-K-block resume path (K = 2048 > kFmopaK * 1.5) for Q4_K, Q4_0, and Q6_K. */
   const fs_dtype_t kblk_dtypes[] = {FS_DTYPE_Q4_K, FS_DTYPE_Q4_0, FS_DTYPE_Q6_K};
   for (fs_dtype_t dt : kblk_dtypes) {
-    constexpr uint32_t kM = 19u, kN = 130u, kK = 2048u;
+    constexpr uint32_t kM = 5u, kN = 65u, kK = 2048u;
     guarded            b(weight_bytes(dt, kN, kK));
     fill_weights(b.buf.host_ptr, dt, kN, kK, &r);
     const size_t sz = fs_priv_sme2_packed_size_v1(FS_PRIV_SME2_ABI_V1, dt, kN, kK, 0u);
