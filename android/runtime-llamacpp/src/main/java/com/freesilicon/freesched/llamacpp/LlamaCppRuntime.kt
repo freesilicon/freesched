@@ -65,7 +65,6 @@ object LlamaCppNative {
             // Optional when runtime-llamacpp is used standalone without libfreesched.so.
         }
         System.loadLibrary("freesched_vk_bridge")
-        System.loadLibrary("ggml-freesched")
         System.loadLibrary("freesched_llamacpp")
     }
 

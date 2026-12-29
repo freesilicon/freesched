@@ -80,6 +80,54 @@ class SchedulingPolicyTest {
     }
 
     @Test
+    fun referenceManifestIncludesAllFourStaticEntriesAndEnforcesRamTiers() {
+        assertEquals(4, ReferenceModelManifest.ENTRIES.size)
+        assertEquals(1, ReferenceModelManifest.ENTRIES.count { it.isDefault })
+        assertEquals(
+            ReferenceModelManifest.QWEN3_4B_ID,
+            ReferenceModelManifest.ENTRIES.first { it.isDefault }.id,
+        )
+
+        val lfm = ReferenceModelManifest.findBySha256(ReferenceModelManifest.LFM3_1_7B_SHA256)
+        assertEquals(ReferenceModelManifest.LFM3_1_7B_ID, lfm?.id)
+        assertEquals(8, lfm?.minRamGbClass)
+        assertEquals(1_099_627_808L, lfm?.sizeBytes)
+
+        val granite = ReferenceModelManifest.findBySha256(ReferenceModelManifest.GRANITE_4_2_8B_SHA256)
+        assertEquals(ReferenceModelManifest.GRANITE_4_2_8B_ID, granite?.id)
+        assertEquals(12, granite?.minRamGbClass)
+        assertEquals(5_347_917_952L, granite?.sizeBytes)
+
+        val lfmOn8gb = SchedulingPolicy.checkModelEligibility(
+            modelId = ReferenceModelManifest.LFM3_1_7B_ID,
+            modelSizeBytes = ReferenceModelManifest.LFM3_1_7B_SIZE_BYTES,
+            contextLength = 512,
+            ramTotalMib = 7_600L,
+            ramAvailableMib = 4_000L,
+        )
+        assertTrue(lfmOn8gb.allowed)
+
+        val graniteOn8gb = SchedulingPolicy.checkModelEligibility(
+            modelId = ReferenceModelManifest.GRANITE_4_2_8B_ID,
+            modelSizeBytes = ReferenceModelManifest.GRANITE_4_2_8B_SIZE_BYTES,
+            contextLength = 512,
+            ramTotalMib = 7_600L,
+            ramAvailableMib = 7_000L,
+        )
+        assertFalse(graniteOn8gb.allowed)
+        assertEquals(FailureCode.OOM_GUARD_REFUSED, graniteOn8gb.failureCode)
+
+        val graniteOn12gb = SchedulingPolicy.checkModelEligibility(
+            modelId = ReferenceModelManifest.GRANITE_4_2_8B_ID,
+            modelSizeBytes = ReferenceModelManifest.GRANITE_4_2_8B_SIZE_BYTES,
+            contextLength = 512,
+            ramTotalMib = 11_800L,
+            ramAvailableMib = 8_000L,
+        )
+        assertTrue(graniteOn12gb.allowed)
+    }
+
+    @Test
     fun inferenceParamsDefaultsFlashAttnToFalseForStockCompatibility() {
         val params = InferenceParams(prompt = "hello", promptId = "test")
         assertFalse(params.flashAttnEnabled)

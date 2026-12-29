@@ -467,7 +467,14 @@ class Phase1GateRunner(
         report.put("parity_stock_vs_cpu", stockParity.toJson())
         report.put("parity_freepvr_vs_stock", fpvrVsStock.toJson())
         val fpvrParityOk = fpvrParity.status in setOf("char_exact", "token_exact", "within_tolerance")
-        val fpvrFp32Ok = fpvrFp32Parity.status in setOf("char_exact", "token_exact", "within_tolerance")
+        val fpvrFp32Drv = fpvrFp32Raw.optJSONObject("driver") ?: JSONObject()
+        val fpvrFp32ExecOk = fpvrFp32Raw.optBoolean("ok", false) &&
+            fpvrFp32Drv.optBoolean("vk_is_freepvr", false) &&
+            fpvrFp32Drv.optBoolean("identity_verified", false) &&
+            fpvrFp32Drv.optLong("vk_gpu_dispatches", 0L) > 0L &&
+            fpvrFp32Drv.optLong("vk_mock_fallbacks", 1L) == 0L
+        val fpvrFp32Ok = fpvrFp32ExecOk &&
+            fpvrFp32Parity.status in setOf("char_exact", "token_exact", "within_tolerance")
         val fpvrFp16VsFp32Exact = fpvrFp16VsFp32.status in setOf("char_exact", "token_exact")
         recordAssertion(
             "parity_freepvr_vs_cpu",
@@ -911,8 +918,8 @@ class Phase1GateRunner(
     }
 
     companion object {
-        const val PROMPT_ID = "unified_memory_3_bullets_v1"
-        const val GATE_PROMPT = "Write a concise 3-bullet summary of why unified memory helps mobile GPU compute."
+        const val PROMPT_ID = "python_is_prime_v1"
+        const val GATE_PROMPT = "Write a Python function is_prime(n) that checks whether an integer n is prime."
         const val MAX_TOKENS = 32
         const val CTX_LEN = 512
         const val THREADS = 4

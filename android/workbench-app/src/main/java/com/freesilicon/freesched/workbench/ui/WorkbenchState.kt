@@ -331,6 +331,8 @@ class WorkbenchController(private val context: Context) {
         }
         val guessId = when {
             name.contains("PocketCoder", ignoreCase = true) -> ReferenceModelManifest.POCKETCODER_13B_V53_ID
+            name.contains("granite-4.2-8b", ignoreCase = true) -> ReferenceModelManifest.GRANITE_4_2_8B_ID
+            name.contains("LFM3-1.7B", ignoreCase = true) -> ReferenceModelManifest.LFM3_1_7B_ID
             name.contains("Qwen3-4B", ignoreCase = true) -> ReferenceModelManifest.QWEN3_4B_ID
             else -> "custom"
         }
@@ -916,8 +918,8 @@ class WorkbenchController(private val context: Context) {
     }
 
     companion object {
-        const val COMPARE_PROMPT_ID = "unified_memory_3_bullets_v1"
-        const val COMPARE_PROMPT = "Write a concise 3-bullet summary of why unified memory helps mobile GPU compute."
+        const val COMPARE_PROMPT_ID = "python_is_prime_v1"
+        const val COMPARE_PROMPT = "Write a Python function is_prime(n) that checks whether an integer n is prime."
         const val IMPORT_BASE_CONTEXT_LENGTH = 512
         const val COMPARE_CONTEXT_LENGTH = 512
 

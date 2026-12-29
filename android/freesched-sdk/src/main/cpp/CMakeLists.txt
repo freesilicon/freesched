@@ -58,7 +58,7 @@ target_compile_options(freesched PRIVATE
 
 # 16 KiB ELF LOAD-segment alignment for Android 15+ 16 KiB-page devices,
 # with an explicit version script exporting JNI, public C API, and the
-# frozen 6-symbol internal SME2 bridge ABI for libggml-freesched.so.
+# frozen 6-symbol internal SME2 bridge ABI for CPU_FREESCHED_SME2 extra_buffer_type.
 target_link_options(freesched PRIVATE
   -Wl,-z,max-page-size=16384
   -Wl,-z,common-page-size=16384

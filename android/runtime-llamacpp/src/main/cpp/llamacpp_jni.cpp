@@ -13,13 +13,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
 #include "ggml-backend.h"
-#include "gguf.h"
 #include "ggml_freesched_sme2.h"
 #include "llama.h"
 #include "vk_icd_bridge.h"
@@ -35,8 +35,36 @@ std::string g_cpu_variant = "unknown";
 bool g_backend_initialized = false;
 bool g_vulkan_enabled = false;
 bool g_vulkan_f16_disabled = false;
-bool g_sme2_loaded = false;
+fs_sme2_probe_available_fn g_fs_probe_available = nullptr;
+fs_sme2_get_telemetry_fn   g_fs_get_telemetry = nullptr;
+fs_sme2_reset_counters_fn  g_fs_reset_counters = nullptr;
+fs_sme2_clear_telemetry_fn g_fs_clear_telemetry = nullptr;
+fs_sme2_set_mmap_evict_fn  g_fs_set_mmap_evict = nullptr;
 std::atomic<bool> g_cancel_requested{false};
+
+/* Direct libfreesched.so probe for processes (e.g. UI Hardware inspector) that query SME2
+ * availability before nativeInitBackends loads a libggml-cpu-*.so variant. */
+bool probe_sme2_direct() {
+  using FnSupportsV1 = int (*)(uint32_t, int32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+  static const bool available = []() -> bool {
+    void* lib = dlopen("libfreesched.so", RTLD_NOW | RTLD_LOCAL);
+    void* lookup = lib ? lib : RTLD_DEFAULT;
+    auto fn = reinterpret_cast<FnSupportsV1>(dlsym(lookup, "fs_priv_sme2_supports_v1"));
+    if (!fn) return false;
+    /* abi_v1=1, Q4_K=6, M=2, N=256, K=256, FS_PRIV_SME2_FLAG_FAST_F16=(1u<<2)=4 */
+    return fn(1u, 6, 2u, 256u, 256u, 4u) == 1;
+  }();
+  return available;
+}
+
+struct MmapEvictScope {
+  explicit MmapEvictScope(bool allow) {
+    if (g_fs_set_mmap_evict) g_fs_set_mmap_evict(allow ? 1 : 0);
+  }
+  ~MmapEvictScope() {
+    if (g_fs_set_mmap_evict) g_fs_set_mmap_evict(0);
+  }
+};
 
 double read_peak_rss_mib() {
   FILE* fp = std::fopen("/proc/self/status", "r");
@@ -79,50 +107,7 @@ struct LoadedModelHandle {
   int32_t n_gpu_layers_offloaded = 0;
   bool mmap_used = false;
   bool use_vulkan = false;
-  bool use_sme2 = false;
 };
-
-/* Inspect GGUF tensor metadata (no data allocation) to verify the model's matrix weights
- * are actually eligible for FreeSched_SME2 before altering CPU threading or extra bufts. */
-bool model_is_sme2_eligible(FILE* fp) {
-  if (!fp) return false;
-  std::fseek(fp, 0, SEEK_SET);
-  ggml_context* meta_ctx = nullptr;
-  gguf_init_params gp{};
-  gp.no_alloc = true;
-  gp.ctx = &meta_ctx;
-  gguf_context* gctx = gguf_init_from_file_ptr(fp, gp);
-  std::fseek(fp, 0, SEEK_SET);
-  if (!gctx || !meta_ctx) {
-    if (meta_ctx) ggml_free(meta_ctx);
-    if (gctx) gguf_free(gctx);
-    return false;
-  }
-  int64_t total_matrix = 0;
-  int64_t eligible_matrix = 0;
-  for (ggml_tensor* t = ggml_get_first_tensor(meta_ctx); t != nullptr;
-       t = ggml_get_next_tensor(meta_ctx, t)) {
-    const char* name = ggml_get_name(t);
-    if (name && std::strcmp(name, "token_embd.weight") == 0) {
-      continue;
-    }
-    const int n_dims = ggml_n_dims(t);
-    if (n_dims >= 2 && n_dims <= 3 && t->ne[0] > 1 && t->ne[1] > 1) {
-      ++total_matrix;
-      if (fs_sme2_plugin_supports_weight_tensor(static_cast<int>(t->type), t->ne[0], t->ne[1]) ==
-          1) {
-        ++eligible_matrix;
-      }
-    }
-  }
-  ggml_free(meta_ctx);
-  gguf_free(gctx);
-  const bool eligible = (eligible_matrix > 0) && (eligible_matrix * 2 >= total_matrix);
-  LOGI("SME2 model eligibility: eligible=%d (matrix_tensors=%lld/%lld)",
-       eligible ? 1 : 0, static_cast<long long>(eligible_matrix),
-       static_cast<long long>(total_matrix));
-  return eligible;
-}
 
 /* Return length of prefix consisting of complete UTF-8 sequences (plus any invalid bytes
  * that cannot be completed by future tokens), leaving only a valid incomplete trailing sequence. */
@@ -390,6 +375,17 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeInitBackends(
     return -2;
   }
 
+  g_fs_probe_available = reinterpret_cast<fs_sme2_probe_available_fn>(
+      ggml_backend_reg_get_proc_address(cpu_reg, "fs_sme2_probe_available"));
+  g_fs_get_telemetry = reinterpret_cast<fs_sme2_get_telemetry_fn>(
+      ggml_backend_reg_get_proc_address(cpu_reg, "fs_sme2_get_telemetry"));
+  g_fs_reset_counters = reinterpret_cast<fs_sme2_reset_counters_fn>(
+      ggml_backend_reg_get_proc_address(cpu_reg, "fs_sme2_reset_counters"));
+  g_fs_clear_telemetry = reinterpret_cast<fs_sme2_clear_telemetry_fn>(
+      ggml_backend_reg_get_proc_address(cpu_reg, "fs_sme2_clear_telemetry"));
+  g_fs_set_mmap_evict = reinterpret_cast<fs_sme2_set_mmap_evict_fn>(
+      ggml_backend_reg_get_proc_address(cpu_reg, "fs_sme2_set_mmap_evict"));
+
   if (want_vk) {
     if (want_no_f16) {
       setenv("GGML_VK_DISABLE_F16", "1", 1);
@@ -408,17 +404,9 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeInitBackends(
       return -3;
     }
     LOGI("loaded Vulkan backend from %s", vk_load);
-  } else if (fs_sme2_plugin_probe_available() == 1) {
-    const std::string sme2_file = dir + "/libggml-freesched.so";
-    const char* sme2_load =
-        (access(sme2_file.c_str(), R_OK) == 0) ? sme2_file.c_str() : "libggml-freesched.so";
-    ggml_backend_reg_t sme2_reg = ggml_backend_load(sme2_load);
-    if (sme2_reg) {
-      g_sme2_loaded = true;
-      LOGI("loaded FreeSched SME2 ACCEL backend from %s", sme2_load);
-    } else {
-      LOGI("FreeSched SME2 ACCEL backend load skipped (%s); falling back to NEON", sme2_load);
-    }
+  } else {
+    const bool sme2_ok = g_fs_probe_available ? (g_fs_probe_available() == 1) : false;
+    LOGI("FreeSched CPU_SME2 extra_buffer_type active=%d", sme2_ok ? 1 : 0);
   }
 
   llama_backend_init();
@@ -460,14 +448,22 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGetCpuVariant(
 JNIEXPORT jboolean JNICALL
 Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeProbeSme2(
     JNIEnv* /*env*/, jclass /*clazz*/) {
-  return fs_sme2_plugin_probe_available() == 1 ? JNI_TRUE : JNI_FALSE;
+  if (g_fs_probe_available) {
+    return g_fs_probe_available() == 1 ? JNI_TRUE : JNI_FALSE;
+  }
+  return probe_sme2_direct() ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jlongArray JNICALL
 Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGetSme2Telemetry(
     JNIEnv* env, jclass /*clazz*/) {
   fs_sme2_plugin_telemetry_t tel{};
-  fs_sme2_plugin_get_telemetry(&tel);
+  if (g_fs_get_telemetry) {
+    g_fs_get_telemetry(&tel);
+  } else if (probe_sme2_direct()) {
+    tel.symbols_resolved = 1;
+    tel.sme2_available = 1;
+  }
   jlong vals[9] = {
       static_cast<jlong>(tel.symbols_resolved),
       static_cast<jlong>(tel.sme2_available),
@@ -573,7 +569,9 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeLoadModelFromFd(
     return 0;
   }
 
-  const bool model_uses_sme2 = (!want_gpu && g_sme2_loaded && model_is_sme2_eligible(fp));
+  if (g_fs_clear_telemetry) {
+    g_fs_clear_telemetry();
+  }
 
   const auto t0 = std::chrono::steady_clock::now();
   llama_model* model = nullptr;
@@ -584,15 +582,11 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeLoadModelFromFd(
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = want_gpu ? n_gpu_layers : 0;
     mp.load_mode = mode;
-    /* Keep mp.devices null only when this model actually uses FreeSched_SME2 so llama_context
-     * orders ACCEL (FreeSched_SME2) before CPU; unsupported models retain standard CPU devs. */
-    mp.devices = model_uses_sme2 ? nullptr : devs.data();
+    mp.devices = devs.data();
     mp.main_gpu = 0;
     mp.split_mode = LLAMA_SPLIT_MODE_NONE;
-    if (model_uses_sme2) {
-      /* Avoid CPU_REPACK duplicating weights when FreeSched_SME2 owns packed dispatch. */
-      mp.use_extra_bufts = false;
-    }
+    /* Explicit immutable-mmap provenance: allow MADV_DONTNEED eviction ONLY during MMAP loads. */
+    MmapEvictScope evict_guard(!want_gpu && mode == LLAMA_LOAD_MODE_MMAP);
     return llama_model_load_from_file_ptr(fp, mp);
   };
 
@@ -630,7 +624,6 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeLoadModelFromFd(
   h->n_gpu_layers_offloaded = offloaded;
   h->mmap_used = mmap_used;
   h->use_vulkan = want_gpu;
-  h->use_sme2 = model_uses_sme2;
 
   if (out_meta && env->GetArrayLength(out_meta) >= 4) {
     jdouble meta[4] = {load_ms, static_cast<jdouble>(offloaded), mmap_used ? 1.0 : 0.0,
@@ -648,7 +641,9 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeUnloadModel(
     JNIEnv* /*env*/, jclass /*clazz*/, jlong handle) {
   auto* h = reinterpret_cast<LoadedModelHandle*>(static_cast<uintptr_t>(handle));
   if (!h) return;
-  fs_sme2_plugin_clear_cache();
+  if (g_fs_clear_telemetry) {
+    g_fs_clear_telemetry();
+  }
   if (h->model) {
     llama_model_free(h->model);
     h->model = nullptr;
@@ -670,9 +665,12 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
     return nullptr;
   }
   if (g_cancel_requested.load(std::memory_order_relaxed)) {
-    if (out_stats && env->GetArrayLength(out_stats) >= 6) {
-      jdouble zeros[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-      env->SetDoubleArrayRegion(out_stats, 0, 6, zeros);
+    if (out_stats) {
+      const jsize n = env->GetArrayLength(out_stats);
+      jdouble zeros[8]{};
+      if (n >= 6) {
+        env->SetDoubleArrayRegion(out_stats, 0, n < 8 ? n : 8, zeros);
+      }
     }
     return to_jstring(env, "");
   }
@@ -687,19 +685,10 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
   cp.n_ctx = static_cast<uint32_t>(h->n_ctx);
   cp.n_batch = static_cast<uint32_t>(h->n_ctx < 256 ? h->n_ctx : 256);
   cp.n_ubatch = cp.n_batch;
-  if (!h->use_vulkan && h->use_sme2) {
-    /* Keep ggml-cpu single-threaded (-t 1 -tb 1) so its spinning threadpool does not contend
-     * with FreeSched_SME2's 1T F16-FMOPA prefill or multi-thread stateless SMLAL decode pool. */
-    cp.n_threads = 1;
-    cp.n_threads_batch = 1;
-    fs_sme2_plugin_set_decode_threads(h->n_threads);
-    fs_sme2_plugin_reset_counters();
-  } else {
-    cp.n_threads = h->n_threads;
-    cp.n_threads_batch = h->n_threads;
-    if (!h->use_vulkan && g_sme2_loaded) {
-      fs_sme2_plugin_reset_counters();
-    }
+  cp.n_threads = h->n_threads;
+  cp.n_threads_batch = h->n_threads;
+  if (!h->use_vulkan && g_fs_reset_counters) {
+    g_fs_reset_counters();
   }
   cp.flash_attn_type =
       flash_attn_enabled ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
@@ -751,6 +740,7 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
   const auto prefill_start = wall_start;
   const int32_t batch_cap = static_cast<int32_t>(cp.n_batch > 0u ? cp.n_batch : 1u);
   bool cancelled_in_prefill = false;
+  int32_t processed_prompt = 0;
   for (int32_t off = 0; off < n_prompt; off += batch_cap) {
     if (g_cancel_requested.load(std::memory_order_relaxed)) {
       cancelled_in_prefill = true;
@@ -764,6 +754,7 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
       set_error("prompt prefill llama_decode failed");
       return nullptr;
     }
+    processed_prompt += chunk;
   }
   const auto prefill_end = std::chrono::steady_clock::now();
 
@@ -811,7 +802,7 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
       }
     }
 
-    if (i + 1 >= max_tokens) {
+    if (i + 1 >= effective_max_tokens) {
       break;
     }
     llama_token next_tok = tok;
@@ -838,14 +829,14 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
       std::chrono::duration<double, std::milli>(wall_end - decode_start).count();
   const double total_wall_ms =
       std::chrono::duration<double, std::milli>(wall_end - wall_start).count();
-  const double prefill_tps = prefill_ms > 0.0 ? (n_prompt * 1000.0 / prefill_ms) : 0.0;
+  const double prefill_tps = prefill_ms > 0.0 ? (processed_prompt * 1000.0 / prefill_ms) : 0.0;
   const int32_t n_gen = static_cast<int32_t>(generated_ids.size());
   const double decode_tps =
       (decode_ms > 0.0 && n_gen > 1) ? ((n_gen - 1) * 1000.0 / decode_ms) : 0.0;
 
   if (out_stats && env->GetArrayLength(out_stats) >= 8) {
     jdouble stats[8] = {
-        static_cast<jdouble>(n_prompt),
+        static_cast<jdouble>(processed_prompt),
         static_cast<jdouble>(n_gen),
         ttft_ms,
         prefill_tps,

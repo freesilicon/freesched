@@ -1,5 +1,5 @@
 /*
- * FreeSched CPU_SME2 dynamic ggml backend plugin interface.
+ * FreeSched CPU_SME2 ggml-cpu extra_buffer_type interface.
  *
  * Consumes the frozen 6-symbol fs_priv_sme2_*_v1 ABI from libfreesched.so
  * via dlopen/dlsym so runtime-llamacpp stays decoupled from libfreesched
@@ -30,12 +30,17 @@ typedef struct fs_sme2_plugin_telemetry {
   uint64_t evicted_bytes;
 } fs_sme2_plugin_telemetry_t;
 
+typedef int  (*fs_sme2_probe_available_fn)(void);
+typedef void (*fs_sme2_get_telemetry_fn)(fs_sme2_plugin_telemetry_t* out);
+typedef void (*fs_sme2_reset_counters_fn)(void);
+typedef void (*fs_sme2_clear_telemetry_fn)(void);
+typedef void (*fs_sme2_set_mmap_evict_fn)(int allowed);
+
 int  fs_sme2_plugin_probe_available(void);
-int  fs_sme2_plugin_supports_weight_tensor(int ggml_type, int64_t k_dim, int64_t n_dim);
-void fs_sme2_plugin_set_decode_threads(int n_threads);
 void fs_sme2_plugin_get_telemetry(fs_sme2_plugin_telemetry_t* out);
 void fs_sme2_plugin_reset_counters(void);
-void fs_sme2_plugin_clear_cache(void);
+void fs_sme2_plugin_clear_telemetry(void);
+void fs_sme2_plugin_set_mmap_evict(int allowed);
 
 #ifdef __cplusplus
 }
