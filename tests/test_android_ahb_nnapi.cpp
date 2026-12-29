@@ -24,6 +24,9 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#if defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__) || defined(__unix__)
+#include <unistd.h>
+#endif
 #include <vector>
 
 namespace {
@@ -1048,6 +1051,153 @@ void test_multivendor_discovery_priority_and_lowering() {
   std::printf("[PASS] test_multivendor_discovery_priority_and_lowering\n");
 }
 
+static int g_err_poll_mode = 0; /* 0=timeout, 1=uninspectable, 2=terminal_err, 3=ok */
+
+fs_status_t err_mock_sync_fd_poll(void* /*ud*/, int /*sync_fd*/, uint32_t timeout_ms,
+                                  int* out_signaled) {
+  if (!out_signaled) return FS_ERR_INVALID_ARG;
+  if (timeout_ms == 0u) {
+    *out_signaled = 0;
+    return FS_OK;
+  }
+  if (g_err_poll_mode == 0) {
+    *out_signaled = 0;
+    return FS_ERR_TIMEOUT;
+  }
+  if (g_err_poll_mode == 1) {
+    *out_signaled = 0;
+    return FS_ERR_DEVICE;
+  }
+  if (g_err_poll_mode == 2) {
+    *out_signaled = 1;
+    return FS_ERR_DEVICE;
+  }
+  *out_signaled = 1;
+  return FS_OK;
+}
+
+void test_pack_memfd_abandoned_acquire_and_poll_fail_closed() {
+  /* 1. Invalid pack args must still initialize out_packed->weight_memfd = -1. */
+  fs_nnapi_conv1x1_packed_t invalid_packed;
+  std::memset(&invalid_packed, 0, sizeof(invalid_packed));
+  invalid_packed.weight_memfd = 42;
+  fs_nnapi_ffn_conv1x1_spec_t spec;
+  CHECK(fs_nnapi_ffn_plan_conv1x1(16u, 16u, 32u, 16u, 0u, &spec) == FS_OK);
+  CHECK(fs_nnapi_ffn_pack_conv1x1_weights(&spec, nullptr, nullptr, nullptr, nullptr, 1,
+                                          &invalid_packed) == FS_ERR_INVALID_ARG);
+  CHECK(invalid_packed.weight_memfd == -1);
+  fs_nnapi_conv1x1_packed_destroy(&invalid_packed);
+
+  /* 2. Abandoning acquire_slot before submit_gpu_stage must NOT exhaust idle ring slots. */
+  fs_ahb_nnapi_config_t cfg = fs_ahb_nnapi_config_default();
+  cfg.slot_count            = 2u;
+  CHECK(fs_nnapi_ffn_plan_conv1x1(16u, 16u, 32u, 16u, 0u, &cfg.ffn_spec) == FS_OK);
+  std::vector<float> w1(cfg.ffn_spec.d_mid * cfg.ffn_spec.d_in, 0.1f);
+  std::vector<float> b1(cfg.ffn_spec.d_mid, 0.0f);
+  std::vector<float> w2(cfg.ffn_spec.d_out * cfg.ffn_spec.d_mid, 0.1f);
+  std::vector<float> b2(cfg.ffn_spec.d_out, 0.0f);
+  fs_nnapi_conv1x1_packed_t packed;
+  CHECK(fs_nnapi_ffn_pack_conv1x1_weights(&cfg.ffn_spec, w1.data(), b1.data(), w2.data(), b2.data(),
+                                          1, &packed) == FS_OK);
+
+  fs_ahb_nnapi_pipeline_t* pipe = nullptr;
+  CHECK(fs_ahb_nnapi_pipeline_create(&cfg, &packed, nullptr, &pipe) == FS_OK);
+
+  uint32_t s0 = 99u, s1 = 99u, s2 = 99u;
+  CHECK(fs_ahb_nnapi_acquire_slot(pipe, &s0) == FS_OK);
+  CHECK(fs_ahb_nnapi_acquire_slot(pipe, &s1) == FS_OK);
+  /* Abandon both pre-submit acquisitions; a third acquire must still succeed. */
+  CHECK(fs_ahb_nnapi_acquire_slot(pipe, &s2) == FS_OK);
+
+  /* Once both slots are actually in-flight, acquire returns FS_ERR_BUSY until completed. */
+  fs_ahb_nnapi_token_t t0, t1;
+  CHECK(fs_ahb_nnapi_submit_gpu_stage(pipe, 0u, -1, &t0) == FS_OK);
+  CHECK(fs_ahb_nnapi_submit_gpu_stage(pipe, 1u, -1, &t1) == FS_OK);
+  CHECK(fs_ahb_nnapi_acquire_slot(pipe, &s2) == FS_ERR_BUSY);
+  CHECK(fs_ahb_nnapi_complete_slot(pipe, &t0, 10u, FS_OK) == FS_OK);
+  CHECK(fs_ahb_nnapi_complete_slot(pipe, &t1, 10u, FS_OK) == FS_OK);
+  CHECK(fs_ahb_nnapi_acquire_slot(pipe, &s2) == FS_OK);
+
+#if (defined(__linux__) || defined(__APPLE__) || defined(__unix__)) && !defined(__ANDROID__)
+  /* 3. Host mock sync_fd_poll retires terminal POLLHUP with FS_ERR_DEVICE without counting a
+   * completed frame, and allows clean teardown without replacing the fd. */
+  int bad_pipe[2] = {-1, -1};
+  CHECK(::pipe(bad_pipe) == 0);
+  ::close(bad_pipe[1]); /* forces terminal POLLHUP on bad_pipe[0] */
+
+  fs_ahb_nnapi_stats_t st_before;
+  CHECK(fs_ahb_nnapi_pipeline_get_stats(pipe, &st_before) == FS_OK);
+
+  fs_ahb_nnapi_token_t t_poll;
+  CHECK(fs_ahb_nnapi_submit_gpu_stage(pipe, s2, bad_pipe[0], &t_poll) == FS_OK);
+  CHECK(fs_ahb_nnapi_complete_slot(pipe, &t_poll, 10u, FS_OK) == FS_ERR_DEVICE);
+  CHECK(fs_ahb_nnapi_slot_state(pipe, s2) == FS_AHB_SLOT_IDLE);
+
+  fs_ahb_nnapi_stats_t st_after;
+  CHECK(fs_ahb_nnapi_pipeline_get_stats(pipe, &st_after) == FS_OK);
+  CHECK(st_after.completed_frames == st_before.completed_frames);
+  CHECK(st_after.completed_drains == st_before.completed_drains + 1u);
+  CHECK(st_after.sync_fds_closed == st_after.sync_fds_imported);
+#else
+  fs_ahb_nnapi_token_t t_poll;
+  CHECK(fs_ahb_nnapi_submit_gpu_stage(pipe, s2, -1, &t_poll) == FS_OK);
+  CHECK(fs_ahb_nnapi_complete_slot(pipe, &t_poll, 10u, FS_OK) == FS_OK);
+#endif
+
+  CHECK(fs_ahb_nnapi_pipeline_destroy(pipe) == FS_OK);
+
+  /* 4. Injected terminal kernel-fence error vs pending/uninspectable quarantine:
+   * - Confirmed terminal failure (FS_ERR_DEVICE, signaled=1) retires slots across >slot_count
+   *   frames without exhausting the 2-slot ring, does not increment completed_frames, and
+   *   permits pipeline_destroy() without replacing the fd.
+   * - Uninspectable error (FS_ERR_DEVICE, signaled=0) and unsignaled timeout (FS_ERR_TIMEOUT,
+   *   signaled=0) preserve slot quarantine and keep pipeline_destroy() returning FS_ERR_BUSY. */
+  MockNdkState       err_mock;
+  fs_ahb_nnapi_ops_t err_ops = make_mock_ops(&err_mock);
+  err_ops.sync_fd_poll       = err_mock_sync_fd_poll;
+
+  fs_ahb_nnapi_pipeline_t* err_pipe = nullptr;
+  CHECK(fs_ahb_nnapi_pipeline_create(&cfg, &packed, &err_ops, &err_pipe) == FS_OK);
+
+  /* 3 consecutive terminal fence errors on a 2-slot ring must all retire cleanly. */
+  g_err_poll_mode = 2;
+  for (int f = 0; f < 3; ++f) {
+    uint32_t             slot_idx = 99u;
+    fs_ahb_nnapi_token_t tok;
+    CHECK(fs_ahb_nnapi_acquire_slot(err_pipe, &slot_idx) == FS_OK);
+    const int g2n = err_mock.create_mock_sync_fd(0);
+    CHECK(fs_ahb_nnapi_submit_gpu_stage(err_pipe, slot_idx, g2n, &tok) == FS_OK);
+    CHECK(fs_ahb_nnapi_complete_slot(err_pipe, &tok, 10u, FS_OK) == FS_ERR_DEVICE);
+    CHECK(fs_ahb_nnapi_slot_state(err_pipe, slot_idx) == FS_AHB_SLOT_IDLE);
+  }
+  fs_ahb_nnapi_stats_t err_stats;
+  CHECK(fs_ahb_nnapi_pipeline_get_stats(err_pipe, &err_stats) == FS_OK);
+  CHECK(err_stats.completed_frames == 0u);
+  CHECK(err_stats.completed_drains == 3u);
+  CHECK(err_stats.sync_fds_closed == err_stats.sync_fds_imported);
+
+  /* Pending timeout and uninspectable error must BOTH preserve quarantine until drained. */
+  uint32_t             q_slot = 99u;
+  fs_ahb_nnapi_token_t q_tok;
+  CHECK(fs_ahb_nnapi_acquire_slot(err_pipe, &q_slot) == FS_OK);
+  const int q_fd = err_mock.create_mock_sync_fd(0);
+  CHECK(fs_ahb_nnapi_submit_gpu_stage(err_pipe, q_slot, q_fd, &q_tok) == FS_OK);
+  g_err_poll_mode = 0; /* timeout */
+  CHECK(fs_ahb_nnapi_complete_slot(err_pipe, &q_tok, 10u, FS_OK) == FS_ERR_TIMEOUT);
+  CHECK(fs_ahb_nnapi_slot_state(err_pipe, q_slot) == FS_AHB_SLOT_GPU_INFLIGHT);
+  CHECK(fs_ahb_nnapi_pipeline_destroy(err_pipe) == FS_ERR_BUSY);
+  g_err_poll_mode = 1; /* uninspectable error (signaled=0) */
+  CHECK(fs_ahb_nnapi_complete_slot(err_pipe, &q_tok, 10u, FS_OK) == FS_ERR_DEVICE);
+  CHECK(fs_ahb_nnapi_slot_state(err_pipe, q_slot) == FS_AHB_SLOT_GPU_INFLIGHT);
+  CHECK(fs_ahb_nnapi_pipeline_destroy(err_pipe) == FS_ERR_BUSY);
+  g_err_poll_mode = 2; /* terminal failure finally observed -> retires cleanly */
+  CHECK(fs_ahb_nnapi_complete_slot(err_pipe, &q_tok, 10u, FS_OK) == FS_ERR_DEVICE);
+  CHECK(fs_ahb_nnapi_slot_state(err_pipe, q_slot) == FS_AHB_SLOT_IDLE);
+  CHECK(fs_ahb_nnapi_pipeline_destroy(err_pipe) == FS_OK);
+  fs_nnapi_conv1x1_packed_destroy(&packed);
+  std::printf("[PASS] test_pack_memfd_abandoned_acquire_and_poll_fail_closed\n");
+}
+
 } /* namespace */
 
 int main() {
@@ -1058,6 +1208,7 @@ int main() {
   test_graceful_serial_fallback_without_npu();
   test_multithreaded_double_buffer_race();
   test_multivendor_discovery_priority_and_lowering();
+  test_pack_memfd_abandoned_acquire_and_poll_fail_closed();
 
   if (g_failures != 0) {
     std::fprintf(stderr, "FAILED: %d assertion(s) failed\n", g_failures);

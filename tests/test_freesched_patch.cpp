@@ -413,6 +413,24 @@ void test_governor_gating_and_subsystems()
     CHECK((lmkd_dec.reason_flags & FS_GOV_LMKD_REASON_EXCEEDS_PINNED_CAP) != 0U);
     CHECK((lmkd_dec.reason_flags & FS_GOV_LMKD_REASON_MODEL_OVER_8G_O_DIRECT) != 0U);
 
+    /* Pinned mlock/DMA-BUF weights cannot be swapped to zRAM, so weight_zram_ratio > 1 must not discount them */
+    req.model_bytes = 8ULL * FS_GOV_LMKD_GIB_BYTES;
+    req.scratch_bytes = 512ULL * FS_GOV_LMKD_MIB_BYTES;
+    req.pinned_mlock_or_dmabuf = true;
+    req.weight_zram_ratio = 2.0f;
+    CHECK(fs_gov_lmkd_evaluate_admission(&opt_in_cfg, &pol, &mem, &vm, &req, &lmkd_dec) ==
+          FS_GOV_OK);
+    CHECK(!lmkd_dec.admitted);
+    CHECK(lmkd_dec.effective_dram_bytes == req.model_bytes + req.scratch_bytes);
+    CHECK((lmkd_dec.reason_flags & FS_GOV_LMKD_REASON_EXCEEDS_PINNED_CAP) != 0U);
+
+    /* Same request unpinned IS discounted by weight_zram_ratio */
+    req.pinned_mlock_or_dmabuf = false;
+    CHECK(fs_gov_lmkd_evaluate_admission(&opt_in_cfg, &pol, &mem, &vm, &req, &lmkd_dec) ==
+          FS_GOV_OK);
+    CHECK(lmkd_dec.effective_dram_bytes == (req.model_bytes / 2ULL) + req.scratch_bytes);
+    CHECK(lmkd_dec.admitted);
+
     /* Tiny app_zram_ratio must saturate estimated_zram_backing_kb without UB */
     fs_gov_lmkd_policy_t tiny_zram = pol;
     tiny_zram.app_zram_ratio = 1.0e-30f;

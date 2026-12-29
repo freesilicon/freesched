@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include <pthread.h>
@@ -1523,7 +1524,11 @@ fs_status_t fs_compute_parity_f32(const float* actual,
   double sum_sq   = 0.0;
   double ref_sq   = 0.0;
 
+  int any_nonfinite = 0;
   for (size_t i = 0; i < count; ++i) {
+    if (!std::isfinite(actual[i]) || !std::isfinite(reference[i])) {
+      any_nonfinite = 1;
+    }
     const double diff = static_cast<double>(actual[i]) - static_cast<double>(reference[i]);
     const float  aerr = static_cast<float>(std::fabs(diff));
     if (aerr > max_err) {
@@ -1531,6 +1536,15 @@ fs_status_t fs_compute_parity_f32(const float* actual,
     }
     sum_sq += diff * diff;
     ref_sq += static_cast<double>(reference[i]) * static_cast<double>(reference[i]);
+  }
+
+  if (any_nonfinite) {
+    out_parity->max_abs_err = std::numeric_limits<float>::quiet_NaN();
+    out_parity->rmse        = std::numeric_limits<double>::quiet_NaN();
+    out_parity->nmse        = std::numeric_limits<double>::quiet_NaN();
+    out_parity->count       = static_cast<uint64_t>(count);
+    out_parity->exact_match = 0;
+    return FS_ERR_INVALID_ARG;
   }
 
   out_parity->max_abs_err = max_err;
