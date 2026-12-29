@@ -405,8 +405,7 @@ fmopa_plan plan_fmopa(fs_dtype_t weight_dtype, fs_dtype_t act_dtype, size_t row_
         /* One vector more than the FP32 panel needs: room for 148/256 packed vectors. */
         return {1u, 18u, kTiles + 1u, 1u, 4u, pack_q4_k_f32, fs_sme2_gemm_f32, nullptr};
       }
-      return {FS_QK_K, 18u, 148u, FS_QK_K, 4u, fs_sme2_pack_q4_k, fs_sme2_gemm_q4_k,
-              fs_sme2_gemv_q4_k};
+      return {FS_QK_K, 18u, 148u, FS_QK_K, 4u, fs_sme2_pack_q4_k, fs_sme2_gemm_q4_k, nullptr};
     case FS_DTYPE_F16:
       if (act_dtype == FS_DTYPE_F16 && fs_sme2_probe().f16f32) {
         return {2u, 64u, kTiles, 1u, 2u, fs_sme2_pack_words_x4, fs_sme2_gemm_f16f16, nullptr};
@@ -1072,94 +1071,6 @@ bool run_gemm(const fs_op_desc_t* op, fs_sme2_path_t* path) {
 }
 
 /* Portable strided fallback when SME2 is unavailable or a caller holds live ZA. */
-float ref_dot_row_view(const float* a_row, const uint8_t* b_row, fs_dtype_t b_dtype, size_t k_dim) {
-  double acc = 0.0;
-  if (b_dtype == FS_DTYPE_F32) {
-    const auto* b = reinterpret_cast<const float*>(b_row);
-    for (size_t k = 0; k < k_dim; ++k) {
-      acc += static_cast<double>(a_row[k]) * static_cast<double>(b[k]);
-    }
-  } else if (b_dtype == FS_DTYPE_F16) {
-    const auto* b = reinterpret_cast<const uint16_t*>(b_row);
-    for (size_t k = 0; k < k_dim; ++k) {
-      acc += static_cast<double>(a_row[k]) * static_cast<double>(fs_f16_to_f32(b[k]));
-    }
-  } else if (b_dtype == FS_DTYPE_I8) {
-    const auto* b = reinterpret_cast<const int8_t*>(b_row);
-    for (size_t k = 0; k < k_dim; ++k) {
-      acc += static_cast<double>(a_row[k]) * static_cast<double>(b[k]);
-    }
-  } else if (b_dtype == FS_DTYPE_Q8_0) {
-    const size_t nblocks = k_dim / FS_QK8_0;
-    const auto*  blk     = reinterpret_cast<const fs_block_q8_0_t*>(b_row);
-    for (size_t i = 0; i < nblocks; ++i) {
-      const float  scale  = fs_f16_to_f32(blk[i].d);
-      const size_t base_k = i * FS_QK8_0;
-      for (size_t j = 0; j < FS_QK8_0; ++j) {
-        acc += static_cast<double>(a_row[base_k + j]) *
-               static_cast<double>(scale * static_cast<float>(blk[i].qs[j]));
-      }
-    }
-  } else if (b_dtype == FS_DTYPE_Q4_0) {
-    const size_t nblocks = k_dim / FS_QK8_0;
-    const auto*  blk     = reinterpret_cast<const fs_block_q4_0_t*>(b_row);
-    for (size_t i = 0; i < nblocks; ++i) {
-      const float  scale  = fs_f16_to_f32(blk[i].d);
-      const size_t base_k = i * FS_QK8_0;
-      for (size_t j = 0; j < FS_QK8_0 / 2u; ++j) {
-        const uint8_t p  = blk[i].qs[j];
-        const int     lo = static_cast<int>(p & 0x0fu) - 8;
-        const int     hi = static_cast<int>(p >> 4u) - 8;
-        acc += static_cast<double>(a_row[base_k + j]) *
-               static_cast<double>(scale * static_cast<float>(lo));
-        acc += static_cast<double>(a_row[base_k + j + 16u]) *
-               static_cast<double>(scale * static_cast<float>(hi));
-      }
-    }
-  } else if (b_dtype == FS_DTYPE_Q4_K) {
-    const size_t nblocks = k_dim / FS_QK_K;
-    const auto*  blk     = reinterpret_cast<const fs_block_q4_k_t*>(b_row);
-    for (size_t i = 0; i < nblocks; ++i) {
-      const float    d      = fs_f16_to_f32(blk[i].d);
-      const float    dmin   = fs_f16_to_f32(blk[i].dmin);
-      const uint8_t* scales = blk[i].scales;
-      const uint8_t* qs     = blk[i].qs;
-      const size_t   base_k = i * FS_QK_K;
-      for (size_t g = 0; g < 4u; ++g) {
-        const size_t is0 = 2u * g;
-        const size_t is1 = 2u * g + 1u;
-        uint8_t      sc0 = 0u, mn0 = 0u, sc1 = 0u, mn1 = 0u;
-        if (is0 < 4u) {
-          sc0 = static_cast<uint8_t>(scales[is0] & 63u);
-          mn0 = static_cast<uint8_t>(scales[is0 + 4u] & 63u);
-          sc1 = static_cast<uint8_t>(scales[is1] & 63u);
-          mn1 = static_cast<uint8_t>(scales[is1 + 4u] & 63u);
-        } else {
-          sc0 = static_cast<uint8_t>((scales[is0 + 4u] & 0x0fu) | ((scales[is0 - 4u] >> 6u) << 4u));
-          mn0 = static_cast<uint8_t>((scales[is0 + 4u] >> 4u) | ((scales[is0] >> 6u) << 4u));
-          sc1 = static_cast<uint8_t>((scales[is1 + 4u] & 0x0fu) | ((scales[is1 - 4u] >> 6u) << 4u));
-          mn1 = static_cast<uint8_t>((scales[is1 + 4u] >> 4u) | ((scales[is1] >> 6u) << 4u));
-        }
-        const float    d1 = d * static_cast<float>(sc0);
-        const float    m1 = dmin * static_cast<float>(mn0);
-        const float    d2 = d * static_cast<float>(sc1);
-        const float    m2 = dmin * static_cast<float>(mn1);
-        const uint8_t* q  = qs + g * 32u;
-        const size_t   gk = base_k + g * 64u;
-        for (size_t l = 0; l < 32u; ++l) {
-          acc += static_cast<double>(a_row[gk + l]) *
-                 static_cast<double>(d1 * static_cast<float>(q[l] & 0x0fu) - m1);
-        }
-        for (size_t l = 0; l < 32u; ++l) {
-          acc += static_cast<double>(a_row[gk + 32u + l]) *
-                 static_cast<double>(d2 * static_cast<float>(q[l] >> 4u) - m2);
-        }
-      }
-    }
-  }
-  return static_cast<float>(acc);
-}
-
 bool gemm_ref_view(const gemm_view& v) {
   scratch<float> a_row_buf(v.k_dim);
   scratch<float> out_row(v.n_dim);
@@ -1178,7 +1089,8 @@ bool gemm_ref_view(const gemm_view& v) {
       a_row = a_row_buf.data;
     }
     for (size_t n = 0; n < v.n_dim; ++n) {
-      out_row.data[n] = ref_dot_row_view(a_row, b_base + n * v.b_stride, v.b_dtype, v.k_dim);
+      out_row.data[n] = fs_dot_row(a_row, FS_DTYPE_F32, b_base + n * v.b_stride, v.b_dtype, 0u,
+                                   static_cast<uint32_t>(v.k_dim));
     }
     store_view_row(v, m, 0u, out_row.data, v.n_dim);
   }
@@ -1600,7 +1512,7 @@ fs_status_t fs_sme2_gemm_direct(const void* src0, fs_dtype_t src0_dtype, size_t 
   if ((reinterpret_cast<uintptr_t>(src0) % b_align) != 0u ||
       (reinterpret_cast<uintptr_t>(src1) % a_align) != 0u ||
       (reinterpret_cast<uintptr_t>(dst) % c_align) != 0u ||
-      (a_stride % a_align) != 0u || (c_stride % c_align) != 0u) {
+      (b_stride % b_align) != 0u || (a_stride % a_align) != 0u || (c_stride % c_align) != 0u) {
     return FS_ERR_INVALID_ARG;
   }
 

@@ -93,6 +93,12 @@ fs_status_t fs_install_builtin_backends(fs_context_t* ctx);
 void        fs_shutdown_backends(fs_context_t* ctx);
 fs_status_t fs_ref_execute_any_internal(const fs_op_desc_t* op);
 fs_status_t fs_ref_check_op_bounds(const fs_op_desc_t* op);
+float       fs_dot_row(const void* a_row,
+                       fs_dtype_t  a_dtype,
+                       const void* b_base,
+                       fs_dtype_t  b_dtype,
+                       uint32_t    n_row,
+                       uint32_t    k_dim);
 float       fs_ref_apply_activation(float x, fs_activation_t act);
 
 /* SME2 CPU backend (fs_backend_sme2.cpp) */

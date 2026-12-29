@@ -1176,88 +1176,6 @@ void fs_sme2_gemv_q4_0(size_t blocks, const float* x, const void* b, float* out,
                    : FS_SME2_CLOBBERS);
 }
 
-void fs_sme2_gemv_q4_k(size_t blocks, const float* x, const void* b, float* out, size_t cols) {
-  __asm__ volatile(
-      FS_SME2_ASM
-      "smstart\n\t"
-      "ptrue   p0.b\n\t"
-      "ptrue   pn8.b\n\t"
-      "whilelo pn9.s, xzr, %[cols], vlx4\n\t"
-      "ldr     zt0, [%[table]]\n\t"
-      "mov     z28.s, #0\n\t"
-      "mov     z29.s, #0\n\t"
-      "mov     z30.s, #0\n\t"
-      "mov     z31.s, #0\n\t"
-      "mov     x9, %[b]\n\t"
-      "1:\n\t" FS_SME2_Q4_K_SUPER_SCALES
-      "mov     x12, #8\n\t"
-      "2:\n\t"
-      "mov     z24.s, #0\n\t"
-      "mov     z25.s, #0\n\t"
-      "mov     z26.s, #0\n\t"
-      "mov     z27.s, #0\n\t"
-      "mov     z18.s, #0\n\t"
-      "mov     x13, #8\n\t"
-      "3:\n\t"
-      "ld1rqw  {z0.s}, p0/z, [%[x]]\n\t"
-      "add     %[x], %[x], #16\n\t"
-      "fadd    z18.s, z18.s, z0.s\n\t"
-      "ld1b    {z16.b-z17.b}, pn8/z, [x9]\n\t"
-      "addvl   x9, x9, #2\n\t"
-      FS_SME2_GEMV_Q4_STEP("0", "z16", "0")
-      FS_SME2_GEMV_Q4_STEP("1", "z16", "1")
-      FS_SME2_GEMV_Q4_STEP("2", "z17", "0")
-      FS_SME2_GEMV_Q4_STEP("3", "z17", "1")
-      "subs    x13, x13, #1\n\t"
-      "b.ne    3b\n\t"
-      /* Horizontal sum of lanes 0..3 of z18.s without non-streaming FADDV. */
-      "dup     z19.s, z18.s[0]\n\t"
-      "dup     z20.s, z18.s[1]\n\t"
-      "dup     z21.s, z18.s[2]\n\t"
-      "dup     z22.s, z18.s[3]\n\t"
-      "fadd    z19.s, z19.s, z20.s\n\t"
-      "fadd    z21.s, z21.s, z22.s\n\t"
-      "fadd    z18.s, z19.s, z21.s\n\t"
-      /* Apply sub-block scale d_s = d * sc. */
-      "ld1b    {z20.s}, p0/z, [x14]\n\t"
-      "ld1b    {z21.s}, p0/z, [x14, #1, mul vl]\n\t"
-      "ld1b    {z22.s}, p0/z, [x14, #2, mul vl]\n\t"
-      "ld1b    {z23.s}, p0/z, [x14, #3, mul vl]\n\t"
-      "scvtf   {z20.s-z23.s}, {z20.s-z23.s}\n\t"
-      "fmul    z20.s, z20.s, z8.s\n\t"
-      "fmul    z21.s, z21.s, z9.s\n\t"
-      "fmul    z22.s, z22.s, z10.s\n\t"
-      "fmul    z23.s, z23.s, z11.s\n\t"
-      "fmla    z28.s, p0/m, z24.s, z20.s\n\t"
-      "fmla    z29.s, p0/m, z25.s, z21.s\n\t"
-      "fmla    z30.s, p0/m, z26.s, z22.s\n\t"
-      "fmla    z31.s, p0/m, z27.s, z23.s\n\t"
-      /* Apply sub-block min term (-dmin * mn) * sum(x). */
-      "ld1b    {z4.s}, p0/z, [x14, #4, mul vl]\n\t"
-      "ld1b    {z5.s}, p0/z, [x14, #5, mul vl]\n\t"
-      "ld1b    {z6.s}, p0/z, [x14, #6, mul vl]\n\t"
-      "ld1b    {z7.s}, p0/z, [x14, #7, mul vl]\n\t"
-      "addvl   x14, x14, #2\n\t"
-      "scvtf   {z4.s-z7.s}, {z4.s-z7.s}\n\t"
-      "fmul    z4.s, z4.s, z12.s\n\t"
-      "fmul    z5.s, z5.s, z13.s\n\t"
-      "fmul    z6.s, z6.s, z14.s\n\t"
-      "fmul    z7.s, z7.s, z15.s\n\t"
-      "fmla    z28.s, p0/m, z18.s, z4.s\n\t"
-      "fmla    z29.s, p0/m, z18.s, z5.s\n\t"
-      "fmla    z30.s, p0/m, z18.s, z6.s\n\t"
-      "fmla    z31.s, p0/m, z18.s, z7.s\n\t"
-      "subs    x12, x12, #1\n\t"
-      "b.ne    2b\n\t"
-      "subs    %[blocks], %[blocks], #1\n\t"
-      "b.ne    1b\n\t"
-      "st1w    {z28.s-z31.s}, pn9, [%[out]]\n\t"
-      "smstop\n\t"
-      : [blocks] "+&r"(blocks), [x] "+&r"(x)
-      : [b] "r"(b), [out] "r"(out), [cols] "r"(cols), [table] "r"(kUnsignedNibbleValues)
-      : FS_SME2_CLOBBERS);
-}
-
 /* Four rows of tile T: acc += float(ZA) * scale. */
 #define FS_SME2_DRAIN_SCALED(T, SCALE)             \
   "mova    {z0.s-z3.s}, za" T "h.s[w12, 0:3]\n\t"  \
@@ -1377,8 +1295,6 @@ void fs_sme2_expand_q4_k(size_t, const void*, float*) {}
 void fs_sme2_gemv_q8_0(size_t, const float*, const void*, float*, size_t) {}
 
 void fs_sme2_gemv_q4_0(size_t, const float*, const void*, float*, size_t) {}
-
-void fs_sme2_gemv_q4_k(size_t, const float*, const void*, float*, size_t) {}
 
 void fs_sme2_gemm_f16f16(size_t, const void*, const void*, float*, size_t, size_t, size_t, bool) {}
 

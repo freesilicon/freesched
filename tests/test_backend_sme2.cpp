@@ -760,6 +760,33 @@ void test_ggml_mul_mat_bridge() {
                              FS_DTYPE_F32, 0u, 1u, 1u, 32u, 1u) == FS_ERR_INVALID_ARG);
   CHECK(ggml_fs_mul_mat_sme2(dummy, FS_DTYPE_F32, 4u, dummy, FS_DTYPE_F32, 0u, dummy,
                              FS_DTYPE_F32, 0u, 1u, 1u, 4u, 1u) == FS_ERR_INVALID_ARG);
+  /* Misaligned weight row strides (F32/F16) must be rejected before typed row loads. */
+  CHECK(ggml_fs_mul_mat_sme2(dummy, FS_DTYPE_F32, 5u, dummy, FS_DTYPE_F32, 0u, dummy,
+                             FS_DTYPE_F32, 0u, 1u, 2u, 1u, 1u) == FS_ERR_INVALID_ARG);
+  CHECK(ggml_fs_mul_mat_sme2(dummy, FS_DTYPE_F16, 3u, dummy, FS_DTYPE_F32, 0u, dummy,
+                             FS_DTYPE_F32, 0u, 1u, 2u, 1u, 1u) == FS_ERR_INVALID_ARG);
+
+  /* Q4_K M=1 zero-weight cancellation: every decoded weight is exactly 0 (q*d - dmin = 0),
+   * so large canceling activations must still produce exact 0.0f. */
+  {
+    fs_block_q4_k_t blk{};
+    blk.d         = fs_f32_to_f16(1.0f);
+    blk.dmin      = fs_f32_to_f16(1.0f);
+    blk.scales[0] = 1u;
+    blk.scales[4] = 1u;
+    for (size_t i = 0; i < 32u; ++i) {
+      blk.qs[i] = 0x01u;
+    }
+    std::vector<float> act(FS_QK_K, 0.0f);
+    act[0] = 33554432.0f;
+    act[1] = 1.0f;
+    act[2] = -33554432.0f;
+    act[3] = 1.0f;
+    float out = 123.0f;
+    CHECK(ggml_fs_mul_mat_sme2(&blk, FS_DTYPE_Q4_K, 0u, act.data(), FS_DTYPE_F32, 0u, &out,
+                               FS_DTYPE_F32, 0u, 1u, 1u, FS_QK_K, 1u) == FS_OK);
+    CHECK(out == 0.0f);
+  }
 
   /* Mixed F16 input -> F32 output and F32 input -> F16 output on Q4_K. */
   {

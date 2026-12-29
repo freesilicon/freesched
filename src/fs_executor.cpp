@@ -123,12 +123,12 @@ static void fs_write_act(void* ptr, fs_dtype_t dtype, size_t idx, float val) {
   }
 }
 
-static float fs_dot_row(const void* a_row,
-                        fs_dtype_t  a_dtype,
-                        const void* b_base,
-                        fs_dtype_t  b_dtype,
-                        uint32_t    n_row,
-                        uint32_t    k_dim) {
+float fs_dot_row(const void* a_row,
+                 fs_dtype_t  a_dtype,
+                 const void* b_base,
+                 fs_dtype_t  b_dtype,
+                 uint32_t    n_row,
+                 uint32_t    k_dim) {
   double acc = 0.0;
   if (b_dtype == FS_DTYPE_F32) {
     const float* b = static_cast<const float*>(b_base) + static_cast<size_t>(n_row) * k_dim;

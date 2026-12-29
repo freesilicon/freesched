@@ -149,12 +149,11 @@ void fs_sme2_expand_q4_0(size_t blocks, const void* packed, float* dst);
 void fs_sme2_expand_q4_k(size_t blocks, const void* packed, float* dst);
 
 /*
- * One activation row x[32 * blocks] (or x[256 * blocks] for Q4_K) against the same packed panel:
+ * One activation row x[32 * blocks] against the same packed panel:
  * out[c] = sum(x[k] * B[c][k]). Block sums are formed before the scale is applied.
  */
 void fs_sme2_gemv_q8_0(size_t blocks, const float* x, const void* b, float* out, size_t cols);
 void fs_sme2_gemv_q4_0(size_t blocks, const float* x, const void* b, float* out, size_t cols);
-void fs_sme2_gemv_q4_k(size_t blocks, const float* x, const void* b, float* out, size_t cols);
 
 /*
  * Q8_0 with INT8 A (x1 panels of 8 vectors per block): exact INT32 block sums, accumulated in
