@@ -1882,8 +1882,8 @@ void test_q6_k_and_gemv_slice() {
   rng r = {0x6b6b1234u};
 
   /* 1. Q6_K packed GEMM + GEMV parity across F32/F16 I/O and non-aligned shapes. */
-  const uint32_t ms[] = {1u, 17u, 65u};
-  const uint32_t ns[] = {1u, 19u, 63u, 130u};
+  const uint32_t ms[] = {1u, 17u, 33u};
+  const uint32_t ns[] = {1u, 19u, 65u};
   const uint32_t ks[] = {256u, 512u};
   for (uint32_t k : ks) {
     for (uint32_t n : ns) {

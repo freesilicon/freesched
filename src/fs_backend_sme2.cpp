@@ -1665,9 +1665,39 @@ static inline void neon_q6_smlal_step16(const int8_t* p,
   u1 = vmlal_high_s8(u1, pair.val[1], vx1);
 }
 
+static void quantize_x_subblocks(const float* x, size_t k_dim, size_t sub_len,
+                                 int8_t* out_qx, float* out_dx, float* out_sum) {
+  const size_t n_sub = k_dim / sub_len;
+  for (size_t g = 0; g < n_sub; ++g) {
+    const float* xg    = x + g * sub_len;
+    int8_t*      qxg   = out_qx + g * sub_len;
+    float        x_max = 0.0f;
+    float        x_sum = 0.0f;
+    for (size_t j = 0; j < sub_len; ++j) {
+      const float v  = xg[j];
+      const float av = std::fabs(v);
+      x_sum += v;
+      if (av > x_max) x_max = av;
+    }
+    if (out_sum) out_sum[g] = x_sum;
+    if (x_max < 1e-30f) {
+      out_dx[g] = 0.0f;
+      std::memset(qxg, 0, sub_len);
+      continue;
+    }
+    const float inv = 127.0f / x_max;
+    out_dx[g]       = x_max / 127.0f;
+    for (size_t j = 0; j < sub_len; ++j) {
+      const float scaled = xg[j] * inv;
+      const int   qi     = static_cast<int>(scaled + (scaled >= 0.0f ? 0.5f : -0.5f));
+      qxg[j]             = static_cast<int8_t>(qi > 127 ? 127 : (qi < -127 ? -127 : qi));
+    }
+  }
+}
+
 static void gemv_q4k_panel_smlal(const uint8_t* panel, size_t blocks, size_t svl,
-                                 size_t cols_aligned, const float* x, const float* x_sum,
-                                 float* acc) {
+                                 size_t cols_aligned, const int8_t* qx_all, const float* dx_all,
+                                 const float* x_sum, float* acc) {
   const uint8x16_t mask0f = vdupq_n_u8(0x0fu);
   const int8x16_t  v8     = vdupq_n_s8(8);
   for (size_t bi = 0; bi < blocks; ++bi) {
@@ -1675,36 +1705,15 @@ static void gemv_q4k_panel_smlal(const uint8_t* panel, size_t blocks, size_t svl
     const uint8_t* scales  = sb;
     const uint8_t* nibbles = sb + 32u * svl;
     for (size_t s = 0; s < 8u; ++s) {
-      const float     xs    = x_sum[bi * 8u + s];
-      const float*    x_sub = x + bi * FS_QK_K + s * 32u;
+      const size_t  g   = bi * 8u + s;
+      const float   dx  = dx_all[g];
+      if (dx == 0.0f) continue;
+      const float     xs    = x_sum[g];
+      const int8_t*   qx    = qx_all + g * 32u;
       const uint8_t*  sn    = nibbles + s * 16u * svl;
       const uint16_t* ds_p  = reinterpret_cast<const uint16_t*>(scales + (s * 4u) * svl);
       const uint16_t* ms_p  = reinterpret_cast<const uint16_t*>(scales + (s * 4u + 2u) * svl);
-      float x_max = 0.0f;
-      for (size_t j = 0; j < 32u; ++j) {
-        const float ax = std::fabs(x_sub[j]);
-        if (ax > x_max) x_max = ax;
-      }
-      if (x_max == 0.0f) continue;
-      if (x_max < 1e-30f) {
-        for (size_t c = 0; c < cols_aligned; ++c) {
-          float sum = 0.0f;
-          for (size_t t = 0; t < 16u; ++t) {
-            const uint8_t pair = sn[t * svl + c];
-            sum += x_sub[2u * t] * static_cast<float>(pair & 0x0fu) +
-                   x_sub[2u * t + 1u] * static_cast<float>(pair >> 4u);
-          }
-          acc[c] += sum * fs_f16_to_f32(ds_p[c]) + xs * fs_f16_to_f32(ms_p[c]);
-        }
-        continue;
-      }
-      const float inv = 127.0f / x_max;
-      const float dx  = x_max / 127.0f;
-      int8_t      qx[32];
-      for (size_t j = 0; j < 32u; ++j) {
-        qx[j] = static_cast<int8_t>(std::lrintf(x_sub[j] * inv));
-      }
-      const float bias8 = 8.0f * xs;
+      const float     bias8 = 8.0f * xs;
 
       if (cols_aligned == 64u) {
         int16x8_t a0 = vdupq_n_s16(0), a1 = vdupq_n_s16(0), a2 = vdupq_n_s16(0), a3 = vdupq_n_s16(0);
@@ -1722,17 +1731,17 @@ static void gemv_q4k_panel_smlal(const uint8_t* panel, size_t blocks, size_t svl
         }
         const int16x8_t   sums[8] = {a0, a1, a2, a3, a4, a5, a6, a7};
         const float32x4_t vbias8  = vdupq_n_f32(bias8);
-        for (size_t g = 0; g < 8u; ++g) {
-          const uint16x8_t  dh = vld1q_u16(ds_p + g * 8u);
-          const uint16x8_t  mh = vld1q_u16(ms_p + g * 8u);
+        for (size_t gi = 0; gi < 8u; ++gi) {
+          const uint16x8_t  dh = vld1q_u16(ds_p + gi * 8u);
+          const uint16x8_t  mh = vld1q_u16(ms_p + gi * 8u);
           const float32x4_t d0 = vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(dh)));
           const float32x4_t d1 = vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(dh)));
           const float32x4_t m0 = vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(mh)));
           const float32x4_t m1 = vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(mh)));
-          const float32x4_t s0 = vfmaq_n_f32(vbias8, vcvtq_f32_s32(vmovl_s16(vget_low_s16(sums[g]))), dx);
-          const float32x4_t s1 = vfmaq_n_f32(vbias8, vcvtq_f32_s32(vmovl_s16(vget_high_s16(sums[g]))), dx);
-          vst1q_f32(acc + g * 8u + 0u, vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + g * 8u + 0u), s0, d0), m0, xs));
-          vst1q_f32(acc + g * 8u + 4u, vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + g * 8u + 4u), s1, d1), m1, xs));
+          const float32x4_t s0 = vfmaq_n_f32(vbias8, vcvtq_f32_s32(vmovl_s16(vget_low_s16(sums[gi]))), dx);
+          const float32x4_t s1 = vfmaq_n_f32(vbias8, vcvtq_f32_s32(vmovl_s16(vget_high_s16(sums[gi]))), dx);
+          vst1q_f32(acc + gi * 8u + 0u, vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + gi * 8u + 0u), s0, d0), m0, xs));
+          vst1q_f32(acc + gi * 8u + 4u, vfmaq_n_f32(vfmaq_f32(vld1q_f32(acc + gi * 8u + 4u), s1, d1), m1, xs));
         }
       } else {
         const float32x4_t vbias8 = vdupq_n_f32(bias8);
@@ -1763,40 +1772,17 @@ static void gemv_q4k_panel_smlal(const uint8_t* panel, size_t blocks, size_t svl
 }
 
 static void gemv_q40_panel_smlal(const uint8_t* panel, size_t blocks, size_t svl,
-                                 size_t cols_aligned, const float* x, const float* x_sum,
+                                 size_t cols_aligned, const int8_t* qx_all, const float* dx_all,
                                  float* acc) {
   const uint8x16_t mask0f = vdupq_n_u8(0x0fu);
   const int8x16_t  v8     = vdupq_n_s8(8);
   for (size_t bi = 0; bi < blocks; ++bi) {
+    const float dx = dx_all[bi];
+    if (dx == 0.0f) continue;
     const uint8_t*  blk     = panel + bi * 18u * svl;
     const uint16_t* d_p     = reinterpret_cast<const uint16_t*>(blk);
     const uint8_t*  nibbles = blk + 2u * svl;
-    const float*    x_sub   = x + bi * FS_QK8_0;
-    const float     bias    = -8.0f * x_sum[bi];
-    float x_max = 0.0f;
-    for (size_t j = 0; j < 32u; ++j) {
-      const float ax = std::fabs(x_sub[j]);
-      if (ax > x_max) x_max = ax;
-    }
-    if (x_max == 0.0f) continue;
-    if (x_max < 1e-30f) {
-      for (size_t c = 0; c < cols_aligned; ++c) {
-        float sum = bias;
-        for (size_t t = 0; t < 16u; ++t) {
-          const uint8_t pair = nibbles[t * svl + c];
-          sum += x_sub[2u * t] * static_cast<float>(pair & 0x0fu) +
-                 x_sub[2u * t + 1u] * static_cast<float>(pair >> 4u);
-        }
-        acc[c] += sum * fs_f16_to_f32(d_p[c]);
-      }
-      continue;
-    }
-    const float inv = 127.0f / x_max;
-    const float dx  = x_max / 127.0f;
-    int8_t      qx[32];
-    for (size_t j = 0; j < 32u; ++j) {
-      qx[j] = static_cast<int8_t>(std::lrintf(x_sub[j] * inv));
-    }
+    const int8_t*   qx      = qx_all + bi * FS_QK8_0;
 
     if (cols_aligned == 64u) {
       int16x8_t a0 = vdupq_n_s16(0), a1 = vdupq_n_s16(0), a2 = vdupq_n_s16(0), a3 = vdupq_n_s16(0);
@@ -1814,12 +1800,12 @@ static void gemv_q40_panel_smlal(const uint8_t* panel, size_t blocks, size_t svl
       }
       const int16x8_t   sums[8] = {a0, a1, a2, a3, a4, a5, a6, a7};
       const float32x4_t vdx     = vdupq_n_f32(dx);
-      for (size_t g = 0; g < 8u; ++g) {
-        const uint16x8_t  dh = vld1q_u16(d_p + g * 8u);
+      for (size_t gi = 0; gi < 8u; ++gi) {
+        const uint16x8_t  dh = vld1q_u16(d_p + gi * 8u);
         const float32x4_t d0 = vmulq_f32(vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(dh))), vdx);
         const float32x4_t d1 = vmulq_f32(vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(dh))), vdx);
-        vst1q_f32(acc + g * 8u + 0u, vfmaq_f32(vld1q_f32(acc + g * 8u + 0u), vcvtq_f32_s32(vmovl_s16(vget_low_s16(sums[g]))),  d0));
-        vst1q_f32(acc + g * 8u + 4u, vfmaq_f32(vld1q_f32(acc + g * 8u + 4u), vcvtq_f32_s32(vmovl_s16(vget_high_s16(sums[g]))), d1));
+        vst1q_f32(acc + gi * 8u + 0u, vfmaq_f32(vld1q_f32(acc + gi * 8u + 0u), vcvtq_f32_s32(vmovl_s16(vget_low_s16(sums[gi]))),  d0));
+        vst1q_f32(acc + gi * 8u + 4u, vfmaq_f32(vld1q_f32(acc + gi * 8u + 4u), vcvtq_f32_s32(vmovl_s16(vget_high_s16(sums[gi]))), d1));
       }
     } else {
       const float32x4_t vdx = vdupq_n_f32(dx);
@@ -1844,41 +1830,19 @@ static void gemv_q40_panel_smlal(const uint8_t* panel, size_t blocks, size_t svl
 }
 
 static void gemv_q6k_panel_smlal(const uint8_t* panel, size_t blocks, size_t svl,
-                                 size_t cols_aligned, const float* x, float* acc) {
+                                 size_t cols_aligned, const int8_t* qx_all, const float* dx_all,
+                                 float* acc) {
   for (size_t bi = 0; bi < blocks; ++bi) {
     const uint8_t* sb     = panel + bi * 288u * svl;
     const uint8_t* scales = sb;
     const uint8_t* quants = sb + 32u * svl;
     for (size_t s = 0; s < 16u; ++s) {
-      const float*    x_sub = x + bi * FS_QK_K + s * 16u;
-      const int8_t*   sq    = reinterpret_cast<const int8_t*>(quants + s * 16u * svl);
-      const uint16_t* ds_p  = reinterpret_cast<const uint16_t*>(scales + (s * 2u) * svl);
-      float x_max = 0.0f;
-      for (size_t j = 0; j < 16u; ++j) {
-        const float ax = std::fabs(x_sub[j]);
-        if (ax > x_max) x_max = ax;
-      }
-      if (x_max == 0.0f) continue;
-      if (x_max < 1e-30f) {
-        for (size_t c = 0; c < cols_aligned; ++c) {
-          float sum = 0.0f;
-          for (size_t t = 0; t < 8u; ++t) {
-            const int8_t q0 = sq[t * 2u * svl + 2u * c];
-            const int8_t q1 = sq[t * 2u * svl + 2u * c + 1u];
-            sum += x_sub[2u * t] * static_cast<float>(q0) +
-                   x_sub[2u * t + 1u] * static_cast<float>(q1);
-          }
-          acc[c] += sum * fs_f16_to_f32(ds_p[c]);
-        }
-        continue;
-      }
-      /* 8 pairs x 2 elems = 16; split into two 4-pair halves so 8*32*127 = 32512 < 32767. */
-      const float inv = 127.0f / x_max;
-      const float dx  = x_max / 127.0f;
-      int8_t      qx[16];
-      for (size_t j = 0; j < 16u; ++j) {
-        qx[j] = static_cast<int8_t>(std::lrintf(x_sub[j] * inv));
-      }
+      const size_t g  = bi * 16u + s;
+      const float  dx = dx_all[g];
+      if (dx == 0.0f) continue;
+      const int8_t*   qx   = qx_all + g * 16u;
+      const int8_t*   sq   = reinterpret_cast<const int8_t*>(quants + s * 16u * svl);
+      const uint16_t* ds_p = reinterpret_cast<const uint16_t*>(scales + (s * 2u) * svl);
 
       if (cols_aligned == 64u) {
         int16x8_t a0 = vdupq_n_s16(0), a1 = vdupq_n_s16(0), a2 = vdupq_n_s16(0), a3 = vdupq_n_s16(0);
@@ -1907,17 +1871,17 @@ static void gemv_q6k_panel_smlal(const uint8_t* panel, size_t blocks, size_t svl
           neon_q6_smlal_step16(row + 64u, vx0_lo, vx0, vx1_lo, vx1, b4, b5);
           neon_q6_smlal_step16(row + 96u, vx0_lo, vx0, vx1_lo, vx1, b6, b7);
         }
-        const int16x8_t   sa[8] = {a0, a1, a2, a3, a4, a5, a6, a7};
+        const int16x8_t   sa[8]   = {a0, a1, a2, a3, a4, a5, a6, a7};
         const int16x8_t   sb_v[8] = {b0, b1, b2, b3, b4, b5, b6, b7};
-        const float32x4_t vdx   = vdupq_n_f32(dx);
-        for (size_t g = 0; g < 8u; ++g) {
-          const uint16x8_t  dh = vld1q_u16(ds_p + g * 8u);
+        const float32x4_t vdx     = vdupq_n_f32(dx);
+        for (size_t gi = 0; gi < 8u; ++gi) {
+          const uint16x8_t  dh = vld1q_u16(ds_p + gi * 8u);
           const float32x4_t d0 = vmulq_f32(vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(dh))), vdx);
           const float32x4_t d1 = vmulq_f32(vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(dh))), vdx);
-          const int32x4_t   i0 = vaddq_s32(vmovl_s16(vget_low_s16(sa[g])),  vmovl_s16(vget_low_s16(sb_v[g])));
-          const int32x4_t   i1 = vaddq_s32(vmovl_s16(vget_high_s16(sa[g])), vmovl_s16(vget_high_s16(sb_v[g])));
-          vst1q_f32(acc + g * 8u + 0u, vfmaq_f32(vld1q_f32(acc + g * 8u + 0u), vcvtq_f32_s32(i0), d0));
-          vst1q_f32(acc + g * 8u + 4u, vfmaq_f32(vld1q_f32(acc + g * 8u + 4u), vcvtq_f32_s32(i1), d1));
+          const int32x4_t   i0 = vaddq_s32(vmovl_s16(vget_low_s16(sa[gi])),  vmovl_s16(vget_low_s16(sb_v[gi])));
+          const int32x4_t   i1 = vaddq_s32(vmovl_s16(vget_high_s16(sa[gi])), vmovl_s16(vget_high_s16(sb_v[gi])));
+          vst1q_f32(acc + gi * 8u + 0u, vfmaq_f32(vld1q_f32(acc + gi * 8u + 0u), vcvtq_f32_s32(i0), d0));
+          vst1q_f32(acc + gi * 8u + 4u, vfmaq_f32(vld1q_f32(acc + gi * 8u + 4u), vcvtq_f32_s32(i1), d1));
         }
       } else {
         const float32x4_t vdx = vdupq_n_f32(dx);
@@ -1980,31 +1944,50 @@ bool gemv_packed_slice_cpu(const fs_sme2_packed_hdr_t& hdr, const uint8_t* panel
     x = a_tmp.data;
   }
 
-  const size_t   n_xsum = (wdtype == FS_DTYPE_Q6_K) ? 0u : (k_dim / 32u);
+  const size_t   sub_len = (wdtype == FS_DTYPE_Q6_K) ? 16u : 32u;
+  const size_t   n_sub   = k_dim / sub_len;
+  const size_t   n_xsum  = (wdtype == FS_DTYPE_Q6_K) ? 0u : n_sub;
   scratch<float> x_sum(n_xsum);
   if (!x_sum.data) {
     return false;
   }
-  for (size_t g = 0; g < n_xsum; ++g) {
-    float s = 0.0f;
-    const float* xg = x + g * 32u;
-    for (size_t j = 0; j < 32u; ++j) {
-      s += xg[j];
-    }
-    x_sum.data[g] = s;
-  }
 
-  float acc[256];
-  auto* dst_bytes = static_cast<uint8_t*>(dst);
 #if defined(__aarch64__)
-  bool x_all_finite = true;
+  bool x_all_normal = true;
   for (size_t k = 0; k < k_dim; ++k) {
-    if (!std::isfinite(x[k])) {
-      x_all_finite = false;
+    const float v = x[k];
+    if (!std::isfinite(v) || (v != 0.0f && std::fabs(v) < 1e-30f)) {
+      x_all_normal = false;
       break;
     }
   }
+  scratch<int8_t> qx_buf(x_all_normal ? k_dim : 0u);
+  scratch<float>  dx_buf(x_all_normal ? n_sub : 0u);
+  if (!qx_buf.data || !dx_buf.data) {
+    return false;
+  }
+  if (x_all_normal) {
+    quantize_x_subblocks(x, k_dim, sub_len, qx_buf.data, dx_buf.data,
+                         n_xsum > 0u ? x_sum.data : nullptr);
+  } else {
+    for (size_t g = 0; g < n_xsum; ++g) {
+      float        s  = 0.0f;
+      const float* xg = x + g * 32u;
+      for (size_t j = 0; j < 32u; ++j) s += xg[j];
+      x_sum.data[g] = s;
+    }
+  }
+#else
+  for (size_t g = 0; g < n_xsum; ++g) {
+    float        s  = 0.0f;
+    const float* xg = x + g * 32u;
+    for (size_t j = 0; j < 32u; ++j) s += xg[j];
+    x_sum.data[g] = s;
+  }
 #endif
+
+  float acc[256];
+  auto* dst_bytes = static_cast<uint8_t*>(dst);
 
   for (size_t p = p_begin; p < p_end; ++p) {
     const size_t   n0           = p * svl;
@@ -2016,8 +1999,9 @@ bool gemv_packed_slice_cpu(const fs_sme2_packed_hdr_t& hdr, const uint8_t* panel
     if (wdtype == FS_DTYPE_Q4_K) {
       const size_t blocks = k_dim / FS_QK_K;
 #if defined(__aarch64__)
-      if (x_all_finite) {
-        gemv_q4k_panel_smlal(panel, blocks, svl, cols_aligned, x, x_sum.data, acc);
+      if (x_all_normal) {
+        gemv_q4k_panel_smlal(panel, blocks, svl, cols_aligned, qx_buf.data, dx_buf.data,
+                             x_sum.data, acc);
         store_act_ptr(dst_bytes + n0 * c_elem, dst_dtype, FS_ACT_NONE, acc, nc);
         continue;
       }
@@ -2068,8 +2052,8 @@ bool gemv_packed_slice_cpu(const fs_sme2_packed_hdr_t& hdr, const uint8_t* panel
     } else if (wdtype == FS_DTYPE_Q4_0) {
       const size_t blocks = k_dim / FS_QK8_0;
 #if defined(__aarch64__)
-      if (x_all_finite) {
-        gemv_q40_panel_smlal(panel, blocks, svl, cols_aligned, x, x_sum.data, acc);
+      if (x_all_normal) {
+        gemv_q40_panel_smlal(panel, blocks, svl, cols_aligned, qx_buf.data, dx_buf.data, acc);
         store_act_ptr(dst_bytes + n0 * c_elem, dst_dtype, FS_ACT_NONE, acc, nc);
         continue;
       }
@@ -2115,8 +2099,8 @@ bool gemv_packed_slice_cpu(const fs_sme2_packed_hdr_t& hdr, const uint8_t* panel
     } else if (wdtype == FS_DTYPE_Q6_K) {
       const size_t blocks = k_dim / FS_QK_K;
 #if defined(__aarch64__)
-      if (x_all_finite) {
-        gemv_q6k_panel_smlal(panel, blocks, svl, cols_aligned, x, acc);
+      if (x_all_normal) {
+        gemv_q6k_panel_smlal(panel, blocks, svl, cols_aligned, qx_buf.data, dx_buf.data, acc);
         store_act_ptr(dst_bytes + n0 * c_elem, dst_dtype, FS_ACT_NONE, acc, nc);
         continue;
       }
