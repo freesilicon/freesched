@@ -34,6 +34,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -109,6 +110,102 @@ int poll_fd_monotonic(int fd, short events, int timeout_ms, short* out_revents) 
   }
 }
 #endif
+
+#if defined(__linux__) || defined(__ANDROID__)
+/*
+ * Linux reports POLLIN on a kernel sync_file once its fence signals, including
+ * when the producer signaled WITH an error (dma_fence_set_error). Query
+ * SYNC_IOC_FILE_INFO (56-byte UAPI struct sync_file_info) and require
+ * status == 1 (cleanly signaled); status < 0 fails closed as FS_ERR_DEVICE.
+ */
+struct fs_ahb_sync_file_info {
+  char     name[32];
+  int32_t  status;
+  uint32_t flags;
+  uint32_t num_fences;
+  uint32_t pad;
+  uint64_t sync_fence_info;
+};
+static_assert(sizeof(fs_ahb_sync_file_info) == 56u, "sync_file_info layout");
+constexpr unsigned long kFsAhbSyncIocFileInfo = 0xc0383e04UL;
+static_assert(kFsAhbSyncIocFileInfo ==
+                  static_cast<unsigned long>(_IOWR('>', 4, struct fs_ahb_sync_file_info)),
+              "SYNC_IOC_FILE_INFO encoding");
+
+int query_kernel_sync_file_status(int fd, int32_t* out_status) {
+  *out_status = 0;
+  if (fd < 0) return EBADF;
+  fs_ahb_sync_file_info info;
+  std::memset(&info, 0, sizeof(info));
+  int rc = 0;
+  do {
+    errno = 0;
+    rc    = ioctl(fd, kFsAhbSyncIocFileInfo, &info);
+  } while (rc != 0 && errno == EINTR);
+  if (rc != 0) return errno ? errno : EIO;
+  *out_status = info.status;
+  return 0;
+}
+#endif
+
+fs_status_t poll_sync_fd_checked(int      sync_fd,
+                                 uint32_t timeout_ms,
+                                 int      require_kernel_sync_file,
+                                 int*     out_signaled) {
+  if (!out_signaled) return FS_ERR_INVALID_ARG;
+  *out_signaled = 0;
+  if (sync_fd < 0) {
+    *out_signaled = 1;
+    return FS_OK;
+  }
+#if defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__) || defined(__unix__)
+  const int t = (timeout_ms > static_cast<uint32_t>(std::numeric_limits<int>::max()))
+                    ? std::numeric_limits<int>::max()
+                    : static_cast<int>(timeout_ms);
+  short     revents = 0;
+  const int rc      = poll_fd_monotonic(sync_fd, POLLIN, t, &revents);
+  if (rc < 0) return FS_ERR_IO;
+  if (rc == 0) {
+    return (timeout_ms == 0u) ? FS_OK : FS_ERR_TIMEOUT;
+  }
+  if ((revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+    return FS_ERR_DEVICE;
+  }
+  if ((revents & POLLIN) == 0) {
+    return (timeout_ms == 0u) ? FS_OK : FS_ERR_TIMEOUT;
+  }
+#if defined(__linux__) || defined(__ANDROID__)
+  int32_t   fence_status = 0;
+  const int info_err     = query_kernel_sync_file_status(sync_fd, &fence_status);
+  if (info_err == 0) {
+    if (fence_status == 1) {
+      *out_signaled = 1;
+      return FS_OK;
+    }
+    if (fence_status < 0) {
+      return FS_ERR_DEVICE;
+    }
+    return (timeout_ms == 0u) ? FS_OK : FS_ERR_TIMEOUT;
+  }
+  if (require_kernel_sync_file != 0) {
+    return FS_ERR_DEVICE;
+  }
+  /* Explicit non-Android host mock path (e.g. pipe/eventfd in host tests). */
+  if (info_err != ENOTTY && info_err != EINVAL) {
+    return FS_ERR_DEVICE;
+  }
+#else
+  (void)require_kernel_sync_file;
+#endif
+  *out_signaled = 1;
+  return FS_OK;
+#else
+  (void)timeout_ms;
+  (void)require_kernel_sync_file;
+  *out_signaled = 1;
+  return FS_OK;
+#endif
+}
 
 size_t align_up_size(size_t val, size_t align) {
   if (align == 0u) return val;
@@ -1065,12 +1162,12 @@ fs_status_t android_start_compute_with_deps(void*  /*ud*/,
 
   /* Serial fallback: wait on wait_sync_fd if present, then synchronous compute. */
   if (wait_sync_fd >= 0) {
-    short     revents = 0;
-    const int prc     = poll_fd_monotonic(wait_sync_fd, POLLIN, 5000, &revents);
-    if (prc <= 0 || (revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 ||
-        (revents & POLLIN) == 0) {
+    int               signaled = 0;
+    const fs_status_t wst =
+        poll_sync_fd_checked(wait_sync_fd, 5000u, /*require_kernel_sync_file=*/1, &signaled);
+    if (wst != FS_OK || signaled == 0) {
       android_free_event(nullptr, ev);
-      return (prc == 0) ? FS_ERR_TIMEOUT : FS_ERR_IO;
+      return (wst != FS_OK) ? wst : FS_ERR_TIMEOUT;
     }
   }
   if (!rt.nn_exec_compute || rt.nn_exec_compute(ev->execution) != kNnNoError) {
@@ -1229,30 +1326,15 @@ void host_free_event(void* /*ud*/, void* /*ev*/) {}
 
 #endif /* __ANDROID__ */
 
-fs_status_t posix_sync_fd_poll(void* /*ud*/, int sync_fd, uint32_t timeout_ms, int* out_signaled) {
-  if (!out_signaled) return FS_ERR_INVALID_ARG;
-  if (sync_fd < 0) {
-    *out_signaled = 1;
-    return FS_OK;
-  }
-#if defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__) || defined(__unix__)
-  const int t = (timeout_ms > static_cast<uint32_t>(std::numeric_limits<int>::max()))
-                    ? std::numeric_limits<int>::max()
-                    : static_cast<int>(timeout_ms);
-  short     revents = 0;
-  const int rc      = poll_fd_monotonic(sync_fd, POLLIN, t, &revents);
-  if (rc < 0) return FS_ERR_IO;
-  if (rc > 0 && (revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-    return FS_ERR_DEVICE;
-  }
-  *out_signaled = (rc > 0 && (revents & POLLIN) != 0) ? 1 : 0;
-  return (*out_signaled != 0 || timeout_ms == 0u) ? FS_OK : FS_ERR_TIMEOUT;
-#else
-  (void)timeout_ms;
-  *out_signaled = 1;
-  return FS_OK;
-#endif
+#if defined(__ANDROID__)
+fs_status_t android_sync_fd_poll(void* /*ud*/, int sync_fd, uint32_t timeout_ms, int* out_signaled) {
+  return poll_sync_fd_checked(sync_fd, timeout_ms, /*require_kernel_sync_file=*/1, out_signaled);
 }
+#else
+fs_status_t host_mock_sync_fd_poll(void* /*ud*/, int sync_fd, uint32_t timeout_ms, int* out_signaled) {
+  return poll_sync_fd_checked(sync_fd, timeout_ms, /*require_kernel_sync_file=*/0, out_signaled);
+}
+#endif
 
 void posix_sync_fd_close(void* /*ud*/, int sync_fd) {
   if (sync_fd >= 0) {
@@ -1279,7 +1361,7 @@ fs_ahb_nnapi_ops_t make_default_ops() {
   ops.nnapi_start_compute_with_deps = android_start_compute_with_deps;
   ops.nnapi_wait_event              = android_wait_event;
   ops.nnapi_free_event              = android_free_event;
-  ops.sync_fd_poll                  = posix_sync_fd_poll;
+  ops.sync_fd_poll                  = android_sync_fd_poll;
   ops.sync_fd_close                 = posix_sync_fd_close;
 #else
   ops.probe_npu_accelerator         = host_probe_npu;
@@ -1295,7 +1377,7 @@ fs_ahb_nnapi_ops_t make_default_ops() {
   ops.nnapi_start_compute_with_deps = host_start_compute_with_deps;
   ops.nnapi_wait_event              = host_wait_event;
   ops.nnapi_free_event              = host_free_event;
-  ops.sync_fd_poll                  = posix_sync_fd_poll;
+  ops.sync_fd_poll                  = host_mock_sync_fd_poll;
   ops.sync_fd_close                 = posix_sync_fd_close;
 #endif
   return ops;
@@ -1312,7 +1394,6 @@ struct fs_ahb_ring_slot {
   void*                     event_handle        = nullptr;
   int                       canceled            = 0;
   int                       handoff_in_progress = 0;
-  bool                      reserved            = false;
 };
 
 } /* namespace */
@@ -2103,9 +2184,7 @@ fs_status_t fs_ahb_nnapi_acquire_slot(fs_ahb_nnapi_pipeline_t* pipe, uint32_t* o
   if (!pipe || !out_slot_index) return FS_ERR_INVALID_ARG;
   std::lock_guard<std::mutex> lock(pipe->mu);
   for (uint32_t i = 0u; i < pipe->slots.size(); ++i) {
-    if (pipe->slots[i].state == FS_AHB_SLOT_IDLE && !pipe->slots[i].reserved &&
-        pipe->slots[i].handoff_in_progress == 0) {
-      pipe->slots[i].reserved = true;
+    if (pipe->slots[i].state == FS_AHB_SLOT_IDLE && pipe->slots[i].handoff_in_progress == 0) {
       *out_slot_index = i;
       return FS_OK;
     }
@@ -2188,7 +2267,6 @@ fs_status_t fs_ahb_nnapi_submit_gpu_stage(fs_ahb_nnapi_pipeline_t* pipe,
     }
   }
 
-  slot.reserved        = false;
   slot.generation++;
   slot.active_token_id = next_pipeline_token(pipe);
   slot.g2n_sync_fd     = g2n_sync_fd;
@@ -2377,7 +2455,6 @@ fs_status_t fs_ahb_nnapi_complete_slot(fs_ahb_nnapi_pipeline_t* pipe,
 
   slot.active_token_id = 0u;
   slot.canceled        = 0;
-  slot.reserved        = false;
   slot.state           = FS_AHB_SLOT_IDLE;
   pipe->completed_drains++;
   if (!was_canceled && completion_status == FS_OK) {

@@ -717,6 +717,8 @@ struct fs_vulkan_dmabuf_state {
   std::mutex                mu;
   std::unordered_map<uint64_t, fs_vk_imported_buf> imports;
 #ifdef __linux__
+  int                                     gpu_work_pending;
+  fs_vk_semaphore_t                       pending_wait_sem;
   fs_vk_physical_device_memory_properties mem_props;
   fs_vk_get_instance_proc_addr_fn         fn_get_instance_proc_addr;
   fs_vk_destroy_device_fn                 fn_destroy_device;
@@ -852,6 +854,29 @@ static uint32_t fs_vk_select_mem_type(const fs_vk_physical_device_memory_propert
     }
   }
   return UINT32_MAX;
+}
+
+static bool fs_vk_drain_queue_locked(fs_vulkan_dmabuf_state* st) {
+  if (!st) {
+    return true;
+  }
+  constexpr fs_vk_result_t kFsVkErrorDeviceLost = -4;
+  bool                     drained              = true;
+  if (st->vk_device && st->vk_compute_queue && st->fn_queue_wait_idle) {
+    const fs_vk_result_t idle_rc = st->fn_queue_wait_idle(st->vk_compute_queue);
+    drained                      = (idle_rc == FS_VK_SUCCESS || idle_rc == kFsVkErrorDeviceLost);
+  } else if (st->gpu_work_pending != 0) {
+    /* Submitted work exists without a queue-wait entry point: fail closed. */
+    drained = false;
+  }
+  if (drained) {
+    st->gpu_work_pending = 0;
+    if (st->pending_wait_sem != 0u && st->vk_device && st->fn_destroy_sem) {
+      st->fn_destroy_sem(st->vk_device, st->pending_wait_sem, nullptr);
+      st->pending_wait_sem = 0u;
+    }
+  }
+  return drained;
 }
 
 static void fs_vk_release_entry_locked(fs_vulkan_dmabuf_state* st, const fs_vk_imported_buf& ent) {
@@ -1571,19 +1596,14 @@ static void fs_vulkan_dmabuf_shutdown(void* user_data) {
   if (!st) {
     return;
   }
+#ifdef __linux__
+  bool safe_to_destroy_device = true;
+#endif
   {
     std::lock_guard<std::mutex> lk(st->mu);
 #ifdef __linux__
-    constexpr fs_vk_result_t kFsVkErrorDeviceLost = -4;
-    bool safe_to_release = true;
-    if (st->vk_device && st->vk_compute_queue && st->fn_queue_wait_idle) {
-      const fs_vk_result_t idle_rc = st->fn_queue_wait_idle(st->vk_compute_queue);
-      if (idle_rc != FS_VK_SUCCESS && idle_rc != kFsVkErrorDeviceLost) {
-        /* Fail closed: avoid freeing imports that may still be referenced by the GPU. */
-        safe_to_release = false;
-      }
-    }
-    if (safe_to_release) {
+    safe_to_destroy_device = fs_vk_drain_queue_locked(st);
+    if (safe_to_destroy_device) {
       for (const auto& kv : st->imports) {
         fs_vk_release_entry_locked(st, kv.second);
       }
@@ -1594,36 +1614,38 @@ static void fs_vulkan_dmabuf_shutdown(void* user_data) {
 #endif
   }
 #ifdef __linux__
-  if (st->vk_device) {
-    fs_vk_destroy_compute_resources(st);
-    if (st->fn_destroy_device) {
-      st->fn_destroy_device(st->vk_device, nullptr);
-    }
-    st->vk_device        = nullptr;
-    st->vk_compute_queue = nullptr;
-  }
-  if (st->vk_instance && st->dl_handle) {
-    auto get_proc = st->fn_get_instance_proc_addr;
-    if (!get_proc) {
-      get_proc = reinterpret_cast<fs_vk_get_instance_proc_addr_fn>(
-          dlsym(st->dl_handle, "vkGetInstanceProcAddr"));
-    }
-    if (!get_proc) {
-      get_proc = reinterpret_cast<fs_vk_get_instance_proc_addr_fn>(
-          dlsym(st->dl_handle, "vk_icdGetInstanceProcAddr"));
-    }
-    if (get_proc) {
-      auto destroy_inst = reinterpret_cast<fs_vk_destroy_instance_fn>(
-          get_proc(st->vk_instance, "vkDestroyInstance"));
-      if (destroy_inst) {
-        destroy_inst(st->vk_instance, nullptr);
+  if (safe_to_destroy_device) {
+    if (st->vk_device) {
+      fs_vk_destroy_compute_resources(st);
+      if (st->fn_destroy_device) {
+        st->fn_destroy_device(st->vk_device, nullptr);
       }
+      st->vk_device        = nullptr;
+      st->vk_compute_queue = nullptr;
     }
-    st->vk_instance = nullptr;
-  }
-  if (st->dl_handle) {
-    dlclose(st->dl_handle);
-    st->dl_handle = nullptr;
+    if (st->vk_instance && st->dl_handle) {
+      auto get_proc = st->fn_get_instance_proc_addr;
+      if (!get_proc) {
+        get_proc = reinterpret_cast<fs_vk_get_instance_proc_addr_fn>(
+            dlsym(st->dl_handle, "vkGetInstanceProcAddr"));
+      }
+      if (!get_proc) {
+        get_proc = reinterpret_cast<fs_vk_get_instance_proc_addr_fn>(
+            dlsym(st->dl_handle, "vk_icdGetInstanceProcAddr"));
+      }
+      if (get_proc) {
+        auto destroy_inst = reinterpret_cast<fs_vk_destroy_instance_fn>(
+            get_proc(st->vk_instance, "vkDestroyInstance"));
+        if (destroy_inst) {
+          destroy_inst(st->vk_instance, nullptr);
+        }
+      }
+      st->vk_instance = nullptr;
+    }
+    if (st->dl_handle) {
+      dlclose(st->dl_handle);
+      st->dl_handle = nullptr;
+    }
   }
 #endif
   delete st;
@@ -1926,6 +1948,12 @@ static void fs_vulkan_dmabuf_release(void* user_data, fs_dmabuf_t* buf) {
     auto                        it = st->imports.find(buf->buf_id);
     if (it != st->imports.end()) {
 #ifdef __linux__
+      if (it->second.is_real_vk && st->gpu_work_pending != 0) {
+        if (!fs_vk_drain_queue_locked(st)) {
+          /* Fail closed: keep imported VkBuffer/VkDeviceMemory alive while GPU work is pending. */
+          return;
+        }
+      }
       fs_vk_release_entry_locked(st, it->second);
 #endif
       st->imports.erase(it);
@@ -1984,6 +2012,9 @@ static fs_status_t fs_vulkan_dmabuf_execute(void*               user_data,
     }
 
     std::lock_guard<std::mutex> lk(st->mu);
+    if (st->gpu_work_pending != 0 && !fs_vk_drain_queue_locked(st)) {
+      return FS_ERR_DEVICE;
+    }
     auto                        it_a = st->imports.find(op->input_a->buf_id);
     auto                        it_b = st->imports.find(op->input_b->buf_id);
     auto                        it_c = st->imports.find(op->output->buf_id);
@@ -2185,15 +2216,23 @@ static fs_status_t fs_vulkan_dmabuf_execute(void*               user_data,
     const fs_vk_result_t sub_rc = st->fn_queue_submit(st->vk_compute_queue, 1u, &si, st->vk_fence);
     fs_vk_result_t       wait_rc = FS_VK_SUCCESS;
     if (sub_rc == FS_VK_SUCCESS) {
+      st->gpu_work_pending = 1;
       wait_rc = st->fn_wait_for_fences(st->vk_device, 1u, &st->vk_fence, 1u, 5000000000ULL);
+      if (wait_rc == FS_VK_SUCCESS) {
+        st->gpu_work_pending = 0;
+      }
     }
-    destroy_wait_sem();
     if (sub_rc != FS_VK_SUCCESS) {
+      destroy_wait_sem();
       return FS_ERR_DEVICE;
     }
     if (wait_rc != FS_VK_SUCCESS) {
+      /* Defer wait_sem destruction until queue drain confirms submitted work finished. */
+      st->pending_wait_sem = wait_sem;
+      wait_sem             = 0u;
       return (wait_rc == FS_VK_TIMEOUT) ? FS_ERR_TIMEOUT : FS_ERR_DEVICE;
     }
+    destroy_wait_sem();
     const uint64_t t1      = fs_now_us();
     const uint64_t wall_us = (t1 > t0) ? (t1 - t0) : 1u;
 

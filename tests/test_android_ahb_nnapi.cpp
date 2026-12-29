@@ -1051,7 +1051,7 @@ void test_multivendor_discovery_priority_and_lowering() {
   std::printf("[PASS] test_multivendor_discovery_priority_and_lowering\n");
 }
 
-void test_slot_reservation_pack_memfd_and_poll_fail_closed() {
+void test_pack_memfd_abandoned_acquire_and_poll_fail_closed() {
   /* 1. Invalid pack args must still initialize out_packed->weight_memfd = -1. */
   fs_nnapi_conv1x1_packed_t invalid_packed;
   std::memset(&invalid_packed, 0, sizeof(invalid_packed));
@@ -1063,8 +1063,7 @@ void test_slot_reservation_pack_memfd_and_poll_fail_closed() {
   CHECK(invalid_packed.weight_memfd == -1);
   fs_nnapi_conv1x1_packed_destroy(&invalid_packed);
 
-  /* 2. Double-acquire guard: consecutive acquire_slot calls must return distinct slots
-   * and fail with FS_ERR_BUSY once all slots are reserved until submitted & completed. */
+  /* 2. Abandoning acquire_slot before submit_gpu_stage must NOT exhaust idle ring slots. */
   fs_ahb_nnapi_config_t cfg = fs_ahb_nnapi_config_default();
   cfg.slot_count            = 2u;
   CHECK(fs_nnapi_ffn_plan_conv1x1(16u, 16u, 32u, 16u, 0u, &cfg.ffn_spec) == FS_OK);
@@ -1082,19 +1081,21 @@ void test_slot_reservation_pack_memfd_and_poll_fail_closed() {
   uint32_t s0 = 99u, s1 = 99u, s2 = 99u;
   CHECK(fs_ahb_nnapi_acquire_slot(pipe, &s0) == FS_OK);
   CHECK(fs_ahb_nnapi_acquire_slot(pipe, &s1) == FS_OK);
-  CHECK(s0 != s1);
-  CHECK(fs_ahb_nnapi_acquire_slot(pipe, &s2) == FS_ERR_BUSY);
+  /* Abandon both pre-submit acquisitions; a third acquire must still succeed. */
+  CHECK(fs_ahb_nnapi_acquire_slot(pipe, &s2) == FS_OK);
 
-  /* Submit and complete both reserved slots; they become acquirable again. */
+  /* Once both slots are actually in-flight, acquire returns FS_ERR_BUSY until completed. */
   fs_ahb_nnapi_token_t t0, t1;
-  CHECK(fs_ahb_nnapi_submit_gpu_stage(pipe, s0, -1, &t0) == FS_OK);
-  CHECK(fs_ahb_nnapi_submit_gpu_stage(pipe, s1, -1, &t1) == FS_OK);
+  CHECK(fs_ahb_nnapi_submit_gpu_stage(pipe, 0u, -1, &t0) == FS_OK);
+  CHECK(fs_ahb_nnapi_submit_gpu_stage(pipe, 1u, -1, &t1) == FS_OK);
+  CHECK(fs_ahb_nnapi_acquire_slot(pipe, &s2) == FS_ERR_BUSY);
   CHECK(fs_ahb_nnapi_complete_slot(pipe, &t0, 10u, FS_OK) == FS_OK);
   CHECK(fs_ahb_nnapi_complete_slot(pipe, &t1, 10u, FS_OK) == FS_OK);
   CHECK(fs_ahb_nnapi_acquire_slot(pipe, &s2) == FS_OK);
 
-#if defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__) || defined(__unix__)
-  /* 3. Default POSIX sync_fd_poll fails closed (FS_ERR_DEVICE) on POLLHUP instead of signaling. */
+#if (defined(__linux__) || defined(__APPLE__) || defined(__unix__)) && !defined(__ANDROID__)
+  /* 3. Host mock sync_fd_poll fails closed (FS_ERR_DEVICE) on POLLHUP instead of signaling,
+   * and completes cleanly once replaced by a readable mock pipe descriptor. */
   int bad_pipe[2]  = {-1, -1};
   int good_pipe[2] = {-1, -1};
   CHECK(::pipe(bad_pipe) == 0);
@@ -1120,7 +1121,7 @@ void test_slot_reservation_pack_memfd_and_poll_fail_closed() {
 
   CHECK(fs_ahb_nnapi_pipeline_destroy(pipe) == FS_OK);
   fs_nnapi_conv1x1_packed_destroy(&packed);
-  std::printf("[PASS] test_slot_reservation_pack_memfd_and_poll_fail_closed\n");
+  std::printf("[PASS] test_pack_memfd_abandoned_acquire_and_poll_fail_closed\n");
 }
 
 } /* namespace */
@@ -1133,7 +1134,7 @@ int main() {
   test_graceful_serial_fallback_without_npu();
   test_multithreaded_double_buffer_race();
   test_multivendor_discovery_priority_and_lowering();
-  test_slot_reservation_pack_memfd_and_poll_fail_closed();
+  test_pack_memfd_abandoned_acquire_and_poll_fail_closed();
 
   if (g_failures != 0) {
     std::fprintf(stderr, "FAILED: %d assertion(s) failed\n", g_failures);
