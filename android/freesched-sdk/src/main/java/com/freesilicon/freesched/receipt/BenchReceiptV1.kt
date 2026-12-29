@@ -569,6 +569,12 @@ data class BenchReceiptV1(
                 if (leg.parity.totalComparedTokens != null && leg.parity.totalComparedTokens < 0) {
                     errors += "legs[$idx].parity.total_compared_tokens must be >= 0"
                 }
+                if (leg.parity.matchingPrefixTokens != null &&
+                    leg.parity.totalComparedTokens != null &&
+                    leg.parity.matchingPrefixTokens > leg.parity.totalComparedTokens
+                ) {
+                    errors += "legs[$idx].parity.matching_prefix_tokens must be <= total_compared_tokens"
+                }
 
                 checkNonNegDouble(leg.telemetry.thermalHeadroomBefore, "legs[$idx].telemetry.thermal_headroom_before")
                 checkNonNegDouble(leg.telemetry.thermalHeadroomAfter, "legs[$idx].telemetry.thermal_headroom_after")
@@ -599,6 +605,17 @@ data class BenchReceiptV1(
                     errors += "legs[$idx].telemetry.energy_j_per_tok must be null unless validated_power_rail"
                 }
                 if (receipt.validity.status == "valid") {
+                    if (!receipt.model.hashVerified) {
+                        errors += "model.hash_verified must be true in valid receipt"
+                    }
+                    if (receipt.workload.profile == "proof" &&
+                        (receipt.workload.warmupReps < 1 || receipt.workload.reps < 5)
+                    ) {
+                        errors += "workload.profile=proof valid receipt requires warmup_reps >= 1 and reps >= 5"
+                    }
+                    if (leg.timing.ttftMsSamples.size != receipt.workload.reps) {
+                        errors += "legs[$idx].timing.ttft_ms_samples length must equal workload.reps in valid receipt"
+                    }
                     if (leg.status != "ok") errors += "legs[$idx].status must be ok in valid receipt"
                     if (leg.driver.vkMockFallbacks > 0L) {
                         errors += "legs[$idx].driver.vk_mock_fallbacks must be 0 in valid receipt"

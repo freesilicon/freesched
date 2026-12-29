@@ -46,7 +46,7 @@ jobs:
           echo "ANDROID_HOME=${SDK_ROOT}" >> "${GITHUB_ENV}"
           echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "${GITHUB_ENV}"
           (yes || true) | "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --licenses >/dev/null || true
-          "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --install "ndk;27.0.12077973" "cmake;3.22.1" "platforms;android-35"
+          "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --install "ndk;27.0.12077973" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Run host verification tests before packaging
         run: |
@@ -54,18 +54,57 @@ jobs:
           make test
           make clean
 
-      - name: Build arm64-v8a Prefab AAR
+      - name: Validate release version and build arm64-v8a Prefab AAR
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
             FREESCHED_VERSION="${INPUT_VERSION:-0.2.0}"
+            case "${REF_NAME}" in
+              v*)
+                if [ "${REF_NAME#v}" != "${FREESCHED_VERSION}" ]; then
+                  echo "ERROR: workflow_dispatch version '${FREESCHED_VERSION}' does not match tag '${REF_NAME}'" >&2
+                  exit 1
+                fi
+                ;;
+            esac
           else
-            FREESCHED_VERSION="${GITHUB_REF_NAME#v}"
+            case "${REF_NAME}" in
+              v*) FREESCHED_VERSION="${REF_NAME#v}" ;;
+              *) echo "ERROR: Release tag '${REF_NAME}' must start with 'v'" >&2; exit 1 ;;
+            esac
           fi
+          if [[ ! "${FREESCHED_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || [[ "${FREESCHED_VERSION}" == *".."* ]]; then
+            echo "ERROR: Invalid FREESCHED_VERSION='${FREESCHED_VERSION}'" >&2
+            exit 1
+          fi
+          echo "FREESCHED_VERSION=${FREESCHED_VERSION}" >> "${GITHUB_ENV}"
           export FREESCHED_VERSION
           gradle -p android-aar assembleRelease --no-daemon
+
+      - name: Verify 16 KiB alignment, ZIP_STORED .so, zipalign -P 16, and L-02 notices (pre-publish gate)
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
+          READELF="$(find "${SDK_ROOT}/ndk/27.0.12077973/toolchains/llvm/prebuilt" -maxdepth 3 -path '*/bin/llvm-readelf' \( -type f -o -type l \) | head -n 1)"
+          ZIPALIGN="${SDK_ROOT}/build-tools/35.0.0/zipalign"
+          test -x "${READELF}"
+          test -x "${ZIPALIGN}"
+          AAR="$(find android-aar/build/outputs/aar -name '*-release.aar' | head -n 1)"
+          test -f "${AAR}"
+          REQUIRE_ZIPALIGN=1 READELF="${READELF}" ZIPALIGN="${ZIPALIGN}" ./scripts/verify-android-16k-aar.sh "${AAR}"
+          python3 - "${AAR}" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              names = set(zf.namelist())
+              for req in ("META-INF/LICENSE", "META-INF/THIRD_PARTY_NOTICES.txt"):
+                  if req not in names:
+                      raise SystemExit(f"ERROR: missing {req} inside {sys.argv[1]}")
+          print(f"OK L-02 notices verified in {sys.argv[1]}")
+          PY
 
       - name: Stage & publish AAR bundle to Maven Central Portal (when secrets configured)
         env:
@@ -123,12 +162,16 @@ jobs:
             echo "Maven Central secrets not configured; skipping Central Portal upload."
           fi
 
-      - name: Collect release artifacts
+      - name: Collect release artifacts and SHA256SUMS.txt
         run: |
+          set -euo pipefail
+          rm -rf dist
           mkdir -p dist
           cp android-aar/build/outputs/aar/*-release.aar dist/
           cp single_include/fs_mte.h dist/fs_mte.h
           cp single_include/fs_contpte_heap.h dist/fs_contpte_heap.h
+          cp LICENSE dist/LICENSE
+          (cd dist && sha256sum -- *.aar fs_mte.h fs_contpte_heap.h LICENSE > SHA256SUMS.txt)
 
       - name: Upload GitHub Release assets
         if: startsWith(github.ref, 'refs/tags/v')
@@ -138,3 +181,5 @@ jobs:
             dist/*.aar
             dist/fs_mte.h
             dist/fs_contpte_heap.h
+            dist/LICENSE
+            dist/SHA256SUMS.txt
