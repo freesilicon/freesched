@@ -1678,7 +1678,7 @@ static bool quantize_x_subblocks_checked(const float* x, size_t k_dim, size_t su
                                          int32_t* out_qisum) {
   const uint32x4_t exp_mask = vdupq_n_u32(0x7f800000u);
   const uint32x4_t abs_mask = vdupq_n_u32(0x7fffffffu);
-  const uint32x4_t min_norm = vdupq_n_u32(0x0dd0c6f8u); /* ~1e-30f */
+  const uint32x4_t min_norm = vdupq_n_u32(0x0da24260u); /* 1e-30f */
   const uint32x4_t zero_u   = vdupq_n_u32(0u);
   const int32x4_t  vlo      = vdupq_n_s32(-127);
   const int32x4_t  vhi      = vdupq_n_s32(127);
@@ -2193,11 +2193,16 @@ bool gemv_packed_slice_cpu(const fs_sme2_packed_hdr_t& hdr, const uint8_t* panel
   const size_t n_xsum  = (wdtype == FS_DTYPE_Q6_K) ? 0u : n_sub;
 
   /* Single combined scratch allocation avoids per-slice allocator traffic across 1000+ calls/tok. */
-  const size_t off_xsum  = fs_align_up(src1_dtype == FS_DTYPE_F16 ? k_dim * sizeof(float) : 0u, 64u);
+  const size_t off_xsum = fs_align_up(src1_dtype == FS_DTYPE_F16 ? k_dim * sizeof(float) : 0u, 64u);
+#if defined(__aarch64__)
   const size_t off_qx    = fs_align_up(off_xsum + n_xsum * sizeof(float), 64u);
   const size_t off_dx    = fs_align_up(off_qx + k_dim * sizeof(int8_t), 64u);
   const size_t off_qsum  = fs_align_up(off_dx + n_sub * sizeof(float), 64u);
   const size_t total_buf = off_qsum + n_sub * sizeof(float);
+#else
+  const size_t raw_buf   = off_xsum + n_xsum * sizeof(float);
+  const size_t total_buf = raw_buf > 0u ? raw_buf : 64u;
+#endif
   scratch<uint8_t> work(total_buf);
   if (!work.data) {
     return false;
@@ -2210,13 +2215,13 @@ bool gemv_packed_slice_cpu(const fs_sme2_packed_hdr_t& hdr, const uint8_t* panel
     widen_f16(static_cast<const uint16_t*>(src1), k_dim, a_tmp);
     x = a_tmp;
   }
-  float*   x_sum_p   = reinterpret_cast<float*>(work.data + off_xsum);
-  int8_t*  qx_p      = reinterpret_cast<int8_t*>(work.data + off_qx);
-  float*   dx_p      = reinterpret_cast<float*>(work.data + off_dx);
-  float*   qsum_p    = reinterpret_cast<float*>(work.data + off_qsum);
-  int32_t* qisum_p   = reinterpret_cast<int32_t*>(work.data + off_qsum);
+  float* x_sum_p = reinterpret_cast<float*>(work.data + off_xsum);
 
 #if defined(__aarch64__)
+  int8_t*  qx_p    = reinterpret_cast<int8_t*>(work.data + off_qx);
+  float*   dx_p    = reinterpret_cast<float*>(work.data + off_dx);
+  float*   qsum_p  = reinterpret_cast<float*>(work.data + off_qsum);
+  int32_t* qisum_p = reinterpret_cast<int32_t*>(work.data + off_qsum);
   const fs_sme2_caps& caps = fs_sme2_probe();
   const bool x_all_normal = quantize_x_subblocks_checked(
       x, k_dim, sub_len, qx_p, dx_p,
