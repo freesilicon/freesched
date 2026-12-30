@@ -143,10 +143,13 @@ is_pinned_everystate() {
   esac
 }
 
+EVERYSTATE_RESOLVED=""
+
 resolve_everystate() {
+  EVERYSTATE_RESOLVED=""
   if [ -n "${EVERYSTATE_BIN:-}" ]; then
     if is_pinned_everystate "$EVERYSTATE_BIN"; then
-      echo "$EVERYSTATE_BIN"
+      EVERYSTATE_RESOLVED="$EVERYSTATE_BIN"
       return 0
     fi
     echo "ERROR: EVERYSTATE_BIN='$EVERYSTATE_BIN' is missing or not everystate ${EVERYSTATE_VERSION}" >&2
@@ -156,19 +159,19 @@ resolve_everystate() {
   local path_bin=""
   path_bin="$(command -v everystate 2>/dev/null || true)"
   if [ -n "$path_bin" ] && is_pinned_everystate "$path_bin"; then
-    echo "$path_bin"
+    EVERYSTATE_RESOLVED="$path_bin"
     return 0
   fi
 
-  local platform expected_sha asset_name cache_dir cache_bin
-  platform="$(detect_everystate_platform)"
-  expected_sha="$(everystate_sha256_for_platform "$platform")"
+  local platform="" expected_sha="" asset_name="" cache_dir="" cache_bin=""
+  platform="$(detect_everystate_platform)" || return 1
+  expected_sha="$(everystate_sha256_for_platform "$platform")" || return 1
   asset_name="everystate-${platform}.tar.gz"
   cache_dir="${CACHE_ROOT}/everystate-v${EVERYSTATE_VERSION}-${platform}"
   cache_bin="${cache_dir}/everystate"
 
   if is_pinned_everystate "$cache_bin"; then
-    echo "$cache_bin"
+    EVERYSTATE_RESOLVED="$cache_bin"
     return 0
   fi
 
@@ -179,21 +182,32 @@ resolve_everystate() {
 
   mkdir -p "$cache_dir"
   local tmp_dir=""
-  tmp_dir="$(mktemp -d "${cache_dir}/.download.XXXXXX")"
+  tmp_dir="$(mktemp -d "${cache_dir}/.download.XXXXXX")" || return 1
   local tmp_tar="${tmp_dir}/${asset_name}"
   echo "Fetching pinned everystate v${EVERYSTATE_VERSION} (${platform}) into ${cache_bin}..." >&2
-  curl -fsSL -o "$tmp_tar" "${EVERYSTATE_BASE_URL}/${asset_name}"
-  verify_sha256 "$tmp_tar" "$expected_sha" "$asset_name"
-  tar -xzf "$tmp_tar" -C "$tmp_dir"
+  if ! curl -fsSL -o "$tmp_tar" "${EVERYSTATE_BASE_URL}/${asset_name}"; then
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+  if ! verify_sha256 "$tmp_tar" "$expected_sha" "$asset_name"; then
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+  if ! tar -xzf "$tmp_tar" -C "$tmp_dir"; then
+    rm -rf "$tmp_dir"
+    return 1
+  fi
   if ! is_pinned_everystate "${tmp_dir}/everystate"; then
     rm -rf "$tmp_dir"
     echo "ERROR: extracted everystate binary failed v${EVERYSTATE_VERSION} version check" >&2
     return 1
   fi
-  chmod +x "${tmp_dir}/everystate"
-  mv "${tmp_dir}/everystate" "$cache_bin"
+  if ! chmod +x "${tmp_dir}/everystate" || ! mv "${tmp_dir}/everystate" "$cache_bin"; then
+    rm -rf "$tmp_dir"
+    return 1
+  fi
   rm -rf "$tmp_dir"
-  echo "$cache_bin"
+  EVERYSTATE_RESOLVED="$cache_bin"
 }
 
 resolve_java() {
@@ -232,8 +246,11 @@ run_tlc_engine() {
     if [ "${TLA_FETCH:-1}" != "0" ] || [ "${CI:-false}" = "true" ]; then
       mkdir -p "$(dirname "$CACHE_JAR")"
       echo "Fetching pinned tla2tools.jar (v1.8.0) into $CACHE_JAR..."
-      curl -fsSL -o "${CACHE_JAR}.tmp" "$TLA_TOOLS_URL"
-      verify_sha256 "${CACHE_JAR}.tmp" "$TLA_TOOLS_SHA256" "tla2tools.jar"
+      if ! curl -fsSL -o "${CACHE_JAR}.tmp" "$TLA_TOOLS_URL" || \
+         ! verify_sha256 "${CACHE_JAR}.tmp" "$TLA_TOOLS_SHA256" "tla2tools.jar"; then
+        rm -f "${CACHE_JAR}.tmp"
+        exit 1
+      fi
       mv "${CACHE_JAR}.tmp" "$CACHE_JAR"
     else
       echo "ERROR: tla2tools.jar not found at $CACHE_JAR (run with TLA_FETCH=1 or set TLA2TOOLS_JAR)" >&2
@@ -340,7 +357,7 @@ if [ "$ENGINE" = "tlc" ]; then
   exit 0
 fi
 
-EVERYSTATE_RESOLVED="$(resolve_everystate)"
+resolve_everystate
 if [ "$PRINT_BIN" = "1" ]; then
   echo "$EVERYSTATE_RESOLVED"
   exit 0
