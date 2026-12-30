@@ -756,6 +756,7 @@ void test_competing_consumers_concurrent_teardown(void) {
 }
 
 int begin_tla_trace_if_enabled(const char* filename) {
+#if defined(FS_ENABLE_TLA_TRACE) && FS_ENABLE_TLA_TRACE
   const char* trace_dir = std::getenv("FS_TLA_TRACE_DIR");
   if (!trace_dir || trace_dir[0] == '\0') {
     return 0;
@@ -763,6 +764,10 @@ int begin_tla_trace_if_enabled(const char* filename) {
   char trace_path[512];
   std::snprintf(trace_path, sizeof(trace_path), "%s/%s", trace_dir, filename);
   return fs_tla_trace_begin(trace_path);
+#else
+  (void)filename;
+  return 0;
+#endif
 }
 
 /* 8. Opt-in debug trace conformance: IOVA pool submit -> cancel -> drain -> teardown */

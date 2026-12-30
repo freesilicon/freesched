@@ -58,7 +58,7 @@ Bounded formal verification pilot (`D10` + `D11`) covering DMA-BUF descriptor/FD
 
 ## Running Locally
 
-Default native `everystate` (`v0.4.14`, zero JVM; auto-fetches and SHA-256 verifies into `~/.cache/freesched/`):
+Default native `everystate` (`v0.4.14`, zero JVM; auto-fetches and verifies both tarball and extracted binary SHA-256 into `~/.cache/freesched/`, and requires exact version `everystate 0.4.14`; set `EVERYSTATE_BIN` for a user-trusted exact-version override):
 
 ```sh
 ./scripts/verify-tla.sh

@@ -303,10 +303,20 @@ inline void fs_tla_trace_cancel(uint64_t token_id) {
 inline void fs_tla_trace_complete_and_close(const void* rec_ptr, uint64_t token_id, int ok) {
   auto&                       s = fs_tla_trace_detail::state();
   std::lock_guard<std::mutex> lock(s.mu);
-  if (!s.fp || !rec_ptr) return;
-  const char* b = fs_tla_trace_detail::buf_name_locked(s, reinterpret_cast<uintptr_t>(rec_ptr), false);
+  if (!s.fp) return;
+  const char* b = rec_ptr
+                      ? fs_tla_trace_detail::buf_name_locked(s, reinterpret_cast<uintptr_t>(rec_ptr), false)
+                      : nullptr;
   const char* f = fs_tla_trace_detail::fence_name_locked(s, token_id, false);
-  if (!b || !f) return;
+  if (!b || !f) {
+    std::fprintf(stderr,
+                 "TLA_TRACE_ERROR: duplicate or unknown completion (rec=%p, token=%llu)\n",
+                 rec_ptr, static_cast<unsigned long long>(token_id));
+    std::fprintf(s.fp,
+                 "{\"action\":\"DuplicateOrUnknownComplete\",\"params\":{\"token\":%llu}}\n",
+                 static_cast<unsigned long long>(token_id));
+    return;
+  }
   std::fprintf(
       s.fp,
       "{\"action\":\"%s\",\"params\":{\"f\":\"%s\"},"
@@ -348,17 +358,17 @@ inline void fs_tla_trace_teardown(void) {
 
 #else
 
-#define fs_tla_trace_begin(path)                              ((void)(path), 0)
+#define fs_tla_trace_begin(path)                              (0)
 #define fs_tla_trace_end()                                    ((void)0)
-#define fs_tla_trace_set_in_handoff(v)                        ((void)(v))
-#define fs_tla_trace_alloc(rec, from_pool, compat, owner)     ((void)(rec), (void)(from_pool), (void)(compat), (void)(owner))
-#define fs_tla_trace_backend_import(rec, dev, mask, ok)       ((void)(rec), (void)(dev), (void)(mask), (void)(ok))
-#define fs_tla_trace_handoff_start(rec, from, to, gen, await) ((void)(rec), (void)(from), (void)(to), (void)(gen), (void)(await))
-#define fs_tla_trace_handoff_map_done(rec, ok, own, gen, m)   ((void)(rec), (void)(ok), (void)(own), (void)(gen), (void)(m))
-#define fs_tla_trace_submit(rec, tok, dev)                    ((void)(rec), (void)(tok), (void)(dev))
-#define fs_tla_trace_cancel(tok)                              ((void)(tok))
-#define fs_tla_trace_complete_and_close(rec, tok, ok)         ((void)(rec), (void)(tok), (void)(ok))
-#define fs_tla_trace_release(rec, to_pool)                    ((void)(rec), (void)(to_pool))
+#define fs_tla_trace_set_in_handoff(v)                        ((void)0)
+#define fs_tla_trace_alloc(rec, from_pool, compat, owner)     ((void)0)
+#define fs_tla_trace_backend_import(rec, dev, mask, ok)       ((void)0)
+#define fs_tla_trace_handoff_start(rec, from, to, gen, await) ((void)0)
+#define fs_tla_trace_handoff_map_done(rec, ok, own, gen, m)   ((void)0)
+#define fs_tla_trace_submit(rec, tok, dev)                    ((void)0)
+#define fs_tla_trace_cancel(tok)                              ((void)0)
+#define fs_tla_trace_complete_and_close(rec, tok, ok)         ((void)0)
+#define fs_tla_trace_release(rec, to_pool)                    ((void)0)
 #define fs_tla_trace_teardown()                               ((void)0)
 
 #endif /* FS_ENABLE_TLA_TRACE */

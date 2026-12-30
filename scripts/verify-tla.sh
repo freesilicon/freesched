@@ -31,9 +31,14 @@ Usage: scripts/verify-tla.sh [options]
 Options:
   --engine <everystate|tlc>  Model checker engine (default: everystate, or $TLA_ENGINE)
   --conform                  Also build debug-trace C++ test, replay emitted traces via
-                             everystate conform, and verify corrupted trace rejection
+                             everystate conform, and verify negative controls
   --print-bin                Print resolved pinned everystate binary path and exit
   -h, --help                 Show this help message
+
+Environment:
+  EVERYSTATE_BIN             User-trusted override path to an exact everystate 0.4.14 binary
+                             (skips SHA-256 pin; implicitly resolved PATH and cached binaries
+                             are always verified against hardcoded platform SHA-256 pins).
 EOF
 }
 
@@ -119,58 +124,84 @@ detect_everystate_platform() {
   esac
 }
 
-everystate_sha256_for_platform() {
+everystate_tar_sha256_for_platform() {
   case "$1" in
     darwin-arm64) echo "add05a1632a573fd7b93a1b1e070fc1b9599831146fa3ee2b0ab0a573329d9ff" ;;
     darwin-x64)   echo "856fbb62f983933bd91bedbd42a7e4933b9a8f111352f7fd96e7609579d80981" ;;
     linux-x64)    echo "ea859928a337615de7eb28498c0788bdbe705238134728af9c25c62d435dcb6e" ;;
     linux-arm64)  echo "0cedff4c1bf5a1e8aa1476937c176260637018f1984640fbf2c4fedb18041869" ;;
     *)
-      echo "ERROR: no pinned SHA-256 for everystate platform '$1'" >&2
+      echo "ERROR: no pinned tarball SHA-256 for everystate platform '$1'" >&2
       return 1
       ;;
   esac
 }
 
-is_pinned_everystate() {
+everystate_bin_sha256_for_platform() {
+  case "$1" in
+    darwin-arm64) echo "8a57e15a2518f07eb06935644033cc29fb85f78f3e6a34fbcf357b66a70cae6c" ;;
+    darwin-x64)   echo "124cb103039740e505cbfa2ec2b8ecd67cafa7de8c9b1532e10b2337c8fea20e" ;;
+    linux-x64)    echo "8f61283457f97336026e78f0c7fa16a513eb1d9dbf999cbafa00d582f5fd1ece" ;;
+    linux-arm64)  echo "f9fc450b5a23af0777d86ed7ea0973a9176f583709dd97f97ca0d2a8e16a85db" ;;
+    *)
+      echo "ERROR: no pinned binary SHA-256 for everystate platform '$1'" >&2
+      return 1
+      ;;
+  esac
+}
+
+is_exact_everystate_version() {
   local bin="$1"
   local ver=""
   [ -x "$bin" ] || return 1
-  ver="$("$bin" --version 2>/dev/null || true)"
-  case "$ver" in
-    "everystate ${EVERYSTATE_VERSION}"*) return 0 ;;
-    *) return 1 ;;
-  esac
+  ver="$("$bin" --version 2>/dev/null)" || return 1
+  [ "$ver" = "everystate ${EVERYSTATE_VERSION}" ]
 }
 
 EVERYSTATE_RESOLVED=""
 
 resolve_everystate() {
   EVERYSTATE_RESOLVED=""
+
+  # Explicit user-trusted override: must still report exact version and exit 0.
   if [ -n "${EVERYSTATE_BIN:-}" ]; then
-    if is_pinned_everystate "$EVERYSTATE_BIN"; then
+    if is_exact_everystate_version "$EVERYSTATE_BIN"; then
       EVERYSTATE_RESOLVED="$EVERYSTATE_BIN"
       return 0
     fi
-    echo "ERROR: EVERYSTATE_BIN='$EVERYSTATE_BIN' is missing or not everystate ${EVERYSTATE_VERSION}" >&2
+    echo "ERROR: EVERYSTATE_BIN='$EVERYSTATE_BIN' is missing or not exact 'everystate ${EVERYSTATE_VERSION}'" >&2
     return 1
   fi
 
-  local path_bin=""
-  path_bin="$(command -v everystate 2>/dev/null || true)"
-  if [ -n "$path_bin" ] && is_pinned_everystate "$path_bin"; then
-    EVERYSTATE_RESOLVED="$path_bin"
-    return 0
-  fi
-
-  local platform="" expected_sha="" asset_name="" cache_dir="" cache_bin=""
+  local platform="" expected_tar_sha="" expected_bin_sha="" asset_name="" cache_dir="" cache_bin=""
   platform="$(detect_everystate_platform)" || return 1
-  expected_sha="$(everystate_sha256_for_platform "$platform")" || return 1
+  expected_tar_sha="$(everystate_tar_sha256_for_platform "$platform")" || return 1
+  expected_bin_sha="$(everystate_bin_sha256_for_platform "$platform")" || return 1
   asset_name="everystate-${platform}.tar.gz"
   cache_dir="${CACHE_ROOT}/everystate-v${EVERYSTATE_VERSION}-${platform}"
   cache_bin="${cache_dir}/everystate"
 
-  if is_pinned_everystate "$cache_bin"; then
+  # Implicit PATH binary is accepted only if it matches the cryptographic pin AND exact version.
+  local path_bin=""
+  path_bin="$(command -v everystate 2>/dev/null || true)"
+  if [ -n "$path_bin" ] && [ -x "$path_bin" ]; then
+    if verify_sha256 "$path_bin" "$expected_bin_sha" "$path_bin" 2>/dev/null && \
+       is_exact_everystate_version "$path_bin"; then
+      EVERYSTATE_RESOLVED="$path_bin"
+      return 0
+    fi
+  fi
+
+  # Cached binary must pass cryptographic SHA-256 verification BEFORE execution.
+  if [ -e "$cache_bin" ]; then
+    if ! verify_sha256 "$cache_bin" "$expected_bin_sha" "$cache_bin"; then
+      echo "ERROR: cached everystate failed SHA-256 verification; remove ${cache_bin} and retry" >&2
+      return 1
+    fi
+    if ! is_exact_everystate_version "$cache_bin"; then
+      echo "ERROR: cached everystate failed exact version check (expected 'everystate ${EVERYSTATE_VERSION}')" >&2
+      return 1
+    fi
     EVERYSTATE_RESOLVED="$cache_bin"
     return 0
   fi
@@ -189,7 +220,7 @@ resolve_everystate() {
     rm -rf "$tmp_dir"
     return 1
   fi
-  if ! verify_sha256 "$tmp_tar" "$expected_sha" "$asset_name"; then
+  if ! verify_sha256 "$tmp_tar" "$expected_tar_sha" "$asset_name"; then
     rm -rf "$tmp_dir"
     return 1
   fi
@@ -197,12 +228,21 @@ resolve_everystate() {
     rm -rf "$tmp_dir"
     return 1
   fi
-  if ! is_pinned_everystate "${tmp_dir}/everystate"; then
+  if [ ! -f "${tmp_dir}/everystate" ] || \
+     ! verify_sha256 "${tmp_dir}/everystate" "$expected_bin_sha" "everystate (${platform})"; then
     rm -rf "$tmp_dir"
-    echo "ERROR: extracted everystate binary failed v${EVERYSTATE_VERSION} version check" >&2
     return 1
   fi
-  if ! chmod +x "${tmp_dir}/everystate" || ! mv "${tmp_dir}/everystate" "$cache_bin"; then
+  if ! chmod +x "${tmp_dir}/everystate"; then
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+  if ! is_exact_everystate_version "${tmp_dir}/everystate"; then
+    rm -rf "$tmp_dir"
+    echo "ERROR: extracted everystate binary failed exact version check ('everystate ${EVERYSTATE_VERSION}')" >&2
+    return 1
+  fi
+  if ! mv "${tmp_dir}/everystate" "$cache_bin"; then
     rm -rf "$tmp_dir"
     return 1
   fi
@@ -244,14 +284,17 @@ run_tlc_engine() {
 
   if [ ! -f "$CACHE_JAR" ]; then
     if [ "${TLA_FETCH:-1}" != "0" ] || [ "${CI:-false}" = "true" ]; then
-      mkdir -p "$(dirname "$CACHE_JAR")"
+      local jar_dir="" tmp_jar=""
+      jar_dir="$(dirname "$CACHE_JAR")"
+      mkdir -p "$jar_dir"
+      tmp_jar="$(mktemp "${jar_dir}/.tla2tools.XXXXXX")"
       echo "Fetching pinned tla2tools.jar (v1.8.0) into $CACHE_JAR..."
-      if ! curl -fsSL -o "${CACHE_JAR}.tmp" "$TLA_TOOLS_URL" || \
-         ! verify_sha256 "${CACHE_JAR}.tmp" "$TLA_TOOLS_SHA256" "tla2tools.jar"; then
-        rm -f "${CACHE_JAR}.tmp"
+      if ! curl -fsSL -o "$tmp_jar" "$TLA_TOOLS_URL" || \
+         ! verify_sha256 "$tmp_jar" "$TLA_TOOLS_SHA256" "tla2tools.jar"; then
+        rm -f "$tmp_jar"
         exit 1
       fi
-      mv "${CACHE_JAR}.tmp" "$CACHE_JAR"
+      mv "$tmp_jar" "$CACHE_JAR"
     else
       echo "ERROR: tla2tools.jar not found at $CACHE_JAR (run with TLA_FETCH=1 or set TLA2TOOLS_JAR)" >&2
       exit 1
@@ -277,6 +320,37 @@ run_tlc_engine() {
   run_tlc_cfg "spec/tla/DmabufFenceOwnershipMultiHandoff.cfg" "safety_1buf_multihandoff"
   run_tlc_cfg "spec/tla/DmabufFenceOwnershipLiveness.cfg" "liveness_1buf_fair"
   echo "TLA+/TLC verification PASSED."
+}
+
+assert_conform_rejects() {
+  local es_bin="$1"
+  local trace_file="$2"
+  local expected_action="$3"
+  local label="$4"
+
+  echo "=== everystate conform (negative control: ${label}) ==="
+  set +e
+  local neg_out=""
+  neg_out="$("$es_bin" conform -json -config spec/tla/DmabufFenceOwnership.cfg \
+    -trace "$trace_file" spec/tla/DmabufFenceOwnership.tla 2>&1)"
+  local neg_rc=$?
+  set -e
+  echo "$neg_out"
+  if [ "$neg_rc" -ne 20 ]; then
+    echo "ERROR: [${label}] expected everystate conform exit 20, got ${neg_rc}" >&2
+    exit 1
+  fi
+  python3 - "$neg_out" "$expected_action" "$label" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+expected_action = sys.argv[2]
+label = sys.argv[3]
+assert data.get("status") == "mismatch", f"{label}: expected status=mismatch, got {data.get('status')!r}"
+got_action = ((data.get("failed") or {}).get("observation") or {}).get("action")
+assert got_action == expected_action, (
+    f"{label}: expected rejection at action {expected_action!r}, got {got_action!r}"
+)
+PY
 }
 
 run_conform_check() {
@@ -328,28 +402,86 @@ run_conform_check() {
   echo "=== Emitting runtime DMA-BUF/fence/cancel traces ==="
   FREESCHED_MOCK=1 FS_TLA_TRACE_DIR="$tdir" "${bdir}/test_dmabuf_fence_faults"
 
-  for tr in "${tdir}/trace_iova_cancel.jsonl" "${tdir}/trace_handoff_rollback_pool.jsonl"; do
-    test -s "$tr"
+  local tr_iova="${tdir}/trace_iova_cancel.jsonl"
+  local tr_handoff="${tdir}/trace_handoff_rollback_pool.jsonl"
+
+  echo "=== Checking required ordered trace milestones ==="
+  python3 - "$tr_iova" "$tr_handoff" <<'PY'
+import json, sys
+
+def load_trace(path):
+    with open(path, encoding="utf-8") as fh:
+        rows = [json.loads(line) for line in fh if line.strip()]
+    assert rows, f"empty trace: {path}"
+    return rows
+
+def assert_subsequence(rows, expected, label):
+    actions = [r.get("action") for r in rows]
+    idx = 0
+    for act in actions:
+        if idx < len(expected) and act == expected[idx]:
+            idx += 1
+    assert idx == len(expected), (
+        f"{label}: missing ordered milestone {expected[idx]!r}; got actions={actions}"
+    )
+
+iova_rows = load_trace(sys.argv[1])
+assert_subsequence(
+    iova_rows,
+    ["SubmitOp", "CancelFence", "PhysicalCompleteOk", "CloseFence", "ReleaseBuffer"],
+    "trace_iova_cancel",
+)
+
+handoff_rows = load_trace(sys.argv[2])
+assert_subsequence(
+    handoff_rows,
+    ["HandoffStart", "HandoffMapRollback", "HandoffStart", "HandoffMapCommit", "ReleaseBuffer", "AllocFromPool"],
+    "trace_handoff_rollback_pool",
+)
+pool_rel = [
+    r for r in handoff_rows
+    if r.get("action") == "ReleaseBuffer" and (r.get("params") or {}).get("toPool") is True
+]
+assert pool_rel, "trace_handoff_rollback_pool: expected ReleaseBuffer with toPool=true before AllocFromPool"
+print(f"Trace milestones OK: iova={len(iova_rows)} steps, handoff_rollback_pool={len(handoff_rows)} steps")
+PY
+
+  for tr in "$tr_iova" "$tr_handoff"; do
     echo "=== everystate conform (positive): $(basename "$tr") ==="
     "$es_bin" conform -json -config spec/tla/DmabufFenceOwnership.cfg \
       -trace "$tr" spec/tla/DmabufFenceOwnership.tla
   done
 
-  local bad_tr="${tdir}/trace_corrupted_premature_release.jsonl"
-  grep -v '"PhysicalCompleteOk"' "${tdir}/trace_iova_cancel.jsonl" > "$bad_tr"
-  echo "=== everystate conform (negative control: missing PhysicalCompleteOk before ReleaseBuffer) ==="
-  set +e
-  local neg_out=""
-  neg_out="$("$es_bin" conform -json -config spec/tla/DmabufFenceOwnership.cfg \
-    -trace "$bad_tr" spec/tla/DmabufFenceOwnership.tla 2>&1)"
-  local neg_rc=$?
-  set -e
-  echo "$neg_out"
-  if [ "$neg_rc" -ne 20 ]; then
-    echo "ERROR: expected everystate conform exit 20 for illegal trace, got ${neg_rc}" >&2
-    exit 1
-  fi
-  echo "TLA+ debug trace conformance PASSED (positive + negative control)."
+  # Negative control 1 (Trace 1): closing an unsignaled fence without PhysicalCompleteOk.
+  local bad_close="${tdir}/trace_neg_unsignaled_close.jsonl"
+  grep -v '"PhysicalCompleteOk"' "$tr_iova" > "$bad_close"
+  assert_conform_rejects "$es_bin" "$bad_close" "CloseFence" \
+    "Trace 1 unsignaled CloseFence (missing PhysicalCompleteOk)"
+
+  # Negative control 2 (Trace 1): premature ReleaseBuffer directly after CancelFence while hw active.
+  local bad_release="${tdir}/trace_neg_premature_release.jsonl"
+  grep -Ev '"(PhysicalCompleteOk|CloseFence)"' "$tr_iova" > "$bad_release"
+  assert_conform_rejects "$es_bin" "$bad_release" "ReleaseBuffer" \
+    "Trace 1 premature ReleaseBuffer after CancelFence"
+
+  # Negative control 3 (Trace 2): AllocFromPool on a live buffer without prior ReleaseBuffer to pool.
+  local bad_pool="${tdir}/trace_neg_alloc_from_pool_live.jsonl"
+  python3 - "$tr_handoff" "$bad_pool" <<'PY'
+import json, sys
+dropped = False
+with open(sys.argv[1], encoding="utf-8") as src, open(sys.argv[2], "w", encoding="utf-8") as dst:
+    for line in src:
+        row = json.loads(line)
+        if not dropped and row.get("action") == "ReleaseBuffer" and (row.get("params") or {}).get("toPool") is True:
+            dropped = True
+            continue
+        dst.write(line)
+assert dropped, "failed to construct negative control for trace_handoff_rollback_pool"
+PY
+  assert_conform_rejects "$es_bin" "$bad_pool" "AllocFromPool" \
+    "Trace 2 AllocFromPool without ReleaseBuffer to pool"
+
+  echo "TLA+ debug trace conformance PASSED (2 positive traces + 3 negative controls)."
 }
 
 if [ "$ENGINE" = "tlc" ]; then
