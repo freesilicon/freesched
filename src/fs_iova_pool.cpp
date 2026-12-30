@@ -13,6 +13,7 @@
  *   - Per-buffer and per-importer coherency policy (DEVICE_ONLY, COHERENT, CACHED_SYNC).
  */
 #include "fs_internal.h"
+#include "fs_tla_trace.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -726,6 +727,7 @@ fs_status_t fs_iova_pool_submit(fs_iova_pool_t*       pool,
   slot.canceled         = 0;
   slot.state            = FS_IOVA_SLOT_INFLIGHT;
   pool->total_submissions++;
+  fs_tla_trace_submit(fs_dmabuf_record_from_pub_internal(slot.buf), slot.active_token_id, dev);
 
   out_sub->slot_index = slot_index;
   out_sub->dev        = dev;
@@ -768,6 +770,7 @@ fs_status_t fs_iova_pool_cancel(fs_iova_pool_t* pool, fs_iova_submission_t* sub)
   slot.canceled = 1;
   sub->canceled = 1;
   pool->canceled_pending_drains++;
+  fs_tla_trace_cancel(slot.active_token_id);
   return FS_OK;
 }
 
@@ -815,6 +818,8 @@ fs_status_t fs_iova_pool_signal_fence(fs_iova_pool_t*       pool,
     }
   }
 
+  fs_tla_trace_complete_and_close(fs_dmabuf_record_from_pub_internal(slot.buf),
+                                  slot.active_token_id, (completion_status == FS_OK) ? 1 : 0);
   slot.active_token_id  = 0u;
   slot.active_fence_seq = 0u;
   slot.active_dev       = FS_DEV_NONE;

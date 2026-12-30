@@ -174,7 +174,7 @@ ANDROID_CSRCS    := $(THIS_DIR)/src/fs_vk_adreno_caps.c
 ANDROID_OBJS     := $(patsubst $(THIS_DIR)/src/%.cpp,$(ANDROID_BUILD)/obj/%.o,$(ANDROID_SRCS)) \
 	$(patsubst $(THIS_DIR)/src/%.c,$(ANDROID_BUILD)/obj/%.o,$(ANDROID_CSRCS))
 
-.PHONY: all lib test twin-test smoke bench verify-headers audit verify sanitize tsan tla-check android-arm64 clean
+.PHONY: all lib test twin-test smoke bench verify-headers audit verify sanitize tsan tla-check tla-conform android-arm64 clean
 
 all: lib $(TEST_C11) $(TEST_CXX) $(TEST_IQ) $(TEST_VKPR) $(TEST_PC) $(TEST_MOE) $(TEST_RETIRE) $(TEST_RR) $(TEST_ANDROID) $(TEST_AHB) $(TEST_ADV) $(TEST_TC) $(TEST_CS) $(FUZZ_TC) $(TEST_IOVA) $(TEST_DMAF) $(TEST_SME2) $(TEST_FSB) $(TEST_GGML) $(TEST_FH) $(TEST_FHFR) $(TEST_DSP) $(DSP_BENCH) $(TEST_LLM) $(LLM_RUNNER) $(TEST_HMX) $(HMX_BENCH) $(TEST_VLA) $(VLA_BENCH) $(TEST_V81) $(V81_VLA) $(TEST_V81T) $(V81T_VLA) $(FH_LIVE) $(BENCH_BIN) $(MOE_BENCH) $(SMOKE_BIN) $(VKPR_BIN) $(TEST_SPIRV) $(SPIRV_BENCH) $(PC_BIN) $(RR_BIN) $(FSB_BIN) $(GGML_EX) $(SWEEP_BIN) $(TEST_PATCH) $(TEST_CELL) $(CELL_BENCH) $(TEST_LIVE) $(LIVE_BENCH) $(EXP_PATCH) $(PROBE_BIN) $(STB_C_BIN) $(STB_CPP_BIN)
 
@@ -600,6 +600,9 @@ tsan:
 
 tla-check:
 	$(THIS_DIR)/scripts/verify-tla.sh
+
+tla-conform:
+	$(THIS_DIR)/scripts/verify-tla.sh --conform
 
 smoke: $(SMOKE_BIN)
 	$(SMOKE_BIN) --profile laguna --json
