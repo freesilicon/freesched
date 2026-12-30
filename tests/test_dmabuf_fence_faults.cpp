@@ -17,6 +17,7 @@
  */
 #include "freesched.h"
 #include "fs_iova_pool.h"
+#include "../src/fs_tla_trace.h"
 
 #include <atomic>
 #include <cerrno>
@@ -754,6 +755,92 @@ void test_competing_consumers_concurrent_teardown(void) {
   std::printf("[PASS] test_competing_consumers_concurrent_teardown\n");
 }
 
+int begin_tla_trace_if_enabled(const char* filename) {
+  const char* trace_dir = std::getenv("FS_TLA_TRACE_DIR");
+  if (!trace_dir || trace_dir[0] == '\0') {
+    return 0;
+  }
+  char trace_path[512];
+  std::snprintf(trace_path, sizeof(trace_path), "%s/%s", trace_dir, filename);
+  return fs_tla_trace_begin(trace_path);
+}
+
+/* 8. Opt-in debug trace conformance: IOVA pool submit -> cancel -> drain -> teardown */
+void test_tla_trace_conformance_iova_cancel(void) {
+  const int base_fds = count_open_fds();
+  CHECK(begin_tla_trace_if_enabled("trace_iova_cancel.jsonl") == 0);
+
+  fs_context_t* ctx = make_laguna_mock_ctx();
+  if (!ctx) {
+    fs_tla_trace_end();
+    return;
+  }
+
+  fault_backend_state vk_st{FS_DEV_GPU_VK, 0, 0, 0, 0u, 0u, 0u};
+  fault_backend_state tpu_st{FS_DEV_TPU, 0, 0, 0, 0u, 0u, 0u};
+  CHECK(register_fault_backend(ctx, &vk_st) == FS_OK);
+  CHECK(register_fault_backend(ctx, &tpu_st) == FS_OK);
+
+  fs_iova_pool_config_t pcfg = fs_iova_pool_config_default();
+  pcfg.slot_count            = 1u;
+  pcfg.slot_bytes            = 4096u;
+  pcfg.initial_owner         = FS_DEV_CPU_NEON;
+  pcfg.pin_dev_mask          = (1u << FS_DEV_GPU_VK) | (1u << FS_DEV_TPU);
+  pcfg.coherency_policy      = FS_COHERENCY_POLICY_DEFAULT;
+
+  fs_iova_pool_t* pool = nullptr;
+  CHECK(fs_iova_pool_create(ctx, &pcfg, &pool) == FS_OK);
+  if (pool) {
+    fs_iova_submission_t sub{};
+    CHECK(fs_iova_pool_submit(pool, 0u, FS_DEV_GPU_VK, &sub) == FS_OK);
+    CHECK(fs_iova_pool_cancel(pool, &sub) == FS_OK);
+    CHECK(fs_iova_pool_signal_fence(pool, &sub, -1, FS_OK) == FS_OK);
+    CHECK(fs_iova_pool_destroy(pool) == FS_OK);
+  }
+
+  fs_context_destroy(ctx);
+  fs_tla_trace_end();
+  CHECK(count_open_fds() == base_fds);
+  std::printf("[PASS] test_tla_trace_conformance_iova_cancel\n");
+}
+
+/* 9. Opt-in debug trace conformance: handoff rollback -> commit -> pool reuse -> teardown */
+void test_tla_trace_conformance_handoff_rollback_pool(void) {
+  const int base_fds = count_open_fds();
+  CHECK(begin_tla_trace_if_enabled("trace_handoff_rollback_pool.jsonl") == 0);
+
+  fs_context_t* ctx = make_laguna_mock_ctx();
+  if (!ctx) {
+    fs_tla_trace_end();
+    return;
+  }
+
+  fault_backend_state vk_st{FS_DEV_GPU_VK, 1, 0, 0, 0u, 0u, 0u};
+  fault_backend_state tpu_st{FS_DEV_TPU, 0, 0, 0, 0u, 0u, 0u};
+  CHECK(register_fault_backend(ctx, &vk_st) == FS_OK);
+  CHECK(register_fault_backend(ctx, &tpu_st) == FS_OK);
+
+  fs_dmabuf_t* buf = nullptr;
+  CHECK(fs_buffer_alloc(ctx, 4096u, FS_DEV_CPU_NEON, 0u, &buf) == FS_OK);
+  if (buf) {
+    CHECK(fs_buffer_handoff(ctx, buf, FS_DEV_CPU_NEON, FS_DEV_GPU_VK, nullptr) == FS_ERR_DEVICE);
+    vk_st.fail_import = 0;
+    CHECK(fs_buffer_handoff(ctx, buf, FS_DEV_CPU_NEON, FS_DEV_GPU_VK, nullptr) == FS_OK);
+    fs_buffer_release(ctx, buf);
+
+    fs_dmabuf_t* buf2 = nullptr;
+    CHECK(fs_buffer_alloc(ctx, 4096u, FS_DEV_CPU_NEON, 0u, &buf2) == FS_OK);
+    if (buf2) {
+      fs_buffer_release(ctx, buf2);
+    }
+  }
+
+  fs_context_destroy(ctx);
+  fs_tla_trace_end();
+  CHECK(count_open_fds() == base_fds);
+  std::printf("[PASS] test_tla_trace_conformance_handoff_rollback_pool\n");
+}
+
 } /* namespace */
 
 int main(void) {
@@ -764,11 +851,13 @@ int main(void) {
   test_delayed_completion_and_cancel_quarantine();
   test_backend_fallback_and_strict_fail_closed();
   test_competing_consumers_concurrent_teardown();
+  test_tla_trace_conformance_iova_cancel();
+  test_tla_trace_conformance_handoff_rollback_pool();
 
   if (g_fails != 0) {
     std::fprintf(stderr, "FAILED %d checks\n", g_fails);
     return 1;
   }
-  std::printf("All 7 DMA-BUF/fence lifecycle fault-injection suites PASSED.\n");
+  std::printf("All 9 DMA-BUF/fence lifecycle fault-injection suites PASSED.\n");
   return 0;
 }

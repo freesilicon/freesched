@@ -8,6 +8,7 @@
  * /dev/dma_heap/system + DMA_BUF_IOCTL_SYNC path gated cleanly under #ifdef __linux__.
  */
 #include "fs_internal.h"
+#include "fs_tla_trace.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -321,11 +322,13 @@ fs_status_t fs_dmabuf_ensure_mapped(fs_context_t* ctx, fs_dmabuf_t* buf, fs_dev_
   if (ctx->backends[dev].registered && ctx->backends[dev].ops.import_dmabuf) {
     fs_status_t st = ctx->backends[dev].ops.import_dmabuf(ctx->backends[dev].ops.user_data, buf);
     if (st != FS_OK) {
+      fs_tla_trace_backend_import(rec, dev, rec->mapped_dev_mask, 0);
       return st;
     }
   }
   rec->mapped_dev_mask |= bit;
   ctx->upfront_pin_count++;
+  fs_tla_trace_backend_import(rec, dev, rec->mapped_dev_mask, 1);
   return FS_OK;
 }
 
@@ -364,6 +367,7 @@ void fs_dmabuf_destroy_all(fs_context_t* ctx) {
     return;
   }
   std::lock_guard<std::mutex> lock(ctx->mu);
+  fs_tla_trace_teardown();
   for (fs_dmabuf_record* rec : ctx->pooled_buffers) {
     fs_free_record_backing(ctx, rec);
   }
@@ -371,6 +375,7 @@ void fs_dmabuf_destroy_all(fs_context_t* ctx) {
   ctx->pooled_bytes = 0u;
 
   for (fs_dmabuf_record* rec : ctx->live_buffers) {
+    fs_tla_trace_release(rec, 0);
     fs_free_record_backing(ctx, rec);
   }
   ctx->live_buffers.clear();
@@ -841,6 +846,7 @@ fs_status_t fs_buffer_alloc(fs_context_t* ctx,
         }
 
         ctx->live_buffers.push_back(rec);
+        fs_tla_trace_alloc(rec, 1, rec->pub.zero_copy_compatible, initial_owner);
         *out_buf = &rec->pub;
         return FS_OK;
       }
@@ -920,6 +926,7 @@ fs_status_t fs_buffer_alloc(fs_context_t* ctx,
   rec->pub.dma_sync_count       = 0u;
 
   ctx->live_buffers.push_back(rec);
+  fs_tla_trace_alloc(rec, 0, rec->pub.zero_copy_compatible, initial_owner);
   *out_buf = &rec->pub;
   return FS_OK;
 }
@@ -977,6 +984,7 @@ fs_status_t fs_buffer_import_dmabuf(fs_context_t* ctx,
   rec->pub.dma_sync_count       = 0u;
 
   ctx->live_buffers.push_back(rec);
+  fs_tla_trace_alloc(rec, 0, rec->pub.zero_copy_compatible, initial_owner);
   *out_buf = &rec->pub;
   return FS_OK;
 }
@@ -1045,7 +1053,9 @@ void fs_buffer_release(fs_context_t* ctx, fs_dmabuf_t* buf) {
     rec->in_pool          = 1;
     ctx->pooled_bytes += rec->alloc_size;
     ctx->pooled_buffers.push_back(rec);
+    fs_tla_trace_release(rec, 1);
   } else {
+    fs_tla_trace_release(rec, 0);
     fs_free_record_backing(ctx, rec);
   }
 }
@@ -1068,6 +1078,12 @@ fs_status_t fs_buffer_handoff(fs_context_t* ctx,
   fs_fence_t prev_fence     = fs_fence_init(from_dev);
   int        prev_dmabuf_fd = -1;
   bool       have_prev      = false;
+#if defined(FS_ENABLE_TLA_TRACE) && FS_ENABLE_TLA_TRACE
+  const void* tla_rec         = nullptr;
+  int         tla_awaiting_map = 0;
+  uint32_t    tla_post_mask    = 0u;
+  uint64_t    tla_new_gen      = 0u;
+#endif
 
   {
     std::lock_guard<std::mutex> lock(ctx->mu);
@@ -1339,10 +1355,19 @@ fs_status_t fs_buffer_handoff(fs_context_t* ctx,
 
     const uint64_t dt = rec->pub.last_handoff_us >= t0 ? (rec->pub.last_handoff_us - t0) : 0u;
     ctx->telemetry.handoff_us += (dt > 0u) ? dt : 1u;
+#if defined(FS_ENABLE_TLA_TRACE) && FS_ENABLE_TLA_TRACE
+    tla_rec          = rec;
+    tla_awaiting_map = (!fs_dev_is_cpu(to_dev) && (rec->mapped_dev_mask & to_bit) == 0u) ? 1 : 0;
+    tla_post_mask    = rec->mapped_dev_mask | to_bit;
+    tla_new_gen      = rec->pub.generation;
+    fs_tla_trace_handoff_start(rec, prev_owner, to_dev, rec->pub.generation, tla_awaiting_map);
+#endif
   }
 
   /* Ensure target device has zero-copy mapping (EDGETPU_MAP_DMABUF / VK_KHR_external_memory_fd) */
+  fs_tla_trace_set_in_handoff(true);
   fs_status_t map_st = fs_dmabuf_ensure_mapped(ctx, buf, to_dev);
+  fs_tla_trace_set_in_handoff(false);
   int         fd_to_close = -1;
   if (map_st != FS_OK) {
     /* Roll back ownership, generation, and fence atomically if backend import
@@ -1361,13 +1386,25 @@ fs_status_t fs_buffer_handoff(fs_context_t* ctx,
       rec->pub.generation   = prev_gen;
       rec->last_fence       = prev_fence;
       rec->pub.sync_file_fd = prev_fence.sync_file_fd;
+#if defined(FS_ENABLE_TLA_TRACE) && FS_ENABLE_TLA_TRACE
+      if (tla_awaiting_map) {
+        fs_tla_trace_handoff_map_done(rec, 0, prev_owner, prev_gen, rec->mapped_dev_mask);
+      }
+#endif
     } else if (have_prev && prev_fence.sync_file_fd >= 0 &&
                prev_fence.sync_file_fd != prev_dmabuf_fd) {
       fd_to_close = prev_fence.sync_file_fd;
     }
-  } else if (have_prev && prev_fence.sync_file_fd >= 0 &&
-             prev_fence.sync_file_fd != prev_dmabuf_fd) {
-    fd_to_close = prev_fence.sync_file_fd;
+  } else {
+#if defined(FS_ENABLE_TLA_TRACE) && FS_ENABLE_TLA_TRACE
+    if (tla_awaiting_map) {
+      fs_tla_trace_handoff_map_done(tla_rec, 1, to_dev, tla_new_gen, tla_post_mask);
+    }
+#endif
+    if (have_prev && prev_fence.sync_file_fd >= 0 &&
+        prev_fence.sync_file_fd != prev_dmabuf_fd) {
+      fd_to_close = prev_fence.sync_file_fd;
+    }
   }
   if (fd_to_close >= 0) {
     close(fd_to_close);

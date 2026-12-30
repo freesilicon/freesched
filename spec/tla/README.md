@@ -45,8 +45,40 @@ Bounded formal verification pilot (`D10` + `D11`) covering DMA-BUF descriptor/FD
 | `InvDependencyOrdering` | `tests/test_dmabuf_fence_faults.cpp:test_fence_duplication_stale_and_error_guards` (rejects `FS_FENCE_ERROR` and stale `seq <= last_fence.seq` with `FS_ERR_FENCE`) |
 | `LiveHwOpsDrain` & `LiveEventualCleanup` | `tests/test_dmabuf_fence_faults.cpp:test_competing_consumers_concurrent_teardown`, `test_backend_fallback_and_strict_fail_closed` (drains 100% of canceled/active submissions across competing `FS_DEV_GPU_VK` & `FS_DEV_TPU` threads and verifies exact FD & refcount zeroing at `fs_context_destroy`) |
 
+## Broken-Mutation Controls (`spec/tla/suite.json`)
+
+`spec/tla/suite.json` runs the 3 positive model checks (`expect: "ok"`) alongside 4 deliberate broken-mutation modules under `spec/tla/mutants/` (`expect: "safety"`) via `everystate test`:
+
+| Mutant | Injected Defect | Violated Invariant |
+|---|---|---|
+| `spec/tla/mutants/MutantPrematureFree.tla` | Allows `ReleaseBuffer` on a canceled buffer while `fenceHwActive` is still true | `InvNoPrematureReuse` |
+| `spec/tla/mutants/MutantPrematureFdClose.tla` | Closes `prev_fence.sync_file_fd` eagerly in `HandoffStart` before `ensure_mapped` | `InvFdConservation` |
+| `spec/tla/mutants/MutantDoubleComplete.tla` | Allows duplicate `PhysicalCompleteOk` on a signaled fence, leaking `sync_file` FDs | `InvFdConservation` |
+| `spec/tla/mutants/MutantStaleHandoff.tla` | Skips monotonic `fenceSeq > last_fence.seq` guard during unmapped handoff | `InvDependencyOrdering` |
+
 ## Running Locally
+
+Default native `everystate` (`v0.4.14`, zero JVM; auto-fetches and SHA-256 verifies into `~/.cache/freesched/`):
 
 ```sh
 ./scripts/verify-tla.sh
+```
+
+Run the full model check + broken-mutation suite + debug-only C++ trace conformance (`everystate conform` positive traces and negative corrupted-trace rejection):
+
+```sh
+./scripts/verify-tla.sh --conform
+# or: make tla-conform
+```
+
+Direct `everystate test` on the suite manifest:
+
+```sh
+"$(./scripts/verify-tla.sh --print-bin)" test spec/tla/suite.json
+```
+
+Legacy Java TLC fallback (requires Java 21; verifies the 3 positive `.cfg` specs):
+
+```sh
+./scripts/verify-tla.sh --engine tlc
 ```

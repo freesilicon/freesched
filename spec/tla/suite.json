@@ -1,0 +1,43 @@
+{
+  "checks": [
+    {
+      "spec": "DmabufFenceOwnership.tla",
+      "cfg": "DmabufFenceOwnership.cfg",
+      "expect": "ok"
+    },
+    {
+      "spec": "DmabufFenceOwnership.tla",
+      "cfg": "DmabufFenceOwnershipMultiHandoff.cfg",
+      "expect": "ok"
+    },
+    {
+      "spec": "DmabufFenceOwnership.tla",
+      "cfg": "DmabufFenceOwnershipLiveness.cfg",
+      "expect": "ok"
+    },
+    {
+      "spec": "mutants/MutantPrematureFree.tla",
+      "cfg": "mutants/MutantPrematureFree.cfg",
+      "args": ["-DTLA-Library=."],
+      "expect": "safety"
+    },
+    {
+      "spec": "mutants/MutantPrematureFdClose.tla",
+      "cfg": "mutants/MutantPrematureFdClose.cfg",
+      "args": ["-DTLA-Library=."],
+      "expect": "safety"
+    },
+    {
+      "spec": "mutants/MutantDoubleComplete.tla",
+      "cfg": "mutants/MutantDoubleComplete.cfg",
+      "args": ["-DTLA-Library=."],
+      "expect": "safety"
+    },
+    {
+      "spec": "mutants/MutantStaleHandoff.tla",
+      "cfg": "mutants/MutantStaleHandoff.cfg",
+      "args": ["-DTLA-Library=."],
+      "expect": "safety"
+    }
+  ]
+}
