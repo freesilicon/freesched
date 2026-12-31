@@ -90,29 +90,54 @@ void fs_sme2_pack_q4_k(const void* src, size_t src_stride, size_t row_bytes, siz
  */
 void fs_sme2_pack_f32_to_f16_x1(const float* src, size_t src_stride, size_t count, size_t rows,
                                 void* dst);
+/* Packs all ceil(total_rows / L) activation row panels inside a single SMSTART/SMSTOP region. */
+void fs_sme2_pack_f32_to_f16_x1_panels(const float* src, size_t src_stride, size_t count,
+                                       size_t total_rows, void* dst, size_t panel_bytes);
 /*
- * Packs Q4_0 blocks for 2-way F16 -> F32 FMOPA (18 vectors per 32-element block):
- *   [0..1]: d (binary16 across SVL columns), [2..17]: 16 nibble-pair vectors where byte c holds
- *   lo = q[col=c, 2t], hi = q[col=c, 2t+1] matching 16-bit LUTI4 order.
+ * Packs Q4_0 blocks in 4-K-grouped 18-vec layout (0% bloat vs raw GGUF):
+ *   [0..1]:  d (binary16 across SVL columns),
+ *   [2..17]: 16 nibble-pair vectors (4 K-octets x 4-K-grouped cols) for zero-zip USDOT decode.
  */
 void fs_sme2_pack_q4_0_f16(const void* src, size_t src_stride, size_t row_bytes, size_t rows,
                            void* dst);
 /*
- * Packs Q4_K super-blocks for 2-way F16 -> F32 FMOPA (160 vectors per 256-element super-block):
- *   [0..31]:  8 sub-blocks x (2 vecs d_s_f16, 2 vecs -m_s_f16),
- *   [32..159]: 128 nibble-pair vectors (16 per sub-block) in 16-bit LUTI4 order.
- * Destination must hold at least (row_bytes / 144) * 160 * SVL bytes.
+ * Expands a 4-K-grouped 18-vec Q4_0 panel slice into the 18-vec LUTI4-native FMOPA layout.
+ * Destination must hold at least blocks * 18 * SVL bytes.
+ */
+void fs_sme2_unpack_q4_0_f16_panel(size_t blocks, const void* src, void* dst);
+/*
+ * Packs Q4_K super-blocks in compact 144-vec 4-K-grouped layout (0% bloat vs raw GGUF):
+ *   [0..1]:    d_f16 (SVL halfwords),
+ *   [2..3]:    dmin_f16 (SVL halfwords),
+ *   [4..15]:   12 raw packed 6-bit scale/min vectors transposed across SVL columns,
+ *   [16..143]: 128 nibble-pair vectors (8 sub-blocks x 4 K-octets x 4-K-grouped cols)
+ *              for zero-zip USDOT decode.
+ * Destination must hold at least (row_bytes / 144) * 144 * SVL bytes.
  */
 void fs_sme2_pack_q4_k_f16(const void* src, size_t src_stride, size_t row_bytes, size_t rows,
                            void* dst);
 /*
- * Packs Q6_K super-blocks for 2-way F16 -> F32 FMOPA (288 vectors per 256-element super-block):
- *   [0..31]:   16 sub-blocks x 2 vecs of d_s_f16 (SVL halfwords per sub-block),
- *   [32..287]: 128 K-pair steps x 2 vecs of signed int8_t pairs [q(col, 2t), q(col, 2t+1)].
- * Destination must hold at least (row_bytes / 210) * 288 * SVL bytes.
+ * Expands a compact 144-vec 4-K-grouped Q4_K panel slice into the 160-vec FMOPA-ready layout
+ * ([0..31] pre-multiplied F16 d_s/-m_s, [32..159] LUTI4-native nibble pairs) once per column panel.
+ * Destination must hold at least blocks * 160 * SVL bytes.
+ */
+void fs_sme2_unpack_q4_k_f16_panel(size_t blocks, const void* src, void* dst);
+/*
+ * Packs Q6_K super-blocks in compact 210-vec 4-K-grouped 3-vector quarter-column layout (0% bloat):
+ *   [0..1]:    d_f16 (SVL halfwords),
+ *   [2..17]:   16 raw int8_t sub-block scale vectors transposed across SVL columns,
+ *   [18..209]: 16 sub-blocks x 4 K-quads x 3 contiguous SVL-byte vectors (ql0, ql1, bias-XORed qh^2)
+ *              for zero-zip SDOT decode and 512-bit SME2 2x-uzp.h unpack.
+ * Destination must hold at least (row_bytes / 210) * 210 * SVL bytes.
  */
 void fs_sme2_pack_q6_k_f16(const void* src, size_t src_stride, size_t row_bytes, size_t rows,
                            void* dst);
+/*
+ * Expands a compact 210-vec 4-K-grouped Q6_K panel slice into the 288-vec FMOPA-ready layout
+ * ([0..31] pre-multiplied F16 d_s, [32..287] pair-interleaved int8_t quants) once per column panel.
+ * Destination must hold at least blocks * 288 * SVL bytes.
+ */
+void fs_sme2_unpack_q6_k_f16_panel(size_t blocks, const void* src, void* dst);
 
 /*
  * fs_sme2_pack_words_x1() of FP32 rows narrowed to INT8 on the way. Returns false, with dst
@@ -170,6 +195,36 @@ void fs_sme2_gemm_q4_k_f16(size_t steps, const void* a, const void* b, float* ou
                            size_t out_stride, size_t rows, size_t cols, bool resume);
 void fs_sme2_gemm_q6_k_f16(size_t steps, const void* a, const void* b, float* out,
                            size_t out_stride, size_t rows, size_t cols, bool resume);
+/*
+ * Fused compact-panel unpack + 2-way F16 -> F32 FMOPA GEMM inside a single SMSTART/SMSTOP region.
+ * Unpacks `steps` compact blocks from `b_compact` into `b_scratch` once per call, then executes
+ * the full FMOPA row-panel loop over `b_scratch` with zero redundant streaming-mode transitions.
+ */
+void fs_sme2_gemm_q4_0_f16_compact(size_t steps, const void* a, const void* b_compact,
+                                   void* b_scratch, float* out, size_t out_stride, size_t rows,
+                                   size_t cols, bool resume);
+void fs_sme2_gemm_q4_k_f16_compact(size_t steps, const void* a, const void* b_compact,
+                                   void* b_scratch, float* out, size_t out_stride, size_t rows,
+                                   size_t cols, bool resume);
+void fs_sme2_gemm_q6_k_f16_compact(size_t steps, const void* a, const void* b_compact,
+                                   void* b_scratch, float* out, size_t out_stride, size_t rows,
+                                   size_t cols, bool resume);
+/*
+ * Multi-N-panel fused compact unpack + FMOPA GEMM across all ceil(n_dim / SVL) column panels
+ * inside a single SMSTART/SMSTOP region (for direct FP32 output).
+ */
+void fs_sme2_gemm_q4_0_f16_compact_panels(size_t steps, const void* a, const void* b_compact,
+                                          size_t b_panel_stride, void* b_scratch, float* out,
+                                          size_t out_stride, size_t rows, size_t n_dim,
+                                          bool resume);
+void fs_sme2_gemm_q4_k_f16_compact_panels(size_t steps, const void* a, const void* b_compact,
+                                          size_t b_panel_stride, void* b_scratch, float* out,
+                                          size_t out_stride, size_t rows, size_t n_dim,
+                                          bool resume);
+void fs_sme2_gemm_q6_k_f16_compact_panels(size_t steps, const void* a, const void* b_compact,
+                                          size_t b_panel_stride, void* b_scratch, float* out,
+                                          size_t out_stride, size_t rows, size_t n_dim,
+                                          bool resume);
 /*
  * Single activation row (FP16 x[K]) against persistent F16-FMOPA packed panels using Z-register
  * FMLALB/FMLALT widening accumulate into FP32 (full 4*L column width at M == 1).
