@@ -321,19 +321,21 @@ uint32_t max_abs_bits_rows(const uint8_t* base, size_t stride, size_t rows, size
   uint32x4_t       m2     = vdupq_n_u32(0u);
   uint32x4_t       m3     = vdupq_n_u32(0u);
   for (size_t r = 0; r < rows; ++r) {
-    const auto* row = reinterpret_cast<const uint32_t*>(base + r * stride);
-    size_t      i   = 0u;
+    const float* row = reinterpret_cast<const float*>(base + r * stride);
+    size_t       i   = 0u;
     for (; i + 16u <= cols; i += 16u) {
-      m0 = vmaxq_u32(m0, vandq_u32(vld1q_u32(row + i + 0u), mask7f));
-      m1 = vmaxq_u32(m1, vandq_u32(vld1q_u32(row + i + 4u), mask7f));
-      m2 = vmaxq_u32(m2, vandq_u32(vld1q_u32(row + i + 8u), mask7f));
-      m3 = vmaxq_u32(m3, vandq_u32(vld1q_u32(row + i + 12u), mask7f));
+      m0 = vmaxq_u32(m0, vandq_u32(vreinterpretq_u32_f32(vld1q_f32(row + i + 0u)), mask7f));
+      m1 = vmaxq_u32(m1, vandq_u32(vreinterpretq_u32_f32(vld1q_f32(row + i + 4u)), mask7f));
+      m2 = vmaxq_u32(m2, vandq_u32(vreinterpretq_u32_f32(vld1q_f32(row + i + 8u)), mask7f));
+      m3 = vmaxq_u32(m3, vandq_u32(vreinterpretq_u32_f32(vld1q_f32(row + i + 12u)), mask7f));
     }
     for (; i + 4u <= cols; i += 4u) {
-      m0 = vmaxq_u32(m0, vandq_u32(vld1q_u32(row + i), mask7f));
+      m0 = vmaxq_u32(m0, vandq_u32(vreinterpretq_u32_f32(vld1q_f32(row + i)), mask7f));
     }
     for (; i < cols; ++i) {
-      const uint32_t bits = row[i] & 0x7fffffffu;
+      uint32_t raw_bits = 0u;
+      std::memcpy(&raw_bits, row + i, sizeof(raw_bits));
+      const uint32_t bits = raw_bits & 0x7fffffffu;
       max_bits            = bits > max_bits ? bits : max_bits;
     }
   }

@@ -134,6 +134,33 @@ else
 fi
 DEADLINE_SECONDS=$((10#$RAW_CAP))
 
+# Reject non-finite or out-of-range CLI thresholds before launching any work.
+python3 - "$NOISE_PCT" "$MAX_BAT_C" "$MIN_BAT_PCT" "$MAX_BAT_PCT" "$PAIRED_START_BAT_C" <<'PY' || exit 2
+import math, sys
+noise_s, max_bat_c_s, min_pct_s, max_pct_s, paired_s = sys.argv[1:6]
+try:
+    noise = float(noise_s)
+    max_bat_c = float(max_bat_c_s)
+    min_pct = int(min_pct_s)
+    max_pct = int(max_pct_s)
+    paired = float(paired_s) if paired_s else None
+except ValueError as exc:
+    print(f"ERROR: invalid numeric CLI threshold: {exc}", file=sys.stderr)
+    sys.exit(2)
+if not math.isfinite(noise) or noise < 0.0:
+    print(f"ERROR: --noise-pct must be finite >= 0 (got {noise_s!r})", file=sys.stderr)
+    sys.exit(2)
+if not math.isfinite(max_bat_c) or max_bat_c <= 0.0 or max_bat_c >= 40.0:
+    print(f"ERROR: --max-bat-c must be finite in (0, 40) (got {max_bat_c_s!r})", file=sys.stderr)
+    sys.exit(2)
+if min_pct < 0 or max_pct > 100 or min_pct > max_pct:
+    print(f"ERROR: invalid battery pct bounds [{min_pct}, {max_pct}]", file=sys.stderr)
+    sys.exit(2)
+if paired is not None and not math.isfinite(paired):
+    print(f"ERROR: --paired-start-bat-c must be finite (got {paired_s!r})", file=sys.stderr)
+    sys.exit(2)
+PY
+
 if (( DEADLINE_SECONDS > 20 )); then
   INNER_CAP=$((DEADLINE_SECONDS - 15))
   KILL_AFTER=5
@@ -248,13 +275,26 @@ from pathlib import Path
     wrote_marker_s,
 ) = sys.argv[1:32]
 
+def _safe_float(s, default):
+    try:
+        v = float(s)
+        return v if math.isfinite(v) else default
+    except (TypeError, ValueError):
+        return default
+
+def _safe_int(s, default):
+    try:
+        return int(s)
+    except (TypeError, ValueError):
+        return default
+
 is_eval = eval_mode == "eval"
-runner_rc = int(runner_rc_s)
-noise_pct = float(noise_pct_s)
-max_bat_c = float(max_bat_c_s)
-min_bat_pct = int(min_bat_pct_s)
-max_bat_pct = int(max_bat_pct_s)
-paired_bat_c = float(paired_bat_c_s) if paired_bat_c_s else None
+runner_rc = _safe_int(runner_rc_s, 1)
+noise_pct = _safe_float(noise_pct_s, 3.0)
+max_bat_c = _safe_float(max_bat_c_s, 35.0)
+min_bat_pct = _safe_int(min_bat_pct_s, 40)
+max_bat_pct = _safe_int(max_bat_pct_s, 80)
+paired_bat_c = _safe_float(paired_bat_c_s, None) if paired_bat_c_s else None
 
 
 def sha256_or_none(path_str):
@@ -402,17 +442,24 @@ if is_eval:
             if therm_from_external:
                 if ts_dt is None:
                     raise ValueError(f"external --thermal-json missing valid {label} timestamp_utc")
-                ts_age = (now_utc - ts_dt).total_seconds()
+                # Age 'pre' relative to runner launch time so valid runs >30s are not falsely
+                # rejected; age 'post' relative to evaluation time and require >= launch.
+                ref_dt = launch_dt if (label == "pre" and launch_dt is not None) else now_utc
+                ts_age = (ref_dt - ts_dt).total_seconds()
                 if ts_age > 30.0 or ts_age < -5.0:
                     raise ValueError(f"external --thermal-json {label} timestamp_utc stale (age={ts_age:.1f}s)")
                 if label == "post" and launch_dt is not None and ts_dt < (launch_dt - datetime.timedelta(seconds=1)):
-                    raise ValueError(f"external --thermal-json post timestamp_utc precedes runner launch")
+                    raise ValueError("external --thermal-json post timestamp_utc precedes runner launch")
             elif raw_ts is not None:
                 if ts_dt is None:
                     raise ValueError(f"invalid {label} timestamp_utc")
-                ts_age = (now_utc - ts_dt).total_seconds()
-                if ts_age > 30.0 or ts_age < -5.0:
-                    raise ValueError(f"stale {label} timestamp_utc (age={ts_age:.1f}s)")
+                if label == "pre" and launch_dt is not None:
+                    if ts_dt < (launch_dt - datetime.timedelta(seconds=30)) or ts_dt > (now_utc + datetime.timedelta(seconds=5)):
+                        raise ValueError(f"stale pre timestamp_utc={raw_ts!r}")
+                else:
+                    ts_age = (now_utc - ts_dt).total_seconds()
+                    if ts_age > 30.0 or ts_age < -5.0:
+                        raise ValueError(f"stale {label} timestamp_utc (age={ts_age:.1f}s)")
             if t_stat.upper() != "NONE":
                 raise ValueError(f"{label} thermal_status={t_stat} != NONE")
             if bat_c >= 40.0:
@@ -511,7 +558,10 @@ if is_eval:
 
             regressions = []
             for metric_name in ("pp256", "pp512"):
-                bv = parse_finite_float(base_m.get(metric_name))
+                raw_bv = base_m.get(metric_name)
+                if raw_bv is not None and (parse_finite_float(raw_bv) is None or parse_finite_float(raw_bv) < 0.0):
+                    raise ValueError(f"invalid baseline guardrail metric {metric_name}")
+                bv = parse_finite_float(raw_bv)
                 raw_cv = cur_m.get(metric_name)
                 if raw_cv is not None and parse_finite_float(raw_cv) is None:
                     raise ValueError(f"non-finite {metric_name} metric")
@@ -522,7 +572,10 @@ if is_eval:
                     if cv < bv * (1.0 - 0.03):
                         regressions.append(f"{metric_name} regressed ({cv} < {bv * 0.97:.3f})")
 
-            b_ram = parse_finite_float(base_m.get("peak_ram_mib"))
+            raw_bram = base_m.get("peak_ram_mib")
+            if raw_bram is not None and (parse_finite_float(raw_bram) is None or parse_finite_float(raw_bram) < 0.0):
+                raise ValueError("invalid baseline guardrail metric peak_ram_mib")
+            b_ram = parse_finite_float(raw_bram)
             raw_cram = cur_m.get("peak_ram_mib")
             if raw_cram is not None and parse_finite_float(raw_cram) is None:
                 raise ValueError("non-finite peak_ram_mib metric")
@@ -693,27 +746,39 @@ PY
 
 emit_fallback_receipt() {
   local rc=$?
-  if [[ "$RECEIPT_WRITTEN" -eq 1 ]]; then
-    rm -rf "$RUN_WORK_DIR"
-    return
+  local sig_name="${1:-EXIT}"
+  if [[ "$RECEIPT_WRITTEN" -eq 0 ]]; then
+    if [[ -z "$FAILURE_REASON" ]]; then
+      if [[ "$sig_name" != "EXIT" ]]; then
+        FAILURE_REASON="terminated by signal ${sig_name}"
+      else
+        FAILURE_REASON="unexpected termination (exit_code=${rc})"
+      fi
+    fi
+    if [[ "$rc" -eq 124 ]]; then
+      TIMED_OUT="true"
+      DISPOSITION="aborted"
+    fi
+    local payload=""
+    if [[ -s "$RUNNER_OUT_JSON" ]]; then
+      payload="$RUNNER_OUT_JSON"
+    elif [[ -s "$RUNNER_STDOUT_FILE" ]]; then
+      payload="$RUNNER_STDOUT_FILE"
+    fi
+    write_receipt_python "$payload" || true
   fi
-  if [[ -z "$FAILURE_REASON" ]]; then
-    FAILURE_REASON="unexpected termination (exit_code=${rc})"
-  fi
-  if [[ "$rc" -eq 124 ]]; then
-    TIMED_OUT="true"
-    DISPOSITION="aborted"
-  fi
-  local payload=""
-  if [[ -s "$RUNNER_OUT_JSON" ]]; then
-    payload="$RUNNER_OUT_JSON"
-  elif [[ -s "$RUNNER_STDOUT_FILE" ]]; then
-    payload="$RUNNER_STDOUT_FILE"
-  fi
-  write_receipt_python "$payload" || true
   rm -rf "$RUN_WORK_DIR"
+  if [[ "$sig_name" == "INT" ]]; then
+    trap - EXIT INT TERM
+    exit 130
+  elif [[ "$sig_name" == "TERM" ]]; then
+    trap - EXIT INT TERM
+    exit 143
+  fi
 }
-trap emit_fallback_receipt EXIT INT TERM
+trap 'emit_fallback_receipt EXIT' EXIT
+trap 'emit_fallback_receipt INT' INT
+trap 'emit_fallback_receipt TERM' TERM
 
 remaining_inner_seconds() {
   python3 - "$START_MONOTONIC" "$INNER_CAP_FLOAT" <<'PY'
@@ -748,10 +813,7 @@ try:
         stdout=out_f if out_f else None,
         start_new_session=True,
     )
-    try:
-        rc = proc.wait(timeout=timeout_s)
-        sys.exit(rc)
-    except subprocess.TimeoutExpired:
+    def _kill_group(sig_code):
         try:
             os.killpg(proc.pid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError):
@@ -767,7 +829,18 @@ try:
         except (ProcessLookupError, PermissionError):
             pass
         proc.wait()
-        sys.exit(124)
+        sys.exit(sig_code)
+
+    def _on_signal(signum, _frame):
+        _kill_group(128 + signum)
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+    try:
+        rc = proc.wait(timeout=timeout_s)
+        sys.exit(rc)
+    except subprocess.TimeoutExpired:
+        _kill_group(124)
 finally:
     if out_f:
         out_f.close()

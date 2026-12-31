@@ -599,6 +599,82 @@ class TestFsCycleHarness(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertEqual(self._read_and_validate_receipt(out)["disposition"], "aborted")
 
+            # 13. Non-finite CLI thresholds must fail closed with rc=2 before launch.
+            for bad_args in (
+                ["--max-bat-c", "NaN"],
+                ["--paired-start-bat-c", "NaN"],
+                ["--noise-pct", "Infinity"],
+            ):
+                proc_bad_cli = self._run_cycle(
+                    ["--mode", "host-only", "--skip-host-gates", "--out-dir", str(td_p / "bad_cli"), *bad_args]
+                )
+                self.assertEqual(proc_bad_cli.returncode, 2, f"expected rc=2 for {bad_args}")
+
+            # 14. External --thermal-json pre timestamp fresh at launch (28s old) remains valid
+            # even when completion occurs >30s after pre sample (3.5s run -> 31.5s total age).
+            import datetime as _dt
+            t_start = _dt.datetime.now(_dt.timezone.utc)
+            ext_tfile = td_p / "ext_long_therm.json"
+            ext_tfile.write_text(
+                json.dumps({
+                    "thermal_samples": {
+                        "pre": {
+                            "battery_c": 30.0,
+                            "battery_pct": 60,
+                            "thermal_status": "NONE",
+                            "timestamp_utc": (t_start - _dt.timedelta(seconds=28)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        },
+                        "post": {
+                            "battery_c": 31.0,
+                            "battery_pct": 60,
+                            "thermal_status": "NONE",
+                            "timestamp_utc": (t_start + _dt.timedelta(seconds=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        },
+                    }
+                }),
+                encoding="utf-8",
+            )
+            ext_runner = td_p / "ext_long_runner.py"
+            ext_payload = _make_receipt_payload(tg64=22.0, sleep_seconds=3.5)
+            ext_payload.pop("thermal_samples", None)
+            ext_runner.write_text(
+                f"import json, time\ntime.sleep(3.5)\nprint(json.dumps({ext_payload!r}))\n",
+                encoding="utf-8",
+            )
+            ext_out = td_p / "ext_long_out"
+            proc_ext = self._run_cycle(
+                [
+                    "--mode", "screen", "--skip-host-gates",
+                    "--out-dir", str(ext_out),
+                    "--baseline-receipt", str(base_receipt_path),
+                    "--thermal-json", str(ext_tfile),
+                    "--runner", f"python3 {ext_runner}",
+                ]
+            )
+            self.assertEqual(proc_ext.returncode, 0, proc_ext.stderr)
+            self.assertEqual(self._read_and_validate_receipt(ext_out)["disposition"], "keep")
+
+            # Runner-supplied pre timestamp >30s before launch still aborts cleanly.
+            old_pre_payload = _make_receipt_payload(tg64=22.0)
+            old_pre_payload["thermal_samples"]["pre"]["timestamp_utc"] = (
+                t_start - _dt.timedelta(seconds=45)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            old_pre_payload["thermal_samples"]["post"]["timestamp_utc"] = (
+                _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            )
+            old_pre_r = _write_mock_runner(td_p, "old_pre_ts", old_pre_payload)
+            old_pre_out = td_p / "old_pre_out"
+            proc_old_pre = self._run_cycle(
+                [
+                    "--mode", "screen", "--skip-host-gates",
+                    "--out-dir", str(old_pre_out),
+                    "--baseline-receipt", str(base_receipt_path),
+                    "--runner", f"python3 {old_pre_r}",
+                ]
+            )
+            self.assertNotEqual(proc_old_pre.returncode, 0)
+            self.assertEqual(self._read_and_validate_receipt(old_pre_out)["disposition"], "aborted")
+
 
 class TestArm64Sme2Audit(unittest.TestCase):
     def test_clean_neon_and_sme2_fixtures_pass_strict(self):
