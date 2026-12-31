@@ -675,6 +675,26 @@ class TestFsCycleHarness(unittest.TestCase):
             self.assertNotEqual(proc_old_pre.returncode, 0)
             self.assertEqual(self._read_and_validate_receipt(old_pre_out)["disposition"], "aborted")
 
+            # 15. Artifact hashing runs inside deadline before receipt emission (no post-timeout hashing).
+            import hashlib as _hashlib
+            fake_model = td_p / "model.gguf"
+            fake_model.write_bytes(b"freesched-test-model-bytes")
+            fake_tok = td_p / "tokenizer.json"
+            fake_tok.write_bytes(b'{"vocab": 42}')
+            hash_out = td_p / "hash_out"
+            proc_hash = self._run_cycle(
+                [
+                    "--mode", "host-only", "--skip-host-gates",
+                    "--model-path", str(fake_model),
+                    "--tokenizer-path", str(fake_tok),
+                    "--out-dir", str(hash_out),
+                ]
+            )
+            self.assertEqual(proc_hash.returncode, 0, proc_hash.stderr)
+            h_receipt = self._read_and_validate_receipt(hash_out)
+            self.assertEqual(h_receipt["artifact_hashes"]["model"], _hashlib.sha256(b"freesched-test-model-bytes").hexdigest())
+            self.assertEqual(h_receipt["artifact_hashes"]["tokenizer"], _hashlib.sha256(b'{"vocab": 42}').hexdigest())
+
 
 class TestArm64Sme2Audit(unittest.TestCase):
     def test_clean_neon_and_sme2_fixtures_pass_strict(self):

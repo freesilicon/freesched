@@ -185,6 +185,7 @@ RECEIPT_PATH="${OUT_DIR_ABS}/receipt.json"
 RUN_WORK_DIR="$(mktemp -d "${OUT_DIR_ABS}/.cycle.XXXXXX")"
 RUNNER_OUT_JSON="${RUN_WORK_DIR}/runner_result.json"
 RUNNER_STDOUT_FILE="${RUN_WORK_DIR}/runner_stdout"
+HASHES_JSON="${RUN_WORK_DIR}/artifact_hashes.json"
 AUDIT_OUT_JSON="${OUT_DIR_ABS}/arm64_sme2_audit.json"
 RUNNER_LAUNCH_UTC=""
 
@@ -231,7 +232,7 @@ write_receipt_python() {
     "$THERMAL_JSON" "$BASELINE_RECEIPT" "$NOISE_PCT" \
     "$MAX_BAT_C" "$MIN_BAT_PCT" "$MAX_BAT_PCT" "$PAIRED_START_BAT_C" \
     "$runner_payload_file" "$SELF_TEST_CASES_JSON" \
-    "$eval_mode" "$runner_rc_arg" "$launch_utc_arg" "${RUN_WORK_DIR}/.wrote_receipt" <<'PY' || py_rc=$?
+    "$eval_mode" "$runner_rc_arg" "$launch_utc_arg" "${RUN_WORK_DIR}/.wrote_receipt" "$HASHES_JSON" <<'PY' || py_rc=$?
 import datetime
 import hashlib
 import json
@@ -273,7 +274,8 @@ from pathlib import Path
     runner_rc_s,
     launch_utc_s,
     wrote_marker_s,
-) = sys.argv[1:32]
+    hashes_json_s,
+) = sys.argv[1:33]
 
 def _safe_float(s, default):
     try:
@@ -297,17 +299,7 @@ max_bat_pct = _safe_int(max_bat_pct_s, 80)
 paired_bat_c = _safe_float(paired_bat_c_s, None) if paired_bat_c_s else None
 
 
-def sha256_or_none(path_str):
-    if not path_str:
-        return None
-    p = Path(path_str)
-    if not p.is_file():
-        return None
-    h = hashlib.sha256()
-    with p.open("rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+# Remove unused sha256_or_none: hashing is performed strictly inside hash_artifacts_bounded.
 
 
 def parse_json_file(path_str):
@@ -603,13 +595,21 @@ if is_eval:
     disposition = eval_disp
     failure_reason = eval_reason
 
+# Artifact hashes are precomputed inside run_with_deadline so receipt/fallback emission
+# never blocks on large model files after timeout or runner exit.
+cached_hashes = parse_json_file(hashes_json_s)
+cached_hashes = cached_hashes if isinstance(cached_hashes, dict) else {}
 artifact_hashes = {
-    "libfreesched_so": sha256_or_none(so_path_s),
+    "libfreesched_so": cached_hashes.get("libfreesched_so"),
     "runner": None,
     "oracle": None,
-    "model": sha256_or_none(model_path_s),
-    "tokenizer": sha256_or_none(tok_path_s),
+    "model": cached_hashes.get("model"),
+    "tokenizer": cached_hashes.get("tokenizer"),
 }
+for hk in ("libfreesched_so", "model", "tokenizer"):
+    hv = artifact_hashes[hk]
+    if not isinstance(hv, str) or len(hv) != 64 or not all(c in "0123456789abcdef" for c in hv):
+        artifact_hashes[hk] = None
 if isinstance(runner_data.get("artifact_hashes"), dict):
     for k in artifact_hashes:
         if artifact_hashes[k] is None and runner_data["artifact_hashes"].get(k) is not None:
@@ -878,6 +878,45 @@ abort_gate() {
   exit "$code"
 }
 
+hash_artifacts_bounded() {
+  [[ -n "$LIBFREESCHED_SO_PATH" || -n "$MODEL_PATH" || -n "$TOKENIZER_PATH" ]] || return 0
+  local helper_py="${RUN_WORK_DIR}/hash_artifacts.py"
+  cat > "$helper_py" <<'PY'
+import hashlib, json, os, sys
+from pathlib import Path
+
+out_p = Path(sys.argv[1])
+targets = {
+    "libfreesched_so": sys.argv[2],
+    "model": sys.argv[3],
+    "tokenizer": sys.argv[4],
+}
+hashes = {}
+for key, pstr in targets.items():
+    if not pstr:
+        hashes[key] = None
+        continue
+    p = Path(pstr)
+    if not p.is_file():
+        hashes[key] = None
+        continue
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    hashes[key] = h.hexdigest()
+    tmp_p = out_p.with_name(f".{out_p.name}.tmp.{os.getpid()}")
+    tmp_p.write_text(json.dumps(hashes), encoding="utf-8")
+    os.replace(tmp_p, out_p)
+PY
+  local hrc=0
+  run_with_deadline "" python3 "$helper_py" "$HASHES_JSON" "$LIBFREESCHED_SO_PATH" "$MODEL_PATH" "$TOKENIZER_PATH" || hrc=$?
+  rm -f "$helper_py"
+  if [[ "$hrc" -ne 0 ]]; then
+    abort_gate "artifact hashing exceeded deadline or failed (rc=${hrc})" "$hrc"
+  fi
+}
+
 if [[ "$SKIP_HOST_GATES" -eq 0 ]]; then
   echo "=== [1/5] Host Gate: make verify ==="
   rc=0
@@ -945,6 +984,7 @@ if [[ "$SKIP_HOST_GATES" -eq 0 ]]; then
 fi
 
 if [[ "$MODE" == "host_only" ]]; then
+  hash_artifacts_bounded
   DISPOSITION="pass"
   FAILURE_REASON=""
   write_receipt_python ""
@@ -1269,6 +1309,7 @@ export FS_CYCLE_DEADLINE_SECONDS="$DEADLINE_SECONDS"
 export FS_CYCLE_INNER_CAP_SECONDS="$INNER_CAP"
 export FS_CYCLE_RUNNER_OUT_JSON="$RUNNER_OUT_JSON"
 
+hash_artifacts_bounded
 rm -f "$RUNNER_OUT_JSON" "$RUNNER_STDOUT_FILE"
 RUNNER_LAUNCH_UTC="$(python3 -c 'import datetime; print(datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"))')"
 rc=0
