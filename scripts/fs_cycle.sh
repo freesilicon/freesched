@@ -1185,6 +1185,10 @@ PY
   fi
 fi
 
+# Hash artifacts inside the deadline BEFORE checking pre-run thermal admission so
+# reading large model files cannot age the thermal sample past its freshness window.
+hash_artifacts_bounded
+
 # Pre-run thermal gate if --thermal-json was provided ahead of runner launch.
 if [[ -n "$THERMAL_JSON" ]]; then
   PRE_CHECK_ERR=""
@@ -1309,7 +1313,6 @@ export FS_CYCLE_DEADLINE_SECONDS="$DEADLINE_SECONDS"
 export FS_CYCLE_INNER_CAP_SECONDS="$INNER_CAP"
 export FS_CYCLE_RUNNER_OUT_JSON="$RUNNER_OUT_JSON"
 
-hash_artifacts_bounded
 rm -f "$RUNNER_OUT_JSON" "$RUNNER_STDOUT_FILE"
 RUNNER_LAUNCH_UTC="$(python3 -c 'import datetime; print(datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"))')"
 rc=0

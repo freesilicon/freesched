@@ -695,6 +695,13 @@ class TestFsCycleHarness(unittest.TestCase):
             self.assertEqual(h_receipt["artifact_hashes"]["model"], _hashlib.sha256(b"freesched-test-model-bytes").hexdigest())
             self.assertEqual(h_receipt["artifact_hashes"]["tokenizer"], _hashlib.sha256(b'{"vocab": 42}').hexdigest())
 
+            # Hashing must precede the external pre-run thermal admission check so large
+            # models cannot expire the sample before runner launch.
+            script_src = FS_CYCLE_SH.read_text(encoding="utf-8")
+            hash_call = script_src.index("\nhash_artifacts_bounded\n\n# Pre-run thermal gate")
+            therm_gate = script_src.index("# Pre-run thermal gate")
+            self.assertLess(hash_call, therm_gate)
+
 
 class TestArm64Sme2Audit(unittest.TestCase):
     def test_clean_neon_and_sme2_fixtures_pass_strict(self):
