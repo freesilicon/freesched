@@ -431,6 +431,174 @@ class TestFsCycleHarness(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertEqual(self._read_and_validate_receipt(out)["disposition"], "aborted")
 
+            # 6. Non-object JSON runner output must overwrite prior keep receipt with aborted.
+            nonobj_out = td_p / "nonobj"
+            keep_r = _write_mock_runner(td_p, "keep_first", _make_receipt_payload(tg64=22.0))
+            self.assertEqual(
+                self._run_cycle(
+                    [
+                        "--mode", "screen", "--skip-host-gates",
+                        "--out-dir", str(nonobj_out),
+                        "--baseline-receipt", str(base_receipt_path),
+                        "--runner", f"python3 {keep_r}",
+                    ]
+                ).returncode,
+                0,
+            )
+            self.assertEqual(self._read_and_validate_receipt(nonobj_out)["disposition"], "keep")
+            for idx, raw_out in enumerate(("[1]", '"oops"')):
+                bad_r = td_p / f"nonobj_{idx}.py"
+                bad_r.write_text(f"print({raw_out!r})\n", encoding="utf-8")
+                proc = self._run_cycle(
+                    [
+                        "--mode", "screen", "--skip-host-gates",
+                        "--out-dir", str(nonobj_out),
+                        "--baseline-receipt", str(base_receipt_path),
+                        "--runner", f"python3 {bad_r}",
+                    ]
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(self._read_and_validate_receipt(nonobj_out)["disposition"], "aborted")
+
+            # 7. Missing/negative/fractional/boolean faults.new_faults must abort cleanly.
+            for idx, bad_faults in enumerate((
+                {"status": "CLEAN", "new_faults": -1},
+                {"status": "CLEAN", "new_faults": 0.5},
+                {"status": "CLEAN", "new_faults": False},
+                {"status": "CLEAN"},
+            )):
+                payload = _make_receipt_payload(tg64=22.0)
+                payload["faults"] = bad_faults
+                out = td_p / f"bad_nf_{idx}"
+                r = _write_mock_runner(td_p, f"bad_nf_{idx}", payload)
+                proc = self._run_cycle(
+                    [
+                        "--mode", "screen", "--skip-host-gates",
+                        "--out-dir", str(out),
+                        "--baseline-receipt", str(base_receipt_path),
+                        "--runner", f"python3 {r}",
+                    ]
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(self._read_and_validate_receipt(out)["disposition"], "aborted")
+
+            # 8. Rejected-parity receipt must be refused as --baseline-receipt before runner launch.
+            rej_out = td_p / "rej_base"
+            rej_r = _write_mock_runner(
+                td_p,
+                "rej_r",
+                _make_receipt_payload(exact_match=False, token_digest="b" * 64, baseline_digest="a" * 64),
+            )
+            self._run_cycle(
+                [
+                    "--mode", "screen", "--skip-host-gates",
+                    "--out-dir", str(rej_out),
+                    "--baseline-receipt", str(base_receipt_path),
+                    "--runner", f"python3 {rej_r}",
+                ]
+            )
+            self.assertEqual(self._read_and_validate_receipt(rej_out)["disposition"], "rejected_parity")
+            poison_out = td_p / "poison"
+            proc_poison = self._run_cycle(
+                [
+                    "--mode", "screen", "--skip-host-gates",
+                    "--out-dir", str(poison_out),
+                    "--baseline-receipt", str(rej_out / "receipt.json"),
+                    "--runner", f"python3 {marker_runner}",
+                ]
+            )
+            self.assertNotEqual(proc_poison.returncode, 0)
+            self.assertFalse(marker.exists())
+            self.assertEqual(self._read_and_validate_receipt(poison_out)["disposition"], "aborted")
+
+            # 9. Omitted guardrail metric (pp256/pp512/peak_ram_mib) must abort instead of keep.
+            for idx, omitted in enumerate(("pp256", "pp512", "peak_ram_mib")):
+                payload = _make_receipt_payload(tg64=22.0)
+                payload["metrics"][omitted] = None
+                out = td_p / f"omit_{idx}"
+                r = _write_mock_runner(td_p, f"omit_{idx}", payload)
+                proc = self._run_cycle(
+                    [
+                        "--mode", "screen", "--skip-host-gates",
+                        "--out-dir", str(out),
+                        "--baseline-receipt", str(base_receipt_path),
+                        "--runner", f"python3 {r}",
+                    ]
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(self._read_and_validate_receipt(out)["disposition"], "aborted")
+
+            # 10. Stale external --thermal-json (old/missing timestamp_utc) must abort pre-launch.
+            stale_tfile = td_p / "stale_therm.json"
+            stale_tfile.write_text(
+                json.dumps({
+                    "thermal_samples": {
+                        "pre": {"battery_c": 30.0, "battery_pct": 60, "thermal_status": "NONE", "timestamp_utc": "2020-01-01T00:00:00Z"},
+                        "post": {"battery_c": 31.0, "battery_pct": 60, "thermal_status": "NONE", "timestamp_utc": "2020-01-01T00:00:05Z"},
+                    }
+                }),
+                encoding="utf-8",
+            )
+            stale_out = td_p / "stale_out"
+            proc_stale = self._run_cycle(
+                [
+                    "--mode", "screen", "--skip-host-gates",
+                    "--out-dir", str(stale_out),
+                    "--thermal-json", str(stale_tfile),
+                    "--runner", f"python3 {marker_runner}",
+                ]
+            )
+            self.assertNotEqual(proc_stale.returncode, 0)
+            self.assertFalse(marker.exists())
+            self.assertEqual(self._read_and_validate_receipt(stale_out)["disposition"], "aborted")
+
+            # 11. Timeout cleanup must SIGKILL SIGTERM-ignoring children in the runner process group.
+            import signal as _sig, time as _time
+            child_pid_file = td_p / "child.pid"
+            term_ignore = td_p / "term_ignore.py"
+            term_ignore.write_text(
+                "import pathlib, signal, subprocess, sys, time\n"
+                "child = subprocess.Popen([sys.executable, '-c', "
+                "\"import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)\"])\n"
+                f"pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid))\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            pg_out = td_p / "pg_timeout"
+            proc_pg = self._run_cycle(
+                ["--mode", "screen", "--skip-host-gates", "--out-dir", str(pg_out), "--runner", f"python3 {term_ignore}"],
+                max_cycle_seconds="2",
+            )
+            self.assertNotEqual(proc_pg.returncode, 0)
+            self.assertTrue(child_pid_file.is_file())
+            child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+            alive = True
+            for _ in range(10):
+                try:
+                    os.kill(child_pid, 0)
+                    _time.sleep(0.05)
+                except ProcessLookupError:
+                    alive = False
+                    break
+            if alive:
+                os.kill(child_pid, _sig.SIGKILL)
+            self.assertFalse(alive, f"orphan worker pid={child_pid} survived timeout cleanup")
+
+            # 12. Initial no-baseline screening run must reject missing parity or non-finite tg64.
+            for idx, mut in enumerate(("no_parity", "nan_tg64")):
+                payload = _make_receipt_payload(tg64=20.0)
+                if mut == "no_parity":
+                    payload.pop("parity", None)
+                else:
+                    payload["metrics"]["tg64"] = "NaN"
+                out = td_p / f"init_bad_{idx}"
+                r = _write_mock_runner(td_p, f"init_bad_{idx}", payload)
+                proc = self._run_cycle(
+                    ["--mode", "screen", "--skip-host-gates", "--out-dir", str(out), "--runner", f"python3 {r}"]
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(self._read_and_validate_receipt(out)["disposition"], "aborted")
+
 
 class TestArm64Sme2Audit(unittest.TestCase):
     def test_clean_neon_and_sme2_fixtures_pass_strict(self):
@@ -522,6 +690,18 @@ class TestArm64Sme2Audit(unittest.TestCase):
         # Zero matching symbols must fail strict mode.
         passed_empty, _ = audit_arm64_sme2.evaluate_strict([])
         self.assertFalse(passed_empty)
+
+        # Probe-only target must fail when --require-decode-kernels is enabled.
+        probe_only = (
+            "0000000000001000 <fs_sme2_probe>:\n"
+            "   1000: d65f03c0      ret\n"
+        )
+        syms_probe = audit_arm64_sme2.parse_disassembly_text(probe_only)
+        passed_probe, violations_probe = audit_arm64_sme2.evaluate_strict(
+            syms_probe, require_decode_kernels=True
+        )
+        self.assertFalse(passed_probe)
+        self.assertGreaterEqual(len(violations_probe), 3)
 
     def test_cli_with_mock_objdump(self):
         with tempfile.TemporaryDirectory() as td:

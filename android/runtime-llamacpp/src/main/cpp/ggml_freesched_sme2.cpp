@@ -831,6 +831,8 @@ class FreeSchedExtraBufferType final : public ggml::cpu::extra_buffer_type {
         src1->type != GGML_TYPE_BF16) {
       return false;
     }
+    const size_t expected_nb0 = (src1->type == GGML_TYPE_F32) ? sizeof(float) : sizeof(uint16_t);
+    if (src1->nb[0] != expected_nb0) return false;
 
     if (op->op == GGML_OP_MUL_MAT) {
       if (ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD) return false;
@@ -921,6 +923,8 @@ void fs_buffer_set_tensor(ggml_backend_buffer_t /*buffer*/,
     return;
   }
 
+  /* Restore traits pointer if an earlier declined set_tensor cleared it. */
+  tensor->extra = static_cast<void*>(&g_freesched_tensor_traits);
   g_packed_tensors.fetch_add(1u, std::memory_order_relaxed);
   g_packed_bytes.fetch_add(static_cast<size_t>(n_experts) * layout.expert_stride_bytes,
                            std::memory_order_relaxed);

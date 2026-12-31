@@ -137,23 +137,29 @@ DEADLINE_SECONDS=$((10#$RAW_CAP))
 if (( DEADLINE_SECONDS > 20 )); then
   INNER_CAP=$((DEADLINE_SECONDS - 15))
   KILL_AFTER=5
+  INNER_CAP_FLOAT="${INNER_CAP}.0"
 elif (( DEADLINE_SECONDS == 20 )); then
   INNER_CAP=5
   KILL_AFTER=5
+  INNER_CAP_FLOAT="5.0"
 elif (( DEADLINE_SECONDS >= 2 )); then
   INNER_CAP=$((DEADLINE_SECONDS - 1))
   KILL_AFTER=1
+  INNER_CAP_FLOAT="${INNER_CAP}.0"
 else
   INNER_CAP=1
   KILL_AFTER=1
+  INNER_CAP_FLOAT="0.8"
 fi
 
 mkdir -p "$OUT_DIR"
 OUT_DIR_ABS="$(cd "$OUT_DIR" && pwd)"
 RECEIPT_PATH="${OUT_DIR_ABS}/receipt.json"
-RUNNER_OUT_JSON="${OUT_DIR_ABS}/runner_result.json"
-RUNNER_STDOUT_FILE="${OUT_DIR_ABS}/.runner_stdout.$$"
+RUN_WORK_DIR="$(mktemp -d "${OUT_DIR_ABS}/.cycle.XXXXXX")"
+RUNNER_OUT_JSON="${RUN_WORK_DIR}/runner_result.json"
+RUNNER_STDOUT_FILE="${RUN_WORK_DIR}/runner_stdout"
 AUDIT_OUT_JSON="${OUT_DIR_ABS}/arm64_sme2_audit.json"
+RUNNER_LAUNCH_UTC=""
 
 START_MONOTONIC="$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')"
 GIT_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
@@ -184,6 +190,11 @@ SELF_TEST_CASES_JSON="null"
 
 write_receipt_python() {
   local runner_payload_file="$1"
+  local eval_mode="${2:-no}"
+  local runner_rc_arg="${3:-0}"
+  local launch_utc_arg="${4:-}"
+  local py_rc=0
+  rm -f "${RUN_WORK_DIR}/.wrote_receipt"
   python3 - "$RECEIPT_PATH" "$START_MONOTONIC" "$GIT_SHA" "$GIT_DIRTY" "$MODE" \
     "$DEADLINE_SECONDS" "$TIMED_OUT" "$SKIP_HOST_GATES" \
     "$GATE_MAKE_VERIFY" "$GATE_CTEST_RELEASE" "$GATE_TLA_CONFORM" \
@@ -192,7 +203,8 @@ write_receipt_python() {
     "$LIBFREESCHED_SO_PATH" "$MODEL_PATH" "$TOKENIZER_PATH" \
     "$THERMAL_JSON" "$BASELINE_RECEIPT" "$NOISE_PCT" \
     "$MAX_BAT_C" "$MIN_BAT_PCT" "$MAX_BAT_PCT" "$PAIRED_START_BAT_C" \
-    "$runner_payload_file" "$SELF_TEST_CASES_JSON" <<'PY'
+    "$runner_payload_file" "$SELF_TEST_CASES_JSON" \
+    "$eval_mode" "$runner_rc_arg" "$launch_utc_arg" "${RUN_WORK_DIR}/.wrote_receipt" <<'PY' || py_rc=$?
 import datetime
 import hashlib
 import json
@@ -230,7 +242,19 @@ from pathlib import Path
     paired_bat_c_s,
     runner_payload_s,
     self_test_cases_s,
-) = sys.argv[1:28]
+    eval_mode,
+    runner_rc_s,
+    launch_utc_s,
+    wrote_marker_s,
+) = sys.argv[1:32]
+
+is_eval = eval_mode == "eval"
+runner_rc = int(runner_rc_s)
+noise_pct = float(noise_pct_s)
+max_bat_c = float(max_bat_c_s)
+min_bat_pct = int(min_bat_pct_s)
+max_bat_pct = int(max_bat_pct_s)
+paired_bat_c = float(paired_bat_c_s) if paired_bat_c_s else None
 
 
 def sha256_or_none(path_str):
@@ -276,6 +300,21 @@ def parse_finite_float(val):
     return f if math.isfinite(f) else None
 
 
+def parse_utc_ts(val):
+    if not isinstance(val, str) or not val.strip():
+        return None
+    s = val.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(datetime.timezone.utc)
+
+
 def norm_thermal_sample(raw):
     if not isinstance(raw, dict):
         return None
@@ -304,10 +343,212 @@ def norm_thermal_sample(raw):
     return out
 
 
-elapsed = max(0.0, round(time.monotonic() - float(start_mono_s), 6))
-runner_data = parse_json_file(runner_payload_s) or {}
-thermal_file_data = parse_json_file(thermal_json_s) or {}
-baseline_data = parse_json_file(baseline_path_s) or {}
+# Parse and snapshot every input ONCE so disposition and persisted receipt share identical evidence.
+runner_raw = parse_json_file(runner_payload_s)
+thermal_raw = parse_json_file(thermal_json_s)
+baseline_raw = parse_json_file(baseline_path_s)
+
+runner_data = runner_raw if isinstance(runner_raw, dict) else {}
+thermal_file_data = thermal_raw if isinstance(thermal_raw, dict) else {}
+baseline_data = baseline_raw if isinstance(baseline_raw, dict) else {}
+
+therm_from_external = False
+raw_therm = runner_data.get("thermal_samples")
+if not isinstance(raw_therm, dict) and thermal_file_data:
+    therm_from_external = True
+    raw_therm = thermal_file_data.get("thermal_samples", thermal_file_data)
+if not isinstance(raw_therm, dict):
+    raw_therm = {}
+
+now_utc = datetime.datetime.now(datetime.timezone.utc)
+launch_dt = parse_utc_ts(launch_utc_s)
+eval_exit = 0
+timed_out_flag = timed_out_s == "true"
+
+if is_eval:
+    eval_disp = "aborted"
+    eval_reason = ""
+    eval_exit = 1
+    try:
+        if not isinstance(runner_raw, dict):
+            raise ValueError(f"runner output is missing or non-object JSON (rc={runner_rc})")
+        if runner_rc != 0 and not runner_data.get("parity") and not runner_data.get("metrics"):
+            eval_exit = runner_rc
+            raise ValueError(str(runner_data.get("failure_reason") or f"runner exited with rc={runner_rc}"))
+
+        # 1. Thermal & power telemetry gate (fail-closed on pre and post).
+        if not raw_therm:
+            raise ValueError("missing thermal_samples telemetry")
+        parsed_pre = {}
+        for label in ("pre", "post"):
+            samp = raw_therm.get(label)
+            if not isinstance(samp, dict):
+                raise ValueError(f"missing {label} thermal telemetry")
+            bat_c = parse_finite_float(samp.get("battery_c"))
+            bat_pct = parse_finite_float(samp.get("battery_pct"))
+            t_stat = samp.get("thermal_status")
+            raw_age = samp.get("age_seconds")
+            age_s = parse_finite_float(raw_age) if raw_age is not None else None
+            raw_skin = samp.get("skin_c")
+            skin_c = parse_finite_float(raw_skin) if raw_skin is not None else None
+            raw_ts = samp.get("timestamp_utc")
+            ts_dt = parse_utc_ts(raw_ts) if raw_ts is not None else None
+            if bat_c is None or bat_pct is None or not isinstance(t_stat, str) or not t_stat.strip():
+                raise ValueError(f"missing or invalid required {label} thermal telemetry fields")
+            if raw_skin is not None and skin_c is None:
+                raise ValueError(f"non-finite {label} skin_c telemetry")
+            if raw_age is not None and (age_s is None or age_s > 30.0 or age_s < 0.0):
+                raise ValueError(f"invalid or stale {label} thermal telemetry (age_seconds={raw_age})")
+            if therm_from_external:
+                if ts_dt is None:
+                    raise ValueError(f"external --thermal-json missing valid {label} timestamp_utc")
+                ts_age = (now_utc - ts_dt).total_seconds()
+                if ts_age > 30.0 or ts_age < -5.0:
+                    raise ValueError(f"external --thermal-json {label} timestamp_utc stale (age={ts_age:.1f}s)")
+                if label == "post" and launch_dt is not None and ts_dt < (launch_dt - datetime.timedelta(seconds=1)):
+                    raise ValueError(f"external --thermal-json post timestamp_utc precedes runner launch")
+            elif raw_ts is not None:
+                if ts_dt is None:
+                    raise ValueError(f"invalid {label} timestamp_utc")
+                ts_age = (now_utc - ts_dt).total_seconds()
+                if ts_age > 30.0 or ts_age < -5.0:
+                    raise ValueError(f"stale {label} timestamp_utc (age={ts_age:.1f}s)")
+            if t_stat.upper() != "NONE":
+                raise ValueError(f"{label} thermal_status={t_stat} != NONE")
+            if bat_c >= 40.0:
+                raise ValueError(f"{label} battery_c={bat_c} >= 40.0 C hard abort threshold")
+            if not (0.0 <= bat_pct <= 100.0):
+                raise ValueError(f"{label} battery_pct={bat_pct} out of [0, 100]")
+            if label == "pre":
+                parsed_pre = {"bat_c": bat_c, "bat_pct": bat_pct}
+        if parsed_pre["bat_c"] > max_bat_c:
+            raise ValueError(f"pre battery_c={parsed_pre['bat_c']} > max_bat_c={max_bat_c}")
+        if parsed_pre["bat_pct"] < min_bat_pct or parsed_pre["bat_pct"] > max_bat_pct:
+            raise ValueError(f"pre battery_pct={parsed_pre['bat_pct']} outside [{min_bat_pct}, {max_bat_pct}]")
+        if paired_bat_c is not None and abs(parsed_pre["bat_c"] - paired_bat_c) > 1.0:
+            raise ValueError(f"paired start battery_c drift |{parsed_pre['bat_c']} - {paired_bat_c}| > 1.0 C")
+
+        # 2. Strict fault gate: explicit CLEAN status and exact integer 0 (non-bool).
+        faults_raw = runner_data.get("faults")
+        if not isinstance(faults_raw, dict):
+            raise ValueError("missing or invalid faults object")
+        f_status = str(faults_raw.get("status") or "UNAVAILABLE").upper()
+        if "new_faults" not in faults_raw:
+            raise ValueError("missing faults.new_faults field")
+        raw_nf = faults_raw.get("new_faults")
+        if type(raw_nf) is not int or raw_nf != 0:
+            raise ValueError(f"fault gate failed (status={f_status}, new_faults={raw_nf!r})")
+        if f_status != "CLEAN":
+            raise ValueError(f"fault gate failed (status={f_status}, new_faults={raw_nf})")
+
+        # 3. Parity gate (baseline receipt must itself be a valid, qualified oracle).
+        parity_raw = runner_data.get("parity") if isinstance(runner_data.get("parity"), dict) else {}
+        exact_match = parity_raw.get("exact_match")
+        tok_digest = parity_raw.get("token_digest_sha256")
+        runner_base_digest = parity_raw.get("baseline_digest_sha256")
+        base_digest = runner_base_digest
+        if baseline_path_s:
+            if not isinstance(baseline_raw, dict):
+                raise ValueError(f"missing or invalid --baseline-receipt: {baseline_path_s}")
+            b_disp = baseline_data.get("disposition")
+            b_par = baseline_data.get("parity") if isinstance(baseline_data.get("parity"), dict) else {}
+            b_faults = baseline_data.get("faults") if isinstance(baseline_data.get("faults"), dict) else {}
+            b_nf = b_faults.get("new_faults")
+            if b_disp not in ("pass", "keep") or baseline_data.get("timed_out") is True:
+                raise ValueError(f"baseline receipt is not qualified (disposition={b_disp}, timed_out={baseline_data.get('timed_out')})")
+            if str(b_faults.get("status") or "").upper() != "CLEAN" or type(b_nf) is not int or b_nf != 0:
+                raise ValueError("baseline receipt fault gate is not CLEAN with new_faults=0")
+            if b_par.get("exact_match") is not True:
+                raise ValueError("baseline receipt missing parity.exact_match=true")
+            auth_base_digest = b_par.get("token_digest_sha256")
+            if not isinstance(auth_base_digest, str) or not auth_base_digest:
+                raise ValueError("baseline receipt missing parity.token_digest_sha256")
+            if runner_base_digest is not None and runner_base_digest != auth_base_digest:
+                eval_disp = "rejected_parity"
+                raise ValueError("runner baseline_digest_sha256 != authoritative baseline digest")
+            base_digest = auth_base_digest
+        if exact_match is False:
+            eval_disp = "rejected_parity"
+            raise ValueError(f"parity exact_match=false (divergence_offset={parity_raw.get('divergence_offset')})")
+        if base_digest is not None and tok_digest != base_digest:
+            eval_disp = "rejected_parity"
+            raise ValueError("token_digest_sha256 != baseline_digest_sha256")
+        if baseline_path_s and exact_match is not True:
+            eval_disp = "rejected_parity"
+            raise ValueError("missing parity exact_match=true against baseline")
+
+        # 4. Non-zero runner exit aborts before any pass/keep/revert verdict.
+        if runner_rc != 0:
+            eval_exit = runner_rc
+            raise ValueError(str(runner_data.get("failure_reason") or f"runner exited with rc={runner_rc}"))
+
+        # 5. Slowdown & guardrail comparison.
+        cur_m = runner_data.get("metrics") if isinstance(runner_data.get("metrics"), dict) else {}
+        if not baseline_path_s:
+            raw_tg64 = cur_m.get("tg64")
+            cur_tg64_init = parse_finite_float(raw_tg64)
+            if cur_tg64_init is None or cur_tg64_init < 0.0:
+                raise ValueError("missing or non-finite tg64 metric in initial screening run")
+            for mname in ("pp256", "pp512", "peak_ram_mib"):
+                raw_mv = cur_m.get(mname)
+                if raw_mv is not None and (parse_finite_float(raw_mv) is None or parse_finite_float(raw_mv) < 0.0):
+                    raise ValueError(f"invalid {mname} metric in initial screening run")
+            if not isinstance(tok_digest, str) or len(tok_digest) != 64 or not all(c in "0123456789abcdef" for c in tok_digest):
+                raise ValueError("missing or invalid parity.token_digest_sha256 in initial screening run")
+            if exact_match is not True:
+                raise ValueError("initial screening run missing parity.exact_match=true")
+            eval_disp, eval_reason, eval_exit = "pass", "", 0
+        else:
+            base_m = baseline_data.get("metrics") if isinstance(baseline_data.get("metrics"), dict) else {}
+            base_tg64 = parse_finite_float(base_m.get("tg64"))
+            cur_tg64 = parse_finite_float(cur_m.get("tg64"))
+            if base_tg64 is None or cur_tg64 is None or base_tg64 <= 0.0 or cur_tg64 < 0.0:
+                raise ValueError("missing or non-finite tg64 metric for baseline comparison")
+            if cur_tg64 < base_tg64 * (1.0 - 0.03):
+                pct = ((cur_tg64 - base_tg64) / base_tg64) * 100.0
+                eval_disp = "rejected_slowdown"
+                raise ValueError(f"tg64 regression {pct:.2f}% ({cur_tg64:.3f} < {base_tg64 * 0.97:.3f})")
+
+            regressions = []
+            for metric_name in ("pp256", "pp512"):
+                bv = parse_finite_float(base_m.get(metric_name))
+                raw_cv = cur_m.get(metric_name)
+                if raw_cv is not None and parse_finite_float(raw_cv) is None:
+                    raise ValueError(f"non-finite {metric_name} metric")
+                cv = parse_finite_float(raw_cv)
+                if bv is not None and bv > 0.0:
+                    if cv is None or cv < 0.0:
+                        raise ValueError(f"missing guardrail metric {metric_name} required by baseline")
+                    if cv < bv * (1.0 - 0.03):
+                        regressions.append(f"{metric_name} regressed ({cv} < {bv * 0.97:.3f})")
+
+            b_ram = parse_finite_float(base_m.get("peak_ram_mib"))
+            raw_cram = cur_m.get("peak_ram_mib")
+            if raw_cram is not None and parse_finite_float(raw_cram) is None:
+                raise ValueError("non-finite peak_ram_mib metric")
+            c_ram = parse_finite_float(raw_cram)
+            if b_ram is not None and b_ram > 0.0:
+                if c_ram is None or c_ram < 0.0:
+                    raise ValueError("missing guardrail metric peak_ram_mib required by baseline")
+                if c_ram > b_ram * 1.03:
+                    regressions.append(f"peak_ram_mib regressed ({c_ram} > {b_ram * 1.03:.3f})")
+
+            if regressions:
+                eval_disp = "revert"
+                raise ValueError("guardrail regression: " + "; ".join(regressions))
+
+            keep_margin = max(0.03, 2.0 * noise_pct / 100.0)
+            if cur_tg64 > base_tg64 * (1.0 + keep_margin):
+                eval_disp, eval_reason, eval_exit = "keep", "", 0
+            else:
+                eval_disp = "revert"
+                eval_reason = f"tg64 {cur_tg64:.3f} did not exceed keep threshold {base_tg64 * (1.0 + keep_margin):.3f}"
+                eval_exit = 0
+    except ValueError as exc:
+        eval_reason = str(exc)
+
+    disposition = eval_disp
+    failure_reason = eval_reason
 
 artifact_hashes = {
     "libfreesched_so": sha256_or_none(so_path_s),
@@ -339,11 +580,6 @@ device_context = {
     "retail_bootloader_claim": retail_claim,
 }
 
-raw_therm = runner_data.get("thermal_samples")
-if not isinstance(raw_therm, dict) and isinstance(thermal_file_data, dict):
-    raw_therm = thermal_file_data.get("thermal_samples", thermal_file_data)
-if not isinstance(raw_therm, dict):
-    raw_therm = {}
 pre_sample = norm_thermal_sample(raw_therm.get("pre"))
 post_sample = norm_thermal_sample(raw_therm.get("post"))
 
@@ -375,18 +611,29 @@ parity = {
 }
 
 raw_faults = runner_data.get("faults") if isinstance(runner_data.get("faults"), dict) else {}
-try:
-    nf_val = int(raw_faults.get("new_faults") or 0)
-except (TypeError, ValueError):
-    nf_val = 0
+raw_nf_out = raw_faults.get("new_faults")
+nf_valid_int = type(raw_nf_out) is int and raw_nf_out >= 0
+fault_status_out = str(raw_faults.get("status") or ("NOT_RUN" if mode in ("host_only", "self_test") else "UNAVAILABLE"))
+if fault_status_out not in ("CLEAN", "FAULT", "UNAVAILABLE", "NOT_RUN"):
+    fault_status_out = "UNAVAILABLE"
+if is_eval and not nf_valid_int:
+    fault_status_out = "UNAVAILABLE"
 faults = {
-    "status": str(raw_faults.get("status") or ("NOT_RUN" if mode in ("host_only", "self_test") else "UNAVAILABLE")),
-    "new_faults": max(0, nf_val),
+    "status": fault_status_out,
+    "new_faults": raw_nf_out if nf_valid_int else 0,
 }
 
 build_flags = runner_data.get("build_flags")
 if not isinstance(build_flags, list):
     build_flags = ["-DCMAKE_BUILD_TYPE=Release", "-DANDROID_ABI=arm64-v8a"]
+
+# Final monotonic deadline check right before publishing receipt.
+elapsed = max(0.0, round(time.monotonic() - float(start_mono_s), 6))
+if disposition in ("pass", "keep") and elapsed > float(deadline_s):
+    disposition = "aborted"
+    timed_out_flag = True
+    failure_reason = f"wall-clock deadline exceeded before completion ({elapsed:.3f}s > {deadline_s}s)"
+    eval_exit = 124
 
 receipt = {
     "schema": "freesched.cycle-receipt.v1",
@@ -396,7 +643,7 @@ receipt = {
     "mode": mode,
     "deadline_seconds": int(deadline_s),
     "elapsed_seconds": elapsed,
-    "timed_out": timed_out_s == "true",
+    "timed_out": timed_out_flag,
     "host_gates_skipped": host_skipped_s == "1",
     "host_gates": {
         "make_verify": g_make,
@@ -430,14 +677,24 @@ out_p.parent.mkdir(parents=True, exist_ok=True)
 tmp_p = out_p.with_name(f".{out_p.name}.tmp.{os.getpid()}")
 tmp_p.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 os.replace(tmp_p, out_p)
+Path(wrote_marker_s).write_text("1", encoding="utf-8")
+
+if is_eval:
+    if eval_exit != 0:
+        print(f"CYCLE REJECTED ({disposition}): {failure_reason} receipt={out_p}", file=sys.stderr)
+        sys.exit(eval_exit)
+    print(f"CYCLE {disposition}: receipt={out_p}")
 PY
-  RECEIPT_WRITTEN=1
+  if [[ -f "${RUN_WORK_DIR}/.wrote_receipt" ]]; then
+    RECEIPT_WRITTEN=1
+  fi
+  return "$py_rc"
 }
 
 emit_fallback_receipt() {
   local rc=$?
   if [[ "$RECEIPT_WRITTEN" -eq 1 ]]; then
-    rm -f "$RUNNER_STDOUT_FILE"
+    rm -rf "$RUN_WORK_DIR"
     return
   fi
   if [[ -z "$FAILURE_REASON" ]]; then
@@ -454,17 +711,17 @@ emit_fallback_receipt() {
     payload="$RUNNER_STDOUT_FILE"
   fi
   write_receipt_python "$payload" || true
-  rm -f "$RUNNER_STDOUT_FILE"
+  rm -rf "$RUN_WORK_DIR"
 }
 trap emit_fallback_receipt EXIT INT TERM
 
 remaining_inner_seconds() {
-  python3 - "$START_MONOTONIC" "$INNER_CAP" <<'PY'
+  python3 - "$START_MONOTONIC" "$INNER_CAP_FLOAT" <<'PY'
 import sys, time
 start = float(sys.argv[1])
-cap = int(sys.argv[2])
+cap = float(sys.argv[2])
 rem = cap - (time.monotonic() - start)
-print(0 if rem <= 0 else max(1, int(rem)))
+print("0" if rem <= 0.0 else f"{rem:.6f}")
 PY
 }
 
@@ -473,7 +730,7 @@ run_with_deadline() {
   shift
   local rem
   rem="$(remaining_inner_seconds)"
-  if [[ "$rem" -le 0 ]]; then
+  if ! python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) > 0.0 else 1)' "$rem"; then
     return 124
   fi
   python3 - "$rem" "$KILL_AFTER" "$stdout_target" "$@" <<'PY'
@@ -497,16 +754,19 @@ try:
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
         try:
             proc.wait(timeout=kill_after_s)
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.wait()
+            pass
+        # Always SIGKILL the process group after the grace period so workers that ignore
+        # SIGTERM cannot survive after the group leader exits.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.wait()
         sys.exit(124)
 finally:
     if out_f:
@@ -603,7 +863,7 @@ if [[ "$SKIP_HOST_GATES" -eq 0 ]]; then
   echo "=== [5/5] Host Gate: ARM64/SME2 disassembly audit ==="
   rc=0
   run_with_deadline "" env NDK="$NDK_ROOT" ANDROID_NDK_HOME="$NDK_ROOT" \
-    python3 scripts/audit_arm64_sme2.py --target "$LIBFREESCHED_SO_PATH" --strict --out-json "$AUDIT_OUT_JSON" || rc=$?
+    python3 scripts/audit_arm64_sme2.py --target "$LIBFREESCHED_SO_PATH" --strict --require-decode-kernels --out-json "$AUDIT_OUT_JSON" || rc=$?
   if [[ "$rc" -ne 0 ]]; then
     GATE_ARM64_SME2_AUDIT="fail"
     abort_gate "host gate arm64_sme2_audit failed (rc=${rc})" "$rc"
@@ -622,7 +882,8 @@ fi
 if [[ "$MODE" == "self_test" ]]; then
   echo "=== Running fs_cycle.sh fail-closed self-test ==="
   SELF_SCRIPT="${BASH_SOURCE[0]}"
-  ST_SUMMARY_JSON="$(python3 - "$SELF_SCRIPT" "$OUT_DIR_ABS" <<'PY'
+  ST_REM="$(remaining_inner_seconds)"
+  ST_SUMMARY_JSON="$(python3 - "$SELF_SCRIPT" "$OUT_DIR_ABS" "$ST_REM" <<'PY'
 import json
 import os
 import subprocess
@@ -631,6 +892,7 @@ from pathlib import Path
 
 fs_cycle_sh = sys.argv[1]
 out_root = Path(sys.argv[2])
+child_cap = max(1, min(60, int(float(sys.argv[3]) / 3.0) or 1))
 st_dir = out_root / "selftest"
 st_dir.mkdir(parents=True, exist_ok=True)
 
@@ -717,7 +979,7 @@ for cname, runner_p, expected_disp, case_out in cases:
         ],
         capture_output=True,
         text=True,
-        env={**os.environ, "MAX_CYCLE_SECONDS": "60"},
+        env={**os.environ, "MAX_CYCLE_SECONDS": str(child_cap)},
     )
     rpath = case_out / "receipt.json"
     disp = None
@@ -785,6 +1047,19 @@ except Exception as e:
     sys.exit(1)
 if not isinstance(data, dict):
     print("invalid --baseline-receipt: root must be JSON object")
+    sys.exit(1)
+disp = data.get("disposition")
+if disp not in ("pass", "keep") or data.get("timed_out") is True:
+    print(f"invalid --baseline-receipt: unqualified disposition={disp} timed_out={data.get('timed_out')}")
+    sys.exit(1)
+faults = data.get("faults") if isinstance(data.get("faults"), dict) else {}
+nf = faults.get("new_faults")
+if str(faults.get("status") or "").upper() != "CLEAN" or type(nf) is not int or nf != 0:
+    print("invalid --baseline-receipt: faults must be CLEAN with integer new_faults=0")
+    sys.exit(1)
+par = data.get("parity") if isinstance(data.get("parity"), dict) else {}
+if par.get("exact_match") is not True or not isinstance(par.get("token_digest_sha256"), str) or not par.get("token_digest_sha256"):
+    print("invalid --baseline-receipt: parity must have exact_match=true and token_digest_sha256")
     sys.exit(1)
 PY
 )" || base_pre_rc=$?
@@ -867,6 +1142,26 @@ if raw_skin is not None and skin_c is None:
 if raw_age is not None and (age_s is None or age_s > 30.0 or age_s < 0.0):
     print(f"invalid or stale pre thermal telemetry (age_seconds={raw_age})")
     sys.exit(1)
+import datetime
+raw_ts = pre.get("timestamp_utc")
+if not isinstance(raw_ts, str) or not raw_ts.strip():
+    print("external --thermal-json missing required pre timestamp_utc")
+    sys.exit(1)
+ts_str = raw_ts.strip()
+if ts_str.endswith("Z"):
+    ts_str = ts_str[:-1] + "+00:00"
+try:
+    ts_dt = datetime.datetime.fromisoformat(ts_str)
+except ValueError:
+    print(f"external --thermal-json invalid pre timestamp_utc={raw_ts!r}")
+    sys.exit(1)
+if ts_dt.tzinfo is None:
+    print(f"external --thermal-json pre timestamp_utc missing timezone: {raw_ts!r}")
+    sys.exit(1)
+ts_age = (datetime.datetime.now(datetime.timezone.utc) - ts_dt.astimezone(datetime.timezone.utc)).total_seconds()
+if ts_age > 30.0 or ts_age < -5.0:
+    print(f"external --thermal-json stale pre timestamp_utc (age={ts_age:.1f}s)")
+    sys.exit(1)
 if t_stat.upper() != "NONE":
     print(f"thermal admission abort: pre thermal_status={t_stat} != NONE")
     sys.exit(1)
@@ -902,6 +1197,7 @@ export FS_CYCLE_INNER_CAP_SECONDS="$INNER_CAP"
 export FS_CYCLE_RUNNER_OUT_JSON="$RUNNER_OUT_JSON"
 
 rm -f "$RUNNER_OUT_JSON" "$RUNNER_STDOUT_FILE"
+RUNNER_LAUNCH_UTC="$(python3 -c 'import datetime; print(datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"))')"
 rc=0
 run_with_deadline "$RUNNER_STDOUT_FILE" bash -c "$RUNNER_CMD" || rc=$?
 if [[ "$rc" -eq 124 ]]; then
@@ -912,7 +1208,7 @@ if [[ "$rc" -eq 124 ]]; then
   [[ -s "$RUNNER_OUT_JSON" ]] && PAYLOAD="$RUNNER_OUT_JSON"
   [[ -z "$PAYLOAD" && -s "$RUNNER_STDOUT_FILE" ]] && PAYLOAD="$RUNNER_STDOUT_FILE"
   write_receipt_python "$PAYLOAD"
-  rm -f "$RUNNER_STDOUT_FILE"
+  rm -rf "$RUN_WORK_DIR"
   echo "ABORT: ${FAILURE_REASON}" >&2
   exit 124
 fi
@@ -928,233 +1224,15 @@ if [[ "$rc" -ne 0 && -z "$PAYLOAD" ]]; then
   DISPOSITION="aborted"
   FAILURE_REASON="runner failed (rc=${rc}) with empty output"
   write_receipt_python ""
-  rm -f "$RUNNER_STDOUT_FILE"
+  rm -rf "$RUN_WORK_DIR"
   echo "ABORT: ${FAILURE_REASON}" >&2
   exit "$rc"
 fi
 
-EVAL_RESULT="$(python3 - "$PAYLOAD" "$THERMAL_JSON" "$BASELINE_RECEIPT" "$NOISE_PCT" \
-  "$MAX_BAT_C" "$MIN_BAT_PCT" "$MAX_BAT_PCT" "$PAIRED_START_BAT_C" "$rc" <<'PY'
-import json
-import math
-import sys
-from pathlib import Path
-
-(
-    payload_s,
-    thermal_json_s,
-    baseline_s,
-    noise_pct_s,
-    max_bat_c_s,
-    min_bat_pct_s,
-    max_bat_pct_s,
-    paired_bat_c_s,
-    runner_rc_s,
-) = sys.argv[1:10]
-
-noise_pct = float(noise_pct_s)
-max_bat_c = float(max_bat_c_s)
-min_bat_pct = int(min_bat_pct_s)
-max_bat_pct = int(max_bat_pct_s)
-paired_bat_c = float(paired_bat_c_s) if paired_bat_c_s else None
-runner_rc = int(runner_rc_s)
-
-
-def parse_finite_float(val):
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        f = float(val)
-    except (TypeError, ValueError):
-        return None
-    return f if math.isfinite(f) else None
-
-
-def load_json(path_s):
-    if not path_s or not Path(path_s).is_file():
-        return None
-    raw = Path(path_s).read_text(encoding="utf-8", errors="replace").strip()
-    if not raw:
-        return None
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        for line in reversed(raw.splitlines()):
-            line = line.strip()
-            if line.startswith("{") and line.endswith("}"):
-                try:
-                    return json.loads(line)
-                except json.JSONDecodeError:
-                    pass
-        return None
-
-
-def emit(disposition, reason, exit_code):
-    print(json.dumps({"disposition": disposition, "reason": reason, "exit_code": exit_code}))
-    sys.exit(0)
-
-
-data = load_json(payload_s)
-if not isinstance(data, dict):
-    emit("aborted", f"runner output is missing or invalid JSON (rc={runner_rc})", 1)
-
-if runner_rc != 0 and not data.get("parity") and not data.get("metrics"):
-    emit("aborted", str(data.get("failure_reason") or f"runner exited with rc={runner_rc}"), runner_rc)
-
-# 1. Thermal & power telemetry gate (fail-closed on pre and post).
-therm = data.get("thermal_samples")
-if not isinstance(therm, dict) and thermal_json_s:
-    tfile = load_json(thermal_json_s)
-    if isinstance(tfile, dict):
-        therm = tfile.get("thermal_samples", tfile)
-if not isinstance(therm, dict):
-    emit("aborted", "missing thermal_samples telemetry", 1)
-
-pre = therm.get("pre")
-post = therm.get("post")
-parsed_pre = {}
-for label, samp in (("pre", pre), ("post", post)):
-    if not isinstance(samp, dict):
-        emit("aborted", f"missing {label} thermal telemetry", 1)
-    bat_c = parse_finite_float(samp.get("battery_c"))
-    bat_pct = parse_finite_float(samp.get("battery_pct"))
-    t_stat = samp.get("thermal_status")
-    raw_age = samp.get("age_seconds")
-    age_s = parse_finite_float(raw_age) if raw_age is not None else None
-    raw_skin = samp.get("skin_c")
-    skin_c = parse_finite_float(raw_skin) if raw_skin is not None else None
-    if bat_c is None or bat_pct is None or not isinstance(t_stat, str) or not t_stat.strip():
-        emit("aborted", f"missing or invalid required {label} thermal telemetry fields", 1)
-    if raw_skin is not None and skin_c is None:
-        emit("aborted", f"non-finite {label} skin_c telemetry", 1)
-    if raw_age is not None and (age_s is None or age_s > 30.0 or age_s < 0.0):
-        emit("aborted", f"invalid or stale {label} thermal telemetry (age_seconds={raw_age})", 1)
-    if t_stat.upper() != "NONE":
-        emit("aborted", f"{label} thermal_status={t_stat} != NONE", 1)
-    if bat_c >= 40.0:
-        emit("aborted", f"{label} battery_c={bat_c} >= 40.0 C hard abort threshold", 1)
-    if not (0.0 <= bat_pct <= 100.0):
-        emit("aborted", f"{label} battery_pct={bat_pct} out of [0, 100]", 1)
-    if label == "pre":
-        parsed_pre = {"bat_c": bat_c, "bat_pct": bat_pct}
-
-pre_bat_c = parsed_pre["bat_c"]
-pre_bat_pct = parsed_pre["bat_pct"]
-if pre_bat_c > max_bat_c:
-    emit("aborted", f"pre battery_c={pre_bat_c} > max_bat_c={max_bat_c}", 1)
-if pre_bat_pct < min_bat_pct or pre_bat_pct > max_bat_pct:
-    emit("aborted", f"pre battery_pct={pre_bat_pct} outside [{min_bat_pct}, {max_bat_pct}]", 1)
-if paired_bat_c is not None and abs(pre_bat_c - paired_bat_c) > 1.0:
-    emit("aborted", f"paired start battery_c drift |{pre_bat_c} - {paired_bat_c}| > 1.0 C", 1)
-
-# 2. Fault gate.
-faults = data.get("faults") if isinstance(data.get("faults"), dict) else {}
-f_status = str(faults.get("status") or "UNAVAILABLE").upper()
-try:
-    new_faults = int(faults.get("new_faults") or 0)
-except (TypeError, ValueError):
-    emit("aborted", "invalid faults.new_faults value", 1)
-if f_status != "CLEAN" or new_faults > 0:
-    emit("aborted", f"fault gate failed (status={f_status}, new_faults={new_faults})", 1)
-
-# 3. Parity gate (baseline receipt digest is authoritative when provided).
-parity = data.get("parity") if isinstance(data.get("parity"), dict) else {}
-exact_match = parity.get("exact_match")
-tok_digest = parity.get("token_digest_sha256")
-runner_base_digest = parity.get("baseline_digest_sha256")
-
-baseline_data = None
-if baseline_s:
-    baseline_data = load_json(baseline_s)
-    if not isinstance(baseline_data, dict):
-        emit("aborted", f"missing or invalid --baseline-receipt: {baseline_s}", 1)
-    b_par = baseline_data.get("parity") if isinstance(baseline_data.get("parity"), dict) else {}
-    auth_base_digest = b_par.get("token_digest_sha256")
-    if not auth_base_digest:
-        emit("aborted", "baseline receipt missing parity.token_digest_sha256", 1)
-    if runner_base_digest is not None and runner_base_digest != auth_base_digest:
-        emit("rejected_parity", "runner baseline_digest_sha256 != authoritative baseline digest", 1)
-    base_digest = auth_base_digest
-else:
-    base_digest = runner_base_digest
-
-if exact_match is False:
-    emit("rejected_parity", f"parity exact_match=false (divergence_offset={parity.get('divergence_offset')})", 1)
-if base_digest is not None and tok_digest != base_digest:
-    emit("rejected_parity", "token_digest_sha256 != baseline_digest_sha256", 1)
-if baseline_s and exact_match is not True:
-    emit("rejected_parity", "missing parity exact_match=true against baseline", 1)
-
-# 4. Enforce non-zero runner exit before any keep/pass/neutral-revert disposition.
-if runner_rc != 0:
-    emit("aborted", str(data.get("failure_reason") or f"runner exited with rc={runner_rc}"), runner_rc)
-
-# 5. Oracle slowdown & guardrail comparison.
-if baseline_data is None:
-    emit("pass", "", 0)
-
-cur_m = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
-base_m = baseline_data.get("metrics") if isinstance(baseline_data.get("metrics"), dict) else {}
-
-base_tg64 = parse_finite_float(base_m.get("tg64"))
-cur_tg64 = parse_finite_float(cur_m.get("tg64"))
-if base_tg64 is None or cur_tg64 is None or base_tg64 <= 0.0 or cur_tg64 < 0.0:
-    emit("aborted", "missing or non-finite tg64 metric for baseline comparison", 1)
-
-if cur_tg64 < base_tg64 * (1.0 - 0.03):
-    pct = ((cur_tg64 - base_tg64) / base_tg64) * 100.0
-    emit("rejected_slowdown", f"tg64 regression {pct:.2f}% ({cur_tg64:.3f} < {base_tg64 * 0.97:.3f})", 1)
-
-regressions = []
-for metric_name in ("pp256", "pp512"):
-    raw_bv = base_m.get(metric_name)
-    raw_cv = cur_m.get(metric_name)
-    if raw_cv is not None and parse_finite_float(raw_cv) is None:
-        emit("aborted", f"non-finite {metric_name} metric", 1)
-    bv = parse_finite_float(raw_bv)
-    cv = parse_finite_float(raw_cv)
-    if bv is not None and cv is not None and bv > 0.0:
-        if cv < bv * (1.0 - 0.03):
-            regressions.append(f"{metric_name} regressed ({cv} < {bv * 0.97:.3f})")
-
-raw_bram = base_m.get("peak_ram_mib")
-raw_cram = cur_m.get("peak_ram_mib")
-if raw_cram is not None and parse_finite_float(raw_cram) is None:
-    emit("aborted", "non-finite peak_ram_mib metric", 1)
-b_ram = parse_finite_float(raw_bram)
-c_ram = parse_finite_float(raw_cram)
-if b_ram is not None and c_ram is not None and b_ram > 0.0:
-    if c_ram > b_ram * 1.03:
-        regressions.append(f"peak_ram_mib regressed ({c_ram} > {b_ram * 1.03:.3f})")
-
-if regressions:
-    emit("revert", "guardrail regression: " + "; ".join(regressions), 1)
-
-keep_margin = max(0.03, 2.0 * noise_pct / 100.0)
-if cur_tg64 > base_tg64 * (1.0 + keep_margin):
-    emit("keep", "", 0)
-emit("revert", f"tg64 {cur_tg64:.3f} did not exceed keep threshold {base_tg64 * (1.0 + keep_margin):.3f}", 0)
-PY
-)"
-
-EVAL_PARSED="$(python3 - "$EVAL_RESULT" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-print(d["disposition"])
-print(d["exit_code"])
-print(d["reason"])
-PY
-)"
-DISPOSITION="$(printf '%s\n' "$EVAL_PARSED" | sed -n '1p')"
-FINAL_EXIT="$(printf '%s\n' "$EVAL_PARSED" | sed -n '2p')"
-FAILURE_REASON="$(printf '%s\n' "$EVAL_PARSED" | sed -n '3p')"
-
-write_receipt_python "$PAYLOAD"
-rm -f "$RUNNER_STDOUT_FILE"
-
-if [[ "$FINAL_EXIT" -ne 0 ]]; then
-  echo "CYCLE REJECTED (${DISPOSITION}): ${FAILURE_REASON} receipt=${RECEIPT_PATH}" >&2
-  exit "$FINAL_EXIT"
+eval_rc=0
+write_receipt_python "$PAYLOAD" "eval" "$rc" "$RUNNER_LAUNCH_UTC" || eval_rc=$?
+rm -rf "$RUN_WORK_DIR"
+if [[ "$eval_rc" -ne 0 ]]; then
+  exit "$eval_rc"
 fi
-echo "CYCLE ${DISPOSITION}: receipt=${RECEIPT_PATH}"
 exit 0

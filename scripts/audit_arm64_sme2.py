@@ -379,6 +379,7 @@ def collect_target_files(target: Path) -> List[Path]:
 def evaluate_strict(
     symbols: List[Dict[str, Any]],
     max_decode_spills: Optional[int] = None,
+    require_decode_kernels: bool = False,
 ) -> Tuple[bool, List[str]]:
     """Evaluate strict static audit gates; returns (passed, violations)."""
     violations: List[str] = []
@@ -386,8 +387,21 @@ def evaluate_strict(
         violations.append("no matching SME2/GEMV symbols found in audited target")
         return False, violations
 
+    if require_decode_kernels:
+        by_name: Dict[str, List[Dict[str, Any]]] = {}
+        for entry in symbols:
+            by_name.setdefault(entry["name"], []).append(entry)
+        for req_name in sorted(HOT_DECODE_KERNELS):
+            matches = by_name.get(req_name, [])
+            if not matches:
+                violations.append(f"{req_name}: required hot decode kernel missing from target")
+            elif not any(m.get("inst_count", 0) > 0 for m in matches):
+                violations.append(f"{req_name}: required hot decode kernel has 0 parsed instructions")
+
     for entry in symbols:
         name = entry["name"]
+        if entry.get("inst_count", 0) == 0:
+            violations.append(f"{name}: matched symbol has 0 parsed instructions")
         spills = entry["spill_stores"] + entry["spill_loads"]
         if entry["sm_transitions_in_loop"] > 0:
             violations.append(
@@ -428,6 +442,7 @@ def run_audit(
     objdump_bin: str,
     strict: bool = False,
     max_decode_spills: Optional[int] = None,
+    require_decode_kernels: bool = False,
 ) -> Dict[str, Any]:
     """Disassemble target ELF(s) and build the full audit JSON report."""
     files = collect_target_files(target)
@@ -445,7 +460,11 @@ def run_audit(
             )
         all_symbols.extend(parse_disassembly_text(proc.stdout, source_file=str(fpath)))
 
-    passed, violations = evaluate_strict(all_symbols, max_decode_spills=max_decode_spills)
+    passed, violations = evaluate_strict(
+        all_symbols,
+        max_decode_spills=max_decode_spills,
+        require_decode_kernels=require_decode_kernels,
+    )
     decode_spills = {
         s["name"]: {
             "spill_stores": s["spill_stores"],
@@ -485,6 +504,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=None,
         help="Max allowed decode-loop stack spills per hot decode kernel",
     )
+    parser.add_argument(
+        "--require-decode-kernels",
+        action="store_true",
+        help="Require all hot NEON decode kernels to be present with >0 parsed instructions",
+    )
     args = parser.parse_args(argv)
 
     if args.max_decode_spills is not None and args.max_decode_spills < 0:
@@ -498,6 +522,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             objdump_bin,
             strict=args.strict,
             max_decode_spills=args.max_decode_spills,
+            require_decode_kernels=args.require_decode_kernels,
         )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

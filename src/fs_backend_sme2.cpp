@@ -1540,17 +1540,9 @@ bool gemm_packed_ref_view(const fs_sme2_packed_hdr_t& hdr, const uint8_t* panels
   return true;
 }
 
-/* Cached streaming vector length (constant per process on SME2 hardware). */
+/* Query Linux per-thread streaming vector length directly (may change via prctl). */
 inline size_t cached_svl_bytes() {
-  static std::atomic<size_t> cached{0u};
-  size_t svl = cached.load(std::memory_order_relaxed);
-  if (svl == 0u) {
-    svl = fs_sme2_svl_bytes();
-    if (svl != 0u) {
-      cached.store(svl, std::memory_order_relaxed);
-    }
-  }
-  return svl;
+  return fs_sme2_svl_bytes();
 }
 
 bool gemm_packed_sme2(const fs_sme2_packed_hdr_t& hdr, const uint8_t* panels_base,
@@ -2108,6 +2100,7 @@ static inline void q6k_acc_quarter4(float* acc, const int8_t* sc_p, const uint16
   const int16x8_t   sc_s16 = vmovl_s8(sc_s8);
   const float32x4_t sc_f32 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(sc_s16)));
   const float32x4_t d_f32  = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(d_p + col)));
+  /* Match stock FP32 d*scale in the SDOT fast path (<= 6.5e-5 vs FP16-rounded ref). */
   const float32x4_t ds     = vmulq_f32(sc_f32, d_f32);
   vst1q_f32(acc + col, vfmaq_f32(vld1q_f32(acc + col), vmulq_f32(vcvtq_f32_s32(u), ds), vdx));
 }
