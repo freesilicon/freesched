@@ -1508,15 +1508,18 @@ void test_q4_f16_kernels() {
                                    a_pack.data() + (rr / lanes) * (k / 4u) * svl);
       }
       if (is_q4_k) {
+        std::vector<uint8_t> b_fmopa((half_b * 160u + 4u) * svl);
         fs_sme2_pack_q4_k_f16(b.as<uint8_t>() + seg * half_b * blk_rec, blks * blk_rec,
                               half_b * blk_rec, n, b_pack.data());
-        fs_sme2_gemm_q4_k_f16(half_b, a_pack.data(), b_pack.data(), c.as<float>(),
+        fs_sme2_unpack_q4_k_f16_panel(half_b, b_pack.data(), b_fmopa.data());
+        fs_sme2_gemm_q4_k_f16(half_b, a_pack.data(), b_fmopa.data(), c.as<float>(),
                               n * sizeof(float), m, n, seg != 0u);
       } else {
+        std::vector<uint8_t> b_fmopa((half_b * 18u + 4u) * svl);
         fs_sme2_pack_q4_0_f16(b.as<uint8_t>() + seg * half_b * blk_rec, blks * blk_rec,
                               half_b * blk_rec, n, b_pack.data());
-        fs_sme2_gemm_q4_0_f16(half_b, a_pack.data(), b_pack.data(), c.as<float>(),
-                              n * sizeof(float), m, n, seg != 0u);
+        fs_sme2_gemm_q4_0_f16_compact(half_b, a_pack.data(), b_pack.data(), b_fmopa.data(),
+                                      c.as<float>(), n * sizeof(float), m, n, seg != 0u);
       }
     }
 
@@ -1540,11 +1543,15 @@ void test_q4_f16_kernels() {
     for (size_t x = 0; x < k; ++x) x16[x] = fs_f32_to_f16(a.as<float>()[x]);
     std::vector<float> y(n, 0.0f);
     if (is_q4_k) {
+      std::vector<uint8_t> b_fmopa((blks * 160u + 4u) * svl);
       fs_sme2_pack_q4_k_f16(b.buf.host_ptr, blks * blk_rec, blks * blk_rec, n, b_full.data());
-      fs_sme2_gemv_q4_k_f16(blks, x16.data(), b_full.data(), y.data(), n);
+      fs_sme2_unpack_q4_k_f16_panel(blks, b_full.data(), b_fmopa.data());
+      fs_sme2_gemv_q4_k_f16(blks, x16.data(), b_fmopa.data(), y.data(), n);
     } else {
+      std::vector<uint8_t> b_fmopa((blks * 18u + 4u) * svl);
       fs_sme2_pack_q4_0_f16(b.buf.host_ptr, blks * blk_rec, blks * blk_rec, n, b_full.data());
-      fs_sme2_gemv_q4_0_f16(blks, x16.data(), b_full.data(), y.data(), n);
+      fs_sme2_unpack_q4_0_f16_panel(blks, b_full.data(), b_fmopa.data());
+      fs_sme2_gemv_q4_0_f16(blks, x16.data(), b_fmopa.data(), y.data(), n);
     }
     double worst_gemv = 0.0;
     for (size_t j = 0; j < n; ++j) {
@@ -2571,6 +2578,196 @@ void test_q6_k_and_gemv_slice() {
   }
 }
 
+/* Verifies zero-bloat compact panel sizing, fused compact GEMM vs standalone unpack+GEMM
+ * bit-exact parity (Q4_0, Q4_K, Q6_K), and M=1 slice_count invariance across tail N. */
+void test_compact_panel_unpack_and_slice_invariance() {
+  const fs_sme2_caps& caps = fs_sme2_probe();
+  if (!caps.usable || !caps.f16f32) {
+    return;
+  }
+  const size_t svl   = fs_sme2_svl_bytes();
+  const size_t lanes = svl / 4u;
+  rng          r{0x6c0a5571u};
+
+  struct DtypeSpec {
+    fs_dtype_t dt;
+    size_t     blk_elems;
+    size_t     blk_bytes;
+    size_t     compact_vecs;
+    size_t     fmopa_vecs;
+  };
+  const DtypeSpec specs[] = {
+      {FS_DTYPE_Q4_0, FS_QK8_0, sizeof(fs_block_q4_0_t), 18u, 18u},
+      {FS_DTYPE_Q4_K, FS_QK_K, sizeof(fs_block_q4_k_t), 144u, 160u},
+      {FS_DTYPE_Q6_K, FS_QK_K, sizeof(fs_block_q6_k_t), 210u, 288u},
+  };
+
+  for (const DtypeSpec& sp : specs) {
+    /* 1. Zero-bloat packed size check: packed payload equals blocks * compact_vecs * svl. */
+    const uint32_t n_exact = static_cast<uint32_t>(svl * 3u);
+    const uint32_t k_exact = 512u;
+    const size_t   sz      = fs_priv_sme2_packed_size_v1(FS_PRIV_SME2_ABI_V1, sp.dt, n_exact,
+                                                         k_exact, FS_PRIV_SME2_FLAG_FAST_F16);
+    const size_t   expect  = 64u + 3u * (k_exact / sp.blk_elems) * sp.compact_vecs * svl;
+    CHECK(sz == expect);
+
+    /* 2. Fused compact GEMM == standalone unpack + GEMM (exact bit parity, resume=false/true). */
+    const size_t m      = lanes + 5u;
+    const size_t n      = svl - 7u; /* non-multiple tail cols */
+    const size_t k      = 512u;
+    const size_t blks   = k / sp.blk_elems;
+    const size_t half_b = blks / 2u;
+
+    guarded a(m * k * sizeof(float)), b(weight_bytes(sp.dt, n, k));
+    guarded c_fused(m * n * sizeof(float)), c_split(m * n * sizeof(float));
+    for (size_t i = 0; i < m * k; ++i) a.as<float>()[i] = r.unit();
+    fill_weights(b.buf.host_ptr, sp.dt, n, k, &r);
+
+    std::vector<uint8_t> a_pack((((m + lanes - 1u) / lanes) * (k / 4u) + 3u) * svl);
+    std::vector<uint8_t> b_compact((half_b * sp.compact_vecs + 12u) * svl);
+    std::vector<uint8_t> b_scratch((half_b * sp.fmopa_vecs + 4u) * svl);
+
+    for (size_t seg = 0; seg < 2u; ++seg) {
+      const size_t k_off = seg * (k / 2u);
+      for (size_t rr = 0; rr < m; rr += lanes) {
+        fs_sme2_pack_f32_to_f16_x1(a.as<float>() + rr * k + k_off, k * sizeof(float), k / 2u,
+                                   std::min(lanes, m - rr),
+                                   a_pack.data() + (rr / lanes) * (k / 4u) * svl);
+      }
+      const uint8_t* b_seg = b.as<uint8_t>() + seg * half_b * sp.blk_bytes;
+      if (sp.dt == FS_DTYPE_Q4_0) {
+        fs_sme2_pack_q4_0_f16(b_seg, blks * sp.blk_bytes, half_b * sp.blk_bytes, n, b_compact.data());
+        fs_sme2_unpack_q4_0_f16_panel(half_b, b_compact.data(), b_scratch.data());
+        fs_sme2_gemm_q4_0_f16(half_b, a_pack.data(), b_scratch.data(), c_split.as<float>(),
+                              n * sizeof(float), m, n, seg != 0u);
+        fs_sme2_gemm_q4_0_f16_compact(half_b, a_pack.data(), b_compact.data(), b_scratch.data(),
+                                      c_fused.as<float>(), n * sizeof(float), m, n, seg != 0u);
+      } else if (sp.dt == FS_DTYPE_Q4_K) {
+        fs_sme2_pack_q4_k_f16(b_seg, blks * sp.blk_bytes, half_b * sp.blk_bytes, n, b_compact.data());
+        fs_sme2_unpack_q4_k_f16_panel(half_b, b_compact.data(), b_scratch.data());
+        fs_sme2_gemm_q4_k_f16(half_b, a_pack.data(), b_scratch.data(), c_split.as<float>(),
+                              n * sizeof(float), m, n, seg != 0u);
+        fs_sme2_gemm_q4_k_f16_compact(half_b, a_pack.data(), b_compact.data(), b_scratch.data(),
+                                      c_fused.as<float>(), n * sizeof(float), m, n, seg != 0u);
+      } else {
+        fs_sme2_pack_q6_k_f16(b_seg, blks * sp.blk_bytes, half_b * sp.blk_bytes, n, b_compact.data());
+        fs_sme2_unpack_q6_k_f16_panel(half_b, b_compact.data(), b_scratch.data());
+        fs_sme2_gemm_q6_k_f16(half_b, a_pack.data(), b_scratch.data(), c_split.as<float>(),
+                              n * sizeof(float), m, n, seg != 0u);
+        fs_sme2_gemm_q6_k_f16_compact(half_b, a_pack.data(), b_compact.data(), b_scratch.data(),
+                                      c_fused.as<float>(), n * sizeof(float), m, n, seg != 0u);
+      }
+    }
+    CHECK(std::memcmp(c_fused.buf.host_ptr, c_split.buf.host_ptr, m * n * sizeof(float)) == 0);
+
+    /* 2b. Multi-N-panel fused compact GEMM + batched A-packer across non-multiple N=2*svl+17. */
+    {
+      const uint32_t nm = static_cast<uint32_t>(2u * svl + 17u);
+      const uint32_t km = 512u;
+      const uint32_t mm = static_cast<uint32_t>(lanes + 9u);
+      guarded        am(mm * km * sizeof(float)), wm(weight_bytes(sp.dt, nm, km));
+      guarded        cm_fast(mm * nm * sizeof(float)), cm_ref(mm * nm * sizeof(float));
+      for (size_t i = 0; i < static_cast<size_t>(mm) * km; ++i) am.as<float>()[i] = r.unit();
+      fill_weights(wm.buf.host_ptr, sp.dt, nm, km, &r);
+      const size_t psz_m = fs_priv_sme2_packed_size_v1(FS_PRIV_SME2_ABI_V1, sp.dt, nm, km,
+                                                       FS_PRIV_SME2_FLAG_FAST_F16);
+      std::vector<uint8_t> pk_m(psz_m);
+      fs_priv_sme2_pack_weights_v1_args_t pam{};
+      pam.struct_size = static_cast<uint32_t>(sizeof(pam));
+      pam.abi_version = FS_PRIV_SME2_ABI_V1;
+      pam.flags       = FS_PRIV_SME2_FLAG_FAST_F16;
+      pam.src0        = wm.buf.host_ptr;
+      pam.src0_dtype  = sp.dt;
+      pam.dst         = pk_m.data();
+      pam.dst_bytes   = pk_m.size();
+      pam.n_dim       = nm;
+      pam.k_dim       = km;
+      CHECK(fs_priv_sme2_pack_weights_v1(&pam) == FS_OK);
+
+      fs_priv_sme2_mul_mat_packed_v1_args_t mma{};
+      mma.struct_size       = static_cast<uint32_t>(sizeof(mma));
+      mma.abi_version       = FS_PRIV_SME2_ABI_V1;
+      mma.flags             = FS_PRIV_SME2_FLAG_FAST_F16;
+      mma.packed_src0       = pk_m.data();
+      mma.packed_src0_bytes = pk_m.size();
+      mma.src1              = am.buf.host_ptr;
+      mma.src1_dtype        = FS_DTYPE_F32;
+      mma.src1_row_bytes    = static_cast<size_t>(km) * sizeof(float);
+      mma.dst               = cm_fast.buf.host_ptr;
+      mma.dst_dtype         = FS_DTYPE_F32;
+      mma.dst_row_bytes     = static_cast<size_t>(nm) * sizeof(float);
+      mma.m_dim             = mm;
+      mma.n_dim             = nm;
+      mma.k_dim             = km;
+      CHECK(fs_priv_sme2_mul_mat_packed_v1(&mma) == FS_OK);
+
+      double worst_mp = 0.0;
+      for (uint32_t i = 0; i < mm; ++i) {
+        for (uint32_t j = 0; j < nm; ++j) {
+          double acc = 0.0;
+          for (uint32_t xk = 0; xk < km; ++xk) {
+            acc += static_cast<double>(am.as<float>()[i * km + xk]) *
+                   weight_at(wm.buf.host_ptr, sp.dt, j, xk, km);
+          }
+          const double err = std::fabs(acc - cm_fast.as<float>()[i * nm + j]);
+          worst_mp         = err > worst_mp || std::isnan(err) ? err : worst_mp;
+        }
+      }
+      CHECK(worst_mp <= 1.5e-2);
+    }
+
+    /* 3. M=1 static slice-count invariance across non-panel-multiple N=205. */
+    const uint32_t       ns = 205u;
+    const uint32_t       ks = 512u;
+    guarded              ws(weight_bytes(sp.dt, ns, ks));
+    fill_weights(ws.buf.host_ptr, sp.dt, ns, ks, &r);
+    const size_t         psz = fs_priv_sme2_packed_size_v1(FS_PRIV_SME2_ABI_V1, sp.dt, ns, ks,
+                                                           FS_PRIV_SME2_FLAG_FAST_F16);
+    std::vector<uint8_t> pk(psz);
+    fs_priv_sme2_pack_weights_v1_args_t pa{};
+    pa.struct_size = static_cast<uint32_t>(sizeof(pa));
+    pa.abi_version = FS_PRIV_SME2_ABI_V1;
+    pa.flags       = FS_PRIV_SME2_FLAG_FAST_F16;
+    pa.src0        = ws.buf.host_ptr;
+    pa.src0_dtype  = sp.dt;
+    pa.dst         = pk.data();
+    pa.dst_bytes   = pk.size();
+    pa.n_dim       = ns;
+    pa.k_dim       = ks;
+    CHECK(fs_priv_sme2_pack_weights_v1(&pa) == FS_OK);
+
+    std::vector<float> x(ks), y_ref(ns, 0.0f);
+    for (float& xv : x) xv = r.unit();
+    fs_priv_sme2_gemv_packed_slice_v1_args_t ga{};
+    ga.struct_size       = static_cast<uint32_t>(sizeof(ga));
+    ga.abi_version       = FS_PRIV_SME2_ABI_V1;
+    ga.flags             = FS_PRIV_SME2_FLAG_FAST_F16;
+    ga.packed_src0       = pk.data();
+    ga.packed_src0_bytes = pk.size();
+    ga.src1              = x.data();
+    ga.src1_dtype        = FS_DTYPE_F32;
+    ga.dst               = y_ref.data();
+    ga.dst_dtype         = FS_DTYPE_F32;
+    ga.n_dim             = ns;
+    ga.k_dim             = ks;
+    ga.slice_idx         = 0u;
+    ga.slice_count       = 1u;
+    CHECK(fs_priv_sme2_gemv_packed_slice_v1(&ga) == FS_OK);
+
+    const uint32_t slice_counts[] = {2u, 4u, 7u, 8u};
+    for (uint32_t sc : slice_counts) {
+      std::vector<float> y_s(ns, -999.0f);
+      ga.dst         = y_s.data();
+      ga.slice_count = sc;
+      for (uint32_t si = 0; si < sc; ++si) {
+        ga.slice_idx = si;
+        CHECK(fs_priv_sme2_gemv_packed_slice_v1(&ga) == FS_OK);
+      }
+      CHECK(std::memcmp(y_s.data(), y_ref.data(), ns * sizeof(float)) == 0);
+    }
+  }
+}
+
 } /* namespace */
 
 int main() {
@@ -2587,6 +2784,7 @@ int main() {
   test_ggml_mul_mat_bridge();
   test_priv_sme2_packed_bridge();
   test_q6_k_and_gemv_slice();
+  test_compact_panel_unpack_and_slice_invariance();
   test_f16_output_rounding();
   test_int8_extremes();
   test_edge_semantics();

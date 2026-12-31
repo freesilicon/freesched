@@ -1,0 +1,310 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://freesilicon.org/schemas/freesched/freesched_cycle_receipt.v1.json",
+  "$comment": "Copyright 2026 FreeSilicon Contributors | SPDX-License-Identifier: Apache-2.0",
+  "title": "FreeSched Autoresearch Cycle Receipt (v1)",
+  "description": "Fail-closed hardware verification and autoresearch cycle receipt for freesched. Excludes private paths, serials, and credentials.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "timestamp_utc",
+    "git_sha",
+    "git_dirty",
+    "mode",
+    "deadline_seconds",
+    "elapsed_seconds",
+    "timed_out",
+    "host_gates_skipped",
+    "host_gates",
+    "artifact_hashes",
+    "build_flags",
+    "device_context",
+    "arm_order",
+    "thermal_samples",
+    "metrics",
+    "parity",
+    "faults",
+    "disposition",
+    "failure_reason"
+  ],
+  "properties": {
+    "schema": {
+      "const": "freesched.cycle-receipt.v1"
+    },
+    "timestamp_utc": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "git_sha": {
+      "type": "string",
+      "pattern": "^([0-9a-f]{7,40}|unknown)$"
+    },
+    "git_dirty": {
+      "type": "boolean"
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["host_only", "self_test", "screening", "outer_confirm"]
+    },
+    "deadline_seconds": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1800
+    },
+    "elapsed_seconds": {
+      "type": "number",
+      "minimum": 0
+    },
+    "timed_out": {
+      "type": "boolean"
+    },
+    "host_gates_skipped": {
+      "type": "boolean"
+    },
+    "host_gates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "make_verify",
+        "ctest_release",
+        "tla_conform",
+        "android_16k",
+        "arm64_sme2_audit"
+      ],
+      "properties": {
+        "make_verify": {
+          "type": "string",
+          "enum": ["pass", "fail", "skipped", "not_run"]
+        },
+        "ctest_release": {
+          "type": "string",
+          "enum": ["pass", "fail", "skipped", "not_run"]
+        },
+        "tla_conform": {
+          "type": "string",
+          "enum": ["pass", "fail", "skipped", "not_run"]
+        },
+        "android_16k": {
+          "type": "string",
+          "enum": ["pass", "fail", "skipped", "not_run"]
+        },
+        "arm64_sme2_audit": {
+          "type": "string",
+          "enum": ["pass", "fail", "skipped", "not_run"]
+        }
+      }
+    },
+    "artifact_hashes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "libfreesched_so",
+        "runner",
+        "oracle",
+        "model",
+        "tokenizer"
+      ],
+      "properties": {
+        "libfreesched_so": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "runner": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "oracle": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "model": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "tokenizer": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "build_flags": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "device_context": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fingerprint",
+        "uid_context",
+        "usb_tethered",
+        "energy_verified",
+        "retail_bootloader_claim"
+      ],
+      "properties": {
+        "fingerprint": {
+          "type": ["string", "null"]
+        },
+        "uid_context": {
+          "type": "string",
+          "minLength": 1
+        },
+        "usb_tethered": {
+          "type": ["boolean", "null"]
+        },
+        "energy_verified": {
+          "type": "boolean"
+        },
+        "retail_bootloader_claim": {
+          "type": "boolean"
+        }
+      }
+    },
+    "arm_order": {
+      "type": ["string", "null"]
+    },
+    "thermal_samples": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pre", "post"],
+      "properties": {
+        "pre": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": [
+            "battery_c",
+            "skin_c",
+            "battery_pct",
+            "thermal_status",
+            "governor"
+          ],
+          "properties": {
+            "battery_c": { "type": ["number", "null"] },
+            "skin_c": { "type": ["number", "null"] },
+            "battery_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+            "thermal_status": {
+              "type": ["string", "null"],
+              "enum": ["NONE", "LIGHT", "MODERATE", "SEVERE", "CRITICAL", "EMERGENCY", "SHUTDOWN", "UNKNOWN", null]
+            },
+            "governor": { "type": ["string", "null"] },
+            "timestamp_utc": { "type": ["string", "null"] },
+            "age_seconds": { "type": ["number", "null"], "minimum": 0 }
+          }
+        },
+        "post": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": [
+            "battery_c",
+            "skin_c",
+            "battery_pct",
+            "thermal_status",
+            "governor"
+          ],
+          "properties": {
+            "battery_c": { "type": ["number", "null"] },
+            "skin_c": { "type": ["number", "null"] },
+            "battery_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+            "thermal_status": {
+              "type": ["string", "null"],
+              "enum": ["NONE", "LIGHT", "MODERATE", "SEVERE", "CRITICAL", "EMERGENCY", "SHUTDOWN", "UNKNOWN", null]
+            },
+            "governor": { "type": ["string", "null"] },
+            "timestamp_utc": { "type": ["string", "null"] },
+            "age_seconds": { "type": ["number", "null"], "minimum": 0 }
+          }
+        }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pp256",
+        "pp512",
+        "tg64",
+        "ttft_p50_ms",
+        "ttft_p95_ms",
+        "itl_p50_ms",
+        "itl_p95_ms",
+        "peak_ram_mib",
+        "wall_ms"
+      ],
+      "properties": {
+        "pp256": { "type": ["number", "null"], "minimum": 0 },
+        "pp512": { "type": ["number", "null"], "minimum": 0 },
+        "tg64": { "type": ["number", "null"], "minimum": 0 },
+        "ttft_p50_ms": { "type": ["number", "null"], "minimum": 0 },
+        "ttft_p95_ms": { "type": ["number", "null"], "minimum": 0 },
+        "itl_p50_ms": { "type": ["number", "null"], "minimum": 0 },
+        "itl_p95_ms": { "type": ["number", "null"], "minimum": 0 },
+        "peak_ram_mib": { "type": ["number", "null"], "minimum": 0 },
+        "wall_ms": { "type": ["number", "null"], "minimum": 0 }
+      }
+    },
+    "parity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "exact_match",
+        "token_digest_sha256",
+        "baseline_digest_sha256",
+        "divergence_offset"
+      ],
+      "properties": {
+        "exact_match": { "type": ["boolean", "null"] },
+        "token_digest_sha256": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "baseline_digest_sha256": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "divergence_offset": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        }
+      }
+    },
+    "faults": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "new_faults"],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["CLEAN", "FAULT", "UNAVAILABLE", "NOT_RUN"]
+        },
+        "new_faults": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "disposition": {
+      "type": "string",
+      "enum": [
+        "keep",
+        "revert",
+        "rejected_parity",
+        "rejected_slowdown",
+        "aborted",
+        "pass",
+        "fail"
+      ]
+    },
+    "failure_reason": {
+      "type": ["string", "null"]
+    },
+    "freesched_stats": {
+      "type": ["object", "null"]
+    },
+    "self_test_cases": {
+      "type": ["object", "null"]
+    }
+  }
+}

@@ -7,11 +7,10 @@
  * through libfreesched.so's frozen 6-symbol fs_priv_sme2_*_v1 ABI:
  *   - 1T SME2 F16->F32 FMOPA prefill (M >= 2) via fs_priv_sme2_mul_mat_packed_v1
  *   - Multi-thread ARMv8.6 USDOT / ARMv8.2 SDOT / NEON SMLAL decode (M == 1)
- *     via fs_priv_sme2_gemv_packed_slice_v1 using ggml_threadpool_chunk_{set,add}:
- *       * 2*nth dynamic chunks for dense MUL_MAT
- *       * whole-expert stealing for MoE MUL_MAT_ID when n_used >= nth
- *       * synchronized init barrier, identical slice_count per op, bounds-checked
- *         claims, strictly disjoint output slices, no redundant trailing barrier
+ *     via fs_priv_sme2_gemv_packed_slice_v1 using zero-barrier static partitioning:
+ *       * balanced panel slices (slice_idx = ith, slice_count = nth) for dense MUL_MAT
+ *       * strided whole-expert ownership for MoE MUL_MAT_ID when n_used >= nth
+ *       * strictly disjoint output slices relying on ggml-cpu's per-node barrier
  *   - Safe MADV_DONTNEED eviction of read-only mmap'd GGUF source pages ONLY
  *     when explicitly authorized by an active LLAMA_LOAD_MODE_MMAP load AND
  *     confirmed read-only file-backed via live /proc/self/maps inspection
@@ -312,14 +311,57 @@ bool compute_packed_expert_layout(const Sme2Abi& abi,
   if (!ggml_type_to_fs_weight_dtype(t->type, &w_dtype)) return false;
   const uint32_t k_dim = static_cast<uint32_t>(t->ne[0]);
   const uint32_t n_dim = static_cast<uint32_t>(t->ne[1]);
-  if (abi.supports(kFsPrivSme2AbiV1, w_dtype, 2u, n_dim, k_dim, kFsPrivSme2FlagFastF16) != 1) {
-    return false;
+
+  /* Lock-free thread-local shape cache: an LLM graph reuses ~6 distinct (dtype, n, k) shapes
+   * across hundreds of ops per token, avoiding repeated ABI support/size queries on hot decode. */
+  struct LayoutCacheEntry {
+    int32_t  w_dtype = 0;
+    uint32_t n_dim = 0;
+    uint32_t k_dim = 0;
+    bool     valid = false;
+    bool     supported = false;
+    size_t   packed_one_bytes = 0;
+    size_t   expert_stride_bytes = 0;
+  };
+  constexpr size_t kCacheSize = 32u;
+  thread_local LayoutCacheEntry cache[kCacheSize];
+  const size_t slot =
+      ((static_cast<size_t>(w_dtype) * 2654435761u) ^
+       (static_cast<size_t>(n_dim) * 40503u) ^
+       (static_cast<size_t>(k_dim) * 12289u)) &
+      (kCacheSize - 1u);
+  LayoutCacheEntry& entry = cache[slot];
+  if (entry.valid && entry.w_dtype == w_dtype && entry.n_dim == n_dim && entry.k_dim == k_dim) {
+    if (!entry.supported) return false;
+    out->w_dtype = w_dtype;
+    out->n_dim = n_dim;
+    out->k_dim = k_dim;
+    out->packed_one_bytes = entry.packed_one_bytes;
+    out->expert_stride_bytes = entry.expert_stride_bytes;
+    return true;
   }
-  const size_t packed_one =
-      abi.packed_size(kFsPrivSme2AbiV1, w_dtype, n_dim, k_dim, kFsPrivSme2FlagFastF16);
-  if (packed_one == 0u) return false;
-  const size_t stride = align_up_size(packed_one, kPackAlignBytes);
-  if (stride < packed_one) return false;
+
+  bool ok = false;
+  size_t packed_one = 0u;
+  size_t stride = 0u;
+  if (abi.supports(kFsPrivSme2AbiV1, w_dtype, 2u, n_dim, k_dim, kFsPrivSme2FlagFastF16) == 1) {
+    packed_one = abi.packed_size(kFsPrivSme2AbiV1, w_dtype, n_dim, k_dim, kFsPrivSme2FlagFastF16);
+    if (packed_one != 0u) {
+      stride = align_up_size(packed_one, kPackAlignBytes);
+      if (stride >= packed_one) {
+        ok = true;
+      }
+    }
+  }
+  entry.w_dtype = w_dtype;
+  entry.n_dim = n_dim;
+  entry.k_dim = k_dim;
+  entry.valid = true;
+  entry.supported = ok;
+  entry.packed_one_bytes = packed_one;
+  entry.expert_stride_bytes = stride;
+  if (!ok) return false;
+
   out->w_dtype = w_dtype;
   out->n_dim = n_dim;
   out->k_dim = k_dim;
@@ -373,33 +415,25 @@ class FreeSchedTensorTraits final : public ggml::cpu::tensor_traits {
     const size_t a_elem_bytes = (a_dtype == kFsDtypeF16) ? sizeof(uint16_t) : sizeof(float);
     const size_t a_row_bytes = static_cast<size_t>(layout.k_dim) * a_elem_bytes;
 
-    /* Hot decode path (M == 1): dispatch fs_priv_sme2_gemv_packed_slice_v1 directly on
-     * ggml-cpu's threadpool with 2*nth dynamic chunks (D13 #1-#5). */
+    /* Hot decode path (M == 1): static balanced panel partitioning (slice_idx = ith,
+     * slice_count = nth) across ggml-cpu's threadpool. Eliminates the extra pre-op
+     * ggml_barrier + chunk_set/chunk_add synchronization tax and halves per-op activation
+     * quantization (1 slice per thread instead of 2), while relying on ggml-cpu's node
+     * barrier between ops for visibility. */
     if (m_dim == 1) {
-      const uint32_t batches = static_cast<uint32_t>(ne12 * ne13);
-      /* D13 #2: identical slice_count across every thread for the entire op. */
-      const uint32_t slice_count = (nth <= 1) ? 1u : static_cast<uint32_t>(nth * 2);
-      const uint32_t total_chunks = batches * slice_count;
-
-      if (nth > 1) {
-        /* D13 #1: single synchronized chunk-counter initialization before any chunk claim. */
-        if (ith == 0) {
-          ggml_threadpool_chunk_set(params->threadpool, nth);
-        }
-        ggml_barrier(params->threadpool);
+      if (ith < 0 || ith >= nth) {
+        return true;
       }
+      const uint32_t batches = static_cast<uint32_t>(ne12 * ne13);
+      const uint32_t slice_count = static_cast<uint32_t>(nth);
+      const uint32_t s_idx = static_cast<uint32_t>(ith);
 
       thread_local std::vector<float> tl_bf16_row;
       if (src1_is_bf16 && tl_bf16_row.size() < layout.k_dim) {
         tl_bf16_row.resize(layout.k_dim);
       }
 
-      int cur = (nth <= 1) ? 0 : ith;
-      /* D13 #3 & #4: bounds-checked exactly-once claims with strictly disjoint output slices. */
-      while (cur >= 0 && static_cast<uint32_t>(cur) < total_chunks) {
-        const uint32_t ucur = static_cast<uint32_t>(cur);
-        const uint32_t b = ucur / slice_count;
-        const uint32_t s_idx = ucur % slice_count;
+      for (uint32_t b = 0u; b < batches; ++b) {
         const int64_t i2 = static_cast<int64_t>(b % static_cast<uint32_t>(ne12));
         const int64_t i3 = static_cast<int64_t>(b / static_cast<uint32_t>(ne12));
 
@@ -434,19 +468,13 @@ class FreeSchedTensorTraits final : public ggml::cpu::tensor_traits {
           g_direct_fallbacks.fetch_add(1u, std::memory_order_relaxed);
           GGML_ABORT("FreeSched CPU_SME2 gemv_packed_slice failed rc=%d", rc);
         }
-
-        if (nth <= 1) {
-          ++cur;
-        } else {
-          cur = ggml_threadpool_chunk_add(params->threadpool, 1);
-        }
       }
 
       if (ith == 0) {
         g_sme2_active.store(1, std::memory_order_relaxed);
         g_decode_dispatches.fetch_add(1u, std::memory_order_relaxed);
       }
-      /* D13 #5: ggml-cpu.c executes ggml_barrier after every node (and mul_mat_scale has its own
+      /* ggml-cpu.c executes ggml_barrier after every node (and mul_mat_scale has its own
        * barrier if dst->src[2] != nullptr); no redundant trailing barrier needed. */
       return true;
     }
@@ -563,33 +591,29 @@ class FreeSchedTensorTraits final : public ggml::cpu::tensor_traits {
     const auto* ids_base = static_cast<const uint8_t*>(ids->data);
     auto* dst_base = static_cast<uint8_t*>(dst->data);
 
-    /* MoE decode path (n_tokens == 1):
-     *   - When n_used >= nth: whole-expert stealing across ggml-cpu threads (each expert
-     *     runs slice_idx=0, slice_count=1 so activation quantization happens once per expert).
-     *   - When n_used < nth: dynamic 2*nth column slicing across active expert slots. */
+    /* MoE decode path (n_tokens == 1): zero-barrier static partitioning across ggml-cpu threads.
+     *   - When n_used >= nth: strided whole-expert ownership (s = ith, ith + nth, ...) so each
+     *     expert runs slice_idx=0, slice_count=1 and disjoint dst rows never require a pre-barrier.
+     *   - When n_used < nth: static balanced column slicing (slice_idx = ith, slice_count = nth)
+     *     across every active expert slot with zero pre-op barrier. */
     if (n_tokens == 1) {
+      if (ith < 0 || ith >= nth) {
+        return true;
+      }
       thread_local std::vector<float> tl_bf16_row;
       if (src1_is_bf16 && tl_bf16_row.size() < layout.k_dim) {
         tl_bf16_row.resize(layout.k_dim);
       }
 
       if (n_used >= nth && nth > 1) {
-        /* D13 #1: synchronized chunk-counter init. */
-        if (ith == 0) {
-          ggml_threadpool_chunk_set(params->threadpool, nth);
-        }
-        ggml_barrier(params->threadpool);
-
-        int s = ith;
-        /* D13 #2-#4: slice_count=1 identical across op; each claimed s owns disjoint dst row s. */
-        while (s >= 0 && static_cast<int64_t>(s) < n_used) {
+        for (int64_t s = static_cast<int64_t>(ith); s < n_used; s += static_cast<int64_t>(nth)) {
           const int32_t expert =
               *reinterpret_cast<const int32_t*>(ids_base + static_cast<size_t>(s) * ids->nb[0]);
           uint8_t* c_ptr = dst_base + static_cast<size_t>(s) * dst->nb[1];
           if (expert < 0 || static_cast<int64_t>(expert) >= n_experts) {
             std::memset(c_ptr, 0, c_row_bytes);
           } else {
-            const int64_t s1 = static_cast<int64_t>(s) % src1->ne[1];
+            const int64_t s1 = s % src1->ne[1];
             const void* a_ptr = src1_base + static_cast<size_t>(s1) * src1->nb[1];
             if (src1_is_bf16) {
               widen_bf16_row_to_f32(a_ptr, tl_bf16_row.data(), layout.k_dim);
@@ -618,22 +642,11 @@ class FreeSchedTensorTraits final : public ggml::cpu::tensor_traits {
               GGML_ABORT("FreeSched CPU_SME2 MoE gemv_packed_slice failed rc=%d", rc);
             }
           }
-          s = ggml_threadpool_chunk_add(params->threadpool, 1);
         }
       } else {
-        const uint32_t slice_count = (nth <= 1) ? 1u : static_cast<uint32_t>(nth * 2);
-        const uint64_t total_tasks = static_cast<uint64_t>(n_used) * slice_count;
-        if (nth > 1) {
-          if (ith == 0) {
-            ggml_threadpool_chunk_set(params->threadpool, nth);
-          }
-          ggml_barrier(params->threadpool);
-        }
-        int cur = (nth <= 1) ? 0 : ith;
-        while (cur >= 0 && static_cast<uint64_t>(cur) < total_tasks) {
-          const uint64_t ucur = static_cast<uint64_t>(cur);
-          const int64_t s = static_cast<int64_t>(ucur / slice_count);
-          const uint32_t s_idx = static_cast<uint32_t>(ucur % slice_count);
+        const uint32_t slice_count = static_cast<uint32_t>(nth);
+        const uint32_t s_idx = static_cast<uint32_t>(ith);
+        for (int64_t s = 0; s < n_used; ++s) {
           const int32_t expert =
               *reinterpret_cast<const int32_t*>(ids_base + static_cast<size_t>(s) * ids->nb[0]);
           uint8_t* c_ptr = dst_base + static_cast<size_t>(s) * dst->nb[1];
@@ -671,11 +684,6 @@ class FreeSchedTensorTraits final : public ggml::cpu::tensor_traits {
               g_direct_fallbacks.fetch_add(1u, std::memory_order_relaxed);
               GGML_ABORT("FreeSched CPU_SME2 MoE sliced gemv failed rc=%d", rc);
             }
-          }
-          if (nth <= 1) {
-            ++cur;
-          } else {
-            cur = ggml_threadpool_chunk_add(params->threadpool, 1);
           }
         }
       }
