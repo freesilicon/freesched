@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <mutex>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -40,6 +41,12 @@ fs_sme2_get_telemetry_fn   g_fs_get_telemetry = nullptr;
 fs_sme2_reset_counters_fn  g_fs_reset_counters = nullptr;
 fs_sme2_clear_telemetry_fn g_fs_clear_telemetry = nullptr;
 fs_sme2_set_mmap_evict_fn  g_fs_set_mmap_evict = nullptr;
+using ggml_threadpool_new_fn = ggml_threadpool_t (*)(struct ggml_threadpool_params*);
+using ggml_threadpool_free_fn = void (*)(ggml_threadpool_t);
+using ggml_threadpool_pause_fn = void (*)(ggml_threadpool_t);
+ggml_threadpool_new_fn     g_tp_new = nullptr;
+ggml_threadpool_free_fn    g_tp_free = nullptr;
+ggml_threadpool_pause_fn   g_tp_pause = nullptr;
 std::atomic<bool> g_cancel_requested{false};
 
 /* Direct libfreesched.so probe for processes (e.g. UI Hardware inspector) that query SME2
@@ -101,12 +108,39 @@ void set_error(const std::string& msg) {
 struct LoadedModelHandle {
   llama_model* model = nullptr;
   FILE* fp = nullptr;
+  ggml_threadpool_t threadpool = nullptr;
+  std::mutex generate_mutex;
   int32_t n_ctx = 512;
   int32_t n_threads = 4;
   int32_t n_gpu_layers_requested = 0;
   int32_t n_gpu_layers_offloaded = 0;
   bool mmap_used = false;
   bool use_vulkan = false;
+};
+
+struct ContextThreadpoolGuard {
+  llama_context* ctx = nullptr;
+  ggml_threadpool_t threadpool = nullptr;
+  ~ContextThreadpoolGuard() {
+    if (ctx) {
+      if (threadpool) {
+        llama_detach_threadpool(ctx);
+        if (g_tp_pause) {
+          g_tp_pause(threadpool);
+        }
+      }
+      llama_free(ctx);
+    }
+  }
+};
+
+struct SamplerGuard {
+  llama_sampler* smpl = nullptr;
+  ~SamplerGuard() {
+    if (smpl) {
+      llama_sampler_free(smpl);
+    }
+  }
 };
 
 /* Return length of prefix consisting of complete UTF-8 sequences (plus any invalid bytes
@@ -385,6 +419,12 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeInitBackends(
       ggml_backend_reg_get_proc_address(cpu_reg, "fs_sme2_clear_telemetry"));
   g_fs_set_mmap_evict = reinterpret_cast<fs_sme2_set_mmap_evict_fn>(
       ggml_backend_reg_get_proc_address(cpu_reg, "fs_sme2_set_mmap_evict"));
+  g_tp_new = reinterpret_cast<ggml_threadpool_new_fn>(
+      ggml_backend_reg_get_proc_address(cpu_reg, "ggml_threadpool_new"));
+  g_tp_free = reinterpret_cast<ggml_threadpool_free_fn>(
+      ggml_backend_reg_get_proc_address(cpu_reg, "ggml_threadpool_free"));
+  g_tp_pause = reinterpret_cast<ggml_threadpool_pause_fn>(
+      ggml_backend_reg_get_proc_address(cpu_reg, "ggml_threadpool_pause"));
 
   if (want_vk) {
     if (want_no_f16) {
@@ -644,6 +684,12 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeUnloadModel(
   if (g_fs_clear_telemetry) {
     g_fs_clear_telemetry();
   }
+  if (h->threadpool) {
+    if (g_tp_free) {
+      g_tp_free(h->threadpool);
+    }
+    h->threadpool = nullptr;
+  }
   if (h->model) {
     llama_model_free(h->model);
     h->model = nullptr;
@@ -664,6 +710,7 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
     set_error("invalid generation arguments");
     return nullptr;
   }
+  std::lock_guard<std::mutex> gen_lock(h->generate_mutex);
   if (g_cancel_requested.load(std::memory_order_relaxed)) {
     if (out_stats) {
       const jsize n = env->GetArrayLength(out_stats);
@@ -698,6 +745,14 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
     set_error("llama_init_from_model failed");
     return nullptr;
   }
+  if (h->n_threads > 1 && !h->threadpool && g_tp_new && g_tp_free && g_tp_pause) {
+    ggml_threadpool_params tpp = ggml_threadpool_params_default(h->n_threads);
+    h->threadpool = g_tp_new(&tpp);
+  }
+  if (h->threadpool) {
+    llama_attach_threadpool(ctx, h->threadpool, h->threadpool);
+  }
+  ContextThreadpoolGuard ctx_guard{ctx, h->threadpool};
 
   std::vector<llama_token> prompt_tokens(prompt.size() + 32);
   int32_t n_prompt = llama_tokenize(
@@ -710,7 +765,6 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
         prompt_tokens.data(), static_cast<int32_t>(prompt_tokens.size()), true, true);
   }
   if (n_prompt <= 0) {
-    llama_free(ctx);
     set_error("prompt tokenization failed");
     return nullptr;
   }
@@ -727,6 +781,7 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
 
   llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
   llama_sampler* smpl = llama_sampler_chain_init(sparams);
+  SamplerGuard smpl_guard{smpl};
   llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
 
   jmethodID on_token_mid = nullptr;
@@ -749,8 +804,6 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
     const int32_t chunk = (n_prompt - off < batch_cap) ? (n_prompt - off) : batch_cap;
     llama_batch batch = llama_batch_get_one(prompt_tokens.data() + off, chunk);
     if (llama_decode(ctx, batch) != 0) {
-      llama_sampler_free(smpl);
-      llama_free(ctx);
       set_error("prompt prefill llama_decode failed");
       return nullptr;
     }
@@ -809,8 +862,6 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
     llama_batch next_batch = llama_batch_get_one(&next_tok, 1);
     if (llama_decode(ctx, next_batch) != 0) {
       set_error("decode step llama_decode failed");
-      llama_sampler_free(smpl);
-      llama_free(ctx);
       return nullptr;
     }
   }
@@ -855,8 +906,6 @@ Java_com_freesilicon_freesched_llamacpp_LlamaCppNative_nativeGenerateGreedy(
     env->SetIntArrayRegion(out_token_ids, 0, copy_n, generated_ids.data());
   }
 
-  llama_sampler_free(smpl);
-  llama_free(ctx);
   (void)contains_ci;
   g_last_error.clear();
   return to_jstring(env, output);

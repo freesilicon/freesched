@@ -45,6 +45,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <mutex>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -370,6 +371,57 @@ bool compute_packed_expert_layout(const Sme2Abi& abi,
   return true;
 }
 
+/* Zero-barrier lock-free alternating-slot work-stealing state keyed by ggml_threadpool*.
+ * Safe because ggml-cpu executes ggml_barrier(tp) after every node (and at graph end),
+ * and abort_callback only stops execution at node_n + 1 after the barrier. The nth-th
+ * thread finishing slot s resets the inactive slot (s ^ 1) and publishes cur_slot = s ^ 1
+ * with release semantics; the next op's acquire load observes clean {0, 0} with zero extra
+ * barrier and zero mutex on the hot path (thread_local cache). */
+struct DynPoolSlot {
+  alignas(64) std::atomic<uint32_t> next_chunk{0u};
+  alignas(64) std::atomic<uint32_t> done_count{0u};
+};
+
+struct DynPoolState {
+  alignas(64) std::atomic<uint32_t> cur_slot{0u};
+  DynPoolSlot slots[2];
+};
+
+constexpr size_t kMaxDynPools = 32u;
+
+struct DynPoolTable {
+  std::mutex   mu;
+  uintptr_t    keys[kMaxDynPools] = {};
+  DynPoolState states[kMaxDynPools];
+  size_t       count = 0u;
+};
+
+DynPoolState* get_dyn_pool_state(uintptr_t tp_key) {
+  if (tp_key == 0u) return nullptr;
+  thread_local uintptr_t     tl_tp_key = 0u;
+  thread_local DynPoolState* tl_dyn_state = nullptr;
+  if (tl_tp_key == tp_key && tl_dyn_state != nullptr) {
+    return tl_dyn_state;
+  }
+  static DynPoolTable table;
+  std::lock_guard<std::mutex> lock(table.mu);
+  for (size_t i = 0u; i < table.count; ++i) {
+    if (table.keys[i] == tp_key) {
+      tl_tp_key = tp_key;
+      tl_dyn_state = &table.states[i];
+      return tl_dyn_state;
+    }
+  }
+  if (table.count >= kMaxDynPools) {
+    return nullptr;
+  }
+  const size_t idx = table.count++;
+  table.keys[idx] = tp_key;
+  tl_tp_key = tp_key;
+  tl_dyn_state = &table.states[idx];
+  return tl_dyn_state;
+}
+
 class FreeSchedTensorTraits final : public ggml::cpu::tensor_traits {
  public:
   bool work_size(int /*n_threads*/, const struct ggml_tensor* /*op*/, size_t& size) override {
@@ -415,38 +467,41 @@ class FreeSchedTensorTraits final : public ggml::cpu::tensor_traits {
     const size_t a_elem_bytes = (a_dtype == kFsDtypeF16) ? sizeof(uint16_t) : sizeof(float);
     const size_t a_row_bytes = static_cast<size_t>(layout.k_dim) * a_elem_bytes;
 
-    /* Hot decode path (M == 1): static balanced panel partitioning (slice_idx = ith,
-     * slice_count = nth) across ggml-cpu's threadpool. Eliminates the extra pre-op
-     * ggml_barrier + chunk_set/chunk_add synchronization tax and halves per-op activation
-     * quantization (1 slice per thread instead of 2), while relying on ggml-cpu's node
-     * barrier between ops for visibility. */
+    /* Hot decode path (M == 1): zero-barrier lock-free alternating-slot dynamic chunk
+     * stealing across ggml-cpu's threadpool for wide dense single-batch MUL_MAT
+     * (n_dim >= nth*512 && n_dim >= k_dim, n_chunks = 2*nth), balancing heterogeneous core
+     * speeds without re-quantizing narrow/tall projections or adding an extra pre-op barrier.
+     * Falls back cleanly to static panel partitioning (slice_idx = ith, slice_count = nth)
+     * when batches > 1, nth == 1, narrow/tall shape, null threadpool, or pool table full. */
     if (m_dim == 1) {
       if (ith < 0 || ith >= nth) {
         return true;
       }
       const uint32_t batches = static_cast<uint32_t>(ne12 * ne13);
-      const uint32_t slice_count = static_cast<uint32_t>(nth);
-      const uint32_t s_idx = static_cast<uint32_t>(ith);
 
       thread_local std::vector<float> tl_bf16_row;
       if (src1_is_bf16 && tl_bf16_row.size() < layout.k_dim) {
         tl_bf16_row.resize(layout.k_dim);
       }
 
-      for (uint32_t b = 0u; b < batches; ++b) {
-        const int64_t i2 = static_cast<int64_t>(b % static_cast<uint32_t>(ne12));
-        const int64_t i3 = static_cast<int64_t>(b / static_cast<uint32_t>(ne12));
+      DynPoolState* dyn_state = nullptr;
+      if (batches == 1u && nth > 1 && params->threadpool != nullptr &&
+          static_cast<uint64_t>(layout.n_dim) >= static_cast<uint64_t>(nth) * 512u &&
+          layout.n_dim >= layout.k_dim) {
+        dyn_state = get_dyn_pool_state(reinterpret_cast<uintptr_t>(params->threadpool));
+      }
 
-        const void* a_ptr = static_cast<const uint8_t*>(src1->data) +
-                            static_cast<size_t>(i3) * src1->nb[3] +
-                            static_cast<size_t>(i2) * src1->nb[2];
+      if (dyn_state != nullptr) {
+        const void* a_ptr = src1->data;
         if (src1_is_bf16) {
           widen_bf16_row_to_f32(a_ptr, tl_bf16_row.data(), layout.k_dim);
           a_ptr = tl_bf16_row.data();
         }
-        void* c_ptr = static_cast<uint8_t*>(dst->data) +
-                      static_cast<size_t>(i3) * dst->nb[3] +
-                      static_cast<size_t>(i2) * dst->nb[2];
+        void* c_ptr = dst->data;
+
+        const uint32_t s = dyn_state->cur_slot.load(std::memory_order_acquire);
+        DynPoolSlot&   slot = dyn_state->slots[s];
+        const uint32_t n_chunks = static_cast<uint32_t>(nth) * 2u;
 
         FsPrivSme2GemvPackedSliceV1Args gargs{};
         gargs.struct_size = static_cast<uint32_t>(sizeof(gargs));
@@ -460,13 +515,67 @@ class FreeSchedTensorTraits final : public ggml::cpu::tensor_traits {
         gargs.dst_dtype = kFsDtypeF32;
         gargs.n_dim = layout.n_dim;
         gargs.k_dim = layout.k_dim;
-        gargs.slice_idx = s_idx;
-        gargs.slice_count = slice_count;
+        gargs.slice_count = n_chunks;
 
-        const int32_t rc = abi.gemv_packed_slice(&gargs);
-        if (rc != kFsOk) {
-          g_direct_fallbacks.fetch_add(1u, std::memory_order_relaxed);
-          GGML_ABORT("FreeSched CPU_SME2 gemv_packed_slice failed rc=%d", rc);
+        for (;;) {
+          const uint32_t chunk = slot.next_chunk.fetch_add(1u, std::memory_order_relaxed);
+          if (chunk >= n_chunks) {
+            break;
+          }
+          gargs.slice_idx = chunk;
+          const int32_t rc = abi.gemv_packed_slice(&gargs);
+          if (rc != kFsOk) {
+            g_direct_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+            GGML_ABORT("FreeSched CPU_SME2 gemv_packed_slice failed rc=%d", rc);
+          }
+        }
+
+        if (slot.done_count.fetch_add(1u, std::memory_order_acq_rel) ==
+            static_cast<uint32_t>(nth) - 1u) {
+          const uint32_t ns = s ^ 1u;
+          dyn_state->slots[ns].next_chunk.store(0u, std::memory_order_relaxed);
+          dyn_state->slots[ns].done_count.store(0u, std::memory_order_relaxed);
+          dyn_state->cur_slot.store(ns, std::memory_order_release);
+        }
+      } else {
+        const uint32_t slice_count = static_cast<uint32_t>(nth);
+        const uint32_t s_idx = static_cast<uint32_t>(ith);
+
+        for (uint32_t b = 0u; b < batches; ++b) {
+          const int64_t i2 = static_cast<int64_t>(b % static_cast<uint32_t>(ne12));
+          const int64_t i3 = static_cast<int64_t>(b / static_cast<uint32_t>(ne12));
+
+          const void* a_ptr = static_cast<const uint8_t*>(src1->data) +
+                              static_cast<size_t>(i3) * src1->nb[3] +
+                              static_cast<size_t>(i2) * src1->nb[2];
+          if (src1_is_bf16) {
+            widen_bf16_row_to_f32(a_ptr, tl_bf16_row.data(), layout.k_dim);
+            a_ptr = tl_bf16_row.data();
+          }
+          void* c_ptr = static_cast<uint8_t*>(dst->data) +
+                        static_cast<size_t>(i3) * dst->nb[3] +
+                        static_cast<size_t>(i2) * dst->nb[2];
+
+          FsPrivSme2GemvPackedSliceV1Args gargs{};
+          gargs.struct_size = static_cast<uint32_t>(sizeof(gargs));
+          gargs.abi_version = kFsPrivSme2AbiV1;
+          gargs.flags = kFsPrivSme2FlagFastF16;
+          gargs.packed_src0 = src0->data;
+          gargs.packed_src0_bytes = layout.packed_one_bytes;
+          gargs.src1 = a_ptr;
+          gargs.dst = c_ptr;
+          gargs.src1_dtype = a_dtype;
+          gargs.dst_dtype = kFsDtypeF32;
+          gargs.n_dim = layout.n_dim;
+          gargs.k_dim = layout.k_dim;
+          gargs.slice_idx = s_idx;
+          gargs.slice_count = slice_count;
+
+          const int32_t rc = abi.gemv_packed_slice(&gargs);
+          if (rc != kFsOk) {
+            g_direct_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+            GGML_ABORT("FreeSched CPU_SME2 gemv_packed_slice failed rc=%d", rc);
+          }
         }
       }
 
