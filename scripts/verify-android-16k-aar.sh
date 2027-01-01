@@ -30,27 +30,42 @@ if [ -z "$READELF" ] || ! command -v "$READELF" >/dev/null 2>&1 && [ ! -x "$READ
   exit 1
 fi
 
+TMP_DIRS=()
+cleanup_tmp() {
+  local d
+  for d in "${TMP_DIRS[@]+"${TMP_DIRS[@]}"}"; do
+    rm -rf "$d"
+  done
+}
+trap cleanup_tmp EXIT
+
 check_so() {
   local so="$1"
+  local phdrs
+  if ! phdrs="$("$READELF" -lW "$so")"; then
+    echo "ERROR: readelf failed on $so" >&2
+    return 1
+  fi
   local aligns
-  aligns="$("$READELF" -lW "$so" | awk '$1=="LOAD" {print $NF}')"
+  aligns="$(printf '%s\n' "$phdrs" | awk '$1=="LOAD" {print $2, $3, $NF}')" || return 1
   if [ -z "$aligns" ]; then
     echo "ERROR: no LOAD segments in $so" >&2
     return 1
   fi
-  local a
-  for a in $aligns; do
-    local dec
-    dec=$((a))
-    if [ "$dec" -lt 16384 ]; then
-      echo "ERROR: $so LOAD segment alignment $a < 16384 (16 KiB)" >&2
+  local p_off p_vaddr p_align
+  while read -r p_off p_vaddr p_align; do
+    local a_dec=$((p_align)) o_dec=$((p_off)) v_dec=$((p_vaddr))
+    if [ "$a_dec" -lt 16384 ] || [ $((a_dec & (a_dec - 1))) -ne 0 ] || \
+       [ $((o_dec % a_dec)) -ne $((v_dec % a_dec)) ] || \
+       [ $((o_dec % 16384)) -ne $((v_dec % 16384)) ]; then
+      echo "ERROR: $so invalid LOAD alignment (off=$p_off vaddr=$p_vaddr align=$p_align)" >&2
       return 1
     fi
-  done
+  done <<< "$aligns"
   local bytes
   bytes="$(wc -c < "$so" | tr -d ' ')"
   local align_summary
-  align_summary="$(echo "$aligns" | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+  align_summary="$(printf '%s\n' "$aligns" | awk '{print $3}' | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
   echo "OK 16 KiB LOAD alignment: $so (bytes=${bytes}, PT_LOAD align=[${align_summary}])"
 }
 
@@ -62,15 +77,31 @@ for artifact in "$@"; do
       ;;
     *.aar|*.apk)
       TMP="$(mktemp -d)"
-      # shellcheck disable=SC2064
-      trap "rm -rf \"$TMP\"" EXIT
-      # Reject zip-slip entries before extraction (defense in depth).
-      python3 - "$artifact" <<'PY' || FAIL=1
-import sys, zipfile
-for name in zipfile.ZipFile(sys.argv[1]).namelist():
-    if name.startswith(("/", "\\")) or ".." in name.replace("\\", "/").split("/"):
-        print(f"ERROR: zip-slip entry in {sys.argv[1]}: {name}", file=sys.stderr)
-        sys.exit(1)
+      TMP_DIRS+=("$TMP")
+      # Reject zip-slip, symlink, and duplicate .so entries before extraction.
+      python3 - "$artifact" <<'PY' || { FAIL=1; continue; }
+import stat, sys, zipfile
+path = sys.argv[1]
+seen_so = set()
+bad = []
+with zipfile.ZipFile(path) as zf:
+    infos = zf.infolist()
+    names = {i.filename for i in infos}
+    for info in infos:
+        name = info.filename
+        if name.startswith(("/", "\\")) or ".." in name.replace("\\", "/").split("/"):
+            bad.append(f"ERROR: zip-slip entry in {path}: {name}")
+        if stat.S_ISLNK((info.external_attr >> 16) & 0o170000):
+            bad.append(f"ERROR: symlink entry rejected in {path}: {name}")
+        if name.endswith(".so"):
+            if name in seen_so:
+                bad.append(f"ERROR: duplicate .so entry in {path}: {name}")
+            seen_so.add(name)
+    if path.endswith(".aar") and not ({"LICENSE", "META-INF/LICENSE"} & names):
+        bad.append(f"ERROR: missing LICENSE or META-INF/LICENSE in {path} (L-02/L-07)")
+for msg in bad:
+    print(msg, file=sys.stderr)
+sys.exit(1 if bad else 0)
 PY
       unzip -o -q "$artifact" -d "$TMP"
       FOUND=0
@@ -125,13 +156,14 @@ PY
           echo "ERROR: zipalign -P 16 verification failed: $artifact" >&2
           FAIL=1
         fi
+      elif [ "${REQUIRE_ZIPALIGN:-0}" = "1" ]; then
+        echo "ERROR: zipalign not found and REQUIRE_ZIPALIGN=1 for $artifact" >&2
+        FAIL=1
       else
         echo "NOTE: zipalign not found; skipped zipalign -P 16 check for $artifact"
       fi
       AAR_BYTES="$(wc -c < "$artifact" | tr -d ' ')"
       echo "OK AAR package: $artifact (bytes=${AAR_BYTES})"
-      rm -rf "$TMP"
-      trap - EXIT
       ;;
     *)
       echo "ERROR: unsupported artifact (want .aar or .so): $artifact" >&2

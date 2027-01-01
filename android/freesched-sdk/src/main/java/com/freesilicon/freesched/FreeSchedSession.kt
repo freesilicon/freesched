@@ -1,3 +1,6 @@
+// Copyright 2026 FreeSilicon Contributors
+// SPDX-License-Identifier: Apache-2.0
+
 package com.freesilicon.freesched
 
 import android.content.Context

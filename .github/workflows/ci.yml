@@ -147,8 +147,8 @@ jobs:
             NDK_ROOT="$(find "$SDK_ROOT/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)"
           fi
           if [ -z "$NDK_ROOT" ] || [ ! -d "$NDK_ROOT" ]; then
-            echo "::warning::No Android NDK found on runner; skipping AAR ELF build"
-            exit 0
+            echo "::error::No Android NDK found on runner; Android/16KiB AAR verification cannot be skipped"
+            exit 1
           fi
           echo "Using NDK: $NDK_ROOT"
           SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -mindepth 3 -maxdepth 3 -path '*/bin/sdkmanager' -type f 2>/dev/null | sort -V | tail -n 1 || true)"
@@ -156,6 +156,7 @@ jobs:
             MISSING=""
             [ -d "$SDK_ROOT/cmake/3.22.1" ] || MISSING="$MISSING cmake;3.22.1"
             [ -d "$SDK_ROOT/platforms/android-35" ] || MISSING="$MISSING platforms;android-35"
+            [ -d "$SDK_ROOT/build-tools/35.0.0" ] || MISSING="$MISSING build-tools;35.0.0"
             if [ -n "$MISSING" ]; then
               (yes || true) | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
               # shellcheck disable=SC2086
@@ -179,5 +180,5 @@ jobs:
             gradle -p android :freesched-sdk:testDebugUnitTest :freesched-sdk:assembleRelease --no-daemon
           AAR="$(find android/freesched-sdk/build/outputs/aar -name '*-release.aar' | head -n 1)"
           test -n "$AAR"
-          READELF="$READELF" ZIPALIGN="$ZIPALIGN" ./scripts/verify-android-16k-aar.sh "$AAR"
+          REQUIRE_ZIPALIGN=1 READELF="$READELF" ZIPALIGN="$ZIPALIGN" ./scripts/verify-android-16k-aar.sh "$AAR"
 

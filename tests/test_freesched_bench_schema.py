@@ -57,20 +57,51 @@ def validate_bench_receipt(instance, schema):
                     f"{path}: forbidden path/URI pattern {pat.pattern!r} in {val!r}"
                 )
 
+    wl = instance["workload"]
     for idx, leg in enumerate(instance["legs"]):
         tel = leg["telemetry"]
-        if (
-            tel["energy_j_per_tok"] is not None
-            and tel["energy_measurement_source"] != "validated_power_rail"
+        tim = leg["timing"]
+        par = leg["parity"]
+        if tel["energy_j_per_tok"] is not None and (
+            tel["energy_measurement_source"] != "validated_power_rail"
+            or tel["energy_unvalidated_reason"] is not None
+            or tim["tokens_generated"] <= 0
         ):
             raise AssertionError(
-                f"$.legs[{idx}].telemetry: energy_j_per_tok must be null unless "
-                "energy_measurement_source is validated_power_rail"
+                f"$.legs[{idx}].telemetry: energy_j_per_tok requires validated_power_rail, "
+                "null energy_unvalidated_reason, and tokens_generated > 0"
+            )
+        if (
+            par["matching_prefix_tokens"] is not None
+            and par["total_compared_tokens"] is not None
+            and par["matching_prefix_tokens"] > par["total_compared_tokens"]
+        ):
+            raise AssertionError(
+                f"$.legs[{idx}].parity: matching_prefix_tokens exceeds total_compared_tokens"
             )
 
     if instance["validity"]["status"] == "valid":
+        if instance["validity"]["is_diagnostic_only"]:
+            raise AssertionError("$.validity: is_diagnostic_only must be false when status == valid")
+        if instance["validity"]["reasons"]:
+            raise AssertionError("$.validity: reasons must be empty when status == valid")
+        if not instance["model"]["hash_verified"]:
+            raise AssertionError("$.model: hash_verified must be true when validity.status == valid")
+        if wl["profile"] == "proof" and (wl["warmup_reps"] < 1 or wl["reps"] < 5):
+            raise AssertionError(
+                "$.workload: proof profile valid receipt requires warmup_reps >= 1 and reps >= 5"
+            )
         for idx, leg in enumerate(instance["legs"]):
             drv = leg["driver"]
+            if leg["leg_id"] != "auto" and leg["actual_backend"] != leg["leg_id"]:
+                raise AssertionError(
+                    f"$.legs[{idx}]: actual_backend {leg['actual_backend']!r} != leg_id {leg['leg_id']!r}"
+                )
+            if len(leg["timing"]["ttft_ms_samples"]) != wl["reps"]:
+                raise AssertionError(
+                    f"$.legs[{idx}].timing: ttft_ms_samples length "
+                    f"{len(leg['timing']['ttft_ms_samples'])} != workload.reps {wl['reps']}"
+                )
             if leg["status"] != "ok":
                 raise AssertionError(
                     f"$.legs[{idx}]: valid receipt cannot have leg status {leg['status']!r}"
