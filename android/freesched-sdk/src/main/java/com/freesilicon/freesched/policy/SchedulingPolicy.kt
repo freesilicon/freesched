@@ -37,7 +37,7 @@ data class MemoryEligibility(
  * Pixel configurations and conservatively on unknown hardware.
  */
 object SchedulingPolicy {
-    const val PROMOTION_TABLE_VERSION = "0.1.0"
+    const val PROMOTION_TABLE_VERSION = "0.1.1"
     const val CPU_DEFAULT_REASON = "cpu_default_measured_fastest_v0_1"
     const val CPU_UNKNOWN_DEVICE_REASON = "cpu_conservative_unknown_device"
 

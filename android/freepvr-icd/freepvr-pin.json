@@ -1,11 +1,11 @@
 {
   "schema": "freesched.freepvr_pin.v1",
   "repo": "freesilicon/mesa",
-  "tag": "freepvr-android-fd3e5be7",
-  "commit": "fd3e5be7c83f9eb27e9051d25bae6fd6544aad66",
-  "asset_name": "freepvr-volcanic-android-arm64-fd3e5be7.adpkg.zip",
-  "asset_url": "https://github.com/freesilicon/mesa/releases/download/freepvr-android-fd3e5be7/freepvr-volcanic-android-arm64-fd3e5be7.adpkg.zip",
-  "asset_sha256": "68ade90d918fa2f74743656c7e879549fc2bed627cc5ff619ebc6f60050b8c3e",
+  "tag": "freepvr-android-c06aa88b",
+  "commit": "c06aa88b4508177a98a4728c098da7bb7d7c2f3f",
+  "asset_name": "freepvr-volcanic-android-arm64-c06aa88b.adpkg.zip",
+  "asset_url": "https://github.com/freesilicon/mesa/releases/download/freepvr-android-c06aa88b/freepvr-volcanic-android-arm64-c06aa88b.adpkg.zip",
+  "asset_sha256": "66800cb245f889e3b6520f8c2f0e78b2344a0dae8d8b0df0e5ee8b8f55f04da8",
   "so_name": "libvulkan_powervr_mesa.so",
-  "so_sha256": "2e2e6f9d91dde9f5708fb371691432ffa7932b72cc2feb9741861f735a271a46"
+  "so_sha256": "dfcc907b13b284f1ad1afb627185ba0958a67128a1b12d1caa36e5baad65bab3"
 }

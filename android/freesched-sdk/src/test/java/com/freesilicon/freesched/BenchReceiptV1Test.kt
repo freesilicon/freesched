@@ -32,9 +32,9 @@ class BenchReceiptV1Test {
         generatedAtUtc = "2026-12-28T18:00:00Z",
         validity = Validity(status = "valid", reasons = emptyList(), isDiagnosticOnly = false),
         app = AppInfo(
-            version = "0.1.0-phase1",
+            version = "0.1.1",
             buildType = "release",
-            sdkVersion = "0.1.0",
+            sdkVersion = "0.1.1",
             runtimeCommit = "7c3a2127f64eb579177cd73ac1a3d83f01a1d545",
             freepvrReleaseTag = "freepvr-android-079c657e",
             freepvrSoSha256 = "dd8bbbd48c27e1cd8fbf32eef6f47782f6f71cfed2feb806dfefa1419fe35ad6",
@@ -86,7 +86,7 @@ class BenchReceiptV1Test {
             requestedMode = "compare_all",
             autoSelectedBackend = "cpu",
             autoReason = "cpu_default_measured_fastest_v0_1",
-            promotionTableVersion = "0.1.0",
+            promotionTableVersion = "0.1.1",
         ),
         tpu = TpuInfo(directTransportStatus = "eacces_unrooted"),
         legs = listOf(

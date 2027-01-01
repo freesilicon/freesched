@@ -20,5 +20,7 @@ android/.gradle/
 android/.kotlin/
 android/**/.cxx/
 android/**/build/
+android-aar/.gradle/
+android-aar/.cxx/
 .DS_Store
 compile_commands.json

@@ -8,7 +8,7 @@ plugins {
     id("maven-publish")
 }
 
-val sdkVersion = (System.getenv("FREESCHED_SDK_VERSION") ?: "0.1.0").removePrefix("v")
+val sdkVersion = (System.getenv("FREESCHED_SDK_VERSION") ?: "0.1.1").removePrefix("v")
 
 android {
     namespace = "com.freesilicon.freesched"

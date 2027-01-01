@@ -255,9 +255,9 @@ class Phase1GateRunner(
                     isDiagnosticOnly = true,
                 ),
                 app = AppInfo(
-                    version = "0.1.0",
+                    version = "0.1.1",
                     buildType = "release",
-                    sdkVersion = "0.1.0",
+                    sdkVersion = "0.1.1",
                     runtimeCommit = LlamaCppRuntime.PINNED_LLAMACPP_COMMIT,
                     freepvrReleaseTag = FreePvrIcdProvider.RELEASE_TAG,
                     freepvrSoSha256 = FreePvrIcdProvider.SO_SHA256,
@@ -551,9 +551,9 @@ class Phase1GateRunner(
                 isDiagnosticOnly = validReasons.isNotEmpty(),
             ),
             app = AppInfo(
-                version = "0.1.0",
+                version = "0.1.1",
                 buildType = "release",
-                sdkVersion = "0.1.0",
+                sdkVersion = "0.1.1",
                 runtimeCommit = LlamaCppRuntime.PINNED_LLAMACPP_COMMIT,
                 freepvrReleaseTag = FreePvrIcdProvider.RELEASE_TAG,
                 freepvrSoSha256 = FreePvrIcdProvider.SO_SHA256,

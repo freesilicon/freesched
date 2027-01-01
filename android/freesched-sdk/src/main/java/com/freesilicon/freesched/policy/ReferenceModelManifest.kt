@@ -35,6 +35,12 @@ object ReferenceModelManifest {
     const val LFM3_1_7B_SHA256 =
         "3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4"
 
+    const val GRANITE_4_2_3B_ID = "granite-4-2-3b-q4km"
+    const val GRANITE_4_2_3B_FILENAME = "granite-4.2-3b-Q4_K_M.gguf"
+    const val GRANITE_4_2_3B_SIZE_BYTES = 2_244_011_552L
+    const val GRANITE_4_2_3B_SHA256 =
+        "e0406663965846ae22a403456eb826ccce5f450840491f71952f18a7cb78e7d5"
+
     const val GRANITE_4_2_8B_ID = "granite-4-2-8b-q4km"
     const val GRANITE_4_2_8B_FILENAME = "granite-4.2-8b-Q4_K_M.gguf"
     const val GRANITE_4_2_8B_SIZE_BYTES = 5_347_917_952L
@@ -69,6 +75,19 @@ object ReferenceModelManifest {
             isDefault = false,
             qualified = true,
             license = "LFM Open License v1.0",
+        ),
+        ReferenceModelEntry(
+            id = GRANITE_4_2_3B_ID,
+            displayName = "IBM Granite 4.2 3B Q4_K_M",
+            exactFilename = GRANITE_4_2_3B_FILENAME,
+            quantization = "Q4_K_M",
+            sizeBytes = GRANITE_4_2_3B_SIZE_BYTES,
+            sha256 = GRANITE_4_2_3B_SHA256,
+            downloadUrl = "https://huggingface.co/ibm-granite/granite-4.2-3b-GGUF/resolve/main/granite-4.2-3b-Q4_K_M.gguf",
+            minRamGbClass = 8,
+            isDefault = false,
+            qualified = true,
+            license = "Apache-2.0",
         ),
         ReferenceModelEntry(
             id = GRANITE_4_2_8B_ID,
