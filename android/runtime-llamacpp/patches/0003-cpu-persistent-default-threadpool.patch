@@ -1,0 +1,105 @@
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index a61aa2d..5b3e1da 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -110,6 +110,8 @@ static bool ggml_backend_cpu_is_extra_buffer_type(ggml_backend_buffer_type_t buf
+ struct ggml_backend_cpu_context {
+     int                 n_threads;
+     ggml_threadpool_t   threadpool;
++    ggml_threadpool_t   owned_threadpool;
++    int                 owned_n_threads;
+ 
+     uint8_t *           work_data;
+     size_t              work_size;
+@@ -126,8 +128,44 @@ static const char * ggml_backend_cpu_get_name(ggml_backend_t backend) {
+     GGML_UNUSED(backend);
+ }
+ 
++static ggml_threadpool_t ggml_backend_cpu_resolve_threadpool(struct ggml_backend_cpu_context * cpu_ctx, int n_threads) {
++    if (cpu_ctx->threadpool != NULL) {
++        return cpu_ctx->threadpool;
++    }
++
++    if (n_threads <= 1) {
++        if (cpu_ctx->owned_threadpool != NULL) {
++            ggml_threadpool_free(cpu_ctx->owned_threadpool);
++            cpu_ctx->owned_threadpool = NULL;
++            cpu_ctx->owned_n_threads = 0;
++        }
++        return NULL;
++    }
++
++    if (cpu_ctx->owned_threadpool != NULL && cpu_ctx->owned_n_threads != n_threads) {
++        ggml_threadpool_free(cpu_ctx->owned_threadpool);
++        cpu_ctx->owned_threadpool = NULL;
++        cpu_ctx->owned_n_threads = 0;
++    }
++
++    if (cpu_ctx->owned_threadpool == NULL) {
++        struct ggml_threadpool_params tpp = ggml_threadpool_params_default(n_threads);
++        cpu_ctx->owned_threadpool = ggml_threadpool_new(&tpp);
++        if (cpu_ctx->owned_threadpool != NULL) {
++            cpu_ctx->owned_n_threads = n_threads;
++        }
++    }
++
++    return cpu_ctx->owned_threadpool;
++}
++
+ static void ggml_backend_cpu_free(ggml_backend_t backend) {
+     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
++    if (cpu_ctx->owned_threadpool != NULL) {
++        ggml_threadpool_free(cpu_ctx->owned_threadpool);
++        cpu_ctx->owned_threadpool = NULL;
++        cpu_ctx->owned_n_threads = 0;
++    }
+     delete[] cpu_ctx->work_data;
+     delete cpu_ctx;
+     delete backend;
+@@ -171,17 +209,22 @@ static void ggml_backend_cpu_graph_plan_free(ggml_backend_t backend, ggml_backen
+ }
+ 
+ static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backend, ggml_backend_graph_plan_t plan) {
++    struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
+     struct ggml_backend_plan_cpu * cpu_plan = (struct ggml_backend_plan_cpu *)plan;
+ 
+-    return ggml_graph_compute(&cpu_plan->cgraph, &cpu_plan->cplan);
++    struct ggml_cplan cplan = cpu_plan->cplan;
++    if (cplan.threadpool == NULL) {
++        cplan.threadpool = ggml_backend_cpu_resolve_threadpool(cpu_ctx, cplan.n_threads);
++    }
+ 
+-    GGML_UNUSED(backend);
++    return ggml_graph_compute(&cpu_plan->cgraph, &cplan);
+ }
+ 
+ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
+ 
+-    struct ggml_cplan cplan = ggml_graph_plan(cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool);
++    ggml_threadpool_t tp = ggml_backend_cpu_resolve_threadpool(cpu_ctx, cpu_ctx->n_threads);
++    struct ggml_cplan cplan = ggml_graph_plan(cgraph, cpu_ctx->n_threads, tp);
+ 
+     if (cpu_ctx->work_size < cplan.work_size) {
+         delete[] cpu_ctx->work_data;
+@@ -236,6 +279,8 @@ ggml_backend_t ggml_backend_cpu_init(void) {
+ 
+     ctx->n_threads           = GGML_DEFAULT_N_THREADS;
+     ctx->threadpool          = NULL;
++    ctx->owned_threadpool    = NULL;
++    ctx->owned_n_threads     = 0;
+     ctx->work_data           = NULL;
+     ctx->work_size           = 0;
+     ctx->abort_callback      = NULL;
+@@ -278,6 +323,11 @@ void ggml_backend_cpu_set_threadpool(ggml_backend_t backend_cpu, ggml_threadpool
+         ggml_threadpool_pause(ctx->threadpool);
+     }
+     ctx->threadpool = threadpool;
++    if (threadpool != NULL && ctx->owned_threadpool != NULL) {
++        ggml_threadpool_free(ctx->owned_threadpool);
++        ctx->owned_threadpool = NULL;
++        ctx->owned_n_threads = 0;
++    }
+ }
+ 
+ void ggml_backend_cpu_set_abort_callback(ggml_backend_t backend_cpu, ggml_abort_callback abort_callback, void * abort_callback_data) {
