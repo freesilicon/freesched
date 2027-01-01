@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Package and verify FreeSched Workbench v0.1.0 release artifacts locally.
+# Package and verify FreeSched Workbench v0.1.1 release artifacts locally.
 # Outputs versioned APK + 3 AARs + SHA256SUMS.txt + release-manifest.json into
 # gitignored runs/release-<version>/ without creating tags or publishing releases.
 #
@@ -8,7 +8,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${FREESCHED_RELEASE_VERSION:-0.1.0}"
+VERSION="${FREESCHED_RELEASE_VERSION:-0.1.1}"
 if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || [[ "${VERSION}" == *".."* ]]; then
   echo "ERROR: Invalid FREESCHED_RELEASE_VERSION='${VERSION}'" >&2
   exit 1
@@ -54,9 +54,10 @@ find_zipalign() {
 
 READELF_BIN="$(find_ndk_bin llvm-readelf)"
 NM_BIN="$(find_ndk_bin llvm-nm)"
+OBJDUMP_BIN="$(find_ndk_bin llvm-objdump)"
 ZIPALIGN_BIN="$(find_zipalign)"
-if [ -z "${READELF_BIN}" ] || [ -z "${NM_BIN}" ] || [ -z "${ZIPALIGN_BIN}" ]; then
-  echo "ERROR: Missing llvm-readelf, llvm-nm, or zipalign under ANDROID_HOME=${ANDROID_HOME}" >&2
+if [ -z "${READELF_BIN}" ] || [ -z "${NM_BIN}" ] || [ -z "${OBJDUMP_BIN}" ] || [ -z "${ZIPALIGN_BIN}" ]; then
+  echo "ERROR: Missing llvm-readelf, llvm-nm, llvm-objdump, or zipalign under ANDROID_HOME=${ANDROID_HOME}" >&2
   exit 1
 fi
 export PATH="$(dirname "${READELF_BIN}"):$(dirname "${ZIPALIGN_BIN}"):${PATH}"
@@ -132,6 +133,31 @@ if ! grep -aq "CPU_FREESCHED_SME2" "${CPU_V92_SO}"; then
   exit 1
 fi
 echo "OK CPU_FREESCHED_SME2 extra_buffer_type linked in libggml-cpu-android_armv9.2_2.so"
+
+if ! python3 - "${OBJDUMP_BIN}" "${CPU_V92_SO}" <<'PY'
+import re, subprocess, sys
+objdump_bin, so_path = sys.argv[1:3]
+disasm = subprocess.check_output([objdump_bin, "-d", so_path], text=True)
+in_set_tp = False
+set_tp_frees_owned = False
+for line in disasm.splitlines():
+    m = re.match(r"^[0-9a-fA-F]+\s+<([^>]+)>:\s*$", line)
+    if m:
+        in_set_tp = (m.group(1) == "ggml_backend_cpu_set_threadpool")
+        continue
+    if in_set_tp and re.search(r"\bbl\s+.*<ggml_threadpool_free(@plt)?>", line):
+        set_tp_frees_owned = True
+has_resolve_tp_new = bool(re.search(r"\bbl\s+.*<ggml_threadpool_new@plt>", disasm))
+if not (set_tp_frees_owned and has_resolve_tp_new):
+    raise SystemExit(
+        f"ERROR: 0003-cpu-persistent-default-threadpool.patch guard failed in {so_path}: "
+        f"set_threadpool_free={set_tp_frees_owned}, resolve_threadpool_new_plt={has_resolve_tp_new}"
+    )
+PY
+then
+  exit 1
+fi
+echo "OK 0003 persistent default threadpool active in libggml-cpu-android_armv9.2_2.so"
 
 echo "=== [4/5] Stage versioned artifacts and SHA256SUMS.txt ==="
 rm -rf "${OUT_DIR}"

@@ -332,6 +332,7 @@ class WorkbenchController(private val context: Context) {
         val guessId = when {
             name.contains("PocketCoder", ignoreCase = true) -> ReferenceModelManifest.POCKETCODER_13B_V53_ID
             name.contains("granite-4.2-8b", ignoreCase = true) -> ReferenceModelManifest.GRANITE_4_2_8B_ID
+            name.contains("granite-4.2-3b", ignoreCase = true) -> ReferenceModelManifest.GRANITE_4_2_3B_ID
             name.contains("LFM3-1.7B", ignoreCase = true) -> ReferenceModelManifest.LFM3_1_7B_ID
             name.contains("Qwen3-4B", ignoreCase = true) -> ReferenceModelManifest.QWEN3_4B_ID
             else -> "custom"
@@ -664,9 +665,9 @@ class WorkbenchController(private val context: Context) {
                     isDiagnosticOnly = reasons.isNotEmpty(),
                 ),
                 app = AppInfo(
-                    version = "0.1.0",
+                    version = "0.1.1",
                     buildType = "release",
-                    sdkVersion = "0.1.0",
+                    sdkVersion = "0.1.1",
                     runtimeCommit = LlamaCppRuntime.PINNED_LLAMACPP_COMMIT,
                     freepvrReleaseTag = FreePvrIcdProvider.RELEASE_TAG,
                     freepvrSoSha256 = FreePvrIcdProvider.SO_SHA256,

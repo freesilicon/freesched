@@ -80,8 +80,8 @@ class SchedulingPolicyTest {
     }
 
     @Test
-    fun referenceManifestIncludesAllFourStaticEntriesAndEnforcesRamTiers() {
-        assertEquals(4, ReferenceModelManifest.ENTRIES.size)
+    fun referenceManifestIncludesAllFiveStaticEntriesAndEnforcesRamTiers() {
+        assertEquals(5, ReferenceModelManifest.ENTRIES.size)
         assertEquals(1, ReferenceModelManifest.ENTRIES.count { it.isDefault })
         assertEquals(
             ReferenceModelManifest.QWEN3_4B_ID,
@@ -92,6 +92,11 @@ class SchedulingPolicyTest {
         assertEquals(ReferenceModelManifest.LFM3_1_7B_ID, lfm?.id)
         assertEquals(8, lfm?.minRamGbClass)
         assertEquals(1_099_627_808L, lfm?.sizeBytes)
+
+        val granite3b = ReferenceModelManifest.findBySha256(ReferenceModelManifest.GRANITE_4_2_3B_SHA256)
+        assertEquals(ReferenceModelManifest.GRANITE_4_2_3B_ID, granite3b?.id)
+        assertEquals(8, granite3b?.minRamGbClass)
+        assertEquals(2_244_011_552L, granite3b?.sizeBytes)
 
         val granite = ReferenceModelManifest.findBySha256(ReferenceModelManifest.GRANITE_4_2_8B_SHA256)
         assertEquals(ReferenceModelManifest.GRANITE_4_2_8B_ID, granite?.id)
@@ -106,6 +111,15 @@ class SchedulingPolicyTest {
             ramAvailableMib = 4_000L,
         )
         assertTrue(lfmOn8gb.allowed)
+
+        val granite3bOn8gb = SchedulingPolicy.checkModelEligibility(
+            modelId = ReferenceModelManifest.GRANITE_4_2_3B_ID,
+            modelSizeBytes = ReferenceModelManifest.GRANITE_4_2_3B_SIZE_BYTES,
+            contextLength = 512,
+            ramTotalMib = 7_600L,
+            ramAvailableMib = 5_000L,
+        )
+        assertTrue(granite3bOn8gb.allowed)
 
         val graniteOn8gb = SchedulingPolicy.checkModelEligibility(
             modelId = ReferenceModelManifest.GRANITE_4_2_8B_ID,
