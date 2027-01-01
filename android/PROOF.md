@@ -50,10 +50,15 @@ Executed **unrooted** over USB-tethered ADB (`uid=2000`, `SELinux Enforcing`, `s
 | Model | `pp256` (`tok/s` Stock -> `#90`) | `pp512` (`tok/s` Stock -> `#90`) | Decode (`tok/s` Stock -> `#90`) | Peak `VmHWM` (`MiB` Stock -> `#90`) | Parity vs Stock (`#90` vs `#89`) |
 |---|---|---|---|---|---|
 | `Qwen3-4B-Instruct-2507 Q4_K_M` (`tg64`) | `62.5 -> 103.8` (`+66.2%`) | `55.7 -> 93.7` (`+68.0%`) | `13.8 -> 13.9` (`+0.8%`) | `4,930.8 -> 2,905.0` (`-41.1%`) | Exact (`exact`) |
-| `IBM Granite 4.2 3B Q4_K_M` (`tg64`) | `72.7 -> 110.6` (`+52.3%`) | `63.1 -> 103.5` (`+64.1%`) | `16.8 -> 16.7` (`-0.9%`) | `4,182.9 -> 2,420.8` (`-42.1%`) | `div@127` (`exact` vs `#89`) |
+| `IBM Granite 4.2 3B Q4_K_M` (`tg64`) | `72.7 -> 110.6` (`+52.3%`) | `63.1 -> 103.5` (`+64.1%`) | `16.8 -> 16.7` (`-0.85%`) | `4,182.9 -> 2,420.8` (`-42.1%`) | `div@127` (`exact` vs `#89`) |
 | `IBM Granite 4.2 8B Q4_K_M` (`tg32`) | `27.0 -> 45.9` (`+70.2%`) | `21.2 -> 45.2` (`+113.3%`) | `3.59 -> 6.83` (`+90.3%`) | `10,021.5 -> 5,503.2` (`-45.1%`) | Exact (`exact`) |
 | `Liquid AI LFM3-1.7B Q4_K_M` (`tg64`) | `161.9 -> 243.3` (`+50.2%`) | `142.2 -> 243.4` (`+71.1%`) | `31.6 -> 32.2` (`+1.8%`) | `2,208.5 -> 1,417.6` (`-35.8%`) | `div@91` (`exact` vs `#89`) |
-| `PocketCoder-13B-A3B v5.3` (`tg32`) | `21.6 -> 36.8` (`+70.6%`) | `12.1 -> 36.2` (`+198.6%`) | `0.43 -> 10.23` (`+2,270%`) | `12,369.3 -> 7,947.3` (`-35.8%`) | Exact (`exact`) |
+| `PocketCoder-13B-A3B v5.3` (`tg32`) | `21.6 -> 36.8` (`+70.6%`) | `12.1 -> 36.2` (`+198.6%`) | `0.43 -> 10.23` (`23.7x`, `+2,270%`) | `12,369.3 -> 7,947.3` (`-35.8%`) | Exact (`exact`) |
+
+- **Model-by-model parity & baseline-bottleneck disclosure:**
+  - **Exact greedy stock parity (bit-identical):** `Qwen3-4B` (single-turn `4883203c` + 10-turn `88843167`), `PocketCoder-13B-A3B` (`138263aa`), and `Granite-4.2-8B` (`f8836a5f`).
+  - **Normal FP16 accumulation drift matching `v0.1.0`:** `Granite-4.2-3B` diverges at char 127 vs stock (single-turn decode `-0.85%` vs stock; bit-exact vs `#89`, `d60f8f35`) and `LFM3-1.7B` diverges at char 91 vs stock (bit-exact vs `#89`, `249ba93f`).
+  - **Stock baseline bottlenecks behind headline speedups:** `PocketCoder-13B-A3B` (`23.7x` decode, `0.43 -> 10.23 tok/s`) reflects stock `llama.cpp` memory thrashing (`12,369 MiB` / `12.37 GB` vs our `7,947 MiB` / `7.95 GB`; 1 of 4 `#90` slots also showed OS page-in variance at `0.12 tok/s`). The 10-turn `Qwen3-4B` chat speedup (`5.61x` decode, `-87.1%` p95 ITL vs stock / `-96.4%` vs `#89`) reflects stock `llama.cpp` tearing down and rebuilding its CPU threadpool per turn.
 
 - **Non-`mmap` & Kernel Safety:** `safety_non_mmap_qwen3_4b` (`packed_tensors=252`, `packed_mb=2070.89`, `madvise_mb=0.00`, `direct_fallbacks=0`, `0` new faults) and `test_backend_sme2` (`20,806` checks PASS, `512-bit` SVL).
 
